@@ -1,4 +1,5 @@
 CC ?= clang
+comma := ,
 BUILD ?= $(or $(TMPDIR),/tmp)/garnet-vt-tests
 CFLAGS ?= -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 INCLUDES := -I.. -I../../garnet-metal -I../../garnet/src
@@ -40,4 +41,15 @@ test: $(BUILD)/test-vt-codecs $(BUILD)/test-vt-hardening
 	"$(BUILD)/test-vt-codecs"
 	"$(BUILD)/test-vt-hardening"
 
-.PHONY: all test
+.PHONY: all test fuzz
+
+# Not part of `test`: needs clang's libFuzzer. A finding is written to $(BUILD)/fuzz.
+FUZZ_SECONDS ?= 60
+$(BUILD)/fuzz-vt-bitstreams: fuzz-vt-bitstreams.c $(VT_SOURCES) Makefile
+	mkdir -p "$(BUILD)"
+	$(CC) $(subst -fsanitize=,-fsanitize=fuzzer$(comma),$(CFLAGS)) $(INCLUDES) fuzz-vt-bitstreams.c $(VT_SOURCES) $(LIBS) -o "$@"
+
+fuzz: $(BUILD)/fuzz-vt-bitstreams
+	mkdir -p "$(BUILD)/fuzz"
+	"$(BUILD)/fuzz-vt-bitstreams" -max_total_time=$(FUZZ_SECONDS) -max_len=2048 -use_value_profile=1 \
+		-artifact_prefix="$(BUILD)/fuzz/" "$(BUILD)/fuzz" fuzz-seeds

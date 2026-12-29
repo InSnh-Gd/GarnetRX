@@ -256,6 +256,11 @@ static bool load_device_functions(garnet_vk_instance *vk, garnet_vk_device *dev)
     return true;
 }
 
+static void allow_capability(garnet_vk_device *dev, VkBool32 have, uint32_t capability) {
+    const uint32_t max = (uint32_t)(sizeof(dev->spirv_caps) / sizeof(dev->spirv_caps[0]));
+    if (have && dev->spirv_cap_count < max) dev->spirv_caps[dev->spirv_cap_count++] = capability;
+}
+
 static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, garnet_vk_device *dev) {
     memset(dev, 0, sizeof(*dev));
     dev->physical = phys;
@@ -365,6 +370,9 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     VkPhysicalDeviceVulkan12Features feat12;
     memset(&feat12, 0, sizeof(feat12));
     feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan11Features feat11;
+    memset(&feat11, 0, sizeof(feat11));
+    feat11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     VkPhysicalDeviceShaderAtomicInt64Features atomic64;
     memset(&atomic64, 0, sizeof(atomic64));
     atomic64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
@@ -375,6 +383,7 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
         feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         if (base_props.apiVersion >= VK_API_VERSION_1_2) {
             feats2.pNext = &feat12;
+            feat12.pNext = &feat11; /* the 1.1 feature block exists from 1.2 on */
         } else {
             feats2.pNext = &atomic64;
         }
@@ -421,6 +430,9 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     dev->max_work_group_size =
         base_props.limits.maxComputeWorkGroupInvocations > 0u ? base_props.limits.maxComputeWorkGroupInvocations : 256u;
     for (int i = 0; i < 3; ++i) {
+        dev->max_work_group_count[i] = base_props.limits.maxComputeWorkGroupCount[i] > 0u
+                                           ? base_props.limits.maxComputeWorkGroupCount[i]
+                                           : 65535u;
         dev->max_work_item_sizes[i] =
             base_props.limits.maxComputeWorkGroupSize[i] > 0u ? base_props.limits.maxComputeWorkGroupSize[i] : 256u;
     }
@@ -457,7 +469,8 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
         maint3_props.maxMemoryAllocationSize == 0u) {
         max_alloc = base_props.limits.maxStorageBufferRange;
     }
-    dev->max_mem_alloc_size = max_alloc;
+    /* a buffer has to be addressable with the 32-bit size_t of the compiled kernels */
+    dev->max_mem_alloc_size = max_alloc > UINT32_MAX ? UINT32_MAX : max_alloc;
     dev->unified_memory = all_host_visible;
 
     uint64_t align_bytes = base_props.limits.minStorageBufferOffsetAlignment;
@@ -512,6 +525,67 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     enabled12.shaderFloat16 = feat12.shaderFloat16;
     enabled12.shaderBufferInt64Atomics = feat12.shaderBufferInt64Atomics;
     enabled12.shaderSharedInt64Atomics = feat12.shaderSharedInt64Atomics;
+    /* What clspv output needs for char/short data, pointer selection, images and its memory model. */
+    enabled_base.shaderInt16 = base_feats.shaderInt16;
+    enabled_base.shaderStorageImageReadWithoutFormat = base_feats.shaderStorageImageReadWithoutFormat;
+    enabled_base.shaderStorageImageWriteWithoutFormat = base_feats.shaderStorageImageWriteWithoutFormat;
+    enabled_base.shaderStorageImageExtendedFormats = base_feats.shaderStorageImageExtendedFormats;
+    enabled12.shaderInt8 = feat12.shaderInt8;
+    enabled12.storageBuffer8BitAccess = feat12.storageBuffer8BitAccess;
+    enabled12.uniformAndStorageBuffer8BitAccess = feat12.uniformAndStorageBuffer8BitAccess;
+    enabled12.storagePushConstant8 = feat12.storagePushConstant8;
+    enabled12.vulkanMemoryModel = feat12.vulkanMemoryModel;
+    enabled12.vulkanMemoryModelDeviceScope = feat12.vulkanMemoryModelDeviceScope;
+    VkPhysicalDeviceVulkan11Features enabled11;
+    memset(&enabled11, 0, sizeof(enabled11));
+    enabled11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    enabled11.storageBuffer16BitAccess = feat11.storageBuffer16BitAccess;
+    enabled11.uniformAndStorageBuffer16BitAccess = feat11.uniformAndStorageBuffer16BitAccess;
+    enabled11.storagePushConstant16 = feat11.storagePushConstant16;
+    enabled11.variablePointers = feat11.variablePointers;
+    enabled11.variablePointersStorageBuffer = feat11.variablePointersStorageBuffer;
+    enabled12.pNext = &enabled11;
+
+    /* SPIR-V capability numbers. Anything not listed here is refused at build time. */
+    const uint32_t always[] = {
+        0u /* Matrix */,         1u /* Shader */,         43u /* Sampled1D */,     44u /* Image1D */,
+        46u /* SampledBuffer */, 47u /* ImageBuffer */,   50u /* ImageQuery */,
+        /* float controls are device properties, not features; they are not checked per width */
+        4464u, 4465u, 4466u, 4467u, 4468u,
+    };
+    for (size_t i = 0u; i < sizeof(always) / sizeof(always[0]); ++i) allow_capability(dev, VK_TRUE, always[i]);
+    allow_capability(dev, enabled12.shaderFloat16, 9u);
+    allow_capability(dev, enabled_base.shaderFloat64, 10u);
+    allow_capability(dev, enabled_base.shaderInt64, 11u);
+    allow_capability(dev, enabled12.shaderBufferInt64Atomics || enabled12.shaderSharedInt64Atomics, 12u);
+    allow_capability(dev, enabled_base.shaderInt16, 22u);
+    allow_capability(dev, enabled12.shaderInt8, 39u);
+    allow_capability(dev, enabled_base.shaderStorageImageExtendedFormats, 49u);
+    allow_capability(dev, enabled_base.shaderStorageImageReadWithoutFormat, 55u);
+    allow_capability(dev, enabled_base.shaderStorageImageWriteWithoutFormat, 56u);
+    const VkSubgroupFeatureFlags subgroup_ops =
+        (subgroup_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u ? subgroup_props.supportedOperations : 0u;
+    static const VkSubgroupFeatureFlagBits subgroup_bits[] = {
+        VK_SUBGROUP_FEATURE_BASIC_BIT,     VK_SUBGROUP_FEATURE_VOTE_BIT,
+        VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, VK_SUBGROUP_FEATURE_BALLOT_BIT,
+        VK_SUBGROUP_FEATURE_SHUFFLE_BIT,   VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+        VK_SUBGROUP_FEATURE_CLUSTERED_BIT, VK_SUBGROUP_FEATURE_QUAD_BIT,
+    };
+    for (uint32_t i = 0u; i < 8u; ++i) { /* GroupNonUniform* are 61..68 in the same order */
+        allow_capability(dev, (subgroup_ops & (VkSubgroupFeatureFlags)subgroup_bits[i]) != 0u, 61u + i);
+    }
+    if (base_props.apiVersion >= VK_API_VERSION_1_2) { /* without it none of these was enabled */
+        allow_capability(dev, enabled11.storageBuffer16BitAccess, 4433u);
+        allow_capability(dev, enabled11.uniformAndStorageBuffer16BitAccess, 4434u);
+        allow_capability(dev, enabled11.storagePushConstant16, 4435u);
+        allow_capability(dev, enabled11.variablePointersStorageBuffer, 4441u);
+        allow_capability(dev, enabled11.variablePointers, 4442u);
+        allow_capability(dev, enabled12.storageBuffer8BitAccess, 4448u);
+        allow_capability(dev, enabled12.uniformAndStorageBuffer8BitAccess, 4449u);
+        allow_capability(dev, enabled12.storagePushConstant8, 4450u);
+        allow_capability(dev, enabled12.vulkanMemoryModel, 5345u);
+        allow_capability(dev, enabled12.vulkanMemoryModelDeviceScope, 5346u);
+    }
 
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
@@ -545,10 +619,11 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
         return false;
     }
 
-    VkDescriptorPoolSize pool_sizes[4] = {
+    VkDescriptorPoolSize pool_sizes[5] = {
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256u },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64u },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64u },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64u },
         { VK_DESCRIPTOR_TYPE_SAMPLER, 64u },
     };
     VkDescriptorPoolCreateInfo dpci;
@@ -556,7 +631,7 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dpci.maxSets = 256u;
-    dpci.poolSizeCount = 4u;
+    dpci.poolSizeCount = 5u;
     dpci.pPoolSizes = pool_sizes;
     if (dev->fn.create_descriptor_pool(dev->device, &dpci, NULL, &dev->descriptor_pool) != VK_SUCCESS) {
         dev->fn.destroy_command_pool(dev->device, dev->command_pool, NULL);
@@ -566,6 +641,8 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     }
 
     pthread_mutex_init(&dev->queue_lock, NULL);
+    /* On failure a dispatch with a NULL argument is refused; nothing else needs it. */
+    (void)garnet_vk_buffer_create(dev, 64u, false, &dev->null_buffer);
     return true;
 }
 
@@ -677,6 +754,7 @@ void garnet_vk_shutdown(garnet_vk_instance *vk) {
         garnet_vk_device *dev = &vk->devices[i];
         if (dev->device) {
             if (dev->fn.device_wait_idle) dev->fn.device_wait_idle(dev->device);
+            garnet_vk_buffer_destroy(dev, &dev->null_buffer);
             if (dev->descriptor_pool && dev->fn.destroy_descriptor_pool) {
                 dev->fn.destroy_descriptor_pool(dev->device, dev->descriptor_pool, NULL);
             }
@@ -717,8 +795,14 @@ bool garnet_vk_buffer_create(garnet_vk_device *dev, uint64_t size, bool host_vis
 
     uint32_t mem_idx = UINT32_MAX;
     if (host_visible) {
+        /* A staging buffer is read back too, and only cached memory is fast to read. */
         mem_idx = find_memory_type(&dev->mem_props, req.memoryTypeBits,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (mem_idx == UINT32_MAX) {
+            mem_idx = find_memory_type(&dev->mem_props, req.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
         if (mem_idx == UINT32_MAX) {
             mem_idx = find_memory_type(&dev->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         }
@@ -761,7 +845,10 @@ bool garnet_vk_buffer_create(garnet_vk_device *dev, uint64_t size, bool host_vis
     }
 
     out->size = size;
-    out->host_visible = (dev->mem_props.memoryTypes[mem_idx].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u;
+    const VkMemoryPropertyFlags mem_flags = dev->mem_props.memoryTypes[mem_idx].propertyFlags;
+    out->host_visible = (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u;
+    out->host_cached = (mem_flags & (VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                       (VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (out->host_visible) {
         if (dev->fn.map_memory(dev->device, out->memory, 0u, size, 0u, &out->mapped_ptr) != VK_SUCCESS) {
             out->mapped_ptr = NULL;
@@ -861,10 +948,11 @@ static bool submit_one_shot(garnet_vk_device *dev, garnet_vk_record_fn record, v
         if (qpool && dev->fn.get_query_pool_results(dev->device, qpool, 0u, 2u, sizeof(ticks), ticks, sizeof(uint64_t),
                                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS &&
             ticks[1] >= ticks[0]) {
-            const double period = (double)dev->timestamp_period_ns;
-            ts->start_ns = (uint64_t)((double)ticks[0] * period);
-            ts->end_ns = (uint64_t)((double)ticks[1] * period);
-            if (ts->end_ns < ts->start_ns) ts->end_ns = ts->start_ns;
+            /* The queued and submit times of an event come from the host clock, and so must these. The GPU
+             * counter gives the length; the fence that has just signalled gives the end. */
+            const uint64_t gpu_ns = (uint64_t)((double)(ticks[1] - ticks[0]) * (double)dev->timestamp_period_ns);
+            ts->end_ns = host_end_ns >= host_start_ns ? host_end_ns : host_start_ns;
+            ts->start_ns = gpu_ns < ts->end_ns - host_start_ns ? ts->end_ns - gpu_ns : host_start_ns;
             ts->valid = true;
         } else {
             ts->start_ns = host_start_ns;
@@ -898,9 +986,30 @@ static bool record_copy_buf(garnet_vk_device *dev, VkCommandBuffer cmd, void *ra
     return true;
 }
 
+/* The CPU reads uncached memory at tens of MB/s, so from this size on a GPU copy to cached memory is faster. */
+#define GARNET_VK_STAGED_READ_MIN 16384u
+
+static bool staged_reads_enabled(void) {
+    const char *value = getenv("GARNET_CL_STAGED_READ");
+    return !value || strcmp(value, "0") != 0;
+}
+
 bool garnet_vk_buffer_read(garnet_vk_device *dev, garnet_vk_buffer *buf, uint64_t offset, uint64_t size, void *dst,
                            bool profile, garnet_vk_dispatch_timestamps *ts) {
     if (!dev || !buf || !dst || size == 0u || offset > buf->size || size > buf->size - offset) return false;
+    if (buf->mapped_ptr && !buf->host_cached && size >= GARNET_VK_STAGED_READ_MIN && staged_reads_enabled()) {
+        garnet_vk_buffer cached;
+        bool copied = false;
+        if (garnet_vk_buffer_create(dev, size, true, &cached)) {
+            if (cached.mapped_ptr && cached.host_cached) {
+                copy_buf_ctx ctx = { buf->buffer, offset, cached.buffer, 0u, size };
+                copied = submit_one_shot(dev, record_copy_buf, &ctx, profile, ts);
+                if (copied) memcpy(dst, cached.mapped_ptr, (size_t)size);
+            }
+            garnet_vk_buffer_destroy(dev, &cached);
+        }
+        if (copied) return true;
+    }
     if (buf->mapped_ptr) {
         const uint64_t t0 = garnet_cl_monotonic_ns();
         memcpy(dst, (const uint8_t *)buf->mapped_ptr + offset, (size_t)size);
@@ -1022,8 +1131,28 @@ bool garnet_vk_buffer_fill(garnet_vk_device *dev, garnet_vk_buffer *dst, uint64_
     return ok;
 }
 
+/* Images stay in the GENERAL layout for their whole life. */
+static bool record_img_init(garnet_vk_device *dev, VkCommandBuffer cmd, void *raw) {
+    const garnet_vk_image *img = (const garnet_vk_image *)raw;
+    VkImageMemoryBarrier b;
+    memset(&b, 0, sizeof(b));
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img->image;
+    b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.subresourceRange.levelCount = 1u;
+    b.subresourceRange.layerCount = img->array_layers;
+    dev->fn.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u,
+                                 NULL, 0u, NULL, 1u, &b);
+    return true;
+}
+
 bool garnet_vk_image_create(garnet_vk_device *dev, VkImageType type, VkFormat format, uint32_t width, uint32_t height,
-                            uint32_t depth, uint32_t layers, uint32_t elem_size, garnet_vk_image *out) {
+                            uint32_t depth, uint32_t layers, bool is_array, uint32_t elem_size, garnet_vk_image *out) {
     if (!dev || !dev->device || !out || width == 0u || height == 0u || depth == 0u || layers == 0u) return false;
     memset(out, 0, sizeof(*out));
 
@@ -1086,9 +1215,9 @@ bool garnet_vk_image_create(garnet_vk_device *dev, VkImageType type, VkFormat fo
     ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     ivci.image = out->image;
     if (type == VK_IMAGE_TYPE_1D) {
-        ivci.viewType = (layers > 1u) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+        ivci.viewType = is_array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
     } else if (type == VK_IMAGE_TYPE_2D) {
-        ivci.viewType = (layers > 1u) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        ivci.viewType = is_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     } else {
         ivci.viewType = VK_IMAGE_VIEW_TYPE_3D;
     }
@@ -1110,7 +1239,12 @@ bool garnet_vk_image_create(garnet_vk_device *dev, VkImageType type, VkFormat fo
     out->height = height;
     out->depth = depth;
     out->array_layers = layers;
+    out->is_array = is_array;
     out->element_size = elem_size;
+    if (!submit_one_shot(dev, record_img_init, out, false, NULL)) {
+        garnet_vk_image_destroy(dev, out);
+        return false;
+    }
     return true;
 }
 
@@ -1122,9 +1256,22 @@ void garnet_vk_image_destroy(garnet_vk_device *dev, garnet_vk_image *img) {
     memset(img, 0, sizeof(*img));
 }
 
+/* Splits a copy position into layers and texel offset; returns the depth of the region on this image. */
+static uint32_t image_region(const garnet_vk_image *img, const size_t origin[3], const size_t region[3],
+                             VkImageSubresourceLayers *sub, VkOffset3D *offset) {
+    sub->aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    sub->baseArrayLayer = img->is_array ? (uint32_t)origin[2] : 0u;
+    sub->layerCount = img->is_array ? (uint32_t)region[2] : 1u;
+    offset->x = (int32_t)origin[0];
+    offset->y = (int32_t)origin[1];
+    offset->z = img->is_array ? 0 : (int32_t)origin[2];
+    return img->is_array ? 1u : (uint32_t)region[2];
+}
+
 typedef struct img_xfer_ctx {
     garnet_vk_image *img;
     VkBuffer staging;
+    uint64_t offset;
     size_t origin[3];
     size_t region[3];
     bool is_write;
@@ -1134,14 +1281,10 @@ static bool record_img_xfer(garnet_vk_device *dev, VkCommandBuffer cmd, void *ra
     const img_xfer_ctx *c = (const img_xfer_ctx *)raw;
     VkBufferImageCopy bic;
     memset(&bic, 0, sizeof(bic));
-    bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    bic.imageSubresource.layerCount = 1u;
-    bic.imageOffset.x = (int32_t)c->origin[0];
-    bic.imageOffset.y = (int32_t)c->origin[1];
-    bic.imageOffset.z = (int32_t)c->origin[2];
+    bic.bufferOffset = c->offset;
     bic.imageExtent.width = (uint32_t)c->region[0];
     bic.imageExtent.height = (uint32_t)c->region[1];
-    bic.imageExtent.depth = (uint32_t)c->region[2];
+    bic.imageExtent.depth = image_region(c->img, c->origin, c->region, &bic.imageSubresource, &bic.imageOffset);
     if (c->is_write) {
         dev->fn.cmd_copy_buffer_to_image(cmd, c->staging, c->img->image, VK_IMAGE_LAYOUT_GENERAL, 1u, &bic);
     } else {
@@ -1185,6 +1328,7 @@ bool garnet_vk_image_transfer(garnet_vk_device *dev, garnet_vk_image *img, const
     img_xfer_ctx ctx;
     ctx.img = img;
     ctx.staging = staging.buffer;
+    ctx.offset = 0u;
     memcpy(ctx.origin, origin, sizeof(ctx.origin));
     memcpy(ctx.region, region, sizeof(ctx.region));
     ctx.is_write = is_write;
@@ -1204,6 +1348,19 @@ bool garnet_vk_image_transfer(garnet_vk_device *dev, garnet_vk_image *img, const
     return ok;
 }
 
+bool garnet_vk_image_buffer_copy(garnet_vk_device *dev, garnet_vk_image *img, const size_t origin[3],
+                                 const size_t region[3], garnet_vk_buffer *buf, uint64_t offset, bool to_image,
+                                 bool profile, garnet_vk_dispatch_timestamps *ts) {
+    img_xfer_ctx ctx;
+    ctx.img = img;
+    ctx.staging = buf->buffer;
+    ctx.offset = offset;
+    memcpy(ctx.origin, origin, sizeof(ctx.origin));
+    memcpy(ctx.region, region, sizeof(ctx.region));
+    ctx.is_write = to_image;
+    return submit_one_shot(dev, record_img_xfer, &ctx, profile, ts);
+}
+
 typedef struct img_copy_ctx {
     garnet_vk_image *src;
     garnet_vk_image *dst;
@@ -1216,19 +1373,11 @@ static bool record_img_copy(garnet_vk_device *dev, VkCommandBuffer cmd, void *ra
     const img_copy_ctx *c = (const img_copy_ctx *)raw;
     VkImageCopy ic;
     memset(&ic, 0, sizeof(ic));
-    ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ic.srcSubresource.layerCount = 1u;
-    ic.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ic.dstSubresource.layerCount = 1u;
-    ic.srcOffset.x = (int32_t)c->src_origin[0];
-    ic.srcOffset.y = (int32_t)c->src_origin[1];
-    ic.srcOffset.z = (int32_t)c->src_origin[2];
-    ic.dstOffset.x = (int32_t)c->dst_origin[0];
-    ic.dstOffset.y = (int32_t)c->dst_origin[1];
-    ic.dstOffset.z = (int32_t)c->dst_origin[2];
+    const uint32_t src_depth = image_region(c->src, c->src_origin, c->region, &ic.srcSubresource, &ic.srcOffset);
+    const uint32_t dst_depth = image_region(c->dst, c->dst_origin, c->region, &ic.dstSubresource, &ic.dstOffset);
     ic.extent.width = (uint32_t)c->region[0];
     ic.extent.height = (uint32_t)c->region[1];
-    ic.extent.depth = (uint32_t)c->region[2];
+    ic.extent.depth = src_depth > dst_depth ? src_depth : dst_depth; /* layers pair with 3D slices */
     dev->fn.cmd_copy_image(cmd, c->src->image, VK_IMAGE_LAYOUT_GENERAL, c->dst->image, VK_IMAGE_LAYOUT_GENERAL, 1u,
                            &ic);
     return true;
@@ -1250,26 +1399,49 @@ bool garnet_vk_image_copy(garnet_vk_device *dev, garnet_vk_image *src, const siz
 typedef struct compute_dispatch_ctx {
     VkPipeline pipeline;
     VkPipelineLayout pipeline_layout;
-    VkDescriptorSet desc_set;
+    const VkDescriptorSet *desc_sets;
+    uint32_t set_count;
     const void *push_data;
     uint32_t push_size;
-    uint32_t group_x;
-    uint32_t group_y;
-    uint32_t group_z;
+    const garnet_vk_ndrange *range;
 } compute_dispatch_ctx;
 
 static bool record_compute_dispatch(garnet_vk_device *dev, VkCommandBuffer cmd, void *raw) {
     const compute_dispatch_ctx *c = (const compute_dispatch_ctx *)raw;
     dev->fn.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
-    if (c->desc_set) {
-        dev->fn.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline_layout, 0u, 1u,
-                                         &c->desc_set, 0u, NULL);
+    if (c->set_count > 0u) {
+        dev->fn.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline_layout, 0u, c->set_count,
+                                         c->desc_sets, 0u, NULL);
     }
-    if (c->push_data && c->push_size > 0u) {
-        dev->fn.cmd_push_constants(cmd, c->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, c->push_size,
-                                   c->push_data);
+    uint8_t push[256];
+    const uint32_t push_size = c->push_data && c->push_size <= sizeof(push) ? c->push_size : 0u;
+    if (push_size > 0u) memcpy(push, c->push_data, push_size);
+
+    /* Work-groups do not synchronise with each other, so the parts need no barriers. */
+    const garnet_vk_ndrange *r = c->range;
+    const uint32_t *limit = dev->max_work_group_count;
+    for (uint64_t z = 0u; z < r->groups[2]; z += limit[2]) {
+        for (uint64_t y = 0u; y < r->groups[1]; y += limit[1]) {
+            for (uint64_t x = 0u; x < r->groups[0]; x += limit[0]) {
+                const uint64_t base[3] = { x, y, z };
+                uint32_t count[3];
+                size_t group_offset[3], item_offset[3];
+                for (uint32_t d = 0u; d < 3u; ++d) {
+                    const uint64_t left = r->groups[d] - base[d];
+                    count[d] = left < limit[d] ? (uint32_t)left : limit[d];
+                    group_offset[d] = (size_t)base[d];
+                    item_offset[d] = r->offset[d] + (size_t)base[d] * r->local[d];
+                }
+                if (push_size > 0u) {
+                    garnet_spv_put_ndrange(r->layout, GARNET_SPV_PUSH_REGION_OFFSET, item_offset, push);
+                    garnet_spv_put_ndrange(r->layout, GARNET_SPV_PUSH_REGION_GROUP_OFFSET, group_offset, push);
+                    dev->fn.cmd_push_constants(cmd, c->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, push_size,
+                                               push);
+                }
+                dev->fn.cmd_dispatch(cmd, count[0], count[1], count[2]);
+            }
+        }
     }
-    dev->fn.cmd_dispatch(cmd, c->group_x, c->group_y, c->group_z);
 
     VkMemoryBarrier mb;
     memset(&mb, 0, sizeof(mb));
@@ -1284,39 +1456,34 @@ static bool record_compute_dispatch(garnet_vk_device *dev, VkCommandBuffer cmd, 
 }
 
 bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPipelineLayout pipeline_layout,
-                                VkDescriptorSetLayout desc_layout, const garnet_vk_desc_binding *bindings,
-                                uint32_t binding_count, const void *push_data, uint32_t push_size, uint32_t group_x,
-                                uint32_t group_y, uint32_t group_z, bool profile, garnet_vk_dispatch_timestamps *ts) {
-    if (!dev || !dev->device || !pipeline || !pipeline_layout || group_x == 0u || group_y == 0u || group_z == 0u) {
+                                const VkDescriptorSetLayout *set_layouts, uint32_t set_count,
+                                const garnet_vk_desc_binding *bindings, uint32_t binding_count, const void *push_data, uint32_t push_size,
+                                const garnet_vk_ndrange *range, bool profile, garnet_vk_dispatch_timestamps *ts) {
+    if (!dev || !dev->device || !pipeline || !pipeline_layout || !range || !range->layout || range->groups[0] == 0u ||
+        range->groups[1] == 0u || range->groups[2] == 0u || set_count > GARNET_SPV_MAX_SETS || binding_count > GARNET_SPV_MAX_ARGS) {
         return false;
     }
 
-    VkDescriptorSet desc_set = VK_NULL_HANDLE;
-    if (desc_layout && binding_count > 0u) {
+    VkDescriptorSet desc_sets[GARNET_SPV_MAX_SETS] = { VK_NULL_HANDLE };
+    if (set_count > 0u) {
         pthread_mutex_lock(&dev->queue_lock);
         VkDescriptorSetAllocateInfo dsai;
         memset(&dsai, 0, sizeof(dsai));
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dsai.descriptorPool = dev->descriptor_pool;
-        dsai.descriptorSetCount = 1u;
-        dsai.pSetLayouts = &desc_layout;
-        const VkResult ares = dev->fn.allocate_descriptor_sets(dev->device, &dsai, &desc_set);
+        dsai.descriptorSetCount = set_count;
+        dsai.pSetLayouts = set_layouts;
+        const VkResult ares = dev->fn.allocate_descriptor_sets(dev->device, &dsai, desc_sets);
         pthread_mutex_unlock(&dev->queue_lock);
         if (ares != VK_SUCCESS) return false;
 
         VkWriteDescriptorSet writes[GARNET_SPV_MAX_ARGS];
         VkDescriptorBufferInfo buf_infos[GARNET_SPV_MAX_ARGS];
         VkDescriptorImageInfo img_infos[GARNET_SPV_MAX_ARGS];
-        if (binding_count > GARNET_SPV_MAX_ARGS) {
-            pthread_mutex_lock(&dev->queue_lock);
-            dev->fn.free_descriptor_sets(dev->device, dev->descriptor_pool, 1u, &desc_set);
-            pthread_mutex_unlock(&dev->queue_lock);
-            return false;
-        }
         for (uint32_t i = 0u; i < binding_count; ++i) {
             memset(&writes[i], 0, sizeof(writes[i]));
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = desc_set;
+            writes[i].dstSet = desc_sets[bindings[i].set];
             writes[i].dstBinding = bindings[i].binding;
             writes[i].descriptorCount = 1u;
             writes[i].descriptorType = bindings[i].type;
@@ -1336,12 +1503,12 @@ bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPi
         dev->fn.update_descriptor_sets(dev->device, binding_count, writes, 0u, NULL);
     }
 
-    compute_dispatch_ctx ctx = { pipeline, pipeline_layout, desc_set, push_data, push_size, group_x, group_y, group_z };
+    compute_dispatch_ctx ctx = { pipeline, pipeline_layout, desc_sets, set_count, push_data, push_size, range };
     const bool ok = submit_one_shot(dev, record_compute_dispatch, &ctx, profile, ts);
 
-    if (desc_set) {
+    if (set_count > 0u) {
         pthread_mutex_lock(&dev->queue_lock);
-        dev->fn.free_descriptor_sets(dev->device, dev->descriptor_pool, 1u, &desc_set);
+        dev->fn.free_descriptor_sets(dev->device, dev->descriptor_pool, set_count, desc_sets);
         pthread_mutex_unlock(&dev->queue_lock);
     }
     return ok;

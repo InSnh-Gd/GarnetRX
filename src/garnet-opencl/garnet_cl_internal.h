@@ -26,6 +26,7 @@
 #define GARNET_CL_MAX_DTOR_CBS 16u
 #define GARNET_CL_MAX_ACTIVE_MAPS 32u
 #define GARNET_CL_MAX_PUSH_BYTES 256u
+#define GARNET_CL_MAX_DISPATCH_PARTS 65536u /* vkCmdDispatch calls recorded for one NDRange */
 
 extern const cl_icd_dispatch garnet_cl_icd_dispatch_table;
 
@@ -87,6 +88,10 @@ typedef struct garnet_cl_mem_mapping {
     size_t offset;
     size_t size;
     cl_map_flags flags;
+    size_t origin[3]; /* images: the mapped box and the pitches of host_ptr */
+    size_t region[3];
+    size_t row_pitch;
+    size_t slice_pitch;
 } garnet_cl_mem_mapping;
 
 struct _cl_mem {
@@ -131,6 +136,8 @@ struct _cl_sampler {
     cl_sampler_properties *properties;
     size_t property_count;
     VkSampler vk_sampler;
+    VkSampler vk_sampler_normalized; /* the same with normalized coordinates; vk_sampler if it has them */
+    uint32_t spv_mask; /* GARNET_SPV_SAMPLER_* */
 };
 
 typedef struct garnet_cl_spec_override {
@@ -139,6 +146,16 @@ typedef struct garnet_cl_spec_override {
     uint32_t size_bytes;
     uint8_t value[8];
 } garnet_cl_spec_override;
+
+/* One entry per specialised constant: the application overrides, plus what the dispatch
+ * supplies (work-group size). Entry i keeps its value at data + 8 * i. */
+#define GARNET_CL_MAX_SPEC_ENTRIES (2u * GARNET_SPV_MAX_SPEC_CONSTANTS + 8u)
+
+typedef struct garnet_cl_spec_set {
+    uint32_t count;
+    VkSpecializationMapEntry entries[GARNET_CL_MAX_SPEC_ENTRIES];
+    uint8_t data[GARNET_CL_MAX_SPEC_ENTRIES * 8u];
+} garnet_cl_spec_set;
 
 struct _cl_program {
     const cl_icd_dispatch *dispatch;
@@ -155,6 +172,7 @@ struct _cl_program {
 
     garnet_spv_module spv;
     bool spv_valid;
+    uint32_t live_kernels; /* under lock; the module cannot be rebuilt while there are any */
 
     cl_build_status build_status;
     cl_program_binary_type binary_type;
@@ -162,6 +180,8 @@ struct _cl_program {
     char build_log[GARNET_CL_BUILD_LOG_CAP];
 
     VkShaderModule shader_module;
+    /* created with shader_module from spv.literal_samplers, destroyed with it */
+    VkSampler literal_samplers[GARNET_SPV_MAX_LITERAL_SAMPLERS];
     garnet_cl_spec_override spec_overrides[GARNET_SPV_MAX_SPEC_CONSTANTS];
     uint32_t spec_override_count;
 };
@@ -170,7 +190,7 @@ typedef struct garnet_cl_bound_arg {
     bool is_set;
     cl_mem mem;
     cl_sampler sampler;
-    uint8_t scalar[64];
+    uint8_t scalar[GARNET_SPV_MAX_POD_BYTES];
     size_t scalar_size;
     size_t local_size;
 } garnet_cl_bound_arg;
@@ -185,9 +205,11 @@ struct _cl_kernel {
     garnet_spv_kernel info;
     garnet_cl_bound_arg args[GARNET_SPV_MAX_ARGS];
 
-    VkDescriptorSetLayout desc_layout;
+    VkDescriptorSetLayout desc_layouts[GARNET_SPV_MAX_SETS];
+    uint32_t set_count;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline;
+    garnet_cl_spec_set pipeline_spec; /* what `pipeline` was specialised with */
 };
 
 typedef struct garnet_cl_event_cb {
@@ -240,5 +262,12 @@ cl_event garnet_cl_event_create_completed(cl_command_queue queue, cl_command_typ
                                           cl_ulong submit_ns, const garnet_vk_dispatch_timestamps *ts);
 bool garnet_cl_context_has_device(cl_context ctx, cl_device_id dev);
 garnet_vk_device *garnet_cl_context_primary_vk(cl_context ctx);
+
+/* Stand-ins for the dispatch slots of features the library does not have (garnet_cl_optional.c) */
+cl_int garnet_cl_unsupported(void);
+void *garnet_cl_unsupported_create3(uintptr_t a, uintptr_t b, cl_int *errcode_ret);
+void *garnet_cl_unsupported_create4(uintptr_t a, uintptr_t b, uintptr_t c, cl_int *errcode_ret);
+void *garnet_cl_unsupported_create5(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, cl_int *errcode_ret);
+void *garnet_cl_unsupported_create6(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, cl_int *errcode_ret);
 
 #endif /* GARNET_CL_INTERNAL_H */

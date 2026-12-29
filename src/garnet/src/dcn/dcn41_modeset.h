@@ -220,8 +220,10 @@ struct DegradedLinkCap {
 	bool active { false };
 	uint8_t maxCoding { 0u };     // 1 = 8b/10b only, 2 = 128b/132b allowed up to maxRateKbps
 	uint32_t maxRateKbps { 0u };  // Per-lane raw bit rate ceiling in kbps
+	uint8_t maxLanes { 0u };      // 0 = no limit; set once a link only trained on fewer lanes
 
 	void reset() {
+		maxLanes = 0u;
 		active = false;
 		maxCoding = 0u;
 		maxRateKbps = 0u;
@@ -249,6 +251,14 @@ struct DegradedLinkCap {
 		}
 	}
 
+	// Every rate failed on all lanes but this one works on `lanes`: a lane is broken, not the rate.
+	void recordReducedLanes(uint8_t lanes, uint8_t rateCode) {
+		active = true;
+		maxCoding = 1u;
+		maxRateKbps = rdna4aux::linkCodeToRateKbps(rateCode);
+		maxLanes = lanes;
+	}
+
 	bool allows(bool isUhbr, uint8_t rateCode) const {
 		if (!active) return true;
 		if (isUhbr && maxCoding < 2u) return false;
@@ -258,9 +268,10 @@ struct DegradedLinkCap {
 };
 
 struct LinkFallbackLadder {
-	static constexpr size_t kMaxRungs = 8u;
+	static constexpr size_t kMaxRungs = 10u; // 1 primary, 3 UHBR, 4 8b/10b rates, 2 lane counts
 	ModePlan rungs[kMaxRungs] {};
 	size_t count { 0u };
+	size_t firstReducedLaneRung { kMaxRungs };
 };
 
 // DCN 4.01 DP_PIXEL_FORMAT.UNCOMPRESSED_COMPONENT_DEPTH[10:8]: 6/8/10/12/16 bpc -> 0/1/2/3/4.
@@ -637,7 +648,12 @@ inline uint8_t effectiveMax8b10bRate(const rdna4aux::DpcdCaps &dpcd,
 	const uint8_t ext = (dpcd.valid && dpcd.extMaxLinkRate != 0u && dpcd.extMaxLinkRate != 0xffu)
 	                        ? dpcd.extMaxLinkRate
 	                        : 0u;
-	const uint8_t best = (ext > base) ? ext : base;
+	uint8_t best = (ext > base) ? ext : base;
+	// A link repeater can be slower than the sink behind it.
+	if (dpcd.valid && dpcd.lttprPresent && dpcd.lttprMaxLinkRate >= 0x06u &&
+	    dpcd.lttprMaxLinkRate < best) {
+		best = dpcd.lttprMaxLinkRate;
+	}
 	return clamp8b10bRate(best);
 }
 
@@ -808,14 +824,10 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 	                       rdna4aux::isUhbrRateCode(dpcd.curLinkBwSet);
 	const uint8_t curRate = (dpcd.valid && dpcd.curLinkBwSet) ? dpcd.curLinkBwSet : 0x14u;
 	const uint8_t curLanes = (dpcd.valid && dpcd.curLaneCountSet) ? dpcd.curLaneCountSet : 4u;
-	const uint8_t baseMaxRate = (dpcd.valid && dpcd.maxLinkRate) ? dpcd.maxLinkRate : (curIsUhbr ? 0x1eu : curRate);
-	const uint8_t baseMaxLanes = (dpcd.valid && dpcd.maxLaneCount) ? dpcd.maxLaneCount : curLanes;
-	const uint8_t max8bRate = clamp8b10bRate((dpcd.valid && dpcd.extMaxLinkRate > baseMaxRate)
-	                                             ? dpcd.extMaxLinkRate : baseMaxRate);
-	uint8_t maxLanes = clampDpLanes((dpcd.valid && dpcd.extMaxLaneCount > baseMaxLanes)
-	                                    ? dpcd.extMaxLaneCount : baseMaxLanes);
-	if (dpcd.valid && dpcd.lttprPresent && dpcd.lttprMaxLaneCount >= 1u && dpcd.lttprMaxLaneCount < maxLanes) {
-		maxLanes = clampDpLanes(dpcd.lttprMaxLaneCount);
+	const uint8_t max8bRate = effectiveMax8b10bRate(dpcd, curIsUhbr ? 0x1eu : curRate);
+	uint8_t maxLanes = effectiveMaxLanes(dpcd, curLanes);
+	if (degradedCap && degradedCap->maxLanes != 0u && degradedCap->maxLanes < maxLanes) {
+		maxLanes = degradedCap->maxLanes;
 	}
 	const uint8_t uhbrMask = allowUhbr ? rdna4aux::validatedUhbrRatesMask(dpcd) : 0u;
 	const bool uhbrEligible = (uhbrMask != 0u) && (maxLanes > 0u);
@@ -843,10 +855,11 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 		ladder.rungs[ladder.count++] = cand;
 	};
 
+	bool ignoreRateCap = false;
 	auto buildDscPlanForRate = [&](bool isUhbr, uint8_t rateCode, uint8_t lanes, ModePlan *outPlan,
 	                               uint8_t minBpc = 8u) -> bool {
 		if (!allowRetrain || !dscAllowed) return false;
-		if (degradedCap && !degradedCap->allows(isUhbr, rateCode)) return false;
+		if (degradedCap && !ignoreRateCap && !degradedCap->allows(isUhbr, rateCode)) return false;
 		const bool fec = !isUhbr && ((dpcd.fecCap & 1u) != 0u);
 		for (uint8_t bpc : kBpcOrder) {
 			if (bpc > topBpc || bpc < minBpc || !pconAllowsTiming(bpc)) continue;
@@ -895,7 +908,7 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 
 	auto buildUncompPlanForRate = [&](bool isUhbr, uint8_t rateCode, uint8_t lanes, ModePlan *outPlan,
 	                                  uint8_t minBpc = 8u) -> bool {
-		if (degradedCap && !degradedCap->allows(isUhbr, rateCode)) return false;
+		if (degradedCap && !ignoreRateCap && !degradedCap->allows(isUhbr, rateCode)) return false;
 		for (uint8_t bpc : kBpcOrder) {
 			if (bpc > topBpc || bpc < minBpc || !pconAllowsTiming(bpc)) continue;
 			const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
@@ -1049,29 +1062,29 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 	if (topBpc >= 10u) pickPrimaryForMinBpc(10u);
 	if (primary.tier == LinkTier::Unsupported) pickPrimaryForMinBpc(8u);
 
-	if (primary.tier == LinkTier::Unsupported) return ladder;
+	if (primary.tier == LinkTier::Unsupported && !(allowRetrain && degradedCap && degradedCap->active)) {
+		return ladder;
+	}
 	appendUnique(primary);
 	if (!allowRetrain) return ladder;
 
-	// ---- Populate strictly monotonic lower-rate fallback rungs ----
-	const uint32_t primaryKbps = rdna4aux::linkCodeToRateKbps(primary.targetLinkRate);
-	auto appendRateFallback = [&](bool isUhbr, uint8_t r) {
+	auto appendForLanes = [&](bool isUhbr, uint8_t r, uint8_t lanes) -> bool {
 		ModePlan cand {};
-		if (topBpc >= 10u) {
-			if (buildUncompPlanForRate(isUhbr, r, maxLanes, &cand, 10u) ||
-			    buildDscPlanForRate(isUhbr, r, maxLanes, &cand, 10u)) {
+		for (uint8_t minBpc = (topBpc >= 10u) ? 10u : 8u; ; minBpc = 8u) {
+			if (buildUncompPlanForRate(isUhbr, r, lanes, &cand, minBpc) ||
+			    buildDscPlanForRate(isUhbr, r, lanes, &cand, minBpc)) {
 				appendUnique(cand);
-				return;
+				return true;
 			}
-		}
-		if (buildUncompPlanForRate(isUhbr, r, maxLanes, &cand, 8u) ||
-		    buildDscPlanForRate(isUhbr, r, maxLanes, &cand, 8u)) {
-			appendUnique(cand);
+			if (minBpc == 8u) return false;
 		}
 	};
 
+	// ---- Populate strictly monotonic lower-rate fallback rungs ----
+	const uint32_t primaryKbps = rdna4aux::linkCodeToRateKbps(primary.targetLinkRate);
 	// 1. Lower sink-advertised UHBR rates (descending: UHBR13.5 -> UHBR10), only if starting on UHBR.
-	if (primary.useUhbr && uhbrEligible) {
+	const bool havePrimary = primary.tier != LinkTier::Unsupported;
+	if (havePrimary && primary.useUhbr && uhbrEligible) {
 		static constexpr uint8_t kUhbrDesc[3] = {
 			rdna4aux::kDpLinkRateUhbr20,
 			rdna4aux::kDpLinkRateUhbr13_5,
@@ -1080,23 +1093,33 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 		for (uint8_t r : kUhbrDesc) {
 			if (!rdna4aux::dpcdSupportsUhbrRate(dpcd, r)) continue;
 			if (rdna4aux::linkCodeToRateKbps(r) >= primaryKbps) continue;
-			appendRateFallback(true, r);
+			(void)appendForLanes(true, r, maxLanes);
 		}
 	}
 
 	// 2. Descending 8b/10b rates (HBR3 -> HBR2 -> HBR -> RBR) strictly below primaryKbps.
 	static constexpr uint8_t k8bDesc[4] = { 0x1eu, 0x14u, 0x0au, 0x06u };
 	for (uint8_t r : k8bDesc) {
-		if (r > max8bRate) continue;
+		if (!havePrimary || r > max8bRate) continue;
 		if (!primary.useUhbr && rdna4aux::linkCodeToRateKbps(r) >= primaryKbps) continue;
-		appendRateFallback(false, r);
+		(void)appendForLanes(false, r, maxLanes);
 	}
 
+	// 3. One broken lane fails every rate above. Try the fastest 8b/10b link on fewer lanes; the rate
+	//    ceiling learned with all lanes says nothing about it.
+	ladder.firstReducedLaneRung = ladder.count;
+	ignoreRateCap = true;
+	for (uint8_t lanes = maxLanes / 2u; lanes >= 1u; lanes /= 2u) {
+		for (uint8_t r : k8bDesc) {
+			if (r <= max8bRate && appendForLanes(false, r, lanes)) break;
+		}
+	}
 	return ladder;
 }
 
 // Plan the exact hardware link, bpc, clock, ODM combine, and compression tier for a target timing.
-inline ModePlan planMode(const rdna4edidmodes::DetailedTiming &t,
+// Out of line: the ladder must not land on the modeset path's stack frame.
+__attribute__((noinline)) inline ModePlan planMode(const rdna4edidmodes::DetailedTiming &t,
                          const rdna4aux::DpcdCaps &dpcd,
                          uint32_t maxDispClkKhz, uint32_t maxDppClkKhz,
                          bool allowRetrain = true, bool allowDsc = true,
@@ -1130,17 +1153,13 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 
 	const uint8_t curRate = (dpcd.valid && dpcd.curLinkBwSet) ? dpcd.curLinkBwSet : 0x14u;
 	const uint8_t curLanes = (dpcd.valid && dpcd.curLaneCountSet) ? dpcd.curLaneCountSet : 4u;
-	const uint8_t baseMaxRate = (dpcd.valid && dpcd.maxLinkRate) ? dpcd.maxLinkRate : curRate;
-	const uint8_t baseMaxLanes = (dpcd.valid && dpcd.maxLaneCount) ? dpcd.maxLaneCount : curLanes;
-	const uint8_t maxRate = (dpcd.valid && dpcd.extMaxLinkRate > baseMaxRate) ? dpcd.extMaxLinkRate : baseMaxRate;
-	const uint8_t maxLanes = (dpcd.valid && dpcd.extMaxLaneCount > baseMaxLanes) ? dpcd.extMaxLaneCount : baseMaxLanes;
 
 	uint64_t curCapKbps = rdna4aux::isUhbrRateCode(curRate)
 	                          ? rdna4aux::payloadKbps128b132b(curRate, curLanes)
 	                          : rdna4aux::payloadKbps8b10b(curRate, curLanes);
 	uint64_t linkCapHz = (curCapKbps * 1000ULL * 1000ULL) / (24ULL * 1005ULL);
-	const uint8_t bestRate = clamp8b10bRate(maxRate);
-	const uint8_t bestLanes = clampDpLanes(maxLanes);
+	const uint8_t bestRate = effectiveMax8b10bRate(dpcd, curRate);
+	const uint8_t bestLanes = effectiveMaxLanes(dpcd, curLanes);
 
 	auto computeSinkDscPeakHz = [&](const DscSinkStatic &dscStat) -> uint64_t {
 		uint64_t sinkPeakHz = singleEngineDscPeakHz(
@@ -3060,7 +3079,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 			    rdna4uhbr::computeUhbrPayloadSlots(reqKbps, cand.targetLinkRate, cand.targetLanes);
 			if (!pp.valid) continue;
 			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(
-			    target, candBpc, cand.useDsc, cand.dscBppX16, cand.targetLinkRate, cand.targetLanes);
+			    target, candBpc, cand.useDsc, cand.useDsc ? dscParamsOut->bppX16 : 0u);
 
 			const bool reuseLiveUhbr = (rungIdx == 0u) && !forceRetrain && snap.wasHpo &&
 			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&
@@ -3127,7 +3146,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 						eo.failedStage = "hpd-disconnected";
 						break;
 					}
-					if (degradedCap) {
+					if (degradedCap && rungIdx < ladder.firstReducedLaneRung) {
 						degradedCap->recordFailure(false, cand.targetLinkRate);
 					}
 				}
@@ -3135,6 +3154,9 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 		}
 
 		if (eo.linkReady) {
+			if (degradedCap && rungIdx >= ladder.firstReducedLaneRung) {
+				degradedCap->recordReducedLanes(cand.targetLanes, cand.targetLinkRate);
+			}
 			eo.activeLinkRate = cand.targetLinkRate;
 			eo.activeLanes = cand.targetLanes;
 			eo.activeBpc = candBpc;
@@ -3283,9 +3305,15 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			}
 			// Clamp primary (and optional ODM partner) DET and COMPBUF to remaining CRB budget when peer pipes are live.
 			if (peerSegs > 0u) {
-				const uint32_t minOwnDet = (plan.useOdmCombine && targetPartner < rdna4det::kNumPipes)
-				                               ? (2u * rdna4det::kDisp2DetSegs)
-				                               : rdna4det::kDisp2DetSegs;
+				const bool isOdm = plan.useOdmCombine && targetPartner < rdna4det::kNumPipes;
+				const uint32_t hardMinOwn = isOdm ? (2u * rdna4det::kMinDmlDetSegs) : rdna4det::kMinDmlDetSegs;
+				const uint32_t prefCap = isOdm ? (2u * rdna4det::kDisp2DetSegs) : rdna4det::kDisp2DetSegs;
+				const uint32_t reqOwn = isOdm
+				                            ? (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner])
+				                            : crb.detSegs[primaryPipe];
+				const uint32_t minOwnDet = (reqOwn < prefCap)
+				                               ? ((reqOwn > hardMinOwn) ? reqOwn : hardMinOwn)
+				                               : prefCap;
 				if (crb.compbufSegs > 1u &&
 				    crb.compbufSegs + peerSegs + minOwnDet > rdna4det::kHardwareCrbBudgetSegs) {
 					const uint32_t targetComp =
@@ -3300,12 +3328,12 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				                           : 0u;
 				if (plan.useOdmCombine && targetPartner < rdna4det::kNumPipes) {
 					if (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner] > avail &&
-					    avail >= 2u * rdna4det::kDisp2DetSegs) {
+					    avail >= 2u * rdna4det::kMinDmlDetSegs) {
 						const uint32_t half = avail / 2u;
 						crb.detSegs[primaryPipe] = half;
 						crb.detSegs[targetPartner] = half;
 					}
-				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kDisp2DetSegs) {
+				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kMinDmlDetSegs) {
 					crb.detSegs[primaryPipe] = avail;
 				}
 			}

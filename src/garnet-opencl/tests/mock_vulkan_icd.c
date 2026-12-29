@@ -2,7 +2,10 @@
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
+#include <assert.h>
 #include <vulkan/vulkan.h>
+
+#include "mock_vulkan_log.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -40,6 +43,7 @@ typedef struct mock_image {
     uint32_t elem_size;
     mock_memory *mem;
     uint64_t mem_offset;
+    bool general; /* moved from the undefined layout to GENERAL */
 } mock_image;
 
 typedef struct mock_image_view {
@@ -48,6 +52,7 @@ typedef struct mock_image_view {
 
 typedef struct mock_sampler {
     uint32_t magic;
+    uint32_t created_as;
 } mock_sampler;
 
 typedef struct mock_shader_module {
@@ -66,6 +71,8 @@ typedef struct mock_pipeline_layout {
 typedef struct mock_pipeline {
     char entry_name[128];
     uint32_t spec_count;
+    uint32_t spec_id[GARNET_MOCK_MAX_SPEC];
+    uint32_t spec_value[GARNET_MOCK_MAX_SPEC];
 } mock_pipeline;
 
 typedef struct mock_desc_binding {
@@ -75,6 +82,7 @@ typedef struct mock_desc_binding {
     uint64_t offset;
     uint64_t range;
     mock_image_view *view;
+    uint32_t sampler;
 } mock_desc_binding;
 
 typedef struct mock_desc_set {
@@ -109,7 +117,7 @@ typedef struct mock_cmd_entry {
     VkBufferImageCopy bic;
     VkImageCopy ic;
     mock_pipeline *pipeline;
-    mock_desc_set *desc_set;
+    mock_desc_set *desc_sets[GARNET_MOCK_MAX_SETS];
     uint8_t push_data[MOCK_MAX_PUSH];
     uint32_t push_size;
     uint32_t gx, gy, gz;
@@ -121,7 +129,7 @@ typedef struct mock_cmd_buf {
     mock_cmd_entry cmds[MOCK_MAX_CMDS];
     uint32_t cmd_count;
     mock_pipeline *cur_pipeline;
-    mock_desc_set *cur_desc_set;
+    mock_desc_set *cur_desc_sets[GARNET_MOCK_MAX_SETS];
     uint8_t cur_push[MOCK_MAX_PUSH];
     uint32_t cur_push_size;
 } mock_cmd_buf;
@@ -140,6 +148,57 @@ typedef struct mock_instance {
 } mock_instance;
 
 static mock_instance *g_inst_singleton = NULL;
+static garnet_mock_dispatch g_dispatches[GARNET_MOCK_MAX_DISPATCHES];
+static uint32_t g_dispatch_count = 0u;
+
+static uint32_t g_buffer_copies; /* vkCmdCopyBuffer regions executed so far */
+MOCK_EXPORT uint32_t garnet_mock_buffer_copies(void) { return g_buffer_copies; }
+
+MOCK_EXPORT const garnet_mock_dispatch *garnet_mock_get_dispatches(uint32_t *count) {
+    *count = g_dispatch_count;
+    return g_dispatches;
+}
+
+MOCK_EXPORT void garnet_mock_reset_dispatches(void) {
+    g_dispatch_count = 0u;
+    memset(g_dispatches, 0, sizeof(g_dispatches));
+}
+
+static void log_dispatch(const mock_cmd_entry *e) {
+    if (g_dispatch_count >= GARNET_MOCK_MAX_DISPATCHES || !e->pipeline) return;
+    garnet_mock_dispatch *d = &g_dispatches[g_dispatch_count++];
+    snprintf(d->entry, sizeof(d->entry), "%.31s", e->pipeline->entry_name);
+    d->groups[0] = e->gx;
+    d->groups[1] = e->gy;
+    d->groups[2] = e->gz;
+    d->spec_count = e->pipeline->spec_count;
+    memcpy(d->spec_id, e->pipeline->spec_id, sizeof(d->spec_id));
+    memcpy(d->spec_value, e->pipeline->spec_value, sizeof(d->spec_value));
+    d->push_size = e->push_size;
+    memcpy(d->push, e->push_data, e->push_size);
+    if (e->desc_sets[0] && e->desc_sets[0]->bindings[0].bound && e->desc_sets[0]->bindings[0].buf) {
+        d->binding0_range = e->desc_sets[0]->bindings[0].range;
+    }
+    for (uint32_t s = 0u; s < GARNET_MOCK_MAX_SETS; ++s) {
+        for (uint32_t b = 0u; e->desc_sets[s] && b < MOCK_MAX_BINDINGS; ++b) {
+            const mock_desc_binding *mb = &e->desc_sets[s]->bindings[b];
+            if (!mb->bound || d->descriptor_count >= GARNET_MOCK_MAX_DESCRIPTORS) continue;
+            garnet_mock_descriptor *out = &d->descriptors[d->descriptor_count++];
+            out->set = s;
+            out->binding = b;
+            out->type = (uint32_t)mb->type;
+            out->range = mb->buf ? mb->range : 0u;
+            out->sampler = mb->sampler;
+            if (mb->buf && mb->buf->mem && mb->buf->mem->data) {
+                const uint64_t at = mb->buf->mem_offset + mb->offset;
+                const uint64_t n = mb->range < sizeof(out->head) ? mb->range : sizeof(out->head);
+                if (at <= mb->buf->mem->size && n <= mb->buf->mem->size - at) {
+                    memcpy(out->head, mb->buf->mem->data + at, (size_t)n);
+                }
+            }
+        }
+    }
+}
 
 static uint32_t format_elem_size(VkFormat fmt) {
     switch (fmt) {
@@ -296,6 +355,10 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceFeatures(VkPhysicalDev
     memset(pFeatures, 0, sizeof(*pFeatures));
     pFeatures->shaderInt64 = VK_TRUE;
     pFeatures->shaderFloat64 = VK_TRUE;
+    pFeatures->shaderInt16 = VK_TRUE;
+    pFeatures->shaderStorageImageReadWithoutFormat = VK_TRUE;
+    pFeatures->shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    pFeatures->shaderStorageImageExtendedFormats = VK_TRUE;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice phys,
@@ -308,6 +371,18 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceFeatures2(VkPhysicalDe
             f12->shaderBufferInt64Atomics = VK_TRUE;
             f12->shaderSharedInt64Atomics = VK_TRUE;
             f12->timelineSemaphore = VK_TRUE;
+            f12->shaderInt8 = VK_TRUE;
+            f12->storageBuffer8BitAccess = VK_TRUE;
+            f12->uniformAndStorageBuffer8BitAccess = VK_TRUE;
+            f12->vulkanMemoryModel = VK_TRUE;
+            f12->vulkanMemoryModelDeviceScope = VK_TRUE;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+            VkPhysicalDeviceVulkan11Features *f11 = (VkPhysicalDeviceVulkan11Features *)next;
+            f11->storageBuffer16BitAccess = VK_TRUE;
+            f11->uniformAndStorageBuffer16BitAccess = VK_TRUE;
+            f11->storagePushConstant16 = VK_TRUE;
+            f11->variablePointers = VK_TRUE;
+            f11->variablePointersStorageBuffer = VK_TRUE;
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES) {
             VkPhysicalDeviceShaderAtomicInt64Features *a64 = (VkPhysicalDeviceShaderAtomicInt64Features *)next;
             a64->shaderBufferInt64Atomics = VK_TRUE;
@@ -325,13 +400,28 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceMemoryProperties(
     pMemProps->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     pMemProps->memoryHeaps[1].size = 8ull * 1024ull * 1024ull * 1024ull;
     pMemProps->memoryHeaps[1].flags = 0u;
-    pMemProps->memoryTypeCount = 2u;
+    const char *noncoh = getenv("GARNET_MOCK_VK_NONCOHERENT_CACHED");
+    if (noncoh && strcmp(noncoh, "1") == 0) {
+        /* Type 0 is cached without HOST_COHERENT; type 1 is uncached device-local + host-visible. */
+        pMemProps->memoryTypeCount = 2u;
+        pMemProps->memoryTypes[0].heapIndex = 1u;
+        pMemProps->memoryTypes[0].propertyFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        pMemProps->memoryTypes[1].heapIndex = 0u;
+        pMemProps->memoryTypes[1].propertyFlags =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        return;
+    }
+    pMemProps->memoryTypeCount = 3u;
     pMemProps->memoryTypes[0].heapIndex = 0u;
     pMemProps->memoryTypes[0].propertyFlags =
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     pMemProps->memoryTypes[1].heapIndex = 1u;
     pMemProps->memoryTypes[1].propertyFlags =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    pMemProps->memoryTypes[2].heapIndex = 1u;
+    pMemProps->memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice phys,
@@ -383,9 +473,37 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_vkEnumerateDeviceExtensionProperties(
     return VK_SUCCESS;
 }
 
+static uint32_t g_enabled_features = 0u;
+
+MOCK_EXPORT uint32_t garnet_mock_enabled_features(void) {
+    return g_enabled_features;
+}
+
+static void record_enabled_features(const VkDeviceCreateInfo *info) {
+    uint32_t bits = 0u;
+    const VkPhysicalDeviceFeatures *base = info->pEnabledFeatures;
+    if (base && base->shaderInt16) bits |= GARNET_MOCK_FEATURE_INT16;
+    if (base && base->shaderStorageImageReadWithoutFormat && base->shaderStorageImageWriteWithoutFormat) {
+        bits |= GARNET_MOCK_FEATURE_IMAGE_WITHOUT_FORMAT;
+    }
+    for (const VkBaseInStructure *next = (const VkBaseInStructure *)info->pNext; next; next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+            const VkPhysicalDeviceVulkan12Features *f = (const VkPhysicalDeviceVulkan12Features *)next;
+            if (f->shaderInt8) bits |= GARNET_MOCK_FEATURE_INT8;
+            if (f->storageBuffer8BitAccess) bits |= GARNET_MOCK_FEATURE_STORAGE8;
+            if (f->vulkanMemoryModel) bits |= GARNET_MOCK_FEATURE_MEMORY_MODEL;
+        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
+            const VkPhysicalDeviceVulkan11Features *f = (const VkPhysicalDeviceVulkan11Features *)next;
+            if (f->storageBuffer16BitAccess) bits |= GARNET_MOCK_FEATURE_STORAGE16;
+            if (f->variablePointers && f->variablePointersStorageBuffer) bits |= GARNET_MOCK_FEATURE_VARIABLE_POINTERS;
+        }
+    }
+    g_enabled_features = bits;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateDevice(VkPhysicalDevice phys, const VkDeviceCreateInfo *pCreateInfo,
                                                           const VkAllocationCallbacks *pAllocator, VkDevice *pDevice) {
-    (void)pCreateInfo;
+    record_enabled_features(pCreateInfo);
     (void)pAllocator;
     mock_instance *inst = (mock_instance *)phys;
     mock_device *dev = (mock_device *)calloc(1u, sizeof(*dev));
@@ -537,7 +655,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetBufferMemoryRequirements(VkDevice de
     mock_buffer *b = (mock_buffer *)buffer;
     pReq->size = b->size;
     pReq->alignment = 256u;
-    pReq->memoryTypeBits = 0x3u;
+    pReq->memoryTypeBits = 0x7u;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
@@ -580,7 +698,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetImageMemoryRequirements(VkDevice dev
     mock_image *img = (mock_image *)image;
     pReq->size = (uint64_t)img->width * img->height * img->depth * img->layers * img->elem_size;
     pReq->alignment = 256u;
-    pReq->memoryTypeBits = 0x3u;
+    pReq->memoryTypeBits = 0x7u;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
@@ -592,12 +710,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_vkBindImageMemory(VkDevice device, Vk
     return VK_SUCCESS;
 }
 
+static _Atomic int g_last_view_type = -1;
+
+MOCK_EXPORT int garnet_mock_last_view_type(void) {
+    return atomic_load(&g_last_view_type);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateImageView(VkDevice device, const VkImageViewCreateInfo *pInfo,
                                                              const VkAllocationCallbacks *pAlloc, VkImageView *pView) {
     (void)pAlloc;
     mock_image_view *v = (mock_image_view *)calloc(1u, sizeof(*v));
     if (!v) return VK_ERROR_OUT_OF_HOST_MEMORY;
     v->image = (mock_image *)pInfo->image;
+    atomic_store(&g_last_view_type, (int)pInfo->viewType);
     atomic_fetch_add(&((mock_device *)device)->live_objects, 1);
     *pView = (VkImageView)v;
     return VK_SUCCESS;
@@ -611,13 +736,21 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkDestroyImageView(VkDevice device, VkIma
     free((void *)view);
 }
 
+static _Atomic int g_live_samplers = 0;
+
+MOCK_EXPORT int garnet_mock_live_samplers(void) {
+    return atomic_load(&g_live_samplers);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateSampler(VkDevice device, const VkSamplerCreateInfo *pInfo,
                                                            const VkAllocationCallbacks *pAlloc, VkSampler *pSampler) {
-    (void)pInfo;
     (void)pAlloc;
     mock_sampler *s = (mock_sampler *)calloc(1u, sizeof(*s));
     if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->magic = 0x534D504Cu;
+    s->created_as = GARNET_MOCK_SAMPLER(pInfo->magFilter == VK_FILTER_LINEAR, pInfo->addressModeU,
+                                        pInfo->unnormalizedCoordinates);
+    atomic_fetch_add(&g_live_samplers, 1);
     atomic_fetch_add(&((mock_device *)device)->live_objects, 1);
     *pSampler = (VkSampler)s;
     return VK_SUCCESS;
@@ -627,6 +760,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkDestroySampler(VkDevice device, VkSampl
                                                         const VkAllocationCallbacks *pAlloc) {
     (void)pAlloc;
     if (!sampler) return;
+    atomic_fetch_sub(&g_live_samplers, 1);
     atomic_fetch_sub(&((mock_device *)device)->live_objects, 1);
     free((void *)sampler);
 }
@@ -813,6 +947,8 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkUpdateDescriptorSets(VkDevice device, u
         }
         if (pWrites[i].pImageInfo) {
             ds->bindings[b].view = (mock_image_view *)pWrites[i].pImageInfo[0].imageView;
+            const mock_sampler *ms = (const mock_sampler *)pWrites[i].pImageInfo[0].sampler;
+            ds->bindings[b].sampler = ms ? ms->created_as : 0u;
         }
     }
 }
@@ -829,8 +965,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_vkCreateComputePipelines(VkDevice dev
         mock_pipeline *p = (mock_pipeline *)calloc(1u, sizeof(*p));
         if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
         snprintf(p->entry_name, sizeof(p->entry_name), "%s", pInfos[i].stage.pName ? pInfos[i].stage.pName : "");
-        if (pInfos[i].stage.pSpecializationInfo) {
-            p->spec_count = pInfos[i].stage.pSpecializationInfo->mapEntryCount;
+        const VkSpecializationInfo *si = pInfos[i].stage.pSpecializationInfo;
+        if (si) {
+            p->spec_count = si->mapEntryCount;
+            for (uint32_t k = 0u; k < si->mapEntryCount && k < GARNET_MOCK_MAX_SPEC; ++k) {
+                const VkSpecializationMapEntry *me = &si->pMapEntries[k];
+                p->spec_id[k] = me->constantID;
+                memcpy(&p->spec_value[k], (const uint8_t *)si->pData + me->offset,
+                       me->size < sizeof(uint32_t) ? me->size : sizeof(uint32_t));
+            }
         }
         atomic_fetch_add(&dev->live_objects, 1);
         pPipelines[i] = (VkPipeline)p;
@@ -892,10 +1035,11 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkCmdBindDescriptorSets(VkCommandBuffer c
                                                                uint32_t dynCount, const uint32_t *pDynOffsets) {
     (void)bp;
     (void)layout;
-    (void)firstSet;
     (void)dynCount;
     (void)pDynOffsets;
-    if (setCount > 0u && pSets) ((mock_cmd_buf *)cmd)->cur_desc_set = (mock_desc_set *)pSets[0];
+    for (uint32_t i = 0u; pSets && i < setCount && firstSet + i < GARNET_MOCK_MAX_SETS; ++i) {
+        ((mock_cmd_buf *)cmd)->cur_desc_sets[firstSet + i] = (mock_desc_set *)pSets[i];
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_vkCmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout,
@@ -917,7 +1061,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkCmdDispatch(VkCommandBuffer cmd, uint32
     memset(e, 0, sizeof(*e));
     e->op = MOCK_OP_DISPATCH;
     e->pipeline = cb->cur_pipeline;
-    e->desc_set = cb->cur_desc_set;
+    memcpy(e->desc_sets, cb->cur_desc_sets, sizeof(e->desc_sets));
     e->push_size = cb->cur_push_size;
     if (e->push_size > 0u) memcpy(e->push_data, cb->cur_push, e->push_size);
     e->gx = gx;
@@ -1011,8 +1155,10 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkCmdPipelineBarrier(
     (void)mb;
     (void)bmc;
     (void)bmb;
-    (void)imc;
-    (void)imb;
+    for (uint32_t i = 0u; i < imc; ++i) {
+        mock_image *img = (mock_image *)imb[i].image;
+        if (imb[i].newLayout == VK_IMAGE_LAYOUT_GENERAL && imb[i].subresourceRange.layerCount == img->layers) img->general = true;
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_vkCmdResetQueryPool(VkCommandBuffer cmd, VkQueryPool pool, uint32_t first,
@@ -1036,6 +1182,22 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkCmdWriteTimestamp(VkCommandBuffer cmd, 
 
 /* Command execution on submit */
 
+/* Row y of slice z of a copy region; NULL where Vulkan does not allow the copy. */
+static uint8_t *image_row(const mock_image *img, const VkImageSubresourceLayers *sub, VkOffset3D at, VkExtent3D x,
+                          uint32_t z, uint32_t y) {
+    if (!img || !img->mem || !img->general) return NULL;
+    if (sub->layerCount == 0u || sub->baseArrayLayer + sub->layerCount > img->layers) return NULL;
+    if (img->type != VK_IMAGE_TYPE_3D && (at.z != 0 || x.depth != 1u)) return NULL;
+    if (img->type == VK_IMAGE_TYPE_1D && (at.y != 0 || x.height != 1u)) return NULL;
+    if ((uint32_t)at.x + x.width > img->width || (uint32_t)at.y + x.height > img->height ||
+        (uint32_t)at.z + x.depth > img->depth) {
+        return NULL;
+    }
+    const uint32_t slice = (uint32_t)at.z + sub->baseArrayLayer + z;
+    return img->mem->data + img->mem_offset +
+           ((size_t)(slice * img->height + (uint32_t)at.y + y) * img->width + (uint32_t)at.x) * img->elem_size;
+}
+
 static void exec_cmd_entry(mock_device *dev, const mock_cmd_entry *e) {
     switch (e->op) {
         case MOCK_OP_WRITE_TS:
@@ -1044,6 +1206,7 @@ static void exec_cmd_entry(mock_device *dev, const mock_cmd_entry *e) {
             }
             break;
         case MOCK_OP_COPY_BUF:
+            g_buffer_copies++;
             if (e->src_buf && e->dst_buf && e->src_buf->mem && e->dst_buf->mem) {
                 memcpy(e->dst_buf->mem->data + e->dst_buf->mem_offset + e->dst_off,
                        e->src_buf->mem->data + e->src_buf->mem_offset + e->src_off, (size_t)e->size);
@@ -1060,84 +1223,53 @@ static void exec_cmd_entry(mock_device *dev, const mock_cmd_entry *e) {
             atomic_fetch_add(&dev->clock_ticks, 500ull);
             break;
         case MOCK_OP_COPY_BUF_TO_IMG:
-            if (e->src_buf && e->dst_img && e->src_buf->mem && e->dst_img->mem) {
-                const uint32_t es = e->dst_img->elem_size;
-                const uint32_t w = e->bic.imageExtent.width;
-                const uint32_t h = e->bic.imageExtent.height;
-                const uint32_t d = e->bic.imageExtent.depth;
-                const uint32_t ox = (uint32_t)e->bic.imageOffset.x;
-                const uint32_t oy = (uint32_t)e->bic.imageOffset.y;
-                const uint32_t oz = (uint32_t)e->bic.imageOffset.z;
-                for (uint32_t z = 0u; z < d; ++z) {
-                    for (uint32_t y = 0u; y < h; ++y) {
-                        const uint8_t *s = e->src_buf->mem->data + e->src_buf->mem_offset + ((z * h + y) * w * es);
-                        uint8_t *dst = e->dst_img->mem->data + e->dst_img->mem_offset +
-                                       (((oz + z) * e->dst_img->height + (oy + y)) * e->dst_img->width + ox) * es;
-                        memcpy(dst, s, (size_t)w * es);
-                    }
+        case MOCK_OP_COPY_IMG_TO_BUF: {
+            const bool to_image = e->op == MOCK_OP_COPY_BUF_TO_IMG;
+            mock_image *img = to_image ? e->dst_img : e->src_img;
+            mock_buffer *buf = to_image ? e->src_buf : e->dst_buf;
+            const VkImageSubresourceLayers *sub = &e->bic.imageSubresource;
+            const VkExtent3D x = e->bic.imageExtent;
+            assert(e->bic.bufferOffset % img->elem_size == 0u); /* Vulkan requires a whole number of texels */
+            uint8_t *linear = buf && buf->mem ? buf->mem->data + buf->mem_offset + e->bic.bufferOffset : NULL;
+            for (uint32_t z = 0u; linear && z < x.depth * sub->layerCount; ++z) {
+                for (uint32_t y = 0u; y < x.height; ++y) {
+                    uint8_t *texels = image_row(img, sub, e->bic.imageOffset, x, z, y);
+                    uint8_t *row = linear + (size_t)(z * x.height + y) * x.width * img->elem_size;
+                    if (texels) memcpy(to_image ? texels : row, to_image ? row : texels, (size_t)x.width * img->elem_size);
                 }
             }
             atomic_fetch_add(&dev->clock_ticks, 600ull);
             break;
-        case MOCK_OP_COPY_IMG_TO_BUF:
-            if (e->src_img && e->dst_buf && e->src_img->mem && e->dst_buf->mem) {
-                const uint32_t es = e->src_img->elem_size;
-                const uint32_t w = e->bic.imageExtent.width;
-                const uint32_t h = e->bic.imageExtent.height;
-                const uint32_t d = e->bic.imageExtent.depth;
-                const uint32_t ox = (uint32_t)e->bic.imageOffset.x;
-                const uint32_t oy = (uint32_t)e->bic.imageOffset.y;
-                const uint32_t oz = (uint32_t)e->bic.imageOffset.z;
-                for (uint32_t z = 0u; z < d; ++z) {
-                    for (uint32_t y = 0u; y < h; ++y) {
-                        const uint8_t *s = e->src_img->mem->data + e->src_img->mem_offset +
-                                           (((oz + z) * e->src_img->height + (oy + y)) * e->src_img->width + ox) * es;
-                        uint8_t *dst = e->dst_buf->mem->data + e->dst_buf->mem_offset + ((z * h + y) * w * es);
-                        memcpy(dst, s, (size_t)w * es);
-                    }
+        }
+        case MOCK_OP_COPY_IMG: {
+            const VkExtent3D x = e->ic.extent;
+            const uint32_t src_layers = e->ic.srcSubresource.layerCount, dst_layers = e->ic.dstSubresource.layerCount;
+            const uint32_t slices = x.depth > src_layers ? x.depth : src_layers;
+            for (uint32_t z = 0u; z < slices; ++z) {
+                for (uint32_t y = 0u; y < x.height; ++y) {
+                    VkExtent3D sx = x, dx = x;
+                    if (src_layers > 1u) sx.depth = 1u; /* layers on one side may pair with depth on the other */
+                    if (dst_layers > 1u) dx.depth = 1u;
+                    const uint8_t *from = image_row(e->src_img, &e->ic.srcSubresource, e->ic.srcOffset, sx, z, y);
+                    uint8_t *to = image_row(e->dst_img, &e->ic.dstSubresource, e->ic.dstOffset, dx, z, y);
+                    if (from && to) memcpy(to, from, (size_t)x.width * e->src_img->elem_size);
                 }
             }
             atomic_fetch_add(&dev->clock_ticks, 600ull);
             break;
-        case MOCK_OP_COPY_IMG:
-            if (e->src_img && e->dst_img && e->src_img->mem && e->dst_img->mem) {
-                const uint32_t es = e->src_img->elem_size;
-                const uint32_t w = e->ic.extent.width;
-                const uint32_t h = e->ic.extent.height;
-                const uint32_t d = e->ic.extent.depth;
-                for (uint32_t z = 0u; z < d; ++z) {
-                    for (uint32_t y = 0u; y < h; ++y) {
-                        const uint8_t *s =
-                            e->src_img->mem->data + e->src_img->mem_offset +
-                            (((e->ic.srcOffset.z + (int32_t)z) * (int32_t)e->src_img->height +
-                              (e->ic.srcOffset.y + (int32_t)y)) *
-                                 (int32_t)e->src_img->width +
-                             e->ic.srcOffset.x) *
-                                (int32_t)es;
-                        uint8_t *dst =
-                            e->dst_img->mem->data + e->dst_img->mem_offset +
-                            (((e->ic.dstOffset.z + (int32_t)z) * (int32_t)e->dst_img->height +
-                              (e->ic.dstOffset.y + (int32_t)y)) *
-                                 (int32_t)e->dst_img->width +
-                             e->ic.dstOffset.x) *
-                                (int32_t)es;
-                        memcpy(dst, s, (size_t)w * es);
-                    }
-                }
-            }
-            atomic_fetch_add(&dev->clock_ticks, 600ull);
-            break;
+        }
         case MOCK_OP_DISPATCH:
-            if (e->pipeline && strcmp(e->pipeline->entry_name, "vec_add_scale") == 0 && e->desc_set &&
-                e->desc_set->bindings[0].bound && e->desc_set->bindings[1].bound && e->desc_set->bindings[2].bound &&
+            log_dispatch(e);
+            if (e->pipeline && strcmp(e->pipeline->entry_name, "vec_add_scale") == 0 && e->desc_sets[0] &&
+                e->desc_sets[0]->bindings[0].bound && e->desc_sets[0]->bindings[1].bound && e->desc_sets[0]->bindings[2].bound &&
                 e->push_size >= 8u) {
                 uint32_t count = 0u;
                 float scale = 1.0f;
                 memcpy(&count, e->push_data + 0u, 4u);
                 memcpy(&scale, e->push_data + 4u, 4u);
-                const mock_desc_binding *ba = &e->desc_set->bindings[0];
-                const mock_desc_binding *bb = &e->desc_set->bindings[1];
-                const mock_desc_binding *bc = &e->desc_set->bindings[2];
+                const mock_desc_binding *ba = &e->desc_sets[0]->bindings[0];
+                const mock_desc_binding *bb = &e->desc_sets[0]->bindings[1];
+                const mock_desc_binding *bc = &e->desc_sets[0]->bindings[2];
                 if (ba->buf && bb->buf && bc->buf && ba->buf->mem && bb->buf->mem && bc->buf->mem) {
                     const float *fa = (const float *)(ba->buf->mem->data + ba->buf->mem_offset + ba->offset);
                     const float *fb = (const float *)(bb->buf->mem->data + bb->buf->mem_offset + bb->offset);

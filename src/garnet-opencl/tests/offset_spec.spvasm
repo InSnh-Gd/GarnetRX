@@ -1,0 +1,28 @@
+; Global offset delivered through specialisation constants (clspv -global-offset).
+               OpCapability Shader
+               OpExtension "SPV_KHR_non_semantic_info"
+       %refl = OpExtInstImport "NonSemantic.ClspvReflection.5"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "offset_spec" %gid
+               OpExecutionMode %main LocalSize 4 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %ox SpecId 6
+               OpDecorate %oy SpecId 7
+               OpDecorate %oz SpecId 8
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+      %v3u32 = OpTypeVector %u32 3
+         %ox = OpSpecConstant %u32 0
+         %oy = OpSpecConstant %u32 0
+         %oz = OpSpecConstant %u32 0
+         %c6 = OpConstant %u32 6
+         %c7 = OpConstant %u32 7
+         %c8 = OpConstant %u32 8
+    %p_in_v3 = OpTypePointer Input %v3u32
+        %gid = OpVariable %p_in_v3 Input
+         %r0 = OpExtInst %void %refl SpecConstantGlobalOffset %c6 %c7 %c8
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

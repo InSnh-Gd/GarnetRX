@@ -125,6 +125,16 @@ static inline bool rdna4mtl4_command_retire(rdna4mtl4_command *command) {
     return true;
 }
 
+// Hand a pending command to the submission that will retire it. The command buffer object is idle
+// again, so the next frame can record it with another allocator while this one is on the GPU. The
+// allocator stays busy until the submission retires.
+static inline bool rdna4mtl4_command_detach(rdna4mtl4_command *command, rdna4mtl4_command *submission) {
+    if (command->state != RDNA4MTL4_PENDING || submission->state != RDNA4MTL4_IDLE) return false;
+    *submission = *command;
+    *command = (rdna4mtl4_command){0};
+    return true;
+}
+
 typedef struct {
     VkDeviceAddress address;
     VkDeviceSize length;

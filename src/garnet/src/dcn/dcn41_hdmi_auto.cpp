@@ -83,6 +83,7 @@ volatile uint32_t gOwnedHpdMask = 0u;
 volatile uint32_t gOwnedDigMask = 0u;
 volatile uint32_t gOwnedLinkMask = 0u;
 volatile uint32_t gOwnedOtgMask = 0u;
+volatile uint32_t gOwnedFrlDigMask = 0u;
 bool gAutoWorkerRunning = false;
 bool gAutoTeardownPending = false;
 uint32_t gPendingTeardownHpdMask = 0u;
@@ -101,6 +102,7 @@ void sync_owned_resource_masks_locked() {
 	uint32_t digMask = 0u;
 	uint32_t linkMask = 0u;
 	uint32_t otgMask = 0u;
+	uint32_t frlDigMask = 0u;
 	if (!gAutoSmInited || !gAutoSm.s3Suspended) {
 		for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
 			if (!gActiveSlots[i].active) continue;
@@ -111,6 +113,10 @@ void sync_owned_resource_masks_locked() {
 			if (sl.otg < DCN41_NUM_PIPES) otgMask |= (1u << sl.otg);
 			if (sl.hubp < DCN41_NUM_PIPES) otgMask |= (1u << sl.hubp);
 			if (sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES) otgMask |= (1u << sl.partnerPipe);
+			if (!sl.route.isDp && sl.route.dig < 4u &&
+			    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl) {
+				frlDigMask |= (1u << sl.route.dig);
+			}
 		}
 		if (gAutoSmInited && gAutoSm.state == rdna4hdmiauto::DualDisplayState::Probing &&
 		    gAutoSm.probingHpd < rdna4hpd::kMaxHpdPins) {
@@ -121,6 +127,7 @@ void sync_owned_resource_masks_locked() {
 	__atomic_store_n(&gOwnedDigMask, digMask, __ATOMIC_RELEASE);
 	__atomic_store_n(&gOwnedLinkMask, linkMask, __ATOMIC_RELEASE);
 	__atomic_store_n(&gOwnedOtgMask, otgMask, __ATOMIC_RELEASE);
+	__atomic_store_n(&gOwnedFrlDigMask, frlDigMask, __ATOMIC_RELEASE);
 }
 
 uint32_t count_active_slots_locked() {
@@ -1698,7 +1705,7 @@ bool plan_and_try_rung(GarnetDriver *owner,
 
 	const bool allowFrl = !cand.isDp && !cand.isPassiveDpPlus && rdna4hdmiauto::allow_secondary_hdmi_frl(
 	    frlBudget, pctx.primaryIsHdmiFrl, static_cast<uint8_t>(pctx.priDig), cand.dig,
-	    hdmiFrlLatchedOn() && hdmiFrlPhyReady());
+	    hdmiFrlAllowedFor(cand.dig));
 	rdna4hdmiauto::HdmiNegotiatedMode effMode = mode;
 	bool candIsFrl = !cand.isDp && allowFrl && !mode.useYCbCr420 &&
 	                 (mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
@@ -2437,9 +2444,13 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 				cpTarget.isDp    = true;
 				cpTarget.auxInst = static_cast<uint8_t>(activeRt.auxLine);
 				cpTarget.hpdInst = static_cast<uint8_t>(activeRt.hpd);
-				if (rdna4dcn::hdcp_dpcd_read(cpTarget, rdna4hdcp::kDpcdDeviceServiceIrq, &irqVec, 1u) &&
-				    (irqVec & rdna4hdcp::kDpcdIrqCpBit) != 0u) {
-					(void)garnet::dcn::sharedDisplayHdcpController().onCpIrq(sl.displayIndex);
+				if (rdna4dcn::hdcp_dpcd_read(cpTarget, rdna4hdcp::kDpcdDeviceServiceIrq, &irqVec, 1u)) {
+					const uint8_t ack = irqVec & rdna4hdcp::kDpcdIrqCpBit;
+					if (ack != 0u) {
+						// Write 1 to clear only the consumed CP_IRQ bit so unread bits stay intact.
+						(void)rdna4dcn::hdcp_dpcd_write(cpTarget, rdna4hdcp::kDpcdDeviceServiceIrq, &ack, 1u);
+						(void)garnet::dcn::sharedDisplayHdcpController().onCpIrq(sl.displayIndex);
+					}
 				}
 			}
 			continue;
@@ -2900,7 +2911,22 @@ void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk) {
 	}
 
 	if (mmioOk && owner) {
+		uint8_t frlDdcLines[kMaxSecondarySlots] {};
+		uint32_t frlCount = 0u;
+		if (gAutoLock) {
+			IOLockLock(gAutoLock);
+			for (const ActiveSecondarySlot &sl : gActiveSlots) {
+				if (sl.active && !sl.route.isDp &&
+				    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl) {
+					frlDdcLines[frlCount++] = sl.route.ddcLine;
+				}
+			}
+			IOLockUnlock(gAutoLock);
+		}
 		teardown_active_secondary(owner, /*refreshPipes=*/false, /*forPowerEvent=*/true);
+		for (uint32_t i = 0u; i < frlCount; ++i) {
+			clearHdmiSinkFrlForShutdown(owner, frlDdcLines[i]);
+		}
 	} else {
 		teardown_active_secondary(nullptr, /*refreshPipes=*/false, /*forPowerEvent=*/true);
 	}
@@ -3173,6 +3199,13 @@ void sync_secondary_hdr10_gamma_locked(uint32_t displayIndex,
 	if (priorPartner < DCN41_NUM_PIPES && priorPartner != leadOtg && priorPartner != activePartner) {
 		(void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
 	}
+}
+
+bool hdmiFrlAllowedFor(uint32_t dig) {
+	if (!hdmiFrlLatchedOn() || !hdmiFrlPhyReady()) return false;
+	const uint32_t primaryFrlDig = garnet_primary_fb_frl_dig();
+	const uint32_t secFrlMask = __atomic_load_n(&gOwnedFrlDigMask, __ATOMIC_ACQUIRE);
+	return rdna4hdmiauto::hdmi_frl_free_for_masks(dig, primaryFrlDig, secFrlMask);
 }
 
 bool secondary_link_encoder_flags(uint32_t displayIndex, bool *outIsHpo, bool *outIsFrl) {
@@ -3587,7 +3620,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			}
 		}
 		rdna4hdmi::HdmiModePlan hdmiPlan = planHdmiRuntimeMode(
-		    target, sl.mode.caps, sl.scdc, desiredBpc, wantHdr10, /*dscBppX16=*/0u,
+		    sl.route.dig, target, sl.mode.caps, sl.scdc, desiredBpc, wantHdr10, /*dscBppX16=*/0u,
 		    /*allowSdrBpcFallback=*/!wantHdr10, allowSecDualDsc, singlePipeMaxClkKhz);
 		if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
 		    !rdna4fbprimary::depth_supported_on_link(depth, hdmiPlan.bpc)) {
@@ -3753,7 +3786,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				//   Pass 0: compressed FRL + DSC 1.2a at a lower FRL rate (if sink supports DSC and
 				//           the failure was not a pre-PHY SCDC I2C bus failure).
 				//   Pass 1: 8-bpc HDMI 2.0 TMDS for SDR requests (!wantHdr10).
-				const bool allowFrlNow = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
+				const bool allowFrlNow = hdmiFrlAllowedFor(sl.route.dig);
 				const bool tryDscPass = (sw.frlTrainStatus != rdna4hdmi::FrlTrainStatus::ScdcIoError);
 				for (uint32_t fbPass = 0u; fbPass < 2u && sw.status != rdna4hdmi::HdmiSwitchStatus::Ok; ++fbPass) {
 					if (fbPass == 0u && !tryDscPass) continue;
@@ -3923,7 +3956,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				        ? rdna4mhdml::find_solved_head(*rollbackPlan.ptr, targetDisplayId)
 				        : nullptr;
 				rdna4hdmi::HdmiModePlan rbPlan = planHdmiRuntimeMode(
-				    sl.mode.timing, sl.mode.caps, sl.scdc, sl.mode.bpc ? sl.mode.bpc : 8u,
+				    sl.route.dig, sl.mode.timing, sl.mode.caps, sl.scdc, sl.mode.bpc ? sl.mode.bpc : 8u,
 				    sl.mode.hdrEnabled, /*dscBppX16=*/0u, /*allowSdrBpcFallback=*/!sl.mode.hdrEnabled,
 				    sl.odmCombined, singlePipeMaxClkKhz);
 				bool rbLinkOk = false;
@@ -3974,6 +4007,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					if (live.active) {
 						live.hdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiFrl;
 						live.hdmiPrior.frlRate = sw.trainedFrlRate;
+						sync_owned_resource_masks_locked();
 					}
 					IOLockUnlock(gAutoLock);
 				}

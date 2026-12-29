@@ -762,6 +762,74 @@ void testMultiheadAudioEdidEndpointAndWallDto() {
 	assert((mock.azData[0][rdna4audio::kAzIxHotPlugCtrl] & rdna4audio::kAzHotPlugAudioEnabled) != 0u);
 }
 
+void testWallDtoFollowsRemainingDisplay() {
+	MockAudioRegs mock {};
+	const rdna4audio::AudioHw hw {
+		&mock, mockRdSeg1, mockWrSeg1, mockRdSeg2, mockWrSeg2, mockWrAzalia, 600000u
+	};
+	rdna4aux::ActiveOutput dp {}, hdmiA {}, hdmiB {};
+	dp.found = hdmiA.found = hdmiB.found = true;
+	dp.isDp = true;
+	hdmiA.otg = 1u;
+	hdmiB.otg = 2u;
+	int a = 0, b = 0, d = 0;
+
+	rdna4audio::WallDtoClients c {};
+	rdna4audio::wallDtoAdd(c, &d, dp, 1408000000ULL);
+	rdna4audio::wallDtoAdd(c, &a, hdmiA, 148500000ULL);
+	rdna4audio::wallDtoAdd(c, &b, hdmiB, 594000000ULL);
+	assert(rdna4audio::programWallDto(hw, hdmiB, 594000000ULL));
+
+	// Another display stops: the DTO keeps the display it follows.
+	rdna4audio::wallDtoRemove(c, &d);
+	assert(rdna4audio::wallDtoRetarget(hw, c));
+	assert(rdna4audio::wallDtoMatches(hw, hdmiB, 594000000ULL));
+
+	// The followed display stops: HDMI is preferred over DP.
+	rdna4audio::wallDtoAdd(c, &d, dp, 1408000000ULL);
+	rdna4audio::wallDtoRemove(c, &b);
+	assert(rdna4audio::wallDtoRetarget(hw, c));
+	assert(rdna4audio::wallDtoMatches(hw, hdmiA, 148500000ULL));
+
+	rdna4audio::wallDtoRemove(c, &a);
+	assert(rdna4audio::wallDtoRetarget(hw, c));
+	assert(rdna4audio::wallDtoMatches(hw, dp, 1408000000ULL));
+
+	// A mode change replaces the entry; the last display leaves the DTO alone.
+	rdna4audio::wallDtoAdd(c, &d, dp, 594000000ULL);
+	rdna4audio::wallDtoRemove(c, &d);
+	assert(rdna4audio::wallDtoRetarget(hw, c));
+	for (const auto &e : c.entries) assert(e.owner == nullptr);
+}
+
+void testHdmiY420AudioClockIsHalved() {
+	MockAudioRegs mock {};
+	const rdna4audio::AudioHw hw {
+		&mock, mockRdSeg1, mockWrSeg1, mockRdSeg2, mockWrSeg2, mockWrAzalia, 600000u
+	};
+	rdna4aux::ActiveOutput out {};
+	out.found = true;
+	out.otg = 1u;
+	const uint32_t fmtReg = rdna4hdmi420::kSeg2Optc0DataFmt + rdna4hdmi420::kSeg2OdmStride;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
+	mock.regs[fmtReg] = 2u;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 297000000ULL);
+	mock.regs[fmtReg] = 0xffffffffu;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
+	mock.regs[fmtReg] = 2u;
+	out.isDp = true;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
+	out.isDp = false;
+	out.isHpo = true;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
+	out.isHpo = false;
+	out.otg = 4u;
+	mock.regs[rdna4hdmi420::kSeg2Optc0DataFmt + 4u * rdna4hdmi420::kSeg2OdmStride] = 2u;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
+	out.otg = 0xffffffffu;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
+}
+
 void testHdmiFrlTeardownSkipsUnclockedDio() {
 	// Case 1: Explicit out.isHpo = true on HDMI 2.1 FRL must skip DIO HDMI/AFMT registers
 	// and still clear Azalia HPD presence.
@@ -841,6 +909,8 @@ int main() {
 	testAudioRateCacheAndReplay();
 	testLiveAudioIdempotency();
 	testMultiheadAudioEdidEndpointAndWallDto();
+	testWallDtoFollowsRemainingDisplay();
+	testHdmiY420AudioClockIsHalved();
 	testHdmiFrlTeardownSkipsUnclockedDio();
 	printf("dcn_audio_test: ALL PASS\n");
 	return 0;

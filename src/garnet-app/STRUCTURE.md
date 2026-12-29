@@ -13,7 +13,7 @@
 | `OpenCoreValidator.swift`, `SystemDiskInstaller.swift`, `BootKCMigrator.swift`, `BootKCMigrationRunner.swift` | OpenCore `config.plist` inspection and editing (BootKC Full SIP vs AuxKC, `AMFIAnchor`, `GarnetRecover.efi`), backup/restore, guided 3-step reboot-verified Pure BootKC migration, and system-disk install/uninstall |
 | `ChannelReleaseManager.swift`, `ChannelConfigAndUpdate.swift` | `VERSION.json` (`m2vrt_abi`, with legacy `xlate_v4` decode compatibility for `0.2.x` manifests) and `SHA256SUMS` verification, SemVer/CE release ordering, channel preference persistence (`stable` vs `cutting-edge`), and HTTPS release feed update checks against `InSnh-Gd/GarnetRX` |
 | `FanControl.swift`, `TuningProfileStore.swift`, `DisplayRotation.swift`, `HdrRefWhiteControl.swift` | GPU fan/OverDrive ABI encoding & IORegistry parsing, versioned multi-GPU fan/Zero-RPM/PPT persistence (`tuning-profile.json`), root `com.garnet.fan-profile` LaunchDaemon management, display rotation, and HDR10 SDR reference white / locked-HDR brightness slider controls |
-| `StatusAndDiagnostics.swift`, `DenylistManager.swift`, `HardwareVideoSelfcheck.swift`, `VideoToolboxLaunch.swift` | Live IORegistry and SMU telemetry reading, `GarnetBootWatchdog` reset/status, diagnostic bundle export, per-app denylist sync, and VideoToolbox selfcheck/launch helpers |
+| `StatusAndDiagnostics.swift`, `DenylistManager.swift`, `HardwareVideoSelfcheck.swift`, `VideoToolboxLaunch.swift`, `AppLanguagePreference.swift` | Live IORegistry and SMU telemetry reading, `GarnetBootWatchdog` reset/status, diagnostic bundle export, per-app denylist sync, VideoToolbox selfcheck/launch helpers, and UI language resolution (`system`, `english`, `simplifiedChinese`) |
 | `AppColdCacheConfig.swift`, `CacheJanitor.swift` | Per-app performance profiles (`app-profiles.json`: async PSO, GPL, AFMF) and shader/pipeline cache inspection and pruning |
 | `VulkanRoutingManager.swift`, `VulkanAppScannerAndBottles.swift`, `OpenGLRoutingManager.swift`, `FXPluginManager.swift` | Vulkan ICD/WSI routing, Wine/CrossOver bottle scanning, Zink OpenGL session toggles, and external `.garnetfx` plugin install/verify |
 
@@ -30,9 +30,10 @@
 
 | Files | Responsibilities |
 | --- | --- |
-| `GarnetApp.swift`, `Resources/Info.plist`, `Resources/AppIcon.icns` | App lifecycle, navigation shell, shared view-model state, bundle metadata, and 8-size macOS app icon |
-| `InstallView.swift`, `OpenCoreAssistantView.swift`, `BootKCMigrationSectionView.swift`, `StatusTroubleshootView.swift` | Guided payload install/uninstall, release channel & update checks, OpenCore ESP validation/patching, guided Pure BootKC migration, live GPU telemetry, persistent fan/PPT tuning, watchdog recovery, and diagnostic export |
-| `AppsTuningView.swift`, `CacheManagementSectionView.swift`, `VulkanRoutingView.swift`, `MetalFXPluginsView.swift`, `FileDropRow.swift` | Per-app Metal/AFMF tuning, shader cache janitor UI, Vulkan/Wine bottle routing, and `.garnetfx` plugin manager |
+| `GarnetApp.swift`, `AppLocalization.swift`, `AppLocalizationZhHans.swift`, `Resources/Info.plist`, `Resources/AppIcon.icns` | App lifecycle, navigation shell, shared view-model state, English and Simplified Chinese copy tables with live language switching, bundle metadata, and 8-size macOS app icon |
+| `OverviewView.swift`, `InstallView.swift`, `OpenCoreAssistantView.swift`, `BootKCMigrationSectionView.swift` | Live GPU telemetry and security posture overview, guided payload install/uninstall, release channel and update checks, OpenCore ESP validation/patching, and guided Pure BootKC migration |
+| `CoolingPowerView.swift`, `DisplayView.swift`, `AppsMetalView.swift`, `DiagnosticsRecoveryView.swift` | Persistent multi-GPU fan/Zero-RPM/PPT tuning, display rotation and HDR10 reference white / brightness options, per-app Metal/AFMF profiles, and watchdog recovery / diagnostic export |
+| `CacheManagementSectionView.swift`, `VulkanRoutingView.swift`, `MetalFXPluginsView.swift`, `FileDropRow.swift` | Shader cache janitor UI, Vulkan/Wine bottle routing, `.garnetfx` plugin manager, and reusable file-drop input row |
 
 ## Core logic and test suite pairing (`Tests/GarnetCoreTests/`)
 
@@ -42,6 +43,7 @@
 | --- | --- |
 | `PCIBarCompatCheck`, `MachOKCParser`, `PreflightChecker`, `PayloadVerifier`, `OpenCoreValidator`, `SystemDiskInstaller`, `DenylistManager`, `StatusAndDiagnostics` | `main.swift` (BootKC Full SIP, AuxKC SIP `0x0003`, AMFI/watchdog arming, power features, dual display, and command runner suites) |
 | `AppColdCacheConfig.swift` | `AppColdCacheTests.swift` |
+| `AppLanguagePreference.swift` | `AppLanguagePreferenceTests.swift` |
 | `BootKCMigrator.swift`, `BootKCMigrationRunner.swift` | `BootKCMigratorTests.swift` |
 | `CacheJanitor.swift` | `CacheJanitorTests.swift` |
 | `ChannelReleaseManager.swift`, `ChannelConfigAndUpdate.swift` | `ChannelReleaseManagerTests.swift` |

@@ -803,6 +803,9 @@ public enum VulkanRoutingManager {
 
     // MARK: - Uninstall Auto-Cleanup Hook
 
+    /// Reported by `performUninstallCleanup` when Steam runs and its launch options still name Garnet.
+    public static let steamCleanupSkippedAction = "skipped-steam-running"
+
     /// Performs safe Vulkan routing teardown during Garnet uninstall:
     /// boots out LaunchAgent, clears session env, removes owned `/usr/local/...` symlinks ONLY,
     /// strips Garnet Steam launch fragments, and restores managed CrossOver/Wine bottles.
@@ -832,6 +835,10 @@ public enum VulkanRoutingManager {
             }
         }
 
+        // Steam rewrites localconfig.vdf when it quits, so an edit made while it runs is lost.
+        if !dryRun && isSteamRunning(env: env) && !stripAllGarnetSteamOverrides(env: env, dryRun: true).isEmpty {
+            actions.append(steamCleanupSkippedAction)
+        }
         let steamCleaned = stripAllGarnetSteamOverrides(env: env, dryRun: dryRun)
         for path in steamCleaned {
             actions.append("strip-steam-override:\(path)")

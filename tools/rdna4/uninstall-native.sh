@@ -121,6 +121,7 @@ current_paths() {
         "$GARNET_SUPPORT_ROOT/GarnetMediaExtension.appex" \
         "$GARNET_SUPPORT_ROOT/GarnetVideoDecoder.appex" \
         "$GARNET_SUPPORT_ROOT/firmware" \
+        "$GARNET_SUPPORT_ROOT/bin" \
         "$support/native-bundle-check" \
         "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" "$support/MANIFEST.txt" \
         "$support/garnetctl" \
@@ -139,8 +140,8 @@ current_paths() {
         "$R/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json" \
         "$R/Library/Vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
         "$R/Library/Vulkan/lib/libgarnet_afmf_layer.dylib" \
-        "$R/Library/Vulkan/icd.d" \
-        "$R/Library/Vulkan/lib" \
+        "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" \
+        "$R/Library/Vulkan/lib/libvulkan.1.dylib" \
         "$R/Library/Vulkan/garnet-mvk-bridge" \
         "$R/Library/Vulkan/garnet-cxroot" \
         "$R/Library/Vulkan/gl" \
@@ -596,7 +597,13 @@ clear_uninstall_nvram_keys() {
 [ "$legacy_only" -eq 1 ] || clear_uninstall_nvram_keys
 [ "$legacy_only" -eq 1 ] || restore_managed_bottle_opengl32
 [ "$legacy_only" -eq 1 ] || remove_user_cache_janitor_plists
-[ "$legacy_only" -eq 1 ] || rmdir "$R/Library/Vulkan" >/dev/null 2>&1 || :
+# Other Vulkan software may keep files here: rmdir only takes the directories that are empty.
+if [ "$legacy_only" -eq 0 ]; then
+    for vdir in implicit_layer.d icd.d lib; do
+        rmdir "$R/Library/Vulkan/$vdir" >/dev/null 2>&1 || :
+    done
+    rmdir "$R/Library/Vulkan" >/dev/null 2>&1 || :
+fi
 rm -rf "$stage"
 if [ "${#oc_extra_kexts[@]}" -gt 0 ]; then
     printf 'WARN: OpenCore config still references %s; run `garnetctl restore-oc --config %s` before rebooting.\n' \

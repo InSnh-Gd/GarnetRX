@@ -242,22 +242,14 @@ inline PayloadPlan computeUhbrPayloadSlots(uint64_t requiredKbps, uint8_t rateCo
 	return p;
 }
 
-// Compute conservative HBLANK_MINIMUM_SYMBOL_WIDTH (in 32-bit link symbols) for DP 2.0 HPO framing.
+// HBLANK_MINIMUM_SYMBOL_WIDTH: 128-bit units of its own payload that the stream gets in one HBLANK.
+// The MTPs per HBLANK times the slots per MTP (set_hpo_dp_hblank_min_symbol_width) reduce to
+// hBlank * bpp / 128, so link rate and lanes cancel.
 inline uint16_t computeHblankMinSymbolWidth(const rdna4edidmodes::DetailedTiming &t, uint32_t bpc,
-                                            bool useDsc, uint32_t dscBppX16,
-                                            uint8_t rateCode, uint8_t lanes) {
-	if (t.hBlank == 0u || t.pixelClockHz == 0ULL || lanes == 0u) return 0u;
-	const uint64_t rawKbps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(rateCode)) * lanes;
-	if (rawKbps == 0ULL) return 0u;
-	// 32-bit symbol rate per link (all lanes combined) in Hz = rawBps / (32 * 132 / 128) = rawKbps * 1000 / 33.
-	const uint64_t symRateHz = (rawKbps * 1000ULL) / 33ULL;
-	const uint64_t hBlankPx = static_cast<uint64_t>(t.hBlank);
-	const uint64_t hBlankSyms = (hBlankPx * symRateHz) / t.pixelClockHz;
-	const uint64_t bppBits = useDsc ? (dscBppX16 / 16u) : (bpc * 3u);
-	(void)bppBits;
-	uint64_t minSym = (hBlankSyms > 16ULL) ? (hBlankSyms * 3ULL / 4ULL) : (hBlankSyms / 2ULL);
-	if (minSym > 0xffffULL) minSym = 0xffffULL;
-	return static_cast<uint16_t>(minSym);
+                                            bool useDsc, uint32_t dscBppX16) {
+	const uint64_t bppX16 = useDsc ? dscBppX16 : bpc * 3u * 16u;
+	const uint64_t minSym = (static_cast<uint64_t>(t.hBlank) * bppX16) / (128ULL * 16ULL);
+	return static_cast<uint16_t>(minSym > 0xffffULL ? 0xffffULL : minSym);
 }
 
 // ---- DCCG HPO Clocks & HPO TOP Control ----

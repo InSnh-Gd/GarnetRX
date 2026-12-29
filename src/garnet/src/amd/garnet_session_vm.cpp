@@ -2910,6 +2910,9 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
             s->lastSdmaSeq = rawSeq;
             s->lastSdmaSubmitNs = n1c_now_ns();
         }
+        if (userFenceAddr != 0ull && rawSeq > s->bo[req.fence_handle].sdmaFenceSeq) {
+            s->bo[req.fence_handle].sdmaFenceSeq = rawSeq;
+        }
         n1c_session_seqno_publish_locked(s);
         trace_ring_emit(RDNA4N_TRACE_EV_SDMA_SUBMIT, 0u, s->id,
                         trace_ring::trace_pid_of(s->ownerPid), rawSeq, vmid, 0ull);

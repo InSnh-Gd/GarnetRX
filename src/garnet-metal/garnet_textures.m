@@ -1791,6 +1791,7 @@ static gm_ioaccel_vram_neg_cache_t g_ioAccelVramNegCache;
 static gm_ios_staging_cache_t      g_iosStagingCache;
 static dispatch_queue_t            g_ioAccelReclaimQ = nil;
 static _Atomic bool                g_ioAccelReclaimShuttingDown = false;
+static _Atomic uint32_t            g_ioAccelReclaimPending = 0u;
 static const void *const           kIOAccelReclaimQKey = &kIOAccelReclaimQKey;
 
 static uint32_t gm_ioaccel_vram_pressure_level(void) {
@@ -1883,6 +1884,7 @@ static void gm_ioaccel_vram_destroy_batch_async_cb(void *ctx,
         return;
     }
     memcpy(copy, vals, (size_t)count * sizeof(*copy));
+    atomic_fetch_add_explicit(&g_ioAccelReclaimPending, count, memory_order_acq_rel);
     dispatch_async(g_ioAccelReclaimQ, ^{
         @autoreleasepool {
             for (uint32_t i = 0u; i < count; ++i) {
@@ -1890,6 +1892,7 @@ static void gm_ioaccel_vram_destroy_batch_async_cb(void *ctx,
             }
         }
         free(copy);
+        atomic_fetch_sub_explicit(&g_ioAccelReclaimPending, count, memory_order_acq_rel);
     });
 }
 
@@ -1928,6 +1931,7 @@ static void gm_ios_staging_release_batch_async_cb(void *ctx,
         return;
     }
     memcpy(copy, refs, (size_t)count * sizeof(*copy));
+    atomic_fetch_add_explicit(&g_ioAccelReclaimPending, count, memory_order_acq_rel);
     dispatch_async(g_ioAccelReclaimQ, ^{
         @autoreleasepool {
             for (uint32_t i = 0u; i < count; ++i) {
@@ -1935,6 +1939,7 @@ static void gm_ios_staging_release_batch_async_cb(void *ctx,
             }
         }
         free(copy);
+        atomic_fetch_sub_explicit(&g_ioAccelReclaimPending, count, memory_order_acq_rel);
     });
 }
 
@@ -2030,15 +2035,29 @@ GARNET_INTERNAL uint32_t rdna4_ioaccel_vram_evict_idle(uint64_t nowNs, uint32_t 
     return evicted;
 }
 
+GARNET_INTERNAL uint32_t rdna4_ioaccel_vram_evict_all_sync(void) {
+    if (!atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) return 0u;
+    const uint32_t pendingBefore = atomic_load_explicit(&g_ioAccelReclaimPending, memory_order_acquire);
+    const uint32_t evicted = rdna4_ioaccel_vram_evict_idle(UINT64_MAX, RDNA4N_VRAM_PRESSURE_CRITICAL);
+    /* Complete both newly evicted and previously queued async releases before OOM retry. */
+    if ((evicted > 0u || pendingBefore > 0u) && g_ioAccelReclaimQ &&
+        dispatch_get_specific(kIOAccelReclaimQKey) == NULL) {
+        dispatch_sync(g_ioAccelReclaimQ, ^{});
+    }
+    return evicted + pendingBefore;
+}
+
 GARNET_INTERNAL uint32_t rdna4_ios_staging_evict_all_sync(void) {
     if (!atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) return 0u;
     if (!g_iosStagingCacheEnabled) return 0u;
+    const uint32_t pendingBefore = atomic_load_explicit(&g_ioAccelReclaimPending, memory_order_acquire);
     const uint32_t evicted = gm_ios_staging_cache_evict_idle(&g_iosStagingCache, UINT64_MAX, true);
     /* Complete queued CFRelease -> vkFreeMemory -> kernel n1c_bo_free synchronously before OOM retry. */
-    if (evicted > 0u && g_ioAccelReclaimQ && dispatch_get_specific(kIOAccelReclaimQKey) == NULL) {
+    if ((evicted > 0u || pendingBefore > 0u) && g_ioAccelReclaimQ &&
+        dispatch_get_specific(kIOAccelReclaimQKey) == NULL) {
         dispatch_sync(g_ioAccelReclaimQ, ^{});
     }
-    return evicted;
+    return evicted + pendingBefore;
 }
 
 static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
@@ -2944,6 +2963,10 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
             : (void *)lockedSurfBase);
         (void)IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL);
         if (lockedPlaneBase && (!lockedSurfBase || lockedPlaneBase < lockedSurfBase)) {
+            RDNA4LOG_WARN("ios-standin: invalid plane base iosId=%u plane=%lu base=%p pbase=%p %lux%lu pf=%lu",
+                          IOSurfaceGetID(iosurface), (unsigned long)plane,
+                          (void *)lockedSurfBase, (void *)lockedPlaneBase,
+                          (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat);
             return nil;
         }
         if (lockedPlaneBase && lockedSurfBase) {
@@ -2951,8 +2974,12 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
         }
     }
     if (pw > UINT32_MAX || ph > UINT32_MAX ||
-        d.width > UINT32_MAX || d.height > UINT32_MAX || pbpe > UINT32_MAX)
+        d.width > UINT32_MAX || d.height > UINT32_MAX || pbpe > UINT32_MAX) {
+        RDNA4LOG_WARN("ios-standin: plane dims out of range iosId=%u plane=%lu %zux%zu tex=%lux%lu bpe=%zu",
+                      IOSurfaceGetID(iosurface), (unsigned long)plane, pw, ph,
+                      (unsigned long)d.width, (unsigned long)d.height, pbpe);
         return nil;
+    }
 
     /* Prepare metadata first so WindowServer OPTIMAL VRAM or linear host-import can bind cleanly. */
     self = [self initGarnetStandinWithDevice:dev];
@@ -2967,8 +2994,13 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     };
     uint64_t stageSz = 0u;
     if (!_fmt || (_fmt->flags & RDNA4F_BC) || rdna4_fmt_ds(_pf) ||
-        !gm_plane_validate(&geom, _fmt->bpp, &stageSz))
+        !gm_plane_validate(&geom, _fmt->bpp, &stageSz)) {
+        RDNA4LOG_WARN("ios-standin: validate failed iosId=%u plane=%lu %lux%lu pf=%lu bpr=%zu bpe=%zu off=%zu alloc=%zu",
+                      IOSurfaceGetID(iosurface), (unsigned long)plane,
+                      (unsigned long)d.width, (unsigned long)d.height,
+                      (unsigned long)_pf, pbpr, pbpe, initPlaneOffset, allocSz);
         return nil;
+    }
     CFRetain(iosurface);
     _ios = iosurface;
     _iosId = IOSurfaceGetID(iosurface);
@@ -3053,16 +3085,30 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     /* 3. Standard OPTIMAL VRAM backing with staging buffer + immediate initial IOSurface pixel upload. */
     if (!boundSpecial) {
         RDNA4HeapImagePlan plan;
-        if (!rdna4_heap_image_plan_make(d, NO, &plan, NULL)) return nil;
+        if (!rdna4_heap_image_plan_make(d, NO, &plan, NULL)) {
+            RDNA4LOG_WARN("ios-standin: image plan failed iosId=%u %lux%lu pf=%lu usage=0x%lx",
+                          _iosId, (unsigned long)_w, (unsigned long)_h, (unsigned long)_pf, (unsigned long)_gmUsage);
+            return nil;
+        }
         _vkUsage = plan.create.usage;
         _imageFlags = plan.create.flags;
         _hasStorageUsage = plan.wantSt;
         if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
-        if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_image) return nil;
+        if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_image) {
+            RDNA4LOG_WARN("ios-standin: radv not ready iosId=%u %lux%lu pf=%lu",
+                          _iosId, (unsigned long)_w, (unsigned long)_h, (unsigned long)_pf);
+            return nil;
+        }
         {
             const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
             VkImage image = VK_NULL_HANDLE;
-            if (vk->create_image(RDNA4R.dev, &plan.create, NULL, &image) != VK_SUCCESS) return nil;
+            const VkResult ciRes = vk->create_image(RDNA4R.dev, &plan.create, NULL, &image);
+            if (ciRes != VK_SUCCESS) {
+                RDNA4LOG_WARN("ios-standin: vkCreateImage failed r=%d iosId=%u %lux%lu pf=%lu usage=0x%lx",
+                              (int)ciRes, _iosId, (unsigned long)_w, (unsigned long)_h,
+                              (unsigned long)_pf, (unsigned long)_gmUsage);
+                return nil;
+            }
             VkMemoryRequirements mr;
             BOOL prefersDedicated = NO, requiresDedicated = NO;
             rdna4_requirements2(VK_NULL_HANDLE, image, &mr, &prefersDedicated, &requiresDedicated, YES);
@@ -3097,6 +3143,9 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
             BOOL zeroUsedGpu = NO;
             if (!acquired || (shouldZero && !rdna4_mem_zero_reused_ex(&_mem, NO, &zeroUsedGpu)) ||
                 vk->bind_image_memory(RDNA4R.dev, image, _mem.mem, _mem.off) != VK_SUCCESS) {
+                RDNA4LOG_WARN("ios-standin: vram alloc/bind failed acq=%d mt=%d ded=%d size=%llu iosId=%u %lux%lu pf=%lu",
+                              acquired ? 1 : 0, mt, dedicated ? 1 : 0, (unsigned long long)mr.size,
+                              _iosId, (unsigned long)_w, (unsigned long)_h, (unsigned long)_pf);
                 rdna4_mem_free(&_mem);
                 vk->destroy_image(RDNA4R.dev, image, NULL);
                 return nil;
@@ -3121,6 +3170,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
             VkImageView view = VK_NULL_HANDLE;
             const VkResult vr = rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &view);
             if (!gm_render_image_view_ready(vr, view)) {
+                RDNA4LOG_WARN("ios-standin: vkCreateImageView failed r=%d iosId=%u %lux%lu pf=%lu",
+                              (int)vr, _iosId, (unsigned long)_w, (unsigned long)_h, (unsigned long)_pf);
                 rdna4_mem_free(&_mem);
                 if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, image, NULL);
                 return nil;
@@ -3182,12 +3233,34 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                     }
                 }
             }
-            if (IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return nil;
+            if (IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+                RDNA4LOG_WARN("ios-standin: IOSurfaceUnlock failed iosId=%u %lux%lu pf=%lu",
+                              _iosId, (unsigned long)_w, (unsigned long)_h, (unsigned long)_pf);
+                return nil;
+            }
         }
-        if (!_iosStaging) _iosStaging = [[RDNA4Buffer alloc] initWithDevice:_dev length:stageSz
-            options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED
-              bytes:NULL noCopy:NO readOnly:NO heap:nil];
-        if (RDNA4R.ok && (!_iosStaging || !_iosStaging->_ptr || !_iosStaging->_buf)) return nil;
+        if (!_iosStaging) {
+            const MTLResourceOptions stageOpts =
+                MTLResourceStorageModeShared | RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED;
+            _iosStaging = [[RDNA4Buffer alloc] initWithDevice:_dev length:stageSz
+                options:stageOpts bytes:NULL noCopy:NO readOnly:NO heap:nil];
+            if (RDNA4R.ok && (!_iosStaging || !_iosStaging->_ptr || !_iosStaging->_buf)) {
+                (void)rdna4_ioaccel_vram_evict_all_sync();
+                (void)rdna4_linimg_flush_idle();
+                if (RDNA4P.on) {
+                    const uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+                    gm_memory_pool_reap(&RDNA4P.core, doneSer, rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+                }
+                _iosStaging = [[RDNA4Buffer alloc] initWithDevice:_dev length:stageSz
+                    options:stageOpts bytes:NULL noCopy:NO readOnly:NO heap:nil];
+            }
+        }
+        if (RDNA4R.ok && (!_iosStaging || !_iosStaging->_ptr || !_iosStaging->_buf)) {
+            RDNA4LOG_WARN("ios-standin: staging alloc failed iosId=%u plane=%lu %lux%lu pf=%lu stageSz=%llu allocSz=%zu",
+                          _iosId, (unsigned long)plane, (unsigned long)_w, (unsigned long)_h,
+                          (unsigned long)_pf, (unsigned long long)stageSz, allocSz);
+            return nil;
+        }
         if (_iosStaging && !_iosStaging->_isImported) {
             RDNA4LOG_DIAG_RL("ios-standin: staging non-imported fallback iosId=%u plane=%lu %lux%lu stageSz=%llu allocSz=%zu devLocal=%d",
                              _iosId, (unsigned long)plane, (unsigned long)_w, (unsigned long)_h,
@@ -3272,26 +3345,54 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
         return nil;
 
     size_t pw = 0u, ph = 0u, pbpr = 0u, pbpe = 0u;
-    void *pbase = NULL;
-    gm_ios_plane_geometry(iosurface, plane, &pw, &ph, &pbpr, &pbpe, &pbase);
-    const uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(iosurface);
-    const uintptr_t planeBase = (uintptr_t)pbase;
+    gm_ios_plane_geometry(iosurface, plane, &pw, &ph, &pbpr, &pbpe, NULL);
     const size_t allocSz = IOSurfaceGetAllocSize(iosurface);
-    if ((planeBase && (!base || planeBase < base)) || pw > UINT32_MAX || ph > UINT32_MAX ||
-        d.width > UINT32_MAX || d.height > UINT32_MAX || pbpe > UINT32_MAX)
+    uintptr_t base = 0u;
+    size_t initPlaneOffset = 0u;
+    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+        const uintptr_t lockedSurfBase = (uintptr_t)IOSurfaceGetBaseAddress(iosurface);
+        const uintptr_t lockedPlaneBase = (uintptr_t)((planeCount > 0u)
+            ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane)
+            : (void *)lockedSurfBase);
+        (void)IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL);
+        if (lockedPlaneBase && (!lockedSurfBase || lockedPlaneBase < lockedSurfBase)) {
+            RDNA4LOG_WARN("ios-tex: invalid plane base iosId=%u plane=%lu base=%p pbase=%p %lux%lu pf=%lu",
+                          IOSurfaceGetID(iosurface), (unsigned long)plane,
+                          (void *)lockedSurfBase, (void *)lockedPlaneBase,
+                          (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat);
+            return nil;
+        }
+        base = lockedSurfBase;
+        if (lockedPlaneBase && lockedSurfBase) {
+            initPlaneOffset = (size_t)(lockedPlaneBase - lockedSurfBase);
+        }
+    } else {
+        base = (uintptr_t)IOSurfaceGetBaseAddress(iosurface);
+    }
+    if (pw > UINT32_MAX || ph > UINT32_MAX ||
+        d.width > UINT32_MAX || d.height > UINT32_MAX || pbpe > UINT32_MAX) {
+        RDNA4LOG_WARN("ios-tex: plane dims out of range iosId=%u plane=%lu %zux%zu tex=%lux%lu bpe=%zu",
+                      IOSurfaceGetID(iosurface), (unsigned long)plane, pw, ph,
+                      (unsigned long)d.width, (unsigned long)d.height, pbpe);
         return nil;
+    }
 
     const RDNA4Fmt *fmt = gm_fmt_for_desc(d);
     const gm_plane_geom_t geom = {
         .width = (uint32_t)pw, .height = (uint32_t)ph,
-        .bytes_per_row = pbpr, .offset = planeBase ? planeBase - base : 0u,
+        .bytes_per_row = pbpr, .offset = initPlaneOffset,
         .total_bytes = allocSz, .bytes_per_element = (uint32_t)pbpe,
         .texture_width = (uint32_t)d.width, .texture_height = (uint32_t)d.height,
     };
     uint64_t stageSz = 0u;
     if (!fmt || (fmt->flags & RDNA4F_BC) || rdna4_fmt_ds(d.pixelFormat) ||
-        !gm_plane_validate(&geom, fmt->bpp, &stageSz))
+        !gm_plane_validate(&geom, fmt->bpp, &stageSz)) {
+        RDNA4LOG_WARN("ios-tex: validate failed iosId=%u plane=%lu %lux%lu pf=%lu bpr=%zu bpe=%zu off=%zu alloc=%zu",
+                      IOSurfaceGetID(iosurface), (unsigned long)plane,
+                      (unsigned long)d.width, (unsigned long)d.height,
+                      (unsigned long)d.pixelFormat, pbpr, pbpe, initPlaneOffset, allocSz);
         return nil;
+    }
 
     const NSUInteger texW = d.width ?: 1u;
     const NSUInteger texH = d.height ?: 1u;

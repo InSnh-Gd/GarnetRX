@@ -1925,9 +1925,15 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			// (including any sibling 2:1 ODM partner) is live, preserve its DET verbatim and trim
 			// primary/partner DET (symmetrically for 2:1 ODM) and compbuf to fit <= 21.
 			if (siblingDetTotal > 0u) {
-				const uint32_t minOwnDet = (activeUseOdm && targetPartner < rdna4det::kNumPipes)
-				                               ? (2u * rdna4det::kDisp2DetSegs)
-				                               : rdna4det::kDisp2DetSegs;
+				const bool isOdm = activeUseOdm && targetPartner < rdna4det::kNumPipes;
+				const uint32_t hardMinOwn = isOdm ? (2u * rdna4det::kMinDmlDetSegs) : rdna4det::kMinDmlDetSegs;
+				const uint32_t prefCap = isOdm ? (2u * rdna4det::kDisp2DetSegs) : rdna4det::kDisp2DetSegs;
+				const uint32_t reqOwn = isOdm
+				                            ? (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner])
+				                            : crb.detSegs[primaryPipe];
+				const uint32_t minOwnDet = (reqOwn < prefCap)
+				                               ? ((reqOwn > hardMinOwn) ? reqOwn : hardMinOwn)
+				                               : prefCap;
 				if (crb.compbufSegs > 1u &&
 				    crb.compbufSegs + siblingDetTotal + minOwnDet > rdna4det::kHardwareCrbBudgetSegs) {
 					const uint32_t targetComp =
@@ -1942,12 +1948,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				                           : 0u;
 				if (activeUseOdm && targetPartner < rdna4det::kNumPipes) {
 					if (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner] > avail &&
-					    avail >= 2u * rdna4det::kDisp2DetSegs) {
+					    avail >= 2u * rdna4det::kMinDmlDetSegs) {
 						const uint32_t half = avail / 2u;
 						crb.detSegs[primaryPipe] = half;
 						crb.detSegs[targetPartner] = half;
 					}
-				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kDisp2DetSegs) {
+				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kMinDmlDetSegs) {
 					crb.detSegs[primaryPipe] = avail;
 				}
 			}
@@ -3668,6 +3674,14 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 	return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, (gen0 | aviBits) & ~hdrBits);
 }
 
+// Return the sink to TMDS: it keeps its FRL state over a warm restart, and firmware sends TMDS.
+inline void clear_sink_frl_config(const HdmiHw &hw, uint32_t ddcLine) {
+	if (!hw.scdcWrite) return;
+	const uint8_t zero = 0u;
+	(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcConfig1, &zero, 1u);
+	(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcTmdsConfig, &zero, 1u);
+}
+
 // Cleanly exit HDMI 2.1 HPO FRL and clear sink SCDC Config_1 / TMDS_Config on S5
 // shutdown or warm restart so UEFI GOP / BIOS POST / OpenCore boot on a DIO TMDS
 // link instead of hitting a black screen against a sink latched in FRL mode.
@@ -3701,11 +3715,7 @@ inline bool quiesce_hdmi_frl_for_shutdown(const HdmiHw &hw,
 	(void)rdna4hdmifrl::configure_hdmi_hpo_dsc(
 	    msHw, route.otg, route.otg, false, nullptr, hasPartner, partnerPipe);
 
-	if (hw.scdcWrite) {
-		const uint8_t zero = 0u;
-		(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcConfig1, &zero, 1u);
-		(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &zero, 1u);
-	}
+	clear_sink_frl_config(hw, route.ddcLine);
 
 	// Stop OTG immediately and return OTG_OUT_MUX to DIO so VBIOS/UEFI GOP sees clean DIO state.
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff,

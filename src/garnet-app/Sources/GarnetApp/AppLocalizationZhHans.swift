@@ -257,6 +257,7 @@ extension L10nKey {
         case .ocStrippedInPlace: return "未找到原始备份，已直接清理 Garnet 条目。"
         case .ocPreRestoreBackup: return "还原前备份：%1$@"
         case .ocDisabledKexts: return "以下驱动文件缺失，已自动禁用：%1$@"
+        case .ocRemainingSecurity: return "以下设置仍然保留，可能是 Garnet 加入的。如果这台 Mac 没有其他用途需要，请从 config.plist 中移除：%1$@"
         case .ocRemovedArtifacts: return "已清理 %1$d 个 Garnet EFI 文件。"
         case .ocWhatChanges: return "改动说明与应急恢复"
         case .ocWhatChangesBootKC: return "配置时会保存原始备份（config.plist.garnet-pre-garnet），并写入 Garnet / GarnetHDAU / GarnetAccel / GarnetPCIBarCompat（Full-BAR）/ 可选 SMCGarnetGPU / GarnetRecover.efi / GarnetAnchorInjector。还原时会移除 Garnet 驱动（保留 Lilu 与 AMFIAnchor）并恢复原始配置。"

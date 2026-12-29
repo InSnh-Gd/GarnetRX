@@ -30,12 +30,18 @@ bool hdmiAllmEnabled();
 // True only when the runtime HPO HDMI 2.1 FRL PHY backend is wired and ready to train links.
 bool hdmiFrlPhyReady();
 
+// True when the output on `dig` may use FRL now: FRL is on and no other display holds the ASIC's
+// only FRL encoder. Takes no lock, so callers may hold framebuffer or display-nub locks.
+bool hdmiFrlAllowedFor(uint32_t dig);
+
 // Opt-in diagnostic HDMI DSC BPP override from garnet-hdmi-force-dsc=1 / garnet-hdmi-dsc-bpp=<bpp_x16>.
 // Returns 0 for normal automatic selection, kHdmiDscForceAutoBpp for auto ladder, or validated bpp*16.
 uint16_t hdmiDscForcedBppX16();
 
 // Plan an HDMI 2.0 TMDS or HDMI 2.1 FRL mode using pure-integer bandwidth checks.
-rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming &target,
+// `dig` is the output's DIG; it gets no FRL plan while another display holds the FRL encoder.
+rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(uint32_t dig,
+                                            const rdna4edidmodes::DetailedTiming &target,
                                             const rdna4hdmiauto::HdmiSinkCaps &caps,
                                             const rdna4hdmiauto::ScdcProbe &scdc,
                                             uint8_t bpc,
@@ -63,6 +69,9 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *owner,
                                                   const rdna4hdmi::AviInfoParams &avi,
                                                   const rdna4modeset::HdrMeta *hdrMeta = nullptr,
                                                   bool coldStart = false);
+
+// Return the sink of a secondary FRL head, whose link is already off, to TMDS.
+void clearHdmiSinkFrlForShutdown(GarnetDriver *owner, uint32_t ddcLine);
 
 // Cleanly exit primary HDMI 2.1 HPO FRL and clear sink SCDC Config_1 / TMDS_Config on
 // S5 shutdown/warm restart so BIOS/OpenCore UEFI GOP does not hit a black screen.

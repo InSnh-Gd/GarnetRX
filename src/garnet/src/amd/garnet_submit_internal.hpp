@@ -142,6 +142,7 @@ struct Bo {
     uint8_t                 budgeted    { 0u };
     uint8_t                 userMapped  { 0u };
     uint16_t                umqPinCount { 0u };
+    uint64_t                sdmaFenceSeq { 0ull }; // Last SDMA job that writes its user fence here
     void                   *sharedVramBo { nullptr }; // Non-null when aliasing a refcounted GarnetSharedVramBo
 };
 
@@ -872,6 +873,8 @@ void     n1c_s3_rezero_sdma_src(BringupContext &ctx);
 void     hang_log(const char *tag, uint64_t emitted, uint64_t retired);
 void     hang_announce(const char *why);
 IOReturn hang_poll();
+uint64_t recovery_budget_used_now();
+void     recovery_budget_charge_now();
 IOReturn hang_from_wait(uint32_t ringKind, uint32_t suspectSlot, uint32_t suspectId, const char *why);
 IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 IOReturn gpu_gate(Session *s);

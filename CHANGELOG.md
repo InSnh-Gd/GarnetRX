@@ -8,7 +8,64 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone for native Vulkan 1.4 and Zink OpenGL 4.6). Isolated RX 9060 XT bring-up has verified pure-native GFX12 compute, blit/SDMA 7.0, core 3D rendering, and offline `GMNIRB1` AI/WMMA (FP8 E4M3 `102.15 TFLOP/s`, FP8 E5M2 `101.58 TFLOP/s`, UINT8 `99.02 TOPS`, FP16 `31.90 TFLOP/s` FP32-acc); full `GarnetMetal.bundle` cutover and `GARNET_AIR_ACO_WS=1` soak remain `UNTESTED / RELEASE-BLOCKING`.
 
-- Version is now `0.4.0-alpha`. Includes every `main` change up to and including `0.3.1`.
+- Version is now `0.4.0-alpha`. Includes every `main` change up to and including `0.3.2`.
+
+## [0.3.2] - 2026-12-29
+
+Stable release for `main`. Consolidates `0.3.2b2` and `0.3.2b3` along with display, audio, kernel recovery, Metal, VideoToolbox, OpenCL, MetalFX, installer, and security fixes.
+
+### Upgrade notes
+- Install the user-space payload and kexts together, update OpenCore `EFI/OC/Kexts/`, and reboot. `'GRNT'` ABI remains `2.2` and `libgarnet_m2vrt.dylib` remains ABI v2.
+- Both installers now copy the signed `clspv` binary to `/Library/Application Support/Garnet/bin` (root-owned) and remove it on uninstall.
+- Official release builds pin the build-time Root CA anchor into `Garnet.app` and `garnetctl`; upgrading between `0.3.2b3` and `0.3.2` signed by the same Root CA verifies automatically (build number `30204`).
+
+### Added
+- Shipped the `clspv` OpenCL C compiler (`optional/opencl/clspv`) built from pinned `clspv`, LLVM, and `SPIRV-Headers` revisions with the byte-offset miscompile patch applied. Release builds of `libgarnetopencl.dylib` run only the installed root-owned binary.
+- Implemented the remaining OpenCL 1.2 API entry points, populated the full ICD dispatch table, and added support for 3D image sampler arguments, program-declared samplers, 1D/2D image arrays with defined layouts, and global work offsets with automatic NDRange splitting.
+- Added a CI lock-order checker (`tools/ci/check-lock-order.py`) verifying global kernel lock acquisition order across `src/garnet/src/amd`, and an optional `libFuzzer` harness (`make fuzz` in `src/garnet-vt/tests`) for the H.264, HEVC, and AV1 frame planners.
+
+### Changed
+- `libgarnetopencl.dylib` now reads kernel argument layouts from `clspv` reflection metadata on the heap, passes work-group sizes as specialization constants, enables Vulkan device features declared by `clspv` output, reports 32 address bits, accepts build options written with a space, and reports all four event profiling timestamps from the host clock.
+- Automatic GPU ring-reset budgets now refill one charge every ten minutes without a new reset (`garnet-recovery-refill=0` restores boot-lifetime latching), so unrelated faults spread across days no longer latch the GPU until reboot.
+- Confirmed PCIe `0xFFFFFFFF` link-loss latches now log the triggering register, confirmation read, and PCI vendor/device ID.
+- Updated `third-party/THIRD-PARTY-LICENSES.txt` with Lilu, VirtualSMC, and HDE notices for `SMCGarnetGPU.kext`, and aligned documentation around embedded BootKC firmware, standalone `GarnetHDAU.kext` / `SMCGarnetGPU.kext`, non-transactional `GarnetRecover.efi` recovery, and VCN 5.0 decode capabilities (removing stale Motion JPEG decode claims).
+
+### Fixed
+- **Display and audio**
+  - Fixed single-HDMI boot, warm-reboot firmware handoff, and S3 wake: primary and secondary framebuffers emit the full `kIOPowerAttribute` sleep/wake sequence, `WSAA` rollback exits deferred state cleanly, S3 preserves `DCHUBBUB_ARB_DRAM_STATE_CNTL`, VCN holds DF C-state disallow across power transitions, shutdown quiesces HDMI 2.1 HPO FRL and SCDC `Config_1`/`TMDS_Config`, primary modesets detect mismatched UEFI OTG/OPTC/DSCL/HUBP geometry and hydrate boot HDMI state, and single-head resizes preserve live DET segments and update `OPTC_WIDTH_CONTROL`.
+  - Accepted the legal DCN 4.01 DML 2.1 2-segment (128 KiB) DET floor (`kMinDmlDetSegs`) in the CRB planner and dual-display coexistence helpers so 1080p modes solved with `DET = 2` and `COMPBUF = 19` commit cleanly and shrink `COMPBUF` for secondary displays while keeping fallback secondary reservations at 3 segments.
+  - Fixed secondary HDMI 2.1 FRL/DSC/ODM teardown ordering (stopping CVTEM EMP, HPO stream, and OTG before DSC/DSCCLK/ODM teardown and clock gate-off, guarding `DSC_TOP_CTRL`, skipping unclocked DIO audio registers on FRL, and preserving live primary `fHdmiPrior` transport/ODM state across unplug).
+  - Enforced single DCN 4.01 HDMI FRL link encoder arbitration across mode lists, planning, switches, and rollbacks using atomic primary/secondary ownership mirrors, offering TMDS to a second HDMI 2.1 display.
+  - Sent HDMI Forum VRR Video Timing Extended Metadata (VTEM) on `GENERIC6` (TMDS) and HPO `VPG4` EMP (FRL), restored `Ctrl4` on rollback / cleared it on disable, and gated AMD FreeSync SPD on sinks that declare it (or non-VTEM sinks).
+  - Fixed DisplayPort link training and AUX handling: derived UHBR `HBLANK_MINIMUM_SYMBOL_WIDTH` from allocated stream payload slots, added 2-lane and 1-lane 8b/10b fallback after rate exhaustion, respected DPCD extended caps and deferred I2C AUX writes (50 ms retry), narrowed DPCD `0x0201` write-1-to-clear acknowledgements to the consumed `CP_IRQ` bit, and kept blanked or modesetting displays' AUX gated when attaching another display.
+  - Corrected CVT-RB2 sync placement and four DMT modes, restored the PQ HDR curve when a flip switching it fails, and stopped the HDMI FRL FIFO before its encoder.
+  - Halved the HDMI TMDS audio clock and N/CTS for live YCbCr 4:2:0 modes, retargeted the shared DCCG wall-clock DTO onto a remaining active display (HDMI first) on unplug/teardown, and waited longer for consistent `GarnetDisplayAudio` clock snapshots.
+  - A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
+  - A secondary HDMI 2.1 display goes back to TMDS on shutdown and restart, so firmware can show a picture on it.
+  - When a secondary display cannot start VRR, the primary display gets its low-power memory clock switching back instead of losing it until the next mode change.
+- **Kernel, S3, and recovery**
+  - Evicted and restored orphaned live shared VRAM BOs across S3 sleep/wake while deduplicating ranges by GPU MC address and preserving DCC metadata.
+  - Recorded `ResIdentity` before dropping `gResRegLock` during IOSurface import and rechecked it before publishing the VRAM allocation, preventing bindings to freed and recycled resources.
+  - Recorded SDMA user-fence sequence numbers on submission and drained in `n1c_bo_free()` before freeing even unmapped BOs used as SDMA user fences.
+- **Metal, video, OpenCL, and MetalFX**
+  - Locked `IOSurface` read-only before reading base/plane addresses in texture creation, synchronously drained `g_ioAccelVramCache`, `g_iosStagingCache`, and `g_ioAccelReclaimQ` alongside `g_impCache` on OOM reclaim, and logged warnings on `IOSurface` texture creation failures.
+  - Moved committed Metal 4 command buffer state into its own submission object so apps can reuse the command buffer before the GPU finishes.
+  - Preserved `-enqueue` submission order by reserving a queue gate at enqueue time and flushing `_heldCBs` before locking `_commitMu` (`GARNET_ENQUEUE_ORDER=0` disables; `WindowServer` keeps commit order).
+  - Switched CPU waits to progress-aware waits (apps wait until completion, device loss, or two minutes without progress; `WindowServer` keeps short limits), fast-failed Metal 4 waits on faulted seqno pages, and avoided destroying fences after a segment timeout while the GPU may still signal them.
+  - VideoToolbox: implemented H.264 adaptive MMCO operations 2–6 and SPS-allowed `frame_num` gaps, reported skipped HEVC RASL pictures after CRA seeks as dropped (and rebuilt the pixel buffer pool on full-range flag changes), fixed AV1 `SWITCH` frame `update_grain` parsing, and reset loop-filter deltas to defaults for lossless and intra-block-copy frames.
+  - OpenCL: staged large buffer readbacks through coherent cached host memory (`GARNET_CL_STAGED_READ=0` restores direct reads), accepted 8/16-component vector args, `__local` sizes, `NULL` buffers, and empty NDRanges, rejected indivisible NDRanges, and preserved program state on failed rebuilds.
+  - MetalFX: fixed ML frame generation (`GARNET_METALFX_BACKEND=mlfg`) motion vector direction and render-size scaling, and documented the plugin motion vector convention in `sdk/include/garnet_framegen_v1.h`.
+  - OpenCL kernels that take a struct larger than 128 bytes by value now build. Garnet reported a limit of 1024 bytes but refused them.
+- **App, installer, and security**
+  - Enforced build-time Root CA payload signer verification across `Garnet.app`, `garnetctl`, and BootKC migration (pinning Root CA DER, SPKI, and SKID, rejecting `TRUST_ANCHOR_ENABLED=0` downgrades and ad-hoc signatures unless explicitly overridden, and verifying `GarnetMetal.bundle`, its inner dylibs, companion bundles, tools, and optional runtimes).
+  - Fixed beta/rc manifest parsing and compact prerelease version parsing (`0.3.2b3 < 0.3.2`), warned about payload downgrades during install and leftover `amfi=`/`csr-active-config` settings after `restore-oc --strip-only`, and increased GitHub release queries from 30 to 100 entries.
+  - Preserved user changes in CrossOver `cxbottle.conf` when undoing a bottle by reverting only Garnet's edits.
+  - Scoped Vulkan uninstallation strictly to Garnet-installed files inside `/Library/Vulkan/{icd.d,lib}`, pruned uninstall and AuxKC rebuild backups to three, and warned when Steam is running so launch options can be cleaned afterward.
+  - Restricted `recover-uninstall.sh` to run only the root-owned `garnetctl` instead of falling back to the user-writable copy inside `Garnet.app`.
+
+### Known limitations and unverified scope
+- Live hot-unplugging of a secondary DisplayPort display while the primary HDMI display switches back from 60 Hz to 120 Hz can still trigger PCIe link-loss on RX 9060 XT.
+- Live macOS GPU execution of the OpenCL 1.2 hardware suite, bare-metal Intel VT-d (`AppleVTD`), live monitor HDCP encryption, DP 2.x UHBR MST, and passive DP++ / HDMI TMDS YCbCr 4:2:0 remain pending.
 
 ## [0.3.1] - 2026-12-25
 
@@ -24,7 +81,7 @@ Maintenance release for `main`. Core kernel, display, S3 sleep/wake, Metal, Vide
 - `garnettest accel sessstat 2` shows how many jobs queue resets dropped; page 256 plus the slot number shows one session.
 
 ### Changed
-- Reorganized `Garnet.app` into clearer sidebar sections (`Overview`, `Install & Updates`, `Cooling & Power`, `Display`, `Apps & Metal`, `Diagnostics & Recovery`) and tightened copy across both English and Simplified Chinese views without dropping existing controls.
+- Reorganized `Garnet.app` into three sidebar groups (`Overview`, `Cooling & Power`, `Display`; `Apps & Metal`, `Vulkan & OpenGL`, `MetalFX`; `Install & Updates`, `OpenCore & EFI`, `Diagnostics & Recovery`) and tightened copy across both English and Simplified Chinese views without dropping existing controls.
 - Large VRAM buffers prefer 2 MiB placement, which lowers address-translation cost (`garnet-align2m=0` disables it). Private Metal buffers of up to 1 MiB are placed in VRAM slabs.
 - Metal indirect compute dispatches no longer rewrite descriptors for each dispatch.
 - Freeing memory, closing a program or going to sleep with more than 2 seconds of GPU work queued no longer resets the GPU queue. Garnet waits up to 30 seconds while work completes. `garnet-busy-drain=0` restores a single 2-second wait.
@@ -45,6 +102,7 @@ Maintenance release for `main`. Core kernel, display, S3 sleep/wake, Metal, Vide
   - Boot failures are now also counted after a `garnet-*` boot argument changes, and APFS Data-volume readiness checks the mounted filesystem ID (`f_fsid`) instead of firmlink-synthesized `va_fsid`.
   - S3 sleep/wake now preserves GFXOFF state and restores GFX12 Inline DCC VRAM buffers, hardware cursor state, and user-mode compute queues after D3cold wake; waking after a suspend the driver could not complete no longer continues on a GPU that lost its memory (`garnet-s3-lossy=0` restores the old behaviour).
 - **Display and audio**
+  - Fixed single-pipe HDMI modesets halving `DISPCLK`/`DPPCLK` when `allowOdmCombine` was set without an active 2:1 ODM partner (which caused `OPTC_UNDERFLOW` `status=11 diag=0x400` black-screen retry loops at `3840x2160@120Hz`).
   - HDMI links above 340 MHz get a full modeset when the display wakes, primary HDMI now falls back to FRL+DSC or 8-bpc TMDS (keeping HDR10 fail-closed at >= 10 bpc / YCbCr 4:2:0) when FRL training or high-bpc SDR TMDS fails, and dual-display hotplug/modeset holds DF C-state disallow and excludes secondary-owned pipes/resources so unplugging or re-plugging a secondary display no longer disrupts the primary screen.
   - Unplugging or sleeping with a second display on HDMI 2.1 FRL now releases the link clocks before powering the output off, ungates ODM partner domains and binds OPTC before CRB commit, and allows a plain HDMI monitor to be used on that connector afterwards.
   - A display started in an HDMI 2.1 FRL mode can change to a plain HDMI mode without staying black.

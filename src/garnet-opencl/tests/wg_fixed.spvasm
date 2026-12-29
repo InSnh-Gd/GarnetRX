@@ -1,0 +1,18 @@
+; A WorkgroupSize built-in made of plain constants (8,4,1) overrides LocalSize.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "wg_fixed"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %wgs BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+      %v3u32 = OpTypeVector %u32 3
+         %c8 = OpConstant %u32 8
+         %c4 = OpConstant %u32 4
+         %c1 = OpConstant %u32 1
+        %wgs = OpConstantComposite %v3u32 %c8 %c4 %c1
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

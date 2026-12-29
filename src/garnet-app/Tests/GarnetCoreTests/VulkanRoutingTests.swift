@@ -426,6 +426,27 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     let restoredAfterT2 = try String(contentsOf: cxConfURL, encoding: .utf8)
     check("Bottle T2 undo restores byte-identical original cxbottle.conf", restoredAfterT2 == origCxConf)
 
+    // Changes the user makes in CrossOver while routing is on survive the undo.
+    _ = try VulkanRoutingManager.enableBottle(nameOrPath: "Win11DX11", env: env)
+    let editedConf = try String(contentsOf: cxConfURL, encoding: .utf8)
+        .replacingOccurrences(of: "\"WINEESYNC\" = \"1\"", with: "\"WINEESYNC\" = \"0\"\n\"WINEMSYNC\" = \"1\"")
+    try editedConf.write(to: cxConfURL, atomically: true, encoding: .utf8)
+    _ = try VulkanRoutingManager.undoBottle(nameOrPath: "Win11DX11", env: env)
+    let undoneEdited = try String(contentsOf: cxConfURL, encoding: .utf8)
+    check("Bottle undo keeps later user edits and puts back what Garnet changed",
+          undoneEdited.contains("\"WINEESYNC\" = \"0\"")
+          && undoneEdited.contains("\"WINEMSYNC\" = \"1\"")
+          && undoneEdited.contains("\"CX_GRAPHICS_BACKEND\" = \"wine\"")
+          && !undoneEdited.contains("VK_DRIVER_FILES") && !undoneEdited.contains("VK_ICD_FILENAMES")
+          && !undoneEdited.contains("DYLD_LIBRARY_PATH"))
+    let mixed = "[EnvironmentVariables]\n\"WINEDLLOVERRIDES\" = \"dxgi=n;opengl32=n,b\"\n\"CX_GRAPHICS_BACKEND\" = \"dxvk\"\n"
+    let mixedOriginal = "[EnvironmentVariables]\n\"WINEDLLOVERRIDES\" = \"opengl32=b\"\n\"CX_GRAPHICS_BACKEND\" = \"wine\"\n"
+    let mixedResult = VulkanRoutingManager.restoredCxBottleConf(current: mixed, original: mixedOriginal)
+    check("Bottle undo keeps a backend the user picked since and restores the original opengl32 override",
+          VulkanRoutingManager.readCxBottleEnvValue(mixedResult, key: "CX_GRAPHICS_BACKEND") == "dxvk"
+          && VulkanRoutingManager.readCxBottleEnvValue(mixedResult, key: "WINEDLLOVERRIDES") == "dxgi=n;opengl32=b")
+    try origCxConf.write(to: cxConfURL, atomically: true, encoding: .utf8)
+
     // 5b. T4b when wineloader enforces Hardened Runtime without allow-dyld-environment-variables (CrossOver 26)
     runner.allowDyldEntitlement = false
     let mirrorURL = VulkanRoutingManager.cxRootMirrorURL(env: env)

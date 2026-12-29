@@ -638,6 +638,10 @@ struct FakeDpAux {
 
                 if (f->injectDefersRemaining > 0u) {
                     --f->injectDefersRemaining;
+                    // An I2C_DEFER on a write means the sink took the bytes and is still sending them.
+                    if ((action & 0x30u) == 0u) {
+                        for (uint8_t i = 0u; i < dataLen; ++i) f->i2cWritten.push_back(f->txFifo[4u + i]);
+                    }
                     f->rxFifo[0] = static_cast<uint8_t>(kAuxReplyI2cDefer << 4);
                     f->rxLen = 1u;
                     f->swStat = 1u | (1u << 24);
@@ -777,6 +781,9 @@ int test_dp_aux_chunking_defer_and_preemption() {
         if (a == kAuxI2cWriteStop) sawWriteStop = true;
         if (a == kAuxI2cReadMot) sawReadMot = true;
     }
+    // The deferred write is followed by status updates, never by the same bytes again.
+    CHECK(fake.actionsSeen[1] == (kAuxI2cWriteMot | kAuxI2cWriteStatusUpdate));
+    CHECK(fake.actionsSeen[5] == (kAuxI2cWriteMot | kAuxI2cWriteStatusUpdate));
     CHECK(sawWriteStop && sawReadMot);
 
     // Verify sleep-based I2C_DEFER (ZERO busy-spin delayUs during defer!) and 40 ms lock release.

@@ -36,6 +36,7 @@ void     garnet_primary_fb_drain_system_transitions();
 uint32_t garnet_primary_fb_active_otg();
 bool     garnet_primary_fb_reserved_output(uint32_t *otgOut, uint32_t *digOut,
                                            uint32_t *linkOut, uint32_t *hpdOut);
+uint32_t garnet_primary_fb_frl_dig(); // DIG of a primary display that runs HDMI FRL, or ~0u
 bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
 void     garnet_primary_fb_apply_hdr_refwhite(uint32_t effNits, uint32_t peakNits);
 bool     garnet_primary_fb_dpms_blanked();
@@ -199,6 +200,16 @@ public:
         const uint32_t packed = rdna4hdmiauto::pack_reserved_primary_output(
             out.otg, out.dig, (out.link < 4u) ? out.link : out.dig, out.hpd);
         __atomic_store_n(&fReservedOutputAtomic, packed, __ATOMIC_RELEASE);
+    }
+    void     syncFrlDigAtomicLocked() {
+        const uint32_t dig = (fActiveOutput.found && !fActiveOutput.isDp &&
+                              fHdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
+                                 ? fActiveOutput.dig
+                                 : 0xFFFFFFFFu;
+        __atomic_store_n(&fFrlDigAtomic, dig, __ATOMIC_RELEASE);
+    }
+    uint32_t hdmiFrlDig() const {
+        return __atomic_load_n(&fFrlDigAtomic, __ATOMIC_ACQUIRE);
     }
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
     void     applyHdrRefWhite(uint32_t effNits, uint32_t peakNits);
@@ -416,6 +427,7 @@ private:
     volatile uint32_t           fVblOtg       { 0u };
     volatile uint32_t           fHpdPin       { 0u };
     volatile uint32_t           fReservedOutputAtomic { 0xFFFFFFFFu };
+    volatile uint32_t           fFrlDigAtomic { 0xFFFFFFFFu };
     uint32_t                    fAuxInst      { 0u };
     uint32_t                    fDdcLine      { 0u };
     bool                        fIsDp         { true };

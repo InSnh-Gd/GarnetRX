@@ -1,0 +1,149 @@
+--- a/lib/UndoInstCombinePass.cpp
++++ b/lib/UndoInstCombinePass.cpp
+@@ -71,6 +71,19 @@
+   return changed;
+ }
+ 
++// Returns element |idx| of |src| viewed as a vector of |dst_ty|, |ratio| of
++// which make up one element of |src| (little endian).
++static Value *ExtractPart(IRBuilder<> &builder, Value *src, uint64_t idx,
++                          uint64_t ratio, Type *dst_ty) {
++  Value *part =
++      builder.CreateExtractElement(src, builder.getInt32(idx / ratio));
++  if (idx % ratio != 0) {
++    part = builder.CreateLShr(part,
++                              (idx % ratio) * dst_ty->getIntegerBitWidth());
++  }
++  return builder.CreateTrunc(part, dst_ty);
++}
++
+ VectorType *InferTypeForOpaqueLoad(VectorType *old_type) {
+   auto vec_size = old_type->getElementCount().getKnownMinValue();
+   auto bit_width = cast<IntegerType>(old_type->getElementType())->getBitWidth();
+@@ -129,30 +142,23 @@
+     }
+   }();
+ 
+-  if (!src_vec_ty)
++  if (!src_vec_ty || !src_vec_ty->getElementType()->isIntegerTy())
+     return false;
+ 
+   uint64_t src_elements = src_vec_ty->getElementCount().getKnownMinValue();
+ 
+-  if (vec_size <= src_elements)
++  if (vec_size <= src_elements || vec_size % src_elements != 0)
+     return false;
+ 
+   uint64_t idx = const_idx->getZExtValue();
+   uint64_t ratio = vec_size / src_elements;
+-  uint64_t new_idx = idx / ratio;
+-
+-  // Instcombine should never have generated an odd index, so don't handle
+-  // right now.
+-  if (idx & 0x1)
+-    return false;
+ 
+   IRBuilder<> builder(inst);
+   src = load ? builder.CreateLoad(src_vec_ty, src) : src;
+   if (load) {
+     potentially_dead_.insert(load);
+   }
+-  auto new_src = builder.CreateExtractElement(src, builder.getInt32(new_idx));
+-  auto trunc = builder.CreateTrunc(new_src, extract->getType());
++  auto trunc = ExtractPart(builder, src, idx, ratio, extract->getType());
+   extract->replaceAllUsesWith(trunc);
+ 
+   dead_.push_back(extract);
+@@ -202,12 +208,12 @@
+     }
+   }();
+ 
+-  if (!src_vec_ty)
++  if (!src_vec_ty || !src_vec_ty->getElementType()->isIntegerTy())
+     return false;
+ 
+   uint64_t src_elements = src_vec_ty->getElementCount().getKnownMinValue();
+ 
+-  if (in1_vec_size <= src_elements)
++  if (in1_vec_size <= src_elements || in1_vec_size % src_elements != 0)
+     return false;
+ 
+   uint64_t ratio = in1_vec_size / src_elements;
+@@ -215,12 +221,6 @@
+ 
+   SmallVector<int, 16> mask;
+   shuffle->getShuffleMask(mask);
+-  for (auto i : mask) {
+-    // Instcombine should not have generated odd indices, so don't handle them
+-    // for now.
+-    if ((i != PoisonMaskElem) && (i & 0x1))
+-      return false;
+-  }
+ 
+   // For each index, create a truncate of an extract element and insert each
+   // into the result vector.
+@@ -234,12 +234,12 @@
+   // TODO could replace with a shuffle and vectorized trunc
+   int i = 0;
+   for (auto idx : mask) {
+-    if (idx == PoisonMaskElem)
++    if (idx == PoisonMaskElem) {
++      i++;
+       continue;
++    }
+ 
+-    uint64_t new_idx = idx / ratio;
+-    auto extract = builder.CreateExtractElement(src, builder.getInt32(new_idx));
+-    auto trunc = builder.CreateTrunc(extract, dst_scalar_type);
++    auto trunc = ExtractPart(builder, src, idx, ratio, dst_scalar_type);
+     Value *prev = insert ? insert : Constant::getNullValue(vec_ty);
+     insert = builder.CreateInsertElement(prev, trunc, builder.getInt32(i++));
+   }
+--- a/test/UndoInstCombine/undo_extract_cast_part_of_element.ll
++++ b/test/UndoInstCombine/undo_extract_cast_part_of_element.ll
+@@ -0,0 +1,45 @@
++; RUN: clspv-opt %s -o %t.ll --passes=undo-instcombine
++; RUN: FileCheck %s < %t.ll
++
++; Elements that do not start a source element need a shift.
++
++target datalayout = "e-p:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024"
++target triple = "spir-unknown-unknown"
++
++; CHECK-LABEL: @byte10
++; CHECK: [[ex:%[a-zA-Z0-9_.]+]] = extractelement <3 x i32> %in, i32 2
++; CHECK: [[shr:%[a-zA-Z0-9_.]+]] = lshr i32 [[ex]], 16
++; CHECK: [[trunc:%[a-zA-Z0-9_.]+]] = trunc i32 [[shr]] to i8
++; CHECK: ret i8 [[trunc]]
++define spir_func i8 @byte10(<3 x i32> %in) {
++  %cast = bitcast <3 x i32> %in to <12 x i8>
++  %conv = extractelement <12 x i8> %cast, i32 10
++  ret i8 %conv
++}
++
++; CHECK-LABEL: @byte9
++; CHECK: [[ex:%[a-zA-Z0-9_.]+]] = extractelement <3 x i32> %in, i32 2
++; CHECK: [[shr:%[a-zA-Z0-9_.]+]] = lshr i32 [[ex]], 8
++; CHECK: [[trunc:%[a-zA-Z0-9_.]+]] = trunc i32 [[shr]] to i8
++; CHECK: ret i8 [[trunc]]
++define spir_func i8 @byte9(<3 x i32> %in) {
++  %cast = bitcast <3 x i32> %in to <12 x i8>
++  %conv = extractelement <12 x i8> %cast, i32 9
++  ret i8 %conv
++}
++
++; CHECK-LABEL: @shuffle
++; CHECK: [[ex0:%[a-zA-Z0-9_.]+]] = extractelement <4 x i32> %in, i32 0
++; CHECK: [[shr0:%[a-zA-Z0-9_.]+]] = lshr i32 [[ex0]], 16
++; CHECK: [[trunc0:%[a-zA-Z0-9_.]+]] = trunc i32 [[shr0]] to i8
++; CHECK: [[in0:%[a-zA-Z0-9_.]+]] = insertelement <3 x i8> zeroinitializer, i8 [[trunc0]], i32 0
++; CHECK: [[ex1:%[a-zA-Z0-9_.]+]] = extractelement <4 x i32> %in, i32 1
++; CHECK: [[shr1:%[a-zA-Z0-9_.]+]] = lshr i32 [[ex1]], 24
++; CHECK: [[trunc1:%[a-zA-Z0-9_.]+]] = trunc i32 [[shr1]] to i8
++; CHECK: [[in1:%[a-zA-Z0-9_.]+]] = insertelement <3 x i8> [[in0]], i8 [[trunc1]], i32 2
++; CHECK: ret <3 x i8> [[in1]]
++define spir_func <3 x i8> @shuffle(<4 x i32> %in) {
++  %cast = bitcast <4 x i32> %in to <16 x i8>
++  %conv = shufflevector <16 x i8> %cast, <16 x i8> poison, <3 x i32> <i32 2, i32 poison, i32 7>
++  ret <3 x i8> %conv
++}

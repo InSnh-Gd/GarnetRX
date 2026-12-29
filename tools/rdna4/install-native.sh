@@ -722,7 +722,9 @@ else
     opencl_root_dir="$R/etc/OpenCL"
 fi
 opencl_icd_dst="$opencl_root_dir/vendors/garnet.icd"
+clspv_dst="$GARNET_SUPPORT_ROOT/bin/clspv" # libgarnetopencl.dylib runs only this one
 has_opencl=0
+has_clspv=0
 if [ -e "$opencl_src" ] || [ -L "$opencl_src" ]; then
     [ -d "$opencl_src" ] && [ ! -L "$opencl_src" ] || fail 'Invalid optional/opencl directory'
     for file in libgarnetopencl.dylib garnet.icd; do
@@ -731,6 +733,11 @@ if [ -e "$opencl_src" ] || [ -L "$opencl_src" ]; then
     [ "$(cat "$opencl_src/garnet.icd")" = /usr/local/lib/libgarnetopencl.dylib ] || fail 'Invalid Garnet OpenCL ICD target'
     codesign --verify --strict "$opencl_src/libgarnetopencl.dylib" || fail 'Garnet OpenCL signature failed'
     has_opencl=1
+    if [ -e "$opencl_src/clspv" ] || [ -L "$opencl_src/clspv" ]; then
+        [ -f "$opencl_src/clspv" ] && [ ! -L "$opencl_src/clspv" ] || fail 'Invalid optional/opencl/clspv'
+        codesign --verify --strict "$opencl_src/clspv" || fail 'Garnet OpenCL compiler signature failed'
+        has_clspv=1
+    fi
 fi
 
 verify_afmf_manifest() {  # manifest_json
@@ -1110,6 +1117,7 @@ if [ "$check" -eq 1 ]; then
     [ "$has_smc" -eq 0 ] || printf 'SMC_INSTALL=%s ENABLED=%s\n' "$oc/Kexts/$SMC_BUNDLE" "$smc_enabled_in_config"
     [ "$has_display_audio" -eq 0 ] || printf 'DISPLAY_AUDIO_INSTALL=%s\n' "$audio_dst"
     [ "$has_opencl" -eq 0 ] || printf 'OPENCL_LIB_INSTALL=%s\nOPENCL_ICD_INSTALL=%s\n' "$opencl_lib_dst" "$opencl_icd_dst"
+    [ "$has_clspv" -eq 0 ] || printf 'OPENCL_COMPILER_INSTALL=%s\n' "$clspv_dst"
     [ "$has_afmf" -eq 0 ] || printf 'AFMF_LIB_INSTALL=%s\nAFMF_MANIFEST_INSTALL=%s\n' "$afmf_lib_dst" "$afmf_json_dst"
     [ "$has_vulkan_icd" -eq 0 ] || printf 'VULKAN_ICD_INSTALL=%s\nVULKAN_AGENT_INSTALL=%s\n' \
         "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" \
@@ -1274,6 +1282,7 @@ if [ "$has_opencl" -eq 1 ]; then
     record_path "$opencl_lib_dst"
     record_path "$opencl_icd_dst"
 fi
+[ "$has_clspv" -eq 0 ] || record_path "$clspv_dst"
 if [ "$has_afmf" -eq 1 ]; then
     record_path "$afmf_lib_dst"
     record_path "$afmf_json_dst"
@@ -1521,6 +1530,17 @@ if [ "$has_opencl" -eq 1 ]; then
     install_item "$opencl_src/garnet.icd" "$opencl_icd_dst"
     chmod 755 "$opencl_lib_dst"
     chmod 644 "$opencl_icd_dst"
+fi
+if [ "$has_clspv" -eq 1 ]; then
+    ensure_dir "${clspv_dst%/*}"
+    # The library refuses a compiler that anyone but root could replace.
+    for dir in "$GARNET_SUPPORT_ROOT" "${clspv_dst%/*}"; do
+        repair_private_install_dir "$dir"
+        chown root:wheel "$dir"
+        chmod go-w "$dir"
+    done
+    install_item "$opencl_src/clspv" "$clspv_dst"
+    chmod 755 "$clspv_dst"
 fi
 if [ "$has_afmf" -eq 1 ]; then
     for afmf_parent in "$R/usr/local" "$R/usr/local/lib" "$R/Library/Vulkan" \

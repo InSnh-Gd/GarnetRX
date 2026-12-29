@@ -15,6 +15,12 @@ public struct InstallOptions: Sendable {
     public let installMode: OpenCoreInstallMode
     /// Free bytes on the system volume to assume; nil asks the volume.
     public let availableBytes: Int64?
+    /// Explicit non-default override allowing an ad-hoc / unpinned payload in a CA-pinned build.
+    public let allowUntrustedPayload: Bool
+    /// Expected Root CA anchor (defaults to build-time pin; injectable for unit tests).
+    public let expectedRootAnchor: GarnetPinnedRootAnchor?
+    /// Injectable signer-chain verifier hook for unit tests (defaults to Security.framework).
+    public let signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)?
 
     public init(
         installVulkanICD: Bool = true,
@@ -24,7 +30,10 @@ public struct InstallOptions: Sendable {
         selfContainedCLIURL: URL? = nil,
         allowExperimentalNavi48: Bool = false,
         installMode: OpenCoreInstallMode = .auxkc,
-        availableBytes: Int64? = nil
+        availableBytes: Int64? = nil,
+        allowUntrustedPayload: Bool = false,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
     ) {
         self.availableBytes = availableBytes
         self.installVulkanICD = installVulkanICD
@@ -34,6 +43,9 @@ public struct InstallOptions: Sendable {
         self.selfContainedCLIURL = selfContainedCLIURL
         self.allowExperimentalNavi48 = allowExperimentalNavi48
         self.installMode = installMode
+        self.allowUntrustedPayload = allowUntrustedPayload
+        self.expectedRootAnchor = expectedRootAnchor
+        self.signerChainVerifier = signerChainVerifier
     }
 
     public static func resolveInstallVulkanICD(withVulkan: Bool, withoutVulkan: Bool) -> Bool? {
@@ -607,9 +619,9 @@ public enum SystemDiskInstaller {
         #endif
     }
 
-    /// Retains the `keepCount` most recent `install-*` backup directories under `backupsRoot`
+    /// Retains the `keepCount` most recent `<prefix>*` backup directories under `backupsRoot`
     /// and removes older snapshots so repeated upgrades do not accumulate stale copies.
-    static func pruneOldInstallBackups(in backupsRoot: URL, keepCount: Int = 3) {
+    static func pruneOldBackups(in backupsRoot: URL, prefix: String, keepCount: Int = 3) {
         guard keepCount >= 1 else { return }
         let fm = FileManager.default
         var rootSt = stat()
@@ -619,8 +631,8 @@ public enum SystemDiskInstaller {
         guard let names = try? fm.contentsOfDirectory(atPath: backupsRoot.path) else {
             return
         }
-        let installDirs = names.compactMap { name -> URL? in
-            guard name.hasPrefix("install-") else { return nil }
+        let backupDirs = names.compactMap { name -> URL? in
+            guard name.hasPrefix(prefix) else { return nil }
             let u = backupsRoot.appendingPathComponent(name)
             var st = stat()
             guard lstat(u.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
@@ -628,7 +640,7 @@ public enum SystemDiskInstaller {
             }
             return u
         }.sorted { lhs, rhs in
-            // Names carry ISO-8601 UTC timestamps (`install-YYYYMMDDTHHMMSSZ-...`), so descending
+            // Names carry ISO-8601 UTC timestamps (`<prefix>YYYYMMDDTHHMMSSZ-...`), so descending
             // lexical order places the newest snapshots first; break ties by mtime.
             if lhs.lastPathComponent != rhs.lastPathComponent {
                 return lhs.lastPathComponent > rhs.lastPathComponent
@@ -637,8 +649,8 @@ public enum SystemDiskInstaller {
             let rm = (try? fm.attributesOfItem(atPath: rhs.path)[.modificationDate] as? Date) ?? .distantPast
             return lm > rm
         }
-        guard installDirs.count > keepCount else { return }
-        for old in installDirs.dropFirst(keepCount) {
+        guard backupDirs.count > keepCount else { return }
+        for old in backupDirs.dropFirst(keepCount) {
             try? fm.removeItem(at: old)
         }
     }
@@ -752,13 +764,21 @@ public enum SystemDiskInstaller {
     public static func install(payloadURL: URL, options: InstallOptions, env: HostEnvironment) throws -> InstallPlanResult {
         let isSandbox = env.sysRoot.path != "/"
         let useSigVerify = options.verifyCodeSignatures
+        let effectiveAnchor: GarnetPinnedRootAnchor? = options.allowUntrustedPayload ? nil : options.expectedRootAnchor
+
+        let bridgedSignerVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = options.signerChainVerifier.map { fn in
+            { try fn($0, $1) }
+        }
 
         let verified: VerifiedPayloadInfo
         do {
             verified = try PayloadVerifier.verify(
                 payloadURL: payloadURL,
                 runner: env.runner,
-                verifyCodeSignatures: useSigVerify
+                verifyCodeSignatures: useSigVerify,
+                expectedRootAnchor: options.expectedRootAnchor,
+                allowUntrustedPayload: options.allowUntrustedPayload,
+                signerChainVerifier: bridgedSignerVerifier
             )
         } catch {
             throw SystemInstallError.payloadInvalid("\(error)")
@@ -976,7 +996,9 @@ public enum SystemDiskInstaller {
         let openclICDSrcURL = payloadOpenCLDir.appendingPathComponent("garnet.icd")
         let openclPaths = resolvedOpenCLPaths(env: env)
         var openclEntrySt = stat()
+        let openclCompilerSrcURL = payloadOpenCLDir.appendingPathComponent("clspv")
         var hasOpenCL = false
+        var hasOpenCLCompiler = false
         if lstat(payloadOpenCLDir.path, &openclEntrySt) == 0 {
             try assertNotSymlink(url: payloadOpenCLDir)
             guard (openclEntrySt.st_mode & S_IFMT) == S_IFDIR else {
@@ -987,10 +1009,15 @@ public enum SystemDiskInstaller {
                     try assertNotSymlink(url: payloadOpenCLDir.appendingPathComponent(rel))
                 }
             }
-            for (srcURL, label) in [
+            var openclSources = [
                 (openclDylibSrcURL, "\(openclPayloadRelDir)/libgarnetopencl.dylib"),
                 (openclICDSrcURL, "\(openclPayloadRelDir)/garnet.icd")
-            ] {
+            ]
+            if fmForPlan.fileExists(atPath: openclCompilerSrcURL.path) {
+                hasOpenCLCompiler = true
+                openclSources.append((openclCompilerSrcURL, "\(openclPayloadRelDir)/clspv"))
+            }
+            for (srcURL, label) in openclSources {
                 try assertNotSymlink(url: srcURL)
                 var st = stat()
                 guard lstat(srcURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
@@ -999,9 +1026,11 @@ public enum SystemDiskInstaller {
             }
             try verifyOpenCLICDFile(at: openclICDSrcURL)
             if useSigVerify {
-                let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--strict", openclDylibSrcURL.path])
-                if cs.exitCode != 0 {
-                    throw SystemInstallError.payloadInvalid("\(openclPayloadRelDir)/libgarnetopencl.dylib code signature failed: \(cs.stderr)")
+                for srcURL in [openclDylibSrcURL] + (hasOpenCLCompiler ? [openclCompilerSrcURL] : []) {
+                    let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--strict", srcURL.path])
+                    if cs.exitCode != 0 {
+                        throw SystemInstallError.payloadInvalid("\(openclPayloadRelDir)/\(srcURL.lastPathComponent) code signature failed: \(cs.stderr)")
+                    }
                 }
             }
             hasOpenCL = true
@@ -1072,6 +1101,9 @@ public enum SystemDiskInstaller {
         if hasOpenCL {
             planned.append(openclDylibPath)
             planned.append(openclPaths.icdPath)
+        }
+        if hasOpenCLCompiler {
+            planned.append(GarnetPaths.openclCompilerPath)
         }
         if hasAFMF {
             planned.append(afmfDylibPath)
@@ -1219,7 +1251,7 @@ public enum SystemDiskInstaller {
             try assertNotSymlink(url: env.url(forSystemPath: abs))
         }
         if hasOpenCL {
-            var openclParents = [openclPaths.rootDir, openclPaths.vendorsDir]
+            var openclParents = [openclPaths.rootDir, openclPaths.vendorsDir, GarnetPaths.openclCompilerDir]
             if openclPaths.usesPrivateEtc {
                 openclParents.insert("/private/etc", at: 0)
             } else {
@@ -1296,12 +1328,38 @@ public enum SystemDiskInstaller {
         guard fm.fileExists(atPath: stagedMetal.path) else {
             throw SystemInstallError.payloadInvalid("GarnetMetal.bundle missing after extracting tarball")
         }
+        try assertNotSymlink(url: stagedMetal)
+        if let metalEnum = fm.enumerator(atPath: stagedMetal.path) {
+            while let rel = metalEnum.nextObject() as? String {
+                try assertNotSymlink(url: stagedMetal.appendingPathComponent(rel))
+            }
+        }
         stripQuarantineXattr(at: stagedMetal)
         try requireReleaseMetalBundle(at: stagedMetal)
         if useSigVerify {
-            let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedMetal.path])
-            if cs.exitCode != 0 {
-                throw SystemInstallError.payloadInvalid("GarnetMetal.bundle code signature failed: \(cs.stderr)")
+            do {
+                try PayloadVerifier.verifySignedBundle(
+                    at: stagedMetal,
+                    runner: env.runner,
+                    expectedRootAnchor: effectiveAnchor,
+                    signerChainVerifier: bridgedSignerVerifier
+                )
+            } catch {
+                throw SystemInstallError.payloadInvalid("GarnetMetal.bundle code signature failed: \(error)")
+            }
+            if effectiveAnchor != nil {
+                for requiredInner in [
+                    "Contents/Resources/libvulkan_radeon.dylib",
+                    "Contents/Resources/libgarnet_m2vrt.dylib"
+                ] {
+                    let innerURL = stagedMetal.appendingPathComponent(requiredInner)
+                    var innerSt = stat()
+                    guard lstat(innerURL.path, &innerSt) == 0, (innerSt.st_mode & S_IFMT) == S_IFREG else {
+                        throw SystemInstallError.payloadInvalid(
+                            "Extracted GarnetMetal.bundle missing required signed inner library: \(requiredInner)"
+                        )
+                    }
+                }
             }
         }
 
@@ -1510,6 +1568,9 @@ public enum SystemDiskInstaller {
                 dirsToCreate.append(GarnetPaths.usrLocalLibDir)
                 dirsToCreate.append(openclPaths.vendorsDir)
             }
+            if hasOpenCLCompiler {
+                dirsToCreate.append(GarnetPaths.openclCompilerDir)
+            }
             if hasAFMF {
                 dirsToCreate.append(GarnetPaths.usrLocalLibDir)
                 dirsToCreate.append(GarnetPaths.vulkanRootDir)
@@ -1615,6 +1676,17 @@ public enum SystemDiskInstaller {
                     to: openclICDDst,
                     posixPermissions: 0o644
                 )
+            }
+            if hasOpenCLCompiler {
+                // libgarnetopencl.dylib refuses a compiler that anyone but root could replace.
+                for dirAbs in [GarnetPaths.supportRoot, GarnetPaths.openclCompilerDir] {
+                    let dirURL = env.url(forSystemPath: dirAbs)
+                    try assertNotSymlink(url: dirURL)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirURL.path)
+                }
+                let compilerDst = env.url(forSystemPath: GarnetPaths.openclCompilerPath)
+                try recordAndBackup(target: compilerDst)
+                try replaceFileAtomically(from: openclCompilerSrcURL, to: compilerDst, posixPermissions: 0o755)
             }
             if hasAFMF {
                 var afmfPermDirs = [
@@ -2009,7 +2081,7 @@ public enum SystemDiskInstaller {
         }
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
-        pruneOldInstallBackups(in: backupsRoot, keepCount: 3)
+        pruneOldBackups(in: backupsRoot, prefix: "install-")
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
         let mediaExtReg = DiagnosticsManager.registerMediaExtension(
             env: env,
@@ -2105,6 +2177,7 @@ public enum SystemDiskInstaller {
             "/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver",
             openclDylibPath,
             openclPaths.icdPath,
+            GarnetPaths.openclCompilerDir,
             afmfLayerManifestPath,
             "/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json",
             afmfDylibPath,
@@ -2121,8 +2194,9 @@ public enum SystemDiskInstaller {
             GarnetPaths.openglEnvAgentPath,
             GarnetPaths.openglRoutingConfigPath,
             GarnetPaths.selfContainedCLIPath,
-            GarnetPaths.vulkanICDDir,
-            GarnetPaths.vulkanLibDir,
+            // Other Vulkan software may keep files in these two directories: only ours go.
+            GarnetPaths.vulkanICDPath,
+            GarnetPaths.vulkanLoaderDylibPath,
             GarnetPaths.vulkanMvkBridgeDir,
             GarnetPaths.vulkanCXRootMirrorDir,
             GarnetPaths.openglRootDir,
@@ -2378,17 +2452,19 @@ public enum SystemDiskInstaller {
         let vulkanCleanupActions = VulkanRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         let openglCleanupActions = OpenGLRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         removeUserCacheJanitorLaunchAgents(env: env)
-        let vulkanImplicitDirURL = env.url(forSystemPath: GarnetPaths.vulkanImplicitLayerDir)
-        if let remaining = try? fm.contentsOfDirectory(atPath: vulkanImplicitDirURL.path), remaining.isEmpty {
-            try? fm.removeItem(at: vulkanImplicitDirURL)
+        for dirAbs in [
+            GarnetPaths.vulkanImplicitLayerDir, GarnetPaths.vulkanICDDir, GarnetPaths.vulkanLibDir,
+            GarnetPaths.vulkanRootDir
+        ] {
+            // rmdir(2) refuses a directory that still holds something.
+            _ = rmdir(env.url(forSystemPath: dirAbs).path)
         }
-        let vulkanRootURL = env.url(forSystemPath: GarnetPaths.vulkanRootDir)
-        if let remaining = try? fm.contentsOfDirectory(atPath: vulkanRootURL.path), remaining.isEmpty {
-            try? fm.removeItem(at: vulkanRootURL)
-        }
+        pruneOldBackups(in: backupsRoot, prefix: "uninstall-")
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
         let nvramNote = clearedNVRAMKeys.isEmpty ? "" : "; cleared \(clearedNVRAMKeys.count) Garnet NVRAM watchdog/recovery key(s)"
-        let vkNote = vulkanCleanupActions.isEmpty ? "" : "; cleaned \(vulkanCleanupActions.count) Vulkan routing action(s)"
+        let steamSkipped = vulkanCleanupActions.contains(VulkanRoutingManager.steamCleanupSkippedAction)
+        let vkCleaned = vulkanCleanupActions.count - (steamSkipped ? 1 : 0)
+        let vkNote = vkCleaned == 0 ? "" : "; cleaned \(vkCleaned) Vulkan routing action(s)"
         let glNote = openglCleanupActions.isEmpty ? "" : "; cleaned \(openglCleanupActions.count) OpenGL 4.6 action(s)"
 
         return UninstallPlanResult(
@@ -2402,6 +2478,7 @@ public enum SystemDiskInstaller {
             backupDirectory: backupDir.path,
             message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(nvramNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
                 + (residualPaths.isEmpty ? "" : " SIP-protected paths were NOT removed: \(residualPaths.joined(separator: ", ")). Remove them with Filesystem Protections off (csr-active-config 0x0002) or from macOS Recovery.")
+                + (steamSkipped ? " Steam was running, so its games still have Garnet launch options that point to files that are now gone. Quit Steam and run the uninstall again, or clear Launch Options in each game's properties." : "")
                 + missingForeignNote
         )
     }
@@ -2609,6 +2686,7 @@ public enum SystemDiskInstaller {
             }
         }
 
+        pruneOldBackups(in: backupsRoot, prefix: "rebuild-aux-")
         return RebuildAuxResult(
             executed: true,
             dryRun: false,
@@ -2658,7 +2736,12 @@ public enum SystemDiskInstaller {
         return dst
     }
 
-    public static func exportAnchorInjector(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+    public static func exportAnchorInjector(
+        fromPayload payloadURL: URL,
+        toDestination destDir: URL,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        allowUntrustedPayload: Bool = false
+    ) throws -> URL {
         // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
         try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
         try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
@@ -2667,6 +2750,18 @@ public enum SystemDiskInstaller {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue else {
             throw SystemInstallError.payloadInvalid("optional/GarnetAnchorInjector.kext missing in payload (build with GARNET_SIGN_CA_DIR)")
+        }
+        if let anchor = allowUntrustedPayload ? nil : expectedRootAnchor {
+            do {
+                try PayloadVerifier.verifyAnchorInjectorPlist(
+                    at: src.appendingPathComponent("Contents/Info.plist"),
+                    expectedAnchorID: anchor.anchorID,
+                    expectedSKIDHex: anchor.rootSKIDHex,
+                    expectedRootAnchor: anchor
+                )
+            } catch {
+                throw SystemInstallError.payloadInvalid("\(error)")
+            }
         }
         try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
         let dst = destDir.appendingPathComponent("GarnetAnchorInjector.kext")

@@ -75,6 +75,28 @@ bool garnet_vt_nal_sample_mutates_dpb(uint32_t codec, uint32_t lengthBytes, garn
     return false;
 }
 
+bool garnet_vt_nal_sample_is_rasl(uint32_t lengthBytes, garnet_vt_sample_reader readSample,
+                                  const void *sample, size_t sampleBytes) {
+    if (!readSample || !sample || (lengthBytes != 1u && lengthBytes != 2u && lengthBytes != 4u)) return false;
+    bool found = false;
+    for (size_t offset = 0; offset < sampleBytes;) {
+        uint8_t prefix[4], header[2];
+        if (sampleBytes - offset < lengthBytes || !readSample(sample, offset, prefix, lengthBytes)) return false;
+        uint32_t length = 0;
+        for (uint32_t i = 0; i < lengthBytes; ++i) length = (length << 8) | prefix[i];
+        offset += lengthBytes;
+        if (length < 2u || length > sampleBytes - offset || !readSample(sample, offset, header, 2u)) return false;
+        const uint8_t type = (header[0] >> 1) & 63u;
+        const bool baseLayer = !(header[0] & 1u) && !(header[1] >> 3);
+        if (baseLayer && type < 32u) {
+            if (type != 8u && type != 9u) return false;
+            found = true;
+        }
+        offset += length;
+    }
+    return found;
+}
+
 struct nal_mem_slice {
     const uint8_t *data;
     size_t bytes;

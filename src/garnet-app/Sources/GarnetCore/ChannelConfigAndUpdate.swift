@@ -477,6 +477,27 @@ public extension ChannelReleaseManager {
         return defaultGitHubReleasesAPIURL
     }
 
+    /// GitHub returns 30 releases a page, which enough previews can fill and hide the last stable one.
+    static func releaseFeedPageURL(_ url: URL) -> URL {
+        guard url.host?.lowercased() == "api.github.com",
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.query == nil else {
+            return url
+        }
+        parts.query = "per_page=100"
+        return parts.url ?? url
+    }
+
+    /// A warning when `payloadURL` is older than the installed release, or nil.
+    static func downgradeWarning(payloadURL: URL, env: HostEnvironment = HostEnvironment()) -> String? {
+        guard let installed = readInstalledDescriptor(env: env),
+              let candidate = try? readCandidateDescriptor(at: payloadURL, verifySHA256: false).descriptor,
+              candidate.version < installed.version else {
+            return nil
+        }
+        return "Garnet \(candidate.version.canonicalString) is older than the installed \(installed.version.canonicalString); this install is a downgrade."
+    }
+
     static func githubReleasesAPIURL(fromRepositoryURL raw: String) -> String? {
         guard let url = URL(string: raw),
               url.scheme?.lowercased() == "https",
@@ -711,7 +732,7 @@ public extension ChannelReleaseManager {
             sourceDesc = "release feed file (\(releasesJSONFileURL.path))"
         } else {
             let urlString = releasesAPIURL ?? defaultReleasesAPIURL(env: env)
-            let validatedURL = try validateHTTPSURL(urlString)
+            let validatedURL = releaseFeedPageURL(try validateHTTPSURL(urlString))
             let res = env.runner.run(
                 "/usr/bin/curl",
                 arguments: [
@@ -724,7 +745,7 @@ public extension ChannelReleaseManager {
                 ],
                 environment: nil,
                 timeoutSeconds: 20,
-                maxOutputBytes: 2 * 1024 * 1024
+                maxOutputBytes: 8 * 1024 * 1024
             )
             guard res.exitCode == 0 else {
                 let errDetail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)

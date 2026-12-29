@@ -1210,6 +1210,63 @@ extension VulkanRoutingManager {
         return joined
     }
 
+    /// Takes Garnet's changes out of `current` and keeps what was changed since in CrossOver itself.
+    /// With no such change the result is `original`, byte for byte.
+    static func restoredCxBottleConf(current: String, original: String) -> String {
+        let written = [
+            "VK_DRIVER_FILES": GarnetPaths.vulkanICDPath,
+            "VK_ICD_FILENAMES": GarnetPaths.vulkanICDPath,
+            "DYLD_LIBRARY_PATH": GarnetPaths.vulkanMvkBridgeDir
+        ]
+        let removed = ["CX_GRAPHICS_BACKEND", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"]
+        var setEnv: [String: String] = [:]
+        var removeKeys: Set<String> = []
+        func putBack(_ key: String) {
+            if let value = readCxBottleEnvValue(original, key: key) {
+                setEnv[key] = value
+            } else {
+                removeKeys.insert(key)
+            }
+        }
+        // A key that no longer has the value Garnet left it with was changed by the user.
+        for (key, value) in written where readCxBottleEnvValue(current, key: key) == value {
+            putBack(key)
+        }
+        for key in removed where readCxBottleEnvValue(current, key: key) == nil {
+            putBack(key)
+        }
+
+        let overridesKey = "WINEDLLOVERRIDES"
+        let overrides = readCxBottleEnvValue(current, key: overridesKey)
+        let originalOverrides = readCxBottleEnvValue(original, key: overridesKey)
+        func entries(_ value: String?) -> [String] {
+            (value ?? "").split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        if entries(overrides).contains("opengl32=n,b") {
+            var kept = stripWineDllOverrides(overrides, dllName: "opengl32")
+            if let originalEntry = entries(originalOverrides).first(where: { $0.lowercased().hasPrefix("opengl32=") }) {
+                kept = mergeWineDllOverrides(kept, entry: originalEntry)
+            }
+            if entries(kept).sorted() == entries(originalOverrides).sorted() {
+                kept = originalOverrides
+            }
+            if let kept {
+                setEnv[overridesKey] = kept
+            } else {
+                removeKeys.insert(overridesKey)
+            }
+        }
+
+        let restored = editCxBottleConf(current, setEnv: setEnv, removeKeys: removeKeys)
+        func content(_ text: String) -> [String] {
+            text.components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && $0 != "[EnvironmentVariables]" }
+                .sorted()
+        }
+        return content(restored) == content(original) ? original : restored
+    }
+
     /// Space-free, user-writable path for the CrossOver T4b CX_ROOT symlink mirror so non-root
     /// Garnet.app can build and remove it without failing EACCES inside root-owned /Library/Vulkan.
     public static func cxRootMirrorURL(env: HostEnvironment) -> URL {
@@ -1668,8 +1725,10 @@ extension VulkanRoutingManager {
             if fm.fileExists(atPath: backupURL.path) {
                 try assertNotSymlink(url: backupURL)
                 try assertNotSymlink(url: confURL)
-                let orig = try Data(contentsOf: backupURL)
-                try orig.write(to: confURL, options: .atomic)
+                let original = try String(contentsOf: backupURL, encoding: .utf8)
+                let current = (try? String(contentsOf: confURL, encoding: .utf8)) ?? original
+                try restoredCxBottleConf(current: current, original: original)
+                    .write(to: confURL, atomically: true, encoding: .utf8)
                 try fm.removeItem(at: backupURL)
             } else if fm.fileExists(atPath: confURL.path) {
                 try assertNotSymlink(url: confURL)

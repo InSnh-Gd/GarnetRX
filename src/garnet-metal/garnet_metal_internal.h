@@ -182,6 +182,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "core/gm_common.h"
 #include "core/gm_gate_policy.h"
 #include "core/gm_vk_device.h"
+#include "core/gm_timeline_wait.h"
 #include "core/gm_memory_pool.h"
 #include "core/gm_bytes_ring.h"
 #include "core/gm_managed_lifecycle.h"
@@ -809,6 +810,12 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_heap_reserve_capacity(uint64_t bytes, uint64_t
 /* Core runtime helpers (GARNET_INTERNAL_EXTERN). */
 GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *name);
 GARNET_INTERNAL_EXTERN BOOL rdna4_is_ws(void);
+static inline VkResult rdna4_wait_timelines(uint32_t count, const VkSemaphore *sems, const uint64_t *vals) {
+    return gm_tl_wait_all(&RDNA4R.coreDev, &RDNA4R.seqnoPage, rdna4_is_ws(), count, sems, vals);
+}
+static inline VkResult rdna4_wait_fence(VkFence fence) {
+    return gm_tl_wait_fence(&RDNA4R.coreDev, &RDNA4R.seqnoPage, rdna4_is_ws(), fence);
+}
 GARNET_INTERNAL_EXTERN BOOL rdna4_allow(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_kext_compatible_for_port(uint32_t port);
 GARNET_INTERNAL_EXTERN BOOL rdna4_headless(uint32_t port);
@@ -1233,6 +1240,7 @@ GARNET_INTERNAL_EXTERN void rdna4_linimg_mark_inited(VkDeviceMemory mem);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_linimg_evict_idle(uint64_t nowNs);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_linimg_flush_idle(void);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_ioaccel_vram_evict_idle(uint64_t nowNs, uint32_t pressureLevel);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_ioaccel_vram_evict_all_sync(void);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_ios_staging_evict_all_sync(void);
 GARNET_INTERNAL_EXTERN void rdna4_mem_zero_poll(void);
 GARNET_INTERNAL_EXTERN id rdna4x_prop(id obj, const char *selName);

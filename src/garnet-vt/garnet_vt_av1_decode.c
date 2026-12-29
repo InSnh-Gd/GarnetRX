@@ -235,6 +235,12 @@ static int8_t read_delta(struct av1_bits *reader) {
     return av1_read(reader, 1) ? av1_signed(reader, 7) : 0;
 }
 
+static void av1_default_loop_filter_deltas(StdVideoAV1LoopFilter *filter) {
+    static const int8_t defaults[STD_VIDEO_AV1_TOTAL_REFS_PER_FRAME] = {1, 0, 0, 0, -1, 0, -1, -1};
+    memcpy(filter->loop_filter_ref_deltas, defaults, sizeof(defaults));
+    memset(filter->loop_filter_mode_deltas, 0, sizeof(filter->loop_filter_mode_deltas));
+}
+
 static bool av1_filters(struct av1_bits *reader, struct av1_frame *frame, const struct garnet_vt_av1_parameters *parameters) {
     StdVideoDecodeAV1PictureInfo *standard = &frame->standard;
     StdVideoAV1Quantization *quant = &frame->quant;
@@ -312,6 +318,8 @@ static bool av1_filters(struct av1_bits *reader, struct av1_frame *frame, const 
     } else {
         memset(filter->loop_filter_level, 0, sizeof(filter->loop_filter_level));
         filter->flags = (StdVideoAV1LoopFilterFlags){0};
+        /* Later frames inherit the deltas, so a frame that codes none must store the defaults. */
+        av1_default_loop_filter_deltas(filter);
     }
     if (!codedLossless && !standard->flags.allow_intrabc && parameters->sequence.flags.enable_cdef) {
         frame->cdef.cdef_damping_minus_3 = av1_read(reader, 2);
@@ -368,8 +376,8 @@ static bool av1_grain(struct av1_bits *reader, struct av1_frame *frame, const st
     frame->reference.applyGrain = frame->standard.flags.apply_grain = av1_read(reader, 1);
     if (!frame->reference.applyGrain) return !reader->invalid;
     const uint16_t seed = av1_read(reader, 16);
-    const bool canReuse = frame->standard.frame_type == STD_VIDEO_AV1_FRAME_TYPE_INTER ||
-                          frame->standard.frame_type == STD_VIDEO_AV1_FRAME_TYPE_SWITCH;
+    /* update_grain is coded for INTER frames only; a SWITCH frame always carries new parameters. */
+    const bool canReuse = frame->standard.frame_type == STD_VIDEO_AV1_FRAME_TYPE_INTER;
     if (canReuse && !av1_read(reader, 1)) {
         const unsigned logical = av1_read(reader, 3);
         const unsigned slot = state->map[logical];
@@ -745,8 +753,7 @@ static bool av1_frame_header(struct av1_bits *reader, struct av1_frame *frame, c
         frame->reference.filter = primary->filter;
         prevGm = &primary->globalMotion;
     } else {
-        const int8_t defaults[] = {1, 0, 0, 0, -1, 0, -1, -1};
-        memcpy(frame->reference.filter.loop_filter_ref_deltas, defaults, sizeof(defaults));
+        av1_default_loop_filter_deltas(&frame->reference.filter);
     }
     if (!av1_tiles(reader, frame, sequence->flags.use_128x128_superblock) || !av1_filters(reader, frame, parameters)) return false;
     standard->pTileInfo = &frame->tiles;

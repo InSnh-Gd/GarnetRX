@@ -183,6 +183,25 @@ void test_host_memory_budgets(Suite &s) {
             "poisoned session sets RESET|GUILTY flags");
 
     // n1c_bo_free bounded flush retry and leak-classification policy.
+    {
+        RecoveryBudget b {};
+        const uint64_t r = kRecoveryRefillNs;
+        b = recovery_budget_charge(b, 10ull, r);
+        b = recovery_budget_charge(b, 20ull, r);
+        b = recovery_budget_charge(b, 30ull, r);
+        s.check(!recovery_budget_left(recovery_budget_used(b, 40ull, r)), "three resets in a row use up the budget");
+        s.check(!recovery_budget_left(recovery_budget_used(b, 30ull + r - 1ull, r)), "no refill before a full period");
+        s.check(recovery_budget_used(b, 30ull + r, r) == 2ull, "one reset comes back per period");
+        s.check(recovery_budget_used(b, 30ull + 100ull * r, r) == 0ull, "refill stops at a full budget");
+        s.check(recovery_budget_used(b, 0ull, r) == 3ull, "a clock behind the last reset refills nothing");
+        s.check(recovery_budget_used(b, 30ull + 100ull * r, 0ull) == 3ull, "refill disabled keeps every charge");
+        b = recovery_budget_charge(b, 30ull + r, r);
+        s.check(b.charged == 3ull && recovery_budget_used(b, 30ull + 2ull * r, r) == 2ull,
+                "a later reset is charged on top of what is left and restarts the period");
+    }
+    s.check(!bofree_needs_drain(0u, false), "unmapped idle bofree frees at once");
+    s.check(bofree_needs_drain(1u, false), "mapped bofree drains first");
+    s.check(bofree_needs_drain(0u, true), "unmapped SDMA user fence drains first");
     s.check(bofree_retry_flush(false, false, 0u), "bofree retries first transient wait/flush failure");
     s.check(bofree_retry_flush(false, false, kBoFreeFlushMaxAttempts - 2u), "bofree retries up to max attempts - 1");
     s.check(!bofree_retry_flush(false, false, kBoFreeFlushMaxAttempts - 1u), "bofree stops retrying at attempt ceiling");

@@ -1161,14 +1161,16 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
         }
     }
 
-    // 1. If BO is mapped anywhere in GPU VA space, drain session GPU work, unmap all
-    //    intervals belonging to this handle, and flush TLB BEFORE releasing memory!
+    // 1. If BO is mapped anywhere in GPU VA space or is the user fence of a running SDMA job,
+    //    drain session GPU work, unmap all intervals belonging to this handle, and flush TLB
+    //    BEFORE releasing memory!
     //    Retry transient wait / TLB-flush failures boundedly before failing closed to kRelLeak.
     bool waitOk = true;
     bool tlbFlushOk = true;
     IOReturn waitRc = kIOReturnSuccess;
     IOReturn flushRc = kIOReturnSuccess;
-    if (s->bo[handle].mapCount > 0u) {
+    const bool sdmaFencePending = !gSdmaUserRings.isSeqRetired(s->bo[handle].sdmaFenceSeq);
+    if (rdna4native::g2::bofree_needs_drain(s->bo[handle].mapCount, sdmaFencePending)) {
         const uint64_t drainDeadlineNs = n1c_busy_drain_deadline();
         for (uint32_t attempt = 0u; ; ++attempt) {
             waitRc = own_wait(s, kWaitCapNs, drainDeadlineNs);

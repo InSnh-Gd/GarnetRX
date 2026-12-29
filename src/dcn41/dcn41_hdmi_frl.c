@@ -896,12 +896,13 @@ int dcn41_hpo_hdmi_stream_disable(const struct dcn41_hdmi_frl_io *io, uint32_t o
     if ((clk_ctrl & DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK) != 0u) {
         (void)dcn41_hpo_hdmi_stream_set_avmute(io, true);
 
-        rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_TB_ENC_CONTROL,
-                    DCN41_HDMI_TB_CTRL_EN_MASK, 0u);
-        if (rc != DCN41_FRL_OK) return rc;
-
+        /* Stop the FIFO before the encoder that drains it, or it overflows. */
         rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0,
                     DCN41_HDMI_SE_FIFO_ENABLE_MASK, 0u);
+        if (rc != DCN41_FRL_OK) return rc;
+
+        rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_TB_ENC_CONTROL,
+                    DCN41_HDMI_TB_CTRL_EN_MASK, 0u);
         if (rc != DCN41_FRL_OK) return rc;
     }
 

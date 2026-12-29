@@ -699,6 +699,14 @@ static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
 }
 
 - (void)dealloc {
+    if (_enqueueGate) {
+        // Enqueued but never committed: give up the place, still in order with the buffers before it.
+        dispatch_group_t gate = _enqueueGate;
+        if (_enqueuePrior)
+            dispatch_group_notify(_enqueuePrior, gm_cb_submit_qos_queue(), ^{ dispatch_group_leave(gate); });
+        else
+            dispatch_group_leave(gate);
+    }
     [self rdna4ReleaseCommittedSharedSignals];
     [self rdna4PoolDone];
     gm_cb_res_sync_destroy(&_resSyncList);
@@ -1374,20 +1382,15 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
         _core.ext_wait_count = 0u;
         return YES;
     }
-    VkSemaphoreWaitInfo wi = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-        .semaphoreCount = _core.ext_wait_count,
-        .pSemaphores = _core.ext_wait_sems,
-        .pValues = _core.ext_wait_vals,
-    };
-    const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-    VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+    const BOOL isWs = rdna4_is_ws();
+    VkResult wr = rdna4_wait_timelines(_core.ext_wait_count, _core.ext_wait_sems, _core.ext_wait_vals);
     _core.ext_wait_count = 0u;
     if (wr == VK_ERROR_DEVICE_LOST) {
         rdna4_quarantine(self, wr);
         return NO;
     }
-    return YES;
+    // WindowServer shows a late frame rather than none. An app must not read half-written data.
+    return wr == VK_SUCCESS || isWs;
 }
 
 - (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon forWrite:(BOOL)forWrite {
@@ -1557,15 +1560,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (gm_cb_add_ext_timeline_wait(&_core, sem, val, stage)) return;
     /* Overflow past GM_CB_MAX_EXT_WAITS (5): fail closed with synchronous wait. */
     if (RDNA4R.ok && RDNA4R.coreDev.vk.wait_semaphores) {
-        VkSemaphoreWaitInfo wi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1u,
-            .pSemaphores = &sem,
-            .pValues = &val,
-        };
-        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+        VkResult wr = rdna4_wait_timelines(1u, &sem, &val);
         if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, wr);
+        else if (wr != VK_SUCCESS && !rdna4_is_ws())
+            [self rdna4Fail:rdna4_err(52, @"timed out waiting for an external timeline")];
     }
 }
 
@@ -1873,11 +1871,62 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (rdna4_event_is_shared(event)) _followsSharedWait = YES;
 }
 
+/* The queue lock protects the pending tail and the registration of its first waiter. */
+static dispatch_group_t gm_cb_submission_group_locked(RDNA4CommandBuffer *cb) {
+    if (!cb->_deferredSubmission) {
+        cb->_deferredSubmission = dispatch_group_create();
+        dispatch_group_enter(cb->_deferredSubmission);
+    }
+    return cb->_deferredSubmission;
+}
+
+static BOOL gm_cb_enqueue_order_enabled(void) {
+    static BOOL enabled = YES;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("GARNET_ENQUEUE_ORDER");
+        enabled = !rdna4_is_ws() && !(v && v[0] == '0' && v[1] == '\0');
+    });
+    return enabled;
+}
+
+/* The caller holds _commitMu. A group that is already empty puts nothing in the way. */
+static dispatch_group_t gm_cb_still_pending(dispatch_group_t group) {
+    return (group && dispatch_group_wait(group, DISPATCH_TIME_NOW) != 0) ? group : nil;
+}
+
+static dispatch_group_t gm_cb_queue_tail_locked(RDNA4CommandQueue *queue) {
+    if (queue->_enqueueTailGate) return gm_cb_still_pending(queue->_enqueueTailGate);
+    RDNA4CommandBuffer *tail = queue->_lastOrderedCommit;
+    return tail ? (tail->_submissionOrder ?: gm_cb_submission_group_locked(tail)) : nil;
+}
+
+/* The caller holds _commitMu. Lets the buffers behind an enqueued one go. */
+static void gm_cb_open_enqueue_gate_locked(RDNA4CommandBuffer *cb) {
+    dispatch_group_t gate = cb->_enqueueGate;
+    if (!gate) return;
+    cb->_enqueueGate = nil;
+    if (cb->_q->_enqueueTailGate == gate) cb->_q->_enqueueTailGate = nil;
+    dispatch_group_leave(gate);
+}
+
+/* Reserves this buffer's place in the queue. Buffers enqueued or committed later wait for it, even
+ * when another thread commits them first. */
 - (void)enqueue {
     gm_cb_status_t expected = GM_CB_STATUS_NOT_ENQUEUED;
-    (void)atomic_compare_exchange_strong_explicit(
-        &_core.status, &expected, GM_CB_STATUS_ENQUEUED,
-        memory_order_acq_rel, memory_order_acquire);
+    if (!atomic_compare_exchange_strong_explicit(
+            &_core.status, &expected, GM_CB_STATUS_ENQUEUED,
+            memory_order_acq_rel, memory_order_acquire)) return;
+    if (!_q || !gm_cb_enqueue_order_enabled()) return;
+    [_q rdna4FlushHeldCommandBuffers];
+    pthread_mutex_lock(&_q->_commitMu);
+    _enqueuePrior = gm_cb_queue_tail_locked(_q);
+    _enqueueGate = dispatch_group_create();
+    dispatch_group_enter(_enqueueGate);
+    _enqueueReserved = YES;
+    _q->_enqueueTailGate = _enqueueGate;
+    _q->_lastOrderedCommit = nil;
+    pthread_mutex_unlock(&_q->_commitMu);
 }
 
 // The caller holds _commitMu so a direct wait cannot retire frames out of submission order.
@@ -1921,15 +1970,8 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 return NO;
             }
         }
-        VkSemaphoreWaitInfo wi = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1u,
-            .pSemaphores = &sem,
-            .pValues = &sigVal,
-        };
         /* Bound timeline waits so WindowServer never stalls until userspace watchdog kill. */
-        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+        VkResult wr = rdna4_wait_timelines(1u, &sem, &sigVal);
         if (wr == VK_ERROR_DEVICE_LOST) {
             rdna4_quarantine(self, wr);
         } else if (wr == VK_TIMEOUT) {
@@ -2154,8 +2196,9 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         return NO;
     }
     _core.ext_wait_count = 0u;
-    const uint64_t waitNs = gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
-    VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, waitNs);
+    VkResult wr = rdna4_is_ws()
+        ? vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, GM_AZERO_DRAIN_BUDGET_WS_NS)
+        : rdna4_wait_fence(fence);
     if (wr == VK_SUCCESS) {
         rdna4_fence_give(fence);
         return YES;
@@ -2191,7 +2234,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         if (_q && _q->_lastOrderedCommit == self) _q->_lastOrderedCommit = nil;
         dispatch_group_leave(grp);
     }
-    if (_q) pthread_mutex_unlock(&_q->_commitMu);
+    if (_q) {
+        gm_cb_open_enqueue_gate_locked(self);
+        pthread_mutex_unlock(&_q->_commitMu);
+    }
 }
 
 /* Submits a single event-segment VkCommandBuffer chained strictly via Vulkan timeline
@@ -3060,26 +3106,16 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     VkResult wr = VK_ERROR_INITIALIZATION_FAILED;
     if (vk->wait_for_fences) {
-        wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(5000000000));
+        wr = rdna4_wait_fence(fence);
     }
     if (wr == VK_SUCCESS) {
         rdna4_fence_give(fence);
     } else if (sc && (sc->cb->_hasIOSWritebacks || sc->cb->_hasIOSUploads)) {
         gm_cb_handle_unresolved_ios_timeout(sc->cb, wr);
-    } else if (vk->destroy_fence) {
-        vk->destroy_fence(RDNA4R.dev, fence, NULL);
     }
+    /* Otherwise the GPU may still signal the fence, so leave it alone. */
     if (sc && sc->activeFence == fence) sc->activeFence = VK_NULL_HANDLE;
     return (wr == VK_SUCCESS) ? 0 : -1;
-}
-
-/* The queue lock protects the pending tail and the registration of its first waiter. */
-static dispatch_group_t gm_cb_submission_group_locked(RDNA4CommandBuffer *cb) {
-    if (!cb->_deferredSubmission) {
-        cb->_deferredSubmission = dispatch_group_create();
-        dispatch_group_enter(cb->_deferredSubmission);
-    }
-    return cb->_deferredSubmission;
 }
 
 static void gm_cb_submitted_locked(RDNA4CommandBuffer *cb) {
@@ -3087,6 +3123,7 @@ static void gm_cb_submitted_locked(RDNA4CommandBuffer *cb) {
     if (!cb->_submissionPending) return;
     cb->_submissionPending = false;
     if (cb->_deferredSubmission) dispatch_group_leave(cb->_deferredSubmission);
+    if (!cb->_submissionOrder) gm_cb_open_enqueue_gate_locked(cb);
 }
 
 static void gm_cb_submitted(RDNA4CommandBuffer *cb) {
@@ -3164,10 +3201,15 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             _eventSegmentsTracked = YES;
         }
         pthread_mutex_lock(&queue->_commitMu);
-        RDNA4CommandBuffer *tail = queue->_lastOrderedCommit;
-        if (tail) prior = tail->_submissionOrder ?: gm_cb_submission_group_locked(tail);
+        if (_enqueueReserved) {
+            prior = gm_cb_still_pending(_enqueuePrior);
+            _enqueuePrior = nil;
+        } else {
+            prior = gm_cb_queue_tail_locked(queue);
+            queue->_enqueueTailGate = nil;
+            queue->_lastOrderedCommit = self;
+        }
         _submissionPending = true;
-        queue->_lastOrderedCommit = self;
         pthread_mutex_unlock(&queue->_commitMu);
     }
     BOOL hasPendingFenceWait = NO;
@@ -3677,16 +3719,24 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 [self rdna4FenceIOAccelWriteTargetsBeforeSubmit];
             }
             if (_core.ext_wait_count > 0u && RDNA4R.coreDev.vk.wait_semaphores) {
-                VkSemaphoreWaitInfo ewi = {
-                    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                    .semaphoreCount = _core.ext_wait_count,
-                    .pSemaphores = _core.ext_wait_sems,
-                    .pValues = _core.ext_wait_vals,
-                };
-                const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-                VkResult ewr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &ewi, waitNs);
+                VkResult ewr = rdna4_wait_timelines(_core.ext_wait_count, _core.ext_wait_sems, _core.ext_wait_vals);
                 if (ewr == VK_SUCCESS) _core.ext_wait_count = 0u;
                 else if (ewr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, ewr);
+                else if (!rdna4_is_ws()) {
+                    // The producer has not finished; submitting now would read half-written data.
+                    if (heldManagedSubmitMu) {
+                        (void)gm_cmd_sched_rollback_managed_uploads(&_q->_sched, &_core, &upRb);
+                        pthread_mutex_unlock(&RDNA4R.managedMgr.submit_mu);
+                        atomic_fetch_sub_explicit(&RDNA4R.managedMgr.prep_active, 1u, memory_order_acq_rel);
+                    } else {
+                        gm_managed_upload_rollback_destroy(&upRb);
+                    }
+                    [self rdna4Fail:rdna4_err(52, @"timed out waiting for an external timeline")];
+                    rdna4_event_fail_signals(_pendingEventSignals);
+                    gm_cb_signal_available(self);
+                    if (err) *err = _encErr;
+                    return NO;
+                }
             }
             VkSemaphore azSem = VK_NULL_HANDLE;
             uint64_t azVal = 0ull;

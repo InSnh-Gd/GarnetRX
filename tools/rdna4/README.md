@@ -26,6 +26,7 @@ AuxKC mode (`--mode auxkc`, the script's legacy CLI default when `--mode` is omi
 - `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools (`native-bundle-check`, `mtlprobe-direct`, `garnettest`, `coreml-check`) without writing into the repo. Set `GARNET_SIGN_CA_DIR` to CA-sign the built tools with `sign-with-anchor.sh`.
 - `build-release-dmg.sh <release_payload_dir> <out_dir> [version] [media_ext_appex]`: packages `Garnet.app` (embedding `GarnetVideoDecoder.appex` under `Contents/PlugIns/` when present), `garnetctl`, and the verified release payload into a compressed macOS `.dmg` and companion `.zip`. Supports `GARNET_DMG_FORMAT` (`ULMO`, `ULFO`, `UDZO`) and CA signing via `SIGN=1 GARNET_SIGN_CA_DIR=...`.
 - `build-vulkan-loader.sh [VULKAN_LOADER_SRC] OUT_DIR`: builds thin x86_64 Khronos `libvulkan.1.dylib` from the `deps/deps.lock` pin and generates the Mach-O re-export bridge `libMoltenVK.dylib` (`--bridge-only LIBVULKAN_DYLIB OUT_DIR` rebuilds only the bridge).
+- `build-clspv.sh [CLSPV_SRC] OUT_DIR`: builds the thin x86_64 `clspv` OpenCL C compiler from the `deps/deps.lock` pins with `third-party/clspv/undo-instcombine-byte-offset.patch` applied. The `.garnet-rev` file names the patch, so `build-all.sh` refuses a prebuilt `GARNET_CLSPV_BIN` made without it (`GARNET_ALLOW_STALE_CLSPV=1` overrides). `build-all.sh` builds it when `RDNA4_RELEASE=1` or `GARNET_BUILD_CLSPV=1`.
 - `build-zink-gl.sh`: builds thin x86_64 macOS OpenGL 4.6 / GLES 3.2 Zink runtime libraries and `garnet-gl-test` against Mesa and pinned GLFW (`optional/gl/`).
 - `build-wine-wgl-zink.sh`: MinGW-w64 x86_64 cross-build and PE32+ verification script for Windows Mesa WGL Zink (`opengl32.dll` and `libgallium_wgl.dll`, staged under `optional/gl/win64/` for Wine and CrossOver bottles).
 - `curate-ws-spvcache.sh`: maintainer curation helper for pairing `.spv` payloads with tracked `.meta.json` sidecars under `src/garnet-metal/spvcache/`.
@@ -69,7 +70,7 @@ Release mode adds provenance and layout-variant selection assets while covering 
 - `optional/GarnetDisplayAudio.driver` (DP/HDMI CoreAudio HAL plug-in).
 - `optional/GarnetVADriver.bundle` (legacy AppleGVA H.264/HEVC bridge, default ON unless `garnet-gva=0`).
 - `optional/gl/` (optional Zink OpenGL-on-Vulkan runtime libraries, `garnet-gl-test`, and optional `win64/` Wine WGL DLLs).
-- `optional/opencl/` and `optional/afmf/` (optional OpenCL 3.0 ICD and Vulkan AFMF layer).
+- `optional/opencl/` (OpenCL 3.0 ICD and its `clspv` compiler, installed as `/Library/Application Support/Garnet/bin/clspv`) and `optional/afmf/` (Vulkan AFMF layer).
 - `optional/vulkan/radeon_icd.x86_64.json` and `optional/vulkan/radv-app.sh` (optional, default OFF).
 - Sibling `OUT_DIR/GarnetVideoDecoder.appex` (system-wide AV1/VP9 MediaExtension embedded into `Garnet.app`).
 - `default-app-denylist.txt` (template initialized to `/Library/Application Support/Garnet/native/app-denylist.txt`).

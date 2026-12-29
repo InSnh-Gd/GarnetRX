@@ -1,5 +1,13 @@
 import Foundation
 import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+#if canImport(Security)
+import Security
+#endif
 
 public struct VerifiedPayloadInfo: Codable, Equatable, Sendable {
     public let payloadPath: String
@@ -18,6 +26,7 @@ public struct VerifiedPayloadInfo: Codable, Equatable, Sendable {
     public let amfiAnchorBundled: Bool
     public let recoverEFIPresent: Bool
     public let vaDriverBundled: Bool
+    public let pinnedSignerVerified: Bool
 
     public init(
         payloadPath: String,
@@ -35,7 +44,8 @@ public struct VerifiedPayloadInfo: Codable, Equatable, Sendable {
         trustAnchorSKID: String?,
         amfiAnchorBundled: Bool,
         recoverEFIPresent: Bool,
-        vaDriverBundled: Bool = false
+        vaDriverBundled: Bool = false,
+        pinnedSignerVerified: Bool = false
     ) {
         self.payloadPath = payloadPath
         self.fileCount = fileCount
@@ -53,6 +63,7 @@ public struct VerifiedPayloadInfo: Codable, Equatable, Sendable {
         self.amfiAnchorBundled = amfiAnchorBundled
         self.recoverEFIPresent = recoverEFIPresent
         self.vaDriverBundled = vaDriverBundled
+        self.pinnedSignerVerified = pinnedSignerVerified
     }
 }
 
@@ -94,7 +105,18 @@ public enum PayloadVerifier {
         return result
     }
 
-    public static func verify(payloadURL: URL, runner: CommandRunning, verifyCodeSignatures: Bool = true) throws -> VerifiedPayloadInfo {
+    public static func verify(
+        payloadURL: URL,
+        runner: CommandRunning,
+        verifyCodeSignatures: Bool = true,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        allowUntrustedPayload: Bool = false,
+        signerChainVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
+    ) throws -> VerifiedPayloadInfo {
+        let effectiveAnchor: GarnetPinnedRootAnchor? = allowUntrustedPayload ? nil : expectedRootAnchor
+        if let anchor = effectiveAnchor, !anchor.isWellFormed {
+            throw PayloadVerifyError.failed("Pinned Root CA anchor metadata is malformed")
+        }
         let root = payloadURL.standardizedFileURL.resolvingSymlinksInPath()
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -265,13 +287,15 @@ public enum PayloadVerifier {
             }
             let expectedAnchorID = manifest["TRUST_ANCHOR_ID"] ?? ""
             let expectedSKID = manifest["TRUST_ANCHOR_SKID"] ?? ""
-            guard expectedAnchorID == "org.garnet.code-signing", expectedSKID.count == 40 else {
+            let requiredAnchorID = effectiveAnchor?.anchorID ?? "org.garnet.code-signing"
+            guard expectedAnchorID == requiredAnchorID, expectedSKID.count == 40 else {
                 throw PayloadVerifyError.failed("MANIFEST.txt has invalid TRUST_ANCHOR_ID or TRUST_ANCHOR_SKID")
             }
             try verifyAnchorInjectorPlist(
                 at: root.appendingPathComponent(injectorRel),
                 expectedAnchorID: expectedAnchorID,
-                expectedSKIDHex: expectedSKID
+                expectedSKIDHex: expectedSKID,
+                expectedRootAnchor: effectiveAnchor
             )
             trustAnchorID = expectedAnchorID
             trustAnchorSKID = expectedSKID
@@ -283,6 +307,11 @@ public enum PayloadVerifier {
                 amfiAnchorBundled = true
             }
         } else if trustAnchorFlag == "0" {
+            if let pinned = effectiveAnchor {
+                throw PayloadVerifyError.failed(
+                    "Refusing untrusted payload (TRUST_ANCHOR_ENABLED=0): this build pins Root CA SKID \(pinned.rootSKIDHex); pass --allow-untrusted-payload to override"
+                )
+            }
             trustAnchorEnabled = false
             if coveredFiles.contains(injectorRel) {
                 throw PayloadVerifyError.failed("Unexpected \(injectorRel) when TRUST_ANCHOR_ENABLED=0")
@@ -345,29 +374,82 @@ public enum PayloadVerifier {
             try verifyAccelPCIProviderPlist(at: accelPlistURL, shortId: variant.shortId)
         }
 
-        // 5. Strict code signature check when requested (always enforced in real macOS install/preflight).
+        // 5. Strict code signature & pinned Root CA signer-chain verification across all signed payload targets.
         if verifyCodeSignatures {
-            var bundlesToCheck = [
-                root.appendingPathComponent("Garnet.kext").path,
-                root.appendingPathComponent("GarnetHDAU.kext").path,
-                root.appendingPathComponent("optional/GarnetPCIBarCompat.kext").path
+            var bundlesToCheck: [URL] = [
+                root.appendingPathComponent("Garnet.kext"),
+                root.appendingPathComponent("GarnetHDAU.kext"),
+                root.appendingPathComponent("optional/GarnetPCIBarCompat.kext")
             ]
             if bootKCFilesPresent {
                 for item in bootKCBundles {
-                    bundlesToCheck.append(root.appendingPathComponent("optional/bootkc/\(item.name)").path)
+                    bundlesToCheck.append(root.appendingPathComponent("optional/bootkc/\(item.name)"))
                 }
             }
-            if vaDriverBundled {
-                bundlesToCheck.append(root.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath).path)
+            if coveredFiles.contains("optional/SMCGarnetGPU.kext/Contents/Info.plist") {
+                bundlesToCheck.append(root.appendingPathComponent("optional/SMCGarnetGPU.kext"))
             }
             for variant in index.variants {
-                bundlesToCheck.append(root.appendingPathComponent(variant.accelBundleRelPath).path)
+                bundlesToCheck.append(root.appendingPathComponent(variant.accelBundleRelPath))
             }
-            for bPath in bundlesToCheck {
-                let res = runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bPath])
-                if res.exitCode != 0 {
-                    throw PayloadVerifyError.failed("Code signature verification failed for \(bPath): \(res.stderr)")
+            if vaDriverBundled {
+                bundlesToCheck.append(root.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath))
+            }
+            if coveredFiles.contains("\(GarnetPaths.displayAudioPayloadRelPath)/Contents/Info.plist") {
+                bundlesToCheck.append(root.appendingPathComponent(GarnetPaths.displayAudioPayloadRelPath))
+            }
+            if coveredFiles.contains("optional/GarnetVideoDecoder.appex/Contents/Info.plist") {
+                bundlesToCheck.append(root.appendingPathComponent("optional/GarnetVideoDecoder.appex"))
+            }
+            if coveredFiles.contains("\(GarnetPaths.zinkGLPayloadRelPath)/Contents/Info.plist") {
+                bundlesToCheck.append(root.appendingPathComponent(GarnetPaths.zinkGLPayloadRelPath))
+            }
+
+            var binariesToCheck: [URL] = [
+                root.appendingPathComponent("garnettest"),
+                root.appendingPathComponent("native-bundle-check"),
+                root.appendingPathComponent("mtlprobe-direct")
+            ]
+            for optionalBinary in [
+                "garnetctl",
+                "coreml-check",
+                "optional/gl/garnet-gl-test",
+                "optional/opencl/libgarnetopencl.dylib",
+                "optional/opencl/clspv",
+                "optional/afmf/libgarnet_afmf_layer.dylib",
+                "optional/vulkan/libvulkan.1.dylib",
+                "optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+            ] {
+                if coveredFiles.contains(optionalBinary) {
+                    binariesToCheck.append(root.appendingPathComponent(optionalBinary))
                 }
+            }
+            let glDylibs = coveredFiles
+                .filter { rel in
+                    guard rel.hasPrefix("optional/gl/"), rel.hasSuffix(".dylib") else { return false }
+                    let tail = rel.dropFirst("optional/gl/".count)
+                    return !tail.contains("/")
+                }
+                .sorted()
+            for glDylib in glDylibs {
+                binariesToCheck.append(root.appendingPathComponent(glDylib))
+            }
+
+            for bundleURL in bundlesToCheck {
+                try verifySignedBundle(
+                    at: bundleURL,
+                    runner: runner,
+                    expectedRootAnchor: effectiveAnchor,
+                    signerChainVerifier: signerChainVerifier
+                )
+            }
+            for binURL in binariesToCheck {
+                try verifySignedBinary(
+                    at: binURL,
+                    runner: runner,
+                    expectedRootAnchor: effectiveAnchor,
+                    signerChainVerifier: signerChainVerifier
+                )
             }
         }
 
@@ -387,8 +469,260 @@ public enum PayloadVerifier {
             trustAnchorSKID: trustAnchorSKID,
             amfiAnchorBundled: amfiAnchorBundled,
             recoverEFIPresent: recoverEFIPresent,
-            vaDriverBundled: vaDriverBundled
+            vaDriverBundled: vaDriverBundled,
+            pinnedSignerVerified: verifyCodeSignatures && effectiveAnchor != nil
         )
+    }
+
+    public static func verifySignedBundle(
+        at bundleURL: URL,
+        runner: CommandRunning,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        signerChainVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
+    ) throws {
+        let cs = runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundleURL.path])
+        if cs.exitCode != 0 {
+            throw PayloadVerifyError.failed("Code signature verification failed for \(bundleURL.path): \(cs.stderr)")
+        }
+        guard let anchor = expectedRootAnchor else { return }
+        if let custom = signerChainVerifier {
+            try custom(bundleURL, anchor)
+        } else {
+            try verifyPinnedSignerChain(at: bundleURL, expectedRootAnchor: anchor)
+        }
+        for dylibURL in try enumerateBundleInnerDylibs(in: bundleURL) {
+            let dylibCS = runner.run("/usr/bin/codesign", ["--verify", "--strict", dylibURL.path])
+            if dylibCS.exitCode != 0 {
+                throw PayloadVerifyError.failed("Inner bundle dylib code signature failed for \(dylibURL.path): \(dylibCS.stderr)")
+            }
+            if let custom = signerChainVerifier {
+                try custom(dylibURL, anchor)
+            } else {
+                try verifyPinnedSignerChain(at: dylibURL, expectedRootAnchor: anchor)
+            }
+        }
+    }
+
+    public static func verifySignedBinary(
+        at binaryURL: URL,
+        runner: CommandRunning,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        signerChainVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
+    ) throws {
+        let cs = runner.run("/usr/bin/codesign", ["--verify", "--strict", binaryURL.path])
+        if cs.exitCode != 0 {
+            throw PayloadVerifyError.failed("Code signature verification failed for \(binaryURL.path): \(cs.stderr)")
+        }
+        guard let anchor = expectedRootAnchor else { return }
+        if let custom = signerChainVerifier {
+            try custom(binaryURL, anchor)
+        } else {
+            try verifyPinnedSignerChain(at: binaryURL, expectedRootAnchor: anchor)
+        }
+    }
+
+    public static func enumerateBundleInnerDylibs(in bundleURL: URL) throws -> [URL] {
+        let fm = FileManager.default
+        let contentsURL = bundleURL.appendingPathComponent("Contents")
+        try rejectSymlink(at: bundleURL)
+        try rejectSymlink(at: contentsURL)
+
+        let searchDirs: [(rel: String, maxDepth: Int)] = [
+            ("Contents/MacOS", 1),
+            ("Contents/Resources", 2),
+            ("Contents/Frameworks", 2)
+        ]
+        var dylibs: [URL] = []
+        for entry in searchDirs {
+            let dirURL = bundleURL.appendingPathComponent(entry.rel)
+            var dirSt = stat()
+            guard lstat(dirURL.path, &dirSt) == 0 else { continue }
+            if (dirSt.st_mode & S_IFMT) == S_IFLNK {
+                throw PayloadVerifyError.failed("Refusing symlink directory inside bundle: \(dirURL.path)")
+            }
+            guard (dirSt.st_mode & S_IFMT) == S_IFDIR else { continue }
+            guard let enumr = fm.enumerator(atPath: dirURL.path) else {
+                throw PayloadVerifyError.failed("Cannot traverse bundle directory: \(dirURL.path)")
+            }
+            while let rel = enumr.nextObject() as? String {
+                let components = rel.split(separator: "/")
+                if components.count > entry.maxDepth {
+                    enumr.skipDescendants()
+                    continue
+                }
+                let childURL = dirURL.appendingPathComponent(rel)
+                var st = stat()
+                guard lstat(childURL.path, &st) == 0 else {
+                    throw PayloadVerifyError.failed("Cannot stat bundle item: \(childURL.path)")
+                }
+                let ftype = st.st_mode & S_IFMT
+                if ftype == S_IFLNK {
+                    throw PayloadVerifyError.failed("Refusing symlink inside bundle: \(childURL.path)")
+                }
+                if ftype == S_IFREG && childURL.pathExtension == "dylib" {
+                    dylibs.append(childURL)
+                }
+            }
+        }
+        return dylibs.sorted { $0.path < $1.path }
+    }
+
+    public static func verifyPinnedSignerChain(
+        at targetURL: URL,
+        expectedRootAnchor: GarnetPinnedRootAnchor
+    ) throws {
+        try rejectSymlink(at: targetURL)
+        #if canImport(Security)
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(targetURL as CFURL, SecCSFlags(), &staticCode)
+        guard createStatus == errSecSuccess, let code = staticCode else {
+            throw PayloadVerifyError.failed(
+                "SecStaticCodeCreateWithPath failed for \(targetURL.path) (OSStatus \(createStatus))"
+            )
+        }
+        var infoCF: CFDictionary?
+        let infoFlags = SecCSFlags(rawValue: UInt32(kSecCSSigningInformation))
+        let copyStatus = SecCodeCopySigningInformation(code, infoFlags, &infoCF)
+        guard copyStatus == errSecSuccess, let dict = infoCF as? [String: Any] else {
+            throw PayloadVerifyError.failed(
+                "SecCodeCopySigningInformation failed for \(targetURL.path) (OSStatus \(copyStatus))"
+            )
+        }
+        let isSigned = (dict[kSecCodeInfoIdentifier as String] != nil)
+        let flagsNum = (dict[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let isAdHoc = (flagsNum & 0x0002) != 0 // kSecCodeSignatureAdhoc
+        let certsDER: [Data] = (dict[kSecCodeInfoCertificates as String] as? [SecCertificate])?.map {
+            SecCertificateCopyData($0) as Data
+        } ?? []
+        try verifyCertificateChain(
+            certsDER,
+            isSigned: isSigned,
+            isAdHoc: isAdHoc,
+            targetLabel: targetURL.path,
+            expectedRootAnchor: expectedRootAnchor
+        )
+        #else
+        throw PayloadVerifyError.failed(
+            "Security.framework is unavailable on this platform to verify signer chain for \(targetURL.path)"
+        )
+        #endif
+    }
+
+    /// Cryptographically validates a leaf-to-root DER certificate chain against a single
+    /// pinned Root CA anchor (offline-safe, compatible with `rcodesign --timestamp-url none`).
+    public static func verifyCertificateChain(
+        _ certsDER: [Data],
+        isSigned: Bool,
+        isAdHoc: Bool,
+        targetLabel: String,
+        expectedRootAnchor: GarnetPinnedRootAnchor
+    ) throws {
+        guard expectedRootAnchor.isWellFormed else {
+            throw PayloadVerifyError.failed("Pinned Root CA anchor metadata is malformed")
+        }
+        guard isSigned else {
+            throw PayloadVerifyError.failed("Refusing unsigned payload target: \(targetLabel)")
+        }
+        guard !isAdHoc else {
+            throw PayloadVerifyError.failed(
+                "Refusing ad-hoc signature on \(targetLabel) (expected Root CA SKID \(expectedRootAnchor.rootSKIDHex))"
+            )
+        }
+        guard !certsDER.isEmpty else {
+            throw PayloadVerifyError.failed("Missing embedded certificate chain on \(targetLabel)")
+        }
+        guard let pinnedFields = X509CertificateDERInspector.inspect(expectedRootAnchor.rootCertDER),
+              pinnedFields.spkiDER == expectedRootAnchor.rootSPKIDER,
+              pinnedFields.skidHex == expectedRootAnchor.rootSKIDHex else {
+            throw PayloadVerifyError.failed("Pinned Root CA DER does not match its SPKI/SKID metadata")
+        }
+        guard let leafFields = X509CertificateDERInspector.inspect(certsDER[0]),
+              leafFields.hasCodeSigningEKU else {
+            throw PayloadVerifyError.failed(
+                "Leaf signing certificate on \(targetLabel) is missing Code Signing EKU (1.3.6.1.5.5.7.3.3)"
+            )
+        }
+
+        #if canImport(Security)
+        guard let pinnedRootCert = SecCertificateCreateWithData(nil, expectedRootAnchor.rootCertDER as CFData) else {
+            throw PayloadVerifyError.failed("Cannot decode pinned Root CA DER certificate")
+        }
+        var secCerts: [SecCertificate] = []
+        secCerts.reserveCapacity(certsDER.count)
+        for (idx, der) in certsDER.enumerated() {
+            guard let cert = SecCertificateCreateWithData(nil, der as CFData) else {
+                throw PayloadVerifyError.failed("Malformed X.509 certificate at index \(idx) on \(targetLabel)")
+            }
+            secCerts.append(cert)
+        }
+
+        // Basic X.509 + pinned-anchor-only + offline-only avoids RFC 3161 timestamp failures
+        // with `rcodesign --timestamp-url none` while enforcing full cryptographic chain validation,
+        // BasicConstraints, KeyUsage, and Code Signing EKU (verified above).
+        let policy = SecPolicyCreateBasicX509()
+        var trust: SecTrust?
+        let trustStatus = SecTrustCreateWithCertificates(secCerts as CFArray, policy, &trust)
+        guard trustStatus == errSecSuccess, let trustRef = trust else {
+            throw PayloadVerifyError.failed(
+                "SecTrustCreateWithCertificates failed for \(targetLabel) (OSStatus \(trustStatus))"
+            )
+        }
+        let anchorStatus = SecTrustSetAnchorCertificates(trustRef, [pinnedRootCert] as CFArray)
+        guard anchorStatus == errSecSuccess else {
+            throw PayloadVerifyError.failed(
+                "SecTrustSetAnchorCertificates failed for \(targetLabel) (OSStatus \(anchorStatus))"
+            )
+        }
+        let onlyStatus = SecTrustSetAnchorCertificatesOnly(trustRef, true)
+        guard onlyStatus == errSecSuccess else {
+            throw PayloadVerifyError.failed(
+                "SecTrustSetAnchorCertificatesOnly failed for \(targetLabel) (OSStatus \(onlyStatus))"
+            )
+        }
+        let netStatus = SecTrustSetNetworkFetchAllowed(trustRef, false)
+        guard netStatus == errSecSuccess else {
+            throw PayloadVerifyError.failed(
+                "SecTrustSetNetworkFetchAllowed failed for \(targetLabel) (OSStatus \(netStatus))"
+            )
+        }
+
+        var evalError: CFError?
+        let trusted = SecTrustEvaluateWithError(trustRef, &evalError)
+        guard trusted else {
+            let detail = evalError.map { ($0 as Error).localizedDescription } ?? "SecTrust evaluation rejected chain"
+            throw PayloadVerifyError.failed("Signer chain untrusted for \(targetLabel): \(detail)")
+        }
+
+        guard let evaluatedChain = SecTrustCopyCertificateChain(trustRef) as? [SecCertificate],
+              let evaluatedRoot = evaluatedChain.last else {
+            throw PayloadVerifyError.failed("Evaluated certificate chain is empty for \(targetLabel)")
+        }
+        let evaluatedRootDER = SecCertificateCopyData(evaluatedRoot) as Data
+        let evaluatedRootSHA256 = GarnetPinnedRootAnchor.sha256Hex(evaluatedRootDER)
+        guard evaluatedRootDER == expectedRootAnchor.rootCertDER,
+              evaluatedRootSHA256 == expectedRootAnchor.rootCertDERSHA256Hex else {
+            throw PayloadVerifyError.failed(
+                "Signer root CA mismatch on \(targetLabel): expected DER SHA-256 \(expectedRootAnchor.rootCertDERSHA256Hex), got \(evaluatedRootSHA256)"
+            )
+        }
+        guard let rootFields = X509CertificateDERInspector.inspect(evaluatedRootDER),
+              rootFields.spkiDER == expectedRootAnchor.rootSPKIDER,
+              GarnetPinnedRootAnchor.sha256Hex(rootFields.spkiDER) == expectedRootAnchor.rootSPKISHA256Hex,
+              rootFields.skidHex == expectedRootAnchor.rootSKIDHex else {
+            throw PayloadVerifyError.failed("Evaluated root CA SPKI/SKID mismatch on \(targetLabel)")
+        }
+        #else
+        throw PayloadVerifyError.failed(
+            "Security.framework is unavailable on this platform to evaluate signer chain for \(targetLabel)"
+        )
+        #endif
+    }
+
+    private static func rejectSymlink(at url: URL) throws {
+        var st = stat()
+        if lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            throw PayloadVerifyError.failed("Refusing symlink target: \(url.path)")
+        }
     }
 
     public static func verifyVADriverBundle(at bundleURL: URL) throws {
@@ -535,7 +869,13 @@ public enum PayloadVerifier {
         }
     }
 
-    private static func verifyAnchorInjectorPlist(at url: URL, expectedAnchorID: String, expectedSKIDHex: String) throws {
+    public static func verifyAnchorInjectorPlist(
+        at url: URL,
+        expectedAnchorID: String,
+        expectedSKIDHex: String,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = nil
+    ) throws {
+        try rejectSymlink(at: url)
         let data = try Data(contentsOf: url)
         if let text = String(data: data, encoding: .utf8), text.uppercased().contains("PRIVATE KEY") {
             throw PayloadVerifyError.failed("Private key material forbidden in \(url.path)")
@@ -556,6 +896,7 @@ public enum PayloadVerifier {
               (cfg["SchemaVersion"] as? Int) == 1,
               let anchors = cfg["Anchors"] as? [String: Any],
               let entry = anchors[expectedAnchorID] as? [String: Any],
+              (entry["Enabled"] as? Bool) != false,
               let spki = entry["SPKI"] as? Data, (64...1024).contains(spki.count),
               let skid = entry["SKID"] as? Data, skid.count == 20, skid.contains(where: { $0 != 0 }) else {
             throw PayloadVerifyError.failed("Invalid Schema-1 GarnetAnchorInjector.kext Info.plist")
@@ -563,6 +904,27 @@ public enum PayloadVerifier {
         let actualHex = skid.map { String(format: "%02x", $0) }.joined()
         guard actualHex == expectedSKIDHex.lowercased() else {
             throw PayloadVerifyError.failed("GarnetAnchorInjector SKID mismatch: expected \(expectedSKIDHex), got \(actualHex)")
+        }
+        if let pinned = expectedRootAnchor {
+            guard pinned.isWellFormed else {
+                throw PayloadVerifyError.failed("Pinned Root CA anchor metadata is malformed")
+            }
+            guard expectedAnchorID == pinned.anchorID else {
+                throw PayloadVerifyError.failed(
+                    "GarnetAnchorInjector anchor ID mismatch: expected \(pinned.anchorID), got \(expectedAnchorID)"
+                )
+            }
+            guard actualHex == pinned.rootSKIDHex else {
+                throw PayloadVerifyError.failed(
+                    "GarnetAnchorInjector SKID does not match pinned Root CA: expected \(pinned.rootSKIDHex), got \(actualHex)"
+                )
+            }
+            let actualSPKISHA256 = GarnetPinnedRootAnchor.sha256Hex(spki)
+            guard spki == pinned.rootSPKIDER, actualSPKISHA256 == pinned.rootSPKISHA256Hex else {
+                throw PayloadVerifyError.failed(
+                    "GarnetAnchorInjector SPKI does not match pinned Root CA (expected SHA-256 \(pinned.rootSPKISHA256Hex), got \(actualSPKISHA256))"
+                )
+            }
         }
     }
 

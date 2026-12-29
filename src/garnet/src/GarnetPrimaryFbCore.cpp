@@ -115,7 +115,7 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm, allowUhbr);
     } else if (activeOut.found && !activeOut.isDp) {
-        const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+        const bool allowHdmiFrl = rdna4dcn::hdmiFrlAllowedFor(activeOut.dig);
         const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();
         rdna4fbprimary::hdmiFrlTimingLimits(
             hdmiCaps, maxDispClkKhz, maxDppClkKhz, allowHdmiFrl,
@@ -539,6 +539,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
     fConsoleClean = false;
     fHdmiPrior = rdna4hdmi::HdmiPriorLink {};
+    syncFrlDigAtomicLocked();
     fDet0Expanded = false;
     fUclkFloor = UclkFloor::Unmanaged;
     fUclkPinned = false;
@@ -659,6 +660,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 
 void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&fFrlDigAtomic, 0xFFFFFFFFu, __ATOMIC_RELEASE);
     setWsaaDeferAtomic(false);
 
     // Detach GarnetDisplayDdc and tear down primary HDCP BEFORE locking fFbLock or tearing down hardware.
@@ -2185,7 +2187,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
     vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
     vcaps.allow30Bit             = allow30;
-    const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+    const bool allowHdmiFrl = rdna4dcn::hdmiFrlAllowedFor(fActiveOutput.dig);
     const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();
     bool hdmiDscCap = false;
     if (fActiveOutput.found && !fActiveOutput.isDp) {
@@ -2329,7 +2331,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
     vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
     vcaps.allow30Bit             = allow30;
-    const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+    const bool allowHdmiFrl = rdna4dcn::hdmiFrlAllowedFor(fActiveOutput.dig);
     const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();
     bool hdmiDscCap = false;
     if (fActiveOutput.found && !fActiveOutput.isDp) {
@@ -3562,6 +3564,15 @@ bool garnet_primary_fb_reserved_output(uint32_t *otgOut, uint32_t *digOut,
         fb->release();
     }
     return valid;
+}
+
+uint32_t garnet_primary_fb_frl_dig() {
+    uint32_t dig = 0xFFFFFFFFu;
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+        dig = fb->hdmiFrlDig();
+        fb->release();
+    }
+    return dig;
 }
 
 bool garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut) {

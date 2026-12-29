@@ -1530,6 +1530,20 @@ constexpr bool res_entry_matches_token(bool inUse,
            accelPtr == wantAccel;
 }
 
+// Identity of a resource across a section that drops gResRegLock. The sequence number tells a
+// freed and reallocated object from the original at the same address.
+struct ResIdentity {
+    void    *res { nullptr };
+    uint64_t seq { 0ull };
+    void    *vm  { nullptr };
+};
+
+constexpr bool res_identity_matches(const ResIdentity &want, bool found, uint64_t seq,
+                                    const void *vm) {
+    return want.res != nullptr && want.seq != 0ull && want.vm != nullptr &&
+           found && seq == want.seq && vm == want.vm;
+}
+
 // Intrusive live-BO list tracking every active GarnetSharedVramBo from allocation
 // until its final refcount drops to 0 (including BOs whose producer gVmTable slot
 // was already torn down while a consumer session or gResTable still holds a ref).

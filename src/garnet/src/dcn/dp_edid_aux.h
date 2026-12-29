@@ -957,14 +957,28 @@ inline int auxXferOnce(Session &s, uint8_t action, uint32_t address,
 	return 0;
 }
 
+constexpr uint8_t kAuxI2cWrite = 0x00u;
+constexpr uint8_t kAuxI2cWriteStatusUpdate = 0x20u;
+constexpr uint8_t kAuxI2cMot = 0x40u;
+
 inline int auxXferWithDefer(Session &s, uint8_t action, uint32_t address,
                             const uint8_t *txData, uint8_t len,
                             uint8_t *rxData, uint8_t rxCap, uint8_t *rxGot) {
-	for (uint32_t retry = 0u; retry < 7u; ++retry) {
+	// DP 2.0 2.11.2: retry a deferring sink at least 7 times and for at least 50 ms.
+	const uint64_t startUs = s.io.nowUs(s.io.cookie);
+	for (uint32_t retry = 0u; retry < 200u; ++retry) {
 		const int rc = auxXferOnce(s, action, address, txData, len, rxData, rxCap, rxGot);
 		if (rc == 0) return 0;
 		if (rc != 2 && rc != 8) return rc;
-		if (retry != 6u) s.io.delayUs(s.io.cookie, 500u);
+		// The sink has the bytes and is still putting them on its I2C bus. Sending them again
+		// would write them twice, so ask how the write is going instead.
+		if (rc == 8 && len > 0u && (action & ~kAuxI2cMot) == kAuxI2cWrite) {
+			action = static_cast<uint8_t>((action & kAuxI2cMot) | kAuxI2cWriteStatusUpdate);
+			txData = nullptr;
+			len = 0u;
+		}
+		if (retry >= 6u && s.io.nowUs(s.io.cookie) - startUs >= 50000ULL) break;
+		s.io.delayUs(s.io.cookie, 500u);
 	}
 	s.lastFault = kDefer;
 	return 8;
@@ -1252,6 +1266,13 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 			out->extMaxLinkRate = ext[1];
 			out->extMaxLaneCountRaw = ext[2];
 			out->extMaxLaneCount = ext[2] & 0x1fu;
+			// The extended block replaces the legacy one: a sink may list TPS4 only here.
+			if (ext[0] != 0u && ext[0] != 0xffu && ext[0] >= out->dpcdRev) {
+				out->tps3Supported = (ext[2] & 0x40u) != 0u;
+				out->enhancedFraming = (ext[2] & 0x80u) != 0u;
+				out->maxDownspread = ext[3];
+				out->tps4Supported = (ext[3] & 0x80u) != 0u;
+			}
 			if ((ext[7] & 0x40u) != 0u) out->msaTimingParIgnore = true;
 		}
 		uint8_t feat = 0u;

@@ -40,6 +40,6 @@ Security reports are highest priority when they affect trust boundaries:
 ### System Integrity Protection (SIP) and AMFI Posture
 
 - **AMFIAnchor mode (recommended)**: When a CA-signed payload is paired with `Lilu.kext` and `AMFIAnchor.kext`, macOS AMFI remains enabled (`amfi=0x80` is not required).
-- **BootKC / Full SIP target**: OpenCore BootKC injection with external verified firmware avoids modifying `/Library/Extensions` or rebuilding AuxKC, moving toward a Full SIP posture with atomic rollback via `GarnetRecover.efi`.
+- **BootKC / Full SIP target**: OpenCore BootKC injection avoids modifying `/Library/Extensions` or rebuilding AuxKC and embeds the pinned firmware in the kext, moving toward a Full SIP posture. `GarnetRecover.efi` backs up `config.plist` and restores the pre-Garnet copy; it is not a transaction, so keep a bootable USB stick for the case where the write is interrupted.
 - **Legacy AuxKC mode (`amfi=0x80`)**: Ad-hoc signed builds (including automated `cutting-edge` CI builds) do not carry an official CA trust anchor and are intended for dedicated test machines only.
 - **macOS Software Updates**: Always disable (`garnet=0`) or uninstall Garnet before applying any macOS update, since kernel collection rebuilds can invalidate layout assumptions until a matching release is verified.

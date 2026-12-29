@@ -197,7 +197,7 @@ struct GarnetCLI {
     // MARK: - Subcommands
 
     private static func cmdPreflight(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--payload", "--sysroot", "--mode"], boolFlags: ["--json", "--no-codesign-verify"])
+        let parsed = try parse(args, valueFlags: ["--payload", "--sysroot", "--mode"], boolFlags: ["--json", "--no-codesign-verify", "--allow-untrusted-payload"])
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
         guard let resolvedMode = SystemDiskInstaller.resolveCLIInstallMode(
             explicitModeArg: parsed.options["--mode"],
@@ -211,8 +211,17 @@ struct GarnetCLI {
         let installMode = resolvedMode.mode
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
         let verifySig = try resolveSigVerify(noCodesignVerify: parsed.flags.contains("--no-codesign-verify"), env: env)
+        let allowUntrusted = parsed.flags.contains("--allow-untrusted-payload")
+        if allowUntrusted {
+            fputs("WARNING: --allow-untrusted-payload disables pinned Root CA payload trust verification\n", stderr)
+        }
 
-        let verifiedPayload = try PayloadVerifier.verify(payloadURL: payloadURL, runner: env.runner, verifyCodeSignatures: verifySig)
+        let verifiedPayload = try PayloadVerifier.verify(
+            payloadURL: payloadURL,
+            runner: env.runner,
+            verifyCodeSignatures: verifySig,
+            allowUntrustedPayload: allowUntrusted
+        )
         let report = PreflightChecker.run(env: env, payloadURL: payloadURL, installMode: installMode)
 
         if parsed.flags.contains("--json") {
@@ -374,6 +383,9 @@ struct GarnetCLI {
             }
             for name in res.disabledKexts {
                 print("  WARNING: disabled \(name): its files are not in EFI/OC/Kexts/")
+            }
+            for setting in res.remainingSecuritySettings {
+                print("  NOTE: \(setting) is still set. Garnet may have added it: remove it in config.plist if nothing else on this Mac needs it.")
             }
             print("  Removed Garnet EFI artifacts: \(res.removedArtifacts.count)")
             for item in res.removedArtifacts {
@@ -764,7 +776,7 @@ struct GarnetCLI {
         let parsed = try parse(
             args,
             valueFlags: ["--payload", "--sysroot", "--mode"],
-            boolFlags: ["--with-vulkan", "--without-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox", "--experimental-navi48"]
+            boolFlags: ["--with-vulkan", "--without-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-untrusted-payload", "--allow-nonroot-sandbox", "--experimental-navi48"]
         )
         guard let installVulkanICD = InstallOptions.resolveInstallVulkanICD(
             withVulkan: parsed.flags.contains("--with-vulkan"),
@@ -788,6 +800,14 @@ struct GarnetCLI {
         if resolvedMode.autoDetected && !parsed.flags.contains("--json") {
             print("Auto-detected BootKC installation; using --mode bootkc (pass --mode auxkc to override).")
         }
+        if let warning = ChannelReleaseManager.downgradeWarning(payloadURL: payloadURL, env: env) {
+            fputs("WARNING: \(warning)\n", stderr)
+        }
+
+        let allowUntrusted = parsed.flags.contains("--allow-untrusted-payload")
+        if allowUntrusted {
+            fputs("WARNING: --allow-untrusted-payload disables pinned Root CA payload trust verification\n", stderr)
+        }
 
         let opts = InstallOptions(
             installVulkanICD: installVulkanICD,
@@ -795,7 +815,8 @@ struct GarnetCLI {
             verifyCodeSignatures: verifySig,
             allowNonRootSandbox: allowSandbox,
             allowExperimentalNavi48: parsed.flags.contains("--experimental-navi48"),
-            installMode: installMode
+            installMode: installMode,
+            allowUntrustedPayload: allowUntrusted
         )
         let res = try SystemDiskInstaller.install(payloadURL: payloadURL, options: opts, env: env)
         if parsed.flags.contains("--json") {
@@ -1313,14 +1334,19 @@ struct GarnetCLI {
     }
 
     private static func cmdExportAnchorInjector(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--payload", "--out"], boolFlags: ["--json"])
+        let parsed = try parse(args, valueFlags: ["--payload", "--out"], boolFlags: ["--json", "--allow-untrusted-payload"])
         guard let outPath = parsed.options["--out"] ?? parsed.positional.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "export-anchor-injector requires --out <dest-dir>"])
+        }
+        let allowUntrusted = parsed.flags.contains("--allow-untrusted-payload")
+        if allowUntrusted {
+            fputs("WARNING: --allow-untrusted-payload disables pinned Root CA payload trust verification\n", stderr)
         }
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
         let dst = try SystemDiskInstaller.exportAnchorInjector(
             fromPayload: payloadURL,
-            toDestination: URL(fileURLWithPath: outPath)
+            toDestination: URL(fileURLWithPath: outPath),
+            allowUntrustedPayload: allowUntrusted
         )
         if parsed.flags.contains("--json") {
             try emitJSON(["exportedPath": dst.path])

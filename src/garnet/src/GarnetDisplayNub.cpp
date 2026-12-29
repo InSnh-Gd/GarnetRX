@@ -1389,7 +1389,7 @@ uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked(bool allowDualDsc,
 	uint64_t maxPclk = 600000000ULL;
 	uint64_t bwBps = 0ULL;
 	bool dscCap = false;
-	const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+	const bool allowHdmiFrl = rdna4dcn::hdmiFrlAllowedFor(fDig);
 	const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();
 	rdna4fbprimary::hdmiFrlTimingLimits(
 	    fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
@@ -3808,6 +3808,7 @@ void GarnetDisplayNub::syncSecondaryVrr() {
 	rdna4vrr::VrrCaps liveCaps {};
 
 	IOLockLock(fVrrLock);
+	const bool vrrWasActive = fVrr.active;
 	fVrr.gateEnabled = gateEnabled;
 	fVrr.forceArm = forceArm;
 	fVrr.osEnabled = osEnabled;
@@ -3862,8 +3863,9 @@ void GarnetDisplayNub::syncSecondaryVrr() {
 			rdna4dcn::vrrTeardown(this, fVrr, noHw, noOut, nomVTotal, "vrr-standby",
 			                      /*publishAgdc=*/false);
 		}
-		notifyVrrInactive = !rdna4dcn::vrrAnyPipeActive();
 	}
+	notifyVrrInactive = rdna4vrr::secondaryVrrNeedsFams2Rearm(vrrWasActive, /*disarmTried=*/wantArm, fVrr.active,
+	                                                        rdna4dcn::vrrActivePipeMask());
 	if (fb) {
 		rdna4dcn::vrrPublishProperties(fb, fVrr, /*publishAgdc=*/false);
 	}

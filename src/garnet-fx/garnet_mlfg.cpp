@@ -674,6 +674,8 @@ struct MlfgEffect {
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
+    static float motion_scale(float scale) { return std::isfinite(scale) && scale != 0.0f ? scale : 1.0f; }
+
     VkResult encode(VkCommandBuffer cmd, const garnet_fx_frame_t &frame,
                     garnet_afmf_ml_confidence_t *confidence_out) {
         if (!cmd || !frame.color.image || !frame.color.view ||
@@ -789,10 +791,12 @@ struct MlfgEffect {
         if (has_mv) epc.flags |= kExtractFlagHasEngineMv;
         if (has_depth) epc.flags |= kExtractFlagHasDepth;
         if (reversed_depth) epc.flags |= kExtractFlagRevDepth;
-        epc.mv_scale_x = (std::isfinite(frame.motion_scale_x) && frame.motion_scale_x != 0.0f)
-            ? (frame.motion_scale_x / (float)out_w) : (1.0f / (float)out_w);
-        epc.mv_scale_y = (std::isfinite(frame.motion_scale_y) && frame.motion_scale_y != 0.0f)
-            ? (frame.motion_scale_y / (float)out_h) : (1.0f / (float)out_h);
+        /* MetalFX, like FSR, gives prev = cur + motion * scale in pixels of the render resolution. The shader
+         * wants the opposite, how far content moved since the previous frame, as a fraction of the image. */
+        VkExtent2D render = frame.input_content_extent;
+        if (!render.width || !render.height) render = frame.motion.extent;
+        epc.mv_scale_x = -motion_scale(frame.motion_scale_x) / (float)(render.width ? render.width : out_w);
+        epc.mv_scale_y = -motion_scale(frame.motion_scale_y) / (float)(render.height ? render.height : out_h);
         epc.phase_t = phase_t;
         epc.inv_delta_s = 1.0f / sanitize_delta_time_seconds(frame.delta_time_seconds);
 

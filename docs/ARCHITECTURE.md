@@ -14,7 +14,7 @@ flowchart TD
     end
 
     subgraph Kernel["Kernel extensions"]
-        GarnetKext["Garnet.kext (src/garnet): GPU, DCN 4.01, VCN 5.0, GarnetHDAU"]
+        GarnetKext["Garnet.kext (src/garnet): GPU, DCN 4.01, VCN 5.0 (HDA audio: GarnetHDAU.kext)"]
         DCN41["dcn41 MMIO core (src/dcn41)"]
         AccelKext["GarnetAccel.kext (src/garnet-accel): IOAccelerator2 and secondary FB"]
         GarnetKext --> DCN41
@@ -61,7 +61,9 @@ Each directory under `src/` builds one kernel extension, userspace bundle, libra
 | --- | --- | --- | --- | --- | --- |
 | `src/garnet-recover-efi` | C (UEFI) | Pre-OS safe-boot and ESP restore binary (`GarnetRecover.efi`) | `GarnetRecover.c`, `garnet_recover_pure.h` | UEFI NVRAM (`GarnetRecoverEspStatus`, `com.garnet.recovery`) | Linux/macOS: `make -C src/garnet-recover-efi test` |
 | `src/garnet-pci-compat` | C++ / C | Early OpenCore kext enabling 8/16/32 GiB Full-BAR allocation | `src/GarnetPCIBarCompat.cpp`, `src/pci_bar_compat_pure.h` | Structural `IOPCIFamily` probe before PCI configuration | Linux/macOS: `make -C src/garnet-pci-compat test` |
-| `src/garnet` | C++ / C | Primary GPU, DCN 4.01 display, VCN 5.0, HDA audio, and `'GRNT'` kext (`Garnet.kext`) | `src/GarnetDriverCore.cpp`, `src/GarnetPrimaryFbCore.cpp`, `src/GarnetNativeClient.cpp` | `'GRNT'` ABI 2.2, `GarnetMetalOps.h`, `GarnetDisplayOps.h`, `GarnetUserClientABI.h`, `GarnetHDAUABI.h` | Linux/macOS: `make -C src/garnet/tests all`; Linux kext cross-build with `MacKernelSDK` |
+| `src/garnet` | C++ / C | Primary GPU, DCN 4.01 display, VCN 5.0, and `'GRNT'` kext (`Garnet.kext`) | `src/GarnetDriverCore.cpp`, `src/GarnetPrimaryFbCore.cpp`, `src/GarnetNativeClient.cpp` | `'GRNT'` ABI 2.2, `GarnetMetalOps.h`, `GarnetDisplayOps.h`, `GarnetUserClientABI.h`, `GarnetHDAUABI.h` | Linux/macOS: `make -C src/garnet/tests all`; Linux kext cross-build with `MacKernelSDK` |
+| `src/garnet-hdau` | C++ / C | HDMI/DP audio controller kext (`GarnetHDAU.kext`) on PCI function 1 | `src/GarnetHDAU.cpp`, `src/GarnetHDAUUserClient.cpp` | `GarnetHDAUABI.h`; waits for same-slot `GarnetDriver` | Linux/macOS: `make -C src/garnet-hdau/tests test` |
+| `src/garnet-smc` | C++ / C | Optional VirtualSMC plug-in with GPU temperature and fan keys (`SMCGarnetGPU.kext`) | `src/smc_garnet_gpu.cpp`, `src/smc_fan_bridge.cpp` | Lilu and VirtualSMC SDK headers in `vendor/`, `GarnetSmcOpsV2` | Linux/macOS: `make -C src/garnet-smc test` |
 | `src/dcn41` | C | DCN 4.01/4.1.0 MMIO allowlist, HUBP, OTG, IRQ, and DMUB primitives | `dcn41_core.c`, `dcn41_hubp.c`, `dcn41_otg.c`, `dcn41_dmub.c`, `dcn41_allow.c` | Compiled into `Garnet.kext` over `dcn41_dev` MMIO callbacks | Linux/macOS: `python3 tools/dcn41/build.py` |
 | `src/garnet-accel` | C++ / C | `IOAccelerator2` and secondary `IOFramebuffer` shell (`GarnetAccel.kext`) | `src/GarnetAccel.cpp`, `src/accel_latebind.cpp` | Byte-identical `GarnetMetalOps.h` (`garnet.metal.ops`) and `GarnetDisplayOps.h` (`garnet.disp.ops`) | Linux/macOS: `make -C src/garnet-accel/tests test` |
 | `src/garnet-metal` | C / ObjC | Metal 2/3/4 userspace bundle (`GarnetMetal.bundle`) | `core/gm_*.c`, `pm4/gm_pm4_*.c`, `garnet_device.m`, `garnet_backend.m`, `garnet_surface.m` | `MTLIOAccelDevice`, Mesa RADV Darwin (`libvulkan_radeon.dylib`), `libgarnet_m2vrt.dylib` ABI v2 (`GM2VRT_ABI_VERSION == 2`), `'GRNT'` | Linux/macOS: `make -C src/garnet-metal/tests CC=clang all`; macOS live: `src/garnet-metal/tests/run-metal-test.sh` |
@@ -87,7 +89,7 @@ Silicon differences stay confined to `src/garnet/src/amd/amdgpu_asic.*`, firmwar
 
 Two kernel deployment modes ship from `tools/rdna4/build-all.sh`:
 
-- Full SIP BootKC mode (`--mode bootkc`, `csr-active-config = 0x00000000`, AMFI enabled with `AMFIAnchor` + `GarnetAnchorInjector.kext`): OpenCore injects late-binding `Garnet.kext` (`GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0`) and `GarnetAccel.kext` (`GARNET_BOOTKC_LATEBIND=1`) from `EFI/OC/Kexts/`, while externalized SHA-256 verified firmware lives in `/Library/Application Support/Garnet/firmware/` and `/Library/Extensions/` stays untouched.
+- Full SIP BootKC mode (`--mode bootkc`, `csr-active-config = 0x00000000`, AMFI enabled with `AMFIAnchor` + `GarnetAnchorInjector.kext`): OpenCore injects late-binding `Garnet.kext` (`GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=1`), `GarnetHDAU.kext`, and `GarnetAccel.kext` (`GARNET_BOOTKC_LATEBIND=1`) from `EFI/OC/Kexts/`, and `/Library/Extensions/` stays untouched. Firmware is embedded in the kext; loading it from `/Library/Application Support/Garnet/firmware/` is a development option (`GARNET_BOOTKC_EXTERNAL_FW=1`).
 - AuxKC mode (`--mode auxkc`, `csr-active-config = 0x0003`, SSV sealed): embedded-firmware `Garnet.kext` and `GarnetAccel.kext` install into `/Library/Extensions/` and link into the Auxiliary Kernel Collection with no `Lilu.kext` dependency.
 
 ## Cross-layer contracts
@@ -131,7 +133,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 
 | Subsystem | Default-ON (`=0` disables) | Opt-in (`=1` or explicit value required) |
 | --- | --- | --- |
-| Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-pt-shadow`, `garnet-align2m`, `garnet-iommu` (`=0` fails closed if `AppleVTD` is active), `garnet-ioreport`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
+| Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-pt-shadow`, `garnet-align2m`, `garnet-busy-drain`, `garnet-recovery-refill`, `garnet-iommu` (`=0` fails closed if `AppleVTD` is active), `garnet-ioreport`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
 | Power and clocks | `garnet-gfx-cg`, `garnet-gfxoff`, `garnet-idle-dpm`, `garnet-det0`, `garnet-fams2`, `garnet-dmcub-fw`, `garnet-s3`, `garnet-s3-lossy` | `garnet-idle-clamp=1`, `garnet-uclk-pin=1`, `garnet-subvp=1` + `garnet-subvp-stage=1..4` (`garnet-mall=0` kills), `garnet-runpm=1` |
 | Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-hdr-slider`, `garnet-dcc`, `garnet-dcc-scanout`, `garnet-hdmi-frl`, `garnet-multi-display` (legacy alias `garnet-dual-display`), `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-hdcp`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdr-refwhite=<80..1000>`, `garnet-hdr-slider=2`, `garnet-odm=1`, `garnet-same-size=1` |
 
@@ -139,9 +141,9 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 
 | Area | Default-ON or auto (kill-switch) | Opt-in override |
 | --- | --- | --- |
-| Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`), `GARNET_HAZARD_TRACK` (`=0`), `GARNET_PRETRANSLATE` (`=0`), `GARNET_MLX_WMMA` (`=0`), `GARNET_DISPATCH_SPLIT` (`=0`), `GARNET_INDIRECT_FOLD` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_BLIT=0`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_GAME_MODE=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
+| Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`), `GARNET_HAZARD_TRACK` (`=0`), `GARNET_PRETRANSLATE` (`=0`), `GARNET_MLX_WMMA` (`=0`), `GARNET_DISPATCH_SPLIT` (`=0`), `GARNET_INDIRECT_FOLD` (`=0`), `GARNET_ENQUEUE_ORDER` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_BLIT=0`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_GAME_MODE=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
 | Display, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_WS_VRAM_SURF` (`=0`), `GARNET_DCC_SCANOUT` (`=0`) | `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
-| FX, AFMF, OpenGL, OpenCL | `GARNET_METALFX_BACKEND=auto`, `GARNET_AFMF_STRICT=1` (`=0` relaxes guard) | `GARNET_AFMF=1` (`=0` hard disable), `GARNET_MLFG_ENABLE=1`, `GARNET_FSR4_PROVIDER_PATH`, `GARNET_MLFG_WEIGHTS_PATH`, `GARNET_GL_ZINK=1`, `GARNET_GL_FALLBACK`, `GARNET_OPENCL_CLSPV` |
+| FX, AFMF, OpenGL, OpenCL | `GARNET_METALFX_BACKEND=auto`, `GARNET_AFMF_STRICT=1` (`=0` relaxes guard), `GARNET_CL_STAGED_READ` (`=0`) | `GARNET_AFMF=1` (`=0` hard disable), `GARNET_MLFG_ENABLE=1`, `GARNET_FSR4_PROVIDER_PATH`, `GARNET_MLFG_WEIGHTS_PATH`, `GARNET_GL_ZINK=1`, `GARNET_GL_FALLBACK` |
 
 ## Hot-path call maps and symptom routing
 

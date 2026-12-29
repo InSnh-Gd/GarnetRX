@@ -1,0 +1,64 @@
+; NDRange values a shader cannot read from Vulkan built-ins, requested through
+; clspv reflection instructions, next to one ordinary scalar argument.
+               OpCapability Shader
+               OpExtension "SPV_KHR_non_semantic_info"
+       %refl = OpExtInstImport "NonSemantic.ClspvReflection.5"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "ndrange" %gid %wid
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %wid BuiltIn WorkgroupId
+               OpDecorate %lx SpecId 0
+               OpDecorate %ly SpecId 1
+               OpDecorate %lz SpecId 2
+               OpDecorate %wgs BuiltIn WorkgroupSize
+               OpDecorate %pc Block
+               OpMemberDecorate %pc 0 Offset 0
+               OpMemberDecorate %pc 1 Offset 16
+               OpMemberDecorate %pc 2 Offset 32
+               OpMemberDecorate %pc 3 Offset 48
+               OpMemberDecorate %pc 4 Offset 64
+               OpMemberDecorate %pc 5 Offset 80
+               OpMemberDecorate %pc 6 Offset 96
+               OpDecorate %arr ArrayStride 4
+               OpDecorate %st Block
+               OpMemberDecorate %st 0 Offset 0
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+      %v3u32 = OpTypeVector %u32 3
+         %lx = OpSpecConstant %u32 1
+         %ly = OpSpecConstant %u32 1
+         %lz = OpSpecConstant %u32 1
+        %wgs = OpSpecConstantComposite %v3u32 %lx %ly %lz
+         %c5 = OpConstant %u32 5
+        %c12 = OpConstant %u32 12
+        %c16 = OpConstant %u32 16
+        %c32 = OpConstant %u32 32
+        %c48 = OpConstant %u32 48
+        %c64 = OpConstant %u32 64
+        %c80 = OpConstant %u32 80
+        %c96 = OpConstant %u32 96
+         %pc = OpTypeStruct %u32 %v3u32 %v3u32 %v3u32 %v3u32 %v3u32 %v3u32
+       %p_pc = OpTypePointer PushConstant %pc
+     %p_in_v3 = OpTypePointer Input %v3u32
+        %arr = OpTypeRuntimeArray %u32
+         %st = OpTypeStruct %arr
+       %p_st = OpTypePointer StorageBuffer %st
+        %gid = OpVariable %p_in_v3 Input
+        %wid = OpVariable %p_in_v3 Input
+        %buf = OpVariable %p_st StorageBuffer
+     %params = OpVariable %p_pc PushConstant
+         %r0 = OpExtInst %void %refl PushConstantGlobalOffset %c16 %c12
+         %r1 = OpExtInst %void %refl PushConstantEnqueuedLocalSize %c32 %c12
+         %r2 = OpExtInst %void %refl PushConstantGlobalSize %c48 %c12
+         %r3 = OpExtInst %void %refl PushConstantRegionOffset %c64 %c12
+         %r4 = OpExtInst %void %refl PushConstantNumWorkgroups %c80 %c12
+         %r5 = OpExtInst %void %refl PushConstantRegionGroupOffset %c96 %c12
+         %r6 = OpExtInst %void %refl SpecConstantWorkDim %c5
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

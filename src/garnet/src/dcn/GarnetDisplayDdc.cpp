@@ -1218,6 +1218,8 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
     }
 
     garnet_ddc_detach_display(cfg.headIndex);
+    // A new sink starts awake, whatever the previous one on this connector left behind.
+    if (cfg.isDp) rdna4dcn::ddc_aux_set_dpms_blanked(cfg.auxInst, false);
 
     HeadSlot &h = gHeads[cfg.headIndex];
     IOLock *lk = ensure_head_lock(h);

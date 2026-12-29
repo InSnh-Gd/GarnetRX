@@ -650,12 +650,19 @@ void test_mock_vulkan_metalfx_lifecycle() {
         frame.delta_time_seconds = 1.0f / 60.0f;
         frame.struct_size = (uint32_t)sizeof(frame);
         frame.interpolation_rect = {{0, 0}, {640, 360}};
+        /* Motion in render pixels, 2x upscaling: prev = cur + mv * scale, and the shader takes cur - prev. */
+        frame.input_content_extent = {320, 180};
+        frame.motion_scale_x = 320.0f;
+        frame.motion_scale_y = -90.0f;
 
         garnet_fx_submission_t sub{};
         assert(prov.encode_frame_interpolator(fx, (VkCommandBuffer)(uintptr_t)99, &frame, &sub) == VK_SUCCESS);
         assert(g_vk.fill_calls == 1u);
         assert(g_vk.dispatches.size() == 4u); /* extract + WMMA L0 + WMMA L1 + fuse */
         assert(g_vk.pushes.size() == 4u);
+        float mv_scale[2];
+        std::memcpy(mv_scale, g_vk.pushes[0].bytes + 16, sizeof(mv_scale)); /* after four uint fields */
+        assert(mv_scale[0] == -1.0f && mv_scale[1] == 0.5f);
         assert(g_vk.barrier2_calls >= 4u);
         assert(g_vk.image_transitions >= 5u); /* dummy init + prev_color & output round-trip transitions */
         prov.destroy(fx);

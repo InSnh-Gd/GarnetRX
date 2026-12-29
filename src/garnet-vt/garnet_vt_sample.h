@@ -27,6 +27,7 @@ VkResult garnet_vt_create_av1_encode_format(const struct garnet_video_device *de
 size_t garnet_vt_sample_length(CMSampleBufferRef sample);
 size_t garnet_vt_sample_bitstream_bytes(CMSampleBufferRef sample, VkDeviceSize alignment);
 bool garnet_vt_h26x_sample_mutates_dpb(CMSampleBufferRef sample);
+bool garnet_vt_hevc_sample_is_rasl(CMSampleBufferRef sample);
 VkResult garnet_vt_inspect_h264_sample(const struct garnet_vt_h264_parameters *current,
                                        CMSampleBufferRef sample,
                                        struct garnet_vt_h264_inband_update *out);

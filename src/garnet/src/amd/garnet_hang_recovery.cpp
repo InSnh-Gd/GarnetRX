@@ -172,7 +172,32 @@ Session *find_session_for_vmid_locked(uint32_t vmid) {
     return nullptr;
 }
 
+uint32_t gRecoveryRefillLatch { rdna4latch::kLatchUnset };
+rdna4native::g2::RecoveryBudget gRecoveryBudget {}; // guarded by gHangLock
+
+uint64_t recovery_refill_ns() {
+    uint32_t v = __atomic_load_n(&gRecoveryRefillLatch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        v = (PE_parse_boot_argn("garnet-recovery-refill", &arg, sizeof(arg)) && arg == 0u) ? 0u : 1u;
+        __atomic_store_n(&gRecoveryRefillLatch, v, __ATOMIC_RELEASE);
+    }
+    return v != 0u ? rdna4native::g2::kRecoveryRefillNs : 0ull;
+}
+
 } // namespace
+
+uint64_t recovery_budget_used_now() {
+    const uint64_t refillNs = recovery_refill_ns();
+    ScopedLock hl(gHangLock);
+    return rdna4native::g2::recovery_budget_used(gRecoveryBudget, n1c_now_ns(), refillNs);
+}
+
+void recovery_budget_charge_now() {
+    const uint64_t refillNs = recovery_refill_ns();
+    ScopedLock hl(gHangLock);
+    gRecoveryBudget = rdna4native::g2::recovery_budget_charge(gRecoveryBudget, n1c_now_ns(), refillNs);
+}
 
 bool n1c_hung() {
     return __atomic_load_n(&gHungLatch, __ATOMIC_ACQUIRE) != 0u;
@@ -293,7 +318,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
             gHang.tProgress   = n1c_now_ns();
             return kIOReturnSuccess;
         }
-        priorAttempts = gG2Stat.attempts + gKcqResetStat.attempts;
+        priorAttempts = recovery_budget_used_now();
         if (guiltySlot < kMaxSessions && guiltyId != 0u) {
             guiltyKnown = true;
         } else {
@@ -339,6 +364,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) {
             ++gG2Stat.attempts;
+            recovery_budget_charge_now();
             AMDGPU_LOG("hang", "g2_recover: GFXOFF guard failed (%#x)", gfxGuard.status());
             hang_announce("g2-gfxoff-failed");
             return kIOReturnAborted;
@@ -365,6 +391,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         if (n1c_hung()) return kIOReturnAborted;
         if (!isDiag && gfx_seq_read() >= emitted) return kIOReturnSuccess;
         ++gG2Stat.attempts;
+        recovery_budget_charge_now();
         emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
 
         auto &dev = *gCtx->dev;
@@ -488,8 +515,7 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
     const uint64_t nowNs = n1c_now_ns();
     bool gfxStalled = false;
     bool kcqStalled = false;
-    uint64_t gfxAttempts = 0ull;
-    uint64_t kcqAttempts = 0ull;
+    const uint64_t budgetUsed = recovery_budget_used_now();
     uint32_t umqOwnerSlot   = kMaxSessions;
     uint64_t umqOwnerTok    = 0ull;
     bool     umqEvictedHit  = false;
@@ -518,7 +544,6 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
         // (respecting gRingLock/gKcqRingLock -> gHangLock order; never nested inside gVmidLock).
         {
             ScopedLock rl(gRingLock);
-            gfxAttempts = gG2Stat.attempts;
             const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
             const uint64_t gfxR = gfx_seq_read();
             const rdna4native::g2::Guilty gGfx = rdna4native::g2::guilty_of(gOwners, gfxR, gfxE);
@@ -529,7 +554,6 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
         }
         {
             ScopedLock kl(gKcqRingLock);
-            kcqAttempts = gKcqResetStat.attempts;
             const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
             const uint64_t kcqR = kcq_seq_read();
             const rdna4native::g2::Guilty gKcq = rdna4native::g2::guilty_of(gKcqOwners, kcqR, kcqE);
@@ -584,8 +608,8 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
             fctx.gfxRingStalled      = gfxStalled;
             fctx.kcqRingStalled      = kcqStalled;
             fctx.mesAvailable        = gCtx->mes.sched_ucode_loaded;
-            fctx.gfxRecoveryAttempts = gfxAttempts;
-            fctx.kcqRecoveryAttempts = kcqAttempts;
+            fctx.gfxRecoveryAttempts = budgetUsed;
+            fctx.kcqRecoveryAttempts = budgetUsed;
             fctx.maxRecoveries       = rdna4native::g2::kMaxAutoRecoveries;
 
             decision = rdna4utcl2::decide_fault_action(pkt, fctx);

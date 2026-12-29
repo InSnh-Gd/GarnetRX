@@ -110,6 +110,8 @@ public enum GarnetPaths {
     // OpenCL ICD & runtime
     public static let openclPayloadRelDir = "optional/opencl"
     public static let openclDylibPath = "/usr/local/lib/libgarnetopencl.dylib"
+    public static let openclCompilerDir = "/Library/Application Support/Garnet/bin"
+    public static let openclCompilerPath = "/Library/Application Support/Garnet/bin/clspv"
     public static let openclRootDir = "/etc/OpenCL"
     public static let openclVendorsDir = "/etc/OpenCL/vendors"
     public static let openclICDPath = "/etc/OpenCL/vendors/garnet.icd"

@@ -1187,16 +1187,24 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
             }
         }
         const bool adaptiveMarking = !idr && reference && read_bits(&reader, 1);
-        uint16_t sliceUnmarked[16];
-        uint32_t sliceUnmarkedCount = 0;
+        struct garnet_vt_h264_marking marks[sizeof(picture->markings) / sizeof(picture->markings[0])];
+        uint32_t markCount = 0;
         if (adaptiveMarking) {
             for (;;) {
                 const uint32_t operation = read_ue(&reader, 6);
                 if (!operation) break;
-                if (operation != 1 || sliceUnmarkedCount == 16) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
-                const uint32_t distance = read_ue(&reader, UINT16_MAX) + 1u;
-                sliceUnmarked[sliceUnmarkedCount++] =
-                    (uint16_t)((frameNum + maxFrameNum - distance % maxFrameNum) % maxFrameNum);
+                if (markCount == sizeof(marks) / sizeof(marks[0])) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                struct garnet_vt_h264_marking mark = { .operation = (uint16_t)operation };
+                if (operation == 1 || operation == 3) {
+                    const uint32_t distance = read_ue(&reader, UINT16_MAX) + 1u;
+                    mark.target = (uint16_t)((frameNum + maxFrameNum - distance % maxFrameNum) % maxFrameNum);
+                } else if (operation == 2) {
+                    mark.target = (uint16_t)read_ue(&reader, 15);
+                } else if (operation == 4) {
+                    mark.target = (uint16_t)read_ue(&reader, 16);
+                }
+                if (operation == 3 || operation == 6) mark.longTermIndex = (uint16_t)read_ue(&reader, 15);
+                marks[markCount++] = mark;
             }
         }
         const bool noPriorOutput = idr && read_bits(&reader, 1);
@@ -1208,16 +1216,14 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
                       picture->std.PicOrderCnt[1] != bottom || picture->noPriorOutput != noPriorOutput ||
                       picture->reference.flags.used_for_long_term_reference != longTermReference ||
                       picture->hasAdaptiveMarking != adaptiveMarking ||
-                      picture->unmarkedCount != sliceUnmarkedCount ||
-                      (sliceUnmarkedCount &&
-                       memcmp(picture->unmarked, sliceUnmarked, sliceUnmarkedCount * sizeof(sliceUnmarked[0])) != 0))) {
+                      picture->markingCount != markCount ||
+                      (markCount && memcmp(picture->markings, marks, markCount * sizeof(marks[0])) != 0))) {
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         }
         if (!index) {
             picture->hasAdaptiveMarking = adaptiveMarking;
-            picture->unmarkedCount = sliceUnmarkedCount;
-            if (sliceUnmarkedCount)
-                memcpy(picture->unmarked, sliceUnmarked, sliceUnmarkedCount * sizeof(sliceUnmarked[0]));
+            picture->markingCount = markCount;
+            if (markCount) memcpy(picture->markings, marks, markCount * sizeof(marks[0]));
         }
         picture->std.flags = (StdVideoDecodeH264PictureInfoFlags){ .is_intra = type == 2 && (!index || picture->std.flags.is_intra),
             .IdrPicFlag = idr, .is_reference = reference };
@@ -1241,6 +1247,120 @@ VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *par
     return VK_SUCCESS;
 }
 
+static void h264_unmark(struct garnet_vt_h264_dpb *dpb, uint32_t slot) {
+    dpb->active &= ~(1u << slot);
+    dpb->references[slot] = (StdVideoDecodeH264ReferenceInfo){0};
+}
+
+/* The active slot that holds a short-term frame_num or a LongTermFrameIdx, or UINT32_MAX. */
+static uint32_t h264_find_reference(const struct garnet_vt_h264_dpb *dpb, uint32_t maxRefs, bool longTerm,
+                                    uint32_t number) {
+    for (uint32_t slot = 0; slot <= maxRefs; ++slot)
+        if ((dpb->active & (1u << slot)) &&
+            (dpb->references[slot].flags.used_for_long_term_reference != 0) == longTerm &&
+            dpb->references[slot].FrameNum == number)
+            return slot;
+    return UINT32_MAX;
+}
+
+/* H.264 8.2.5.3: when the DPB is full, drop the short-term reference with the oldest frame_num. */
+static bool h264_slide_window(struct garnet_vt_h264_dpb *dpb, uint32_t maxRefs, uint32_t frameNum,
+                              uint32_t maxFrameNum) {
+    if ((uint32_t)__builtin_popcount(dpb->active) < maxRefs) return true;
+    uint32_t oldest = UINT32_MAX;
+    uint32_t age = 0;
+    for (uint32_t index = 0; index <= maxRefs; ++index) {
+        if (!(dpb->active & (1u << index)) || dpb->references[index].flags.used_for_long_term_reference) continue;
+        const uint32_t difference = (frameNum + maxFrameNum - dpb->references[index].FrameNum) % maxFrameNum;
+        if (difference > age) {
+            oldest = index;
+            age = difference;
+        }
+    }
+    if (oldest == UINT32_MAX) return false;
+    h264_unmark(dpb, oldest);
+    return true;
+}
+
+/* H.264 8.2.5.2: a stream that allows gaps in frame_num may leave out frames, for example a dropped temporal
+ * layer. Each missing frame still takes its place in the DPB, marked "non-existing", so that reference
+ * numbering and the sliding window stay in step with the encoder. */
+static bool h264_fill_frame_num_gap(const StdVideoH264SequenceParameterSet *sps,
+                                    const struct garnet_vt_h264_picture *frame, struct garnet_vt_h264_dpb *dpb) {
+    const uint32_t maxRefs = sps->max_num_ref_frames;
+    if (!sps->flags.gaps_in_frame_num_value_allowed_flag || !maxRefs || frame->std.flags.IdrPicFlag) return true;
+    const uint32_t maxFrameNum = 1u << (sps->log2_max_frame_num_minus4 + 4u);
+    const uint32_t frameNum = frame->std.frame_num;
+    const uint32_t step = (frameNum + maxFrameNum - dpb->lastReference) % maxFrameNum;
+    if (step <= 1u) return true;
+    /* Only the last maxRefs missing frames can still be in the window. */
+    for (uint32_t back = step - 1u < maxRefs ? step - 1u : maxRefs; back; --back) {
+        const uint32_t missing = (frameNum + maxFrameNum - back) % maxFrameNum;
+        if (!h264_slide_window(dpb, maxRefs, missing, maxFrameNum)) return false;
+        const uint32_t slot = (uint32_t)__builtin_ctz(~dpb->active);
+        dpb->active |= 1u << slot;
+        dpb->references[slot] = (StdVideoDecodeH264ReferenceInfo){
+            .flags = { .is_non_existing = 1 }, .FrameNum = (uint16_t)missing,
+        };
+        dpb->lastReference = (uint16_t)missing;
+    }
+    return true;
+}
+
+/* H.264 8.2.5.4: adaptive marking replaces the sliding window. */
+static void h264_adaptive_marking(struct garnet_vt_h264_dpb *next, uint32_t maxRefs, uint32_t slot,
+                                  const struct garnet_vt_h264_picture *frame) {
+    StdVideoDecodeH264ReferenceInfo current = frame->reference;
+    for (uint32_t index = 0; index < frame->markingCount; ++index) {
+        const struct garnet_vt_h264_marking *mark = &frame->markings[index];
+        const bool assigns = mark->operation == 3 || mark->operation == 6;
+        uint32_t found = UINT32_MAX;
+        if (mark->operation == 1 || mark->operation == 3) found = h264_find_reference(next, maxRefs, false, mark->target);
+        if (mark->operation == 2) found = h264_find_reference(next, maxRefs, true, mark->target);
+        if (assigns) {
+            const uint32_t owner = h264_find_reference(next, maxRefs, true, mark->longTermIndex);
+            if (owner != UINT32_MAX) h264_unmark(next, owner);
+        }
+        switch (mark->operation) {
+        case 1:
+        case 2:
+            if (found != UINT32_MAX) h264_unmark(next, found);
+            break;
+        case 3:
+            if (found == UINT32_MAX) break;
+            next->references[found].flags.used_for_long_term_reference = 1;
+            next->references[found].FrameNum = mark->longTermIndex;
+            break;
+        case 4:
+            for (uint32_t other = 0; other <= maxRefs; ++other)
+                if ((next->active & (1u << other)) && next->references[other].flags.used_for_long_term_reference &&
+                    next->references[other].FrameNum >= mark->target)
+                    h264_unmark(next, other);
+            break;
+        case 5: {
+            /* Everything before this frame is gone, and it counts as frame_num 0 from here on. */
+            const int32_t base = current.PicOrderCnt[0] < current.PicOrderCnt[1] ? current.PicOrderCnt[0]
+                                                                                 : current.PicOrderCnt[1];
+            for (uint32_t other = 0; other <= maxRefs; ++other) h264_unmark(next, other);
+            current.FrameNum = 0;
+            current.PicOrderCnt[0] = (int32_t)((int64_t)current.PicOrderCnt[0] - base);
+            current.PicOrderCnt[1] = (int32_t)((int64_t)current.PicOrderCnt[1] - base);
+            next->order = (struct garnet_vt_h264_order){
+                .picOrderLsb = (uint32_t)current.PicOrderCnt[0], .initialized = true,
+            };
+            next->lastReference = 0;
+            break;
+        }
+        case 6:
+            current.flags.used_for_long_term_reference = 1;
+            current.FrameNum = mark->longTermIndex;
+            break;
+        }
+    }
+    next->references[slot] = current;
+}
+
+/* "state" already holds the frames that a gap in frame_num left out. */
 static VkResult h264_update_dpb(const StdVideoH264SequenceParameterSet *activeSps,
                                 const struct garnet_vt_h264_picture *frame,
                                 const struct garnet_vt_h264_dpb *state,
@@ -1257,41 +1377,16 @@ static VkResult h264_update_dpb(const StdVideoH264SequenceParameterSet *activeSp
         const uint32_t frameNum = frame->std.frame_num;
         if (!reset && frameNum != (state->lastReference + 1u) % maxFrameNum)
             return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
-        if (frame->hasAdaptiveMarking) {
-            /* H.264 8.2.5.1 / 8.2.5.4: adaptive MMCO replaces sliding-window eviction. */
-            for (uint32_t index = 0; index < frame->unmarkedCount; ++index) {
-                uint32_t found = UINT32_MAX;
-                for (uint32_t candidate = 0; candidate <= maxRefs && found == UINT32_MAX; ++candidate)
-                    if ((next.active & (1u << candidate)) &&
-                        next.references[candidate].FrameNum == frame->unmarked[index])
-                        found = candidate;
-                if (found == UINT32_MAX) continue;
-                next.active &= ~(1u << found);
-                next.references[found] = (StdVideoDecodeH264ReferenceInfo){0};
-            }
-            if ((uint32_t)__builtin_popcount(next.active) >= maxRefs)
-                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
-        } else if ((uint32_t)__builtin_popcount(next.active) == maxRefs) {
-            /* H.264 8.2.5.3: sliding-window eviction when DPB is full. */
-            uint32_t oldest = UINT32_MAX;
-            uint32_t age = 0;
-            for (uint32_t index = 0; index <= maxRefs; ++index) {
-                if (!(next.active & (1u << index)) ||
-                    next.references[index].flags.used_for_long_term_reference)
-                    continue;
-                const uint32_t difference = (frameNum + maxFrameNum - next.references[index].FrameNum) % maxFrameNum;
-                if (difference > age) {
-                    oldest = index;
-                    age = difference;
-                }
-            }
-            if (oldest == UINT32_MAX) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
-            next.active &= ~(1u << oldest);
-            next.references[oldest] = (StdVideoDecodeH264ReferenceInfo){0};
-        }
-        next.active |= 1u << slot;
         next.references[slot] = frame->reference;
         next.lastReference = frame->std.frame_num;
+        if (frame->hasAdaptiveMarking) {
+            h264_adaptive_marking(&next, maxRefs, slot, frame);
+            if ((uint32_t)__builtin_popcount(next.active) >= maxRefs)
+                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        } else if (!h264_slide_window(&next, maxRefs, frameNum, maxFrameNum)) {
+            return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+        }
+        next.active |= 1u << slot;
     }
     next.hasLastSetupSlot = true;
     next.lastSetupSlot = (uint8_t)slot;
@@ -1321,6 +1416,9 @@ VkResult garnet_vt_record_h264(const struct garnet_video_device *device, const s
     if (!activeSps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     const uint32_t maxRefs = activeSps->max_num_ref_frames;
     const bool reset = frame.std.flags.IdrPicFlag;
+    struct garnet_vt_h264_dpb filled = *state;
+    if (!h264_fill_frame_num_gap(activeSps, &frame, &filled)) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+    state = &filled;
     const uint32_t active = reset ? 0 : state->active;
     if (active >> (maxRefs + 1) || (uint32_t)__builtin_popcount(active) > maxRefs || (!frame.std.flags.is_intra && !active))
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -1419,6 +1517,10 @@ VkResult garnet_vt_h264_plan_frame(const struct garnet_vt_h264_parameters *param
     const uint32_t maxRefs = activeSps->max_num_ref_frames;
     if (maxRefs > 16u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     const bool reset = plan->picture.std.flags.IdrPicFlag != 0;
+    struct garnet_vt_h264_dpb filled = *state;
+    if (!h264_fill_frame_num_gap(activeSps, &plan->picture, &filled))
+        return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+    state = &filled;
     const uint32_t active = reset ? 0u : state->active;
     if ((active >> (maxRefs + 1u)) || (uint32_t)__builtin_popcount(active) > maxRefs ||
         (!plan->picture.std.flags.is_intra && !active))

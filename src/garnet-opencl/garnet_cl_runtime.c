@@ -317,7 +317,8 @@ cl_int clGetDeviceInfo(cl_device_id device, cl_device_info param_name, size_t pa
         case CL_DEVICE_MAX_CLOCK_FREQUENCY:
             RET_VAL(cl_uint, vk->max_clock_mhz);
         case CL_DEVICE_ADDRESS_BITS:
-            RET_VAL(cl_uint, 64u);
+            /* the size of size_t in kernels: clspv targets 32-bit addressing unless told otherwise */
+            RET_VAL(cl_uint, 32u);
         case CL_DEVICE_MAX_READ_IMAGE_ARGS:
             RET_VAL(cl_uint, 128u);
         case CL_DEVICE_MAX_WRITE_IMAGE_ARGS:
@@ -343,7 +344,7 @@ cl_int clGetDeviceInfo(cl_device_id device, cl_device_info param_name, size_t pa
         case CL_DEVICE_IMAGE_BASE_ADDRESS_ALIGNMENT:
             RET_VAL(cl_uint, 256u);
         case CL_DEVICE_MAX_PARAMETER_SIZE:
-            RET_VAL(size_t, vk->max_push_constant_size >= 1024u ? vk->max_push_constant_size : 1024u);
+            RET_VAL(size_t, GARNET_SPV_MAX_POD_BYTES);
         case CL_DEVICE_MAX_SAMPLERS:
             RET_VAL(cl_uint, 16u);
         case CL_DEVICE_MEM_BASE_ADDR_ALIGN:
@@ -1145,6 +1146,11 @@ cl_int clEnqueueBarrierWithWaitList(cl_command_queue command_queue, cl_uint num_
 
 /* Sampler API */
 
+static void destroy_vk_samplers(garnet_vk_device *vk, VkSampler sampler, VkSampler normalized) {
+    if (normalized != sampler) vk->fn.destroy_sampler(vk->device, normalized, NULL);
+    vk->fn.destroy_sampler(vk->device, sampler, NULL);
+}
+
 static VkSamplerAddressMode map_cl_address_mode(cl_addressing_mode mode) {
     switch (mode) {
         case CL_ADDRESS_REPEAT:
@@ -1237,16 +1243,26 @@ cl_sampler clCreateSamplerWithProperties(cl_context context, const cl_sampler_pr
         return NULL;
     }
 
+    VkSampler vk_normalized = vk_sampler;
+    if (!normalized) {
+        sci.unnormalizedCoordinates = VK_FALSE;
+        if (vk->fn.create_sampler(vk->device, &sci, NULL, &vk_normalized) != VK_SUCCESS) {
+            vk->fn.destroy_sampler(vk->device, vk_sampler, NULL);
+            if (errcode_ret) *errcode_ret = CL_OUT_OF_RESOURCES;
+            return NULL;
+        }
+    }
+
     struct _cl_sampler *s = (struct _cl_sampler *)calloc(1u, sizeof(*s));
     if (!s) {
-        vk->fn.destroy_sampler(vk->device, vk_sampler, NULL);
+        destroy_vk_samplers(vk, vk_sampler, vk_normalized);
         if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY;
         return NULL;
     }
     if (prop_count > 0u) {
         s->properties = (cl_sampler_properties *)malloc(prop_count * sizeof(cl_sampler_properties));
         if (!s->properties) {
-            vk->fn.destroy_sampler(vk->device, vk_sampler, NULL);
+            destroy_vk_samplers(vk, vk_sampler, vk_normalized);
             free(s);
             if (errcode_ret) *errcode_ret = CL_OUT_OF_HOST_MEMORY;
             return NULL;
@@ -1263,6 +1279,14 @@ cl_sampler clCreateSamplerWithProperties(cl_context context, const cl_sampler_pr
     s->addressing_mode = addr_mode;
     s->filter_mode = filter_mode;
     s->vk_sampler = vk_sampler;
+    s->vk_sampler_normalized = vk_normalized;
+    s->spv_mask = (normalized ? GARNET_SPV_SAMPLER_NORMALIZED : 0u) |
+                  (filter_mode == CL_FILTER_LINEAR ? GARNET_SPV_SAMPLER_LINEAR : GARNET_SPV_SAMPLER_NEAREST) |
+                  (addr_mode == CL_ADDRESS_CLAMP_TO_EDGE     ? GARNET_SPV_SAMPLER_CLAMP_TO_EDGE
+                   : addr_mode == CL_ADDRESS_CLAMP           ? GARNET_SPV_SAMPLER_CLAMP
+                   : addr_mode == CL_ADDRESS_REPEAT          ? GARNET_SPV_SAMPLER_REPEAT
+                   : addr_mode == CL_ADDRESS_MIRRORED_REPEAT ? GARNET_SPV_SAMPLER_MIRRORED_REPEAT
+                                                             : 0u);
     clRetainContext(context);
 
     if (errcode_ret) *errcode_ret = CL_SUCCESS;
@@ -1291,7 +1315,7 @@ cl_int clReleaseSampler(cl_sampler sampler) {
     if (atomic_fetch_sub_explicit(&sampler->refcount, 1u, memory_order_acq_rel) == 1u) {
         cl_context ctx = sampler->context;
         garnet_vk_device *vk = garnet_cl_context_primary_vk(ctx);
-        if (vk && sampler->vk_sampler) vk->fn.destroy_sampler(vk->device, sampler->vk_sampler, NULL);
+        if (vk) destroy_vk_samplers(vk, sampler->vk_sampler, sampler->vk_sampler_normalized);
         free(sampler->properties);
         sampler->magic = 0u;
         free(sampler);

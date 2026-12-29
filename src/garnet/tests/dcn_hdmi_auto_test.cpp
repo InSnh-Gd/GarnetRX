@@ -520,7 +520,11 @@ void test_dynamic_crb_det_arbitration() {
 	expect(!det0_compatible_for_secondary(0x00000909u, 0x80040101u, 3u, 3u),
 	       "COMPBUF CONFIG_ERROR bit 31 rejected");
 	expect(!det0_compatible_for_secondary(0x00000202u, 0x00040101u, 3u, 3u),
-	       "under-minimum primary DET (< 3 segs) rejected");
+	       "under-minimum primary DET (< explicit 3 segs) rejected");
+	expect(det0_compatible_for_secondary(0x00000202u, 0x00041010u),
+	       "default kMinPrimaryDetSegs=2 accepts 1080p DML2.1 primary DET0=2 with compbuf=16 + sec=3");
+	expect(!det0_compatible_for_secondary(0x00000101u, 0x00040101u),
+	       "primary DET0=1 below kMinPrimaryDetSegs=2 rejected");
 
 	// 2. Arbitrate dual-pipe CRB on non-OTG0 topology (primary=1, secondary=3) and program live mock HW.
 	{
@@ -1163,6 +1167,25 @@ void test_atombios_routing_dp_and_frl_budget() {
 		rdna4atom::FrlEncoderBudget b3 {};
 		expect(!allow_secondary_hdmi_frl(b3, /*primaryIsHdmiFrl=*/false, 0u, 1u, /*frlOptIn=*/false),
 		       "secondary HDMI stays TMDS when FRL opt-in is off");
+
+		const uint32_t none[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+		const uint32_t one[2] = { 0xFFFFFFFFu, 3u };
+		expect(hdmi_frl_free_for(1u, none, 2u), "a mode change may use FRL when no display runs it");
+		expect(hdmi_frl_free_for(3u, one, 2u), "the display that runs FRL may keep it");
+		expect(!hdmi_frl_free_for(1u, one, 2u), "another display running FRL leaves only TMDS");
+
+		expect(hdmi_frl_free_for_masks(1u, 0xFFFFFFFFu, 0u),
+		       "mask arbitration allows FRL when no head holds the FRL encoder");
+		expect(hdmi_frl_free_for_masks(2u, 2u, 0u),
+		       "mask arbitration allows primary FRL head to keep FRL on its own DIG");
+		expect(!hdmi_frl_free_for_masks(1u, 2u, 0u),
+		       "mask arbitration blocks secondary DIG when primary holds FRL");
+		expect(hdmi_frl_free_for_masks(3u, 0xFFFFFFFFu, (1u << 3u)),
+		       "mask arbitration allows secondary FRL head to keep FRL on its own DIG");
+		expect(!hdmi_frl_free_for_masks(1u, 0xFFFFFFFFu, (1u << 3u)),
+		       "mask arbitration blocks other DIG when secondary mask holds FRL");
+		expect(!hdmi_frl_free_for_masks(4u, 0xFFFFFFFFu, 0u),
+		       "mask arbitration rejects out-of-range DIG");
 	}
 
 	// 5. Secondary DP mode negotiation + board maxLinkRateMbps cap.
@@ -1306,6 +1329,14 @@ void test_dynamic_det_handoff_roundtrip() {
 		       dcc14.compbufSegs == 3u && dcc14.crbPlan.status == rdna4det::kOk &&
 		       dcc14.crbPlan.compbufSegs == 3u && dcc14.crbPlan.detSegs[0] == 4u,
 		       "single-head DCC COMPBUF=17 + DET0=4 shrinks COMPBUF to 3 for 2:1 ODM secondary=14");
+		const auto dml1080p = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(2u), false, 0xFFFFFFFFu, 0u, detReg(19u));
+		expect(dml1080p.feasible && dml1080p.needsShrink && dml1080p.targetPrimarySegs == 2u &&
+		       dml1080p.compbufSegs == 16u && dml1080p.crbPlan.status == rdna4det::kOk &&
+		       dml1080p.crbPlan.compbufSegs == 16u && dml1080p.crbPlan.detSegs[0] == 2u,
+		       "1080p primary at DET0=2 + COMPBUF=19 shrinks COMPBUF to 16 and coexists with secondary=3");
+		expect(primary_det_compatible_for_secondary(detReg(2u), false, 0u, detReg(16u)),
+		       "post-shrink 1080p primary DET0=2 + COMPBUF=16 is compatible with secondary=3");
 		const auto noRoom = plan_primary_det_shrink_for_secondary(
 		    0u, detReg(3u), false, 0xFFFFFFFFu, 0u, detReg(17u), 18u, 3u);
 		expect(!noRoom.feasible, "minCompbuf(1) + minPrimary(3) + secondary(18) > 21 fails closed");
@@ -3087,6 +3118,14 @@ void test_secondary_dp_ext_link_rate_hbr3() {
 	lttpr.lttprMaxLaneCount = 2u;
 	expect(rdna4modeset::effectiveMaxLanes(lttpr) == 2u,
 	       "effectiveMaxLanes clamps to LTTPR max lane count when present");
+	lttpr.lttprMaxLinkRate = 0x14u;
+	expect(rdna4modeset::effectiveMax8b10bRate(lttpr) == 0x14u,
+	       "effectiveMax8b10bRate clamps to LTTPR max link rate when present");
+	rdna4aux::DpcdCaps noRepeater = lttpr;
+	noRepeater.lttprPresent = false;
+	expect(rdna4modeset::maxSupportedPixelClockHz(lttpr, 0u, 0u) <
+	       rdna4modeset::maxSupportedPixelClockHz(noRepeater, 0u, 0u),
+	       "a slower repeater lowers the highest pixel clock the display offers");
 
 	// 2. Build a 2-block EDID: Block 0 DTD1 (non-preferred) has 4K@60Hz (533.25 MHz),
 	//    Block 1 DisplayID 2.0 Type VII has 5K@60Hz (5120x2880@60Hz, 940 MHz — fits HBR3 8bpc,

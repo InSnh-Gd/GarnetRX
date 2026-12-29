@@ -151,6 +151,26 @@ static void test_displayid_descriptor_layouts() {
 	expect_u("Type X RB3 hblank", t[0].hBlank, 96u);
 	expect_u("Type X RB3 refresh", (t[0].refreshMilliHz() + 500u) / 1000u, 300u);
 	const auto plain = rdna4edidmodes::makeCvtRbTiming(1920u, 1080u, 300u, false, 16u, 35u);
+	expect_u("RB2 vertical back porch is 6 lines", plain.vBlank - plain.vSyncOffset - plain.vSyncWidth, 6u);
+	expect_u("RB2 vertical sync is 8 lines", plain.vSyncWidth, 8u);
+	const auto rb2 = rdna4edidmodes::makeCvtRb2Timing(4096u, 2160u, 60u);
+	expect_u("RB2 4096x2160@60 vtotal matches DMT 0x57", static_cast<uint32_t>(rb2.vTotal()), 2222u);
+	expect_u("RB2 4096x2160@60 vfront matches DMT 0x57", rb2.vSyncOffset, 48u);
+	const auto rb1 = rdna4edidmodes::makeCvtRbTiming(1920u, 1200u, 60u, true);
+	expect_u("RB1 vfront", rb1.vSyncOffset, 3u);
+	expect_u("RB1 16:10 vsync", rb1.vSyncWidth, 6u);
+	const struct { uint16_t id; uint32_t w, h, hTotal, vTotal, hz; } dmt[] = {
+		{ 0x44u, 1920u, 1200u, 2080u, 1235u, 59950u }, { 0x45u, 1920u, 1200u, 2592u, 1245u, 59885u },
+		{ 0x4cu, 2560u, 1600u, 2720u, 1646u, 59972u }, { 0x4du, 2560u, 1600u, 3504u, 1658u, 59987u },
+		{ 0x57u, 4096u, 2160u, 4176u, 2222u, 60000u }, { 0x58u, 4096u, 2160u, 4176u, 2222u, 59940u },
+	};
+	for (const auto &d : dmt) {
+		rdna4edidmodes::DetailedTiming dt {};
+		expect(rdna4edidmodes::dmtTiming(d.id, dt), "DMT id known");
+		expect(dt.width == d.w && dt.height == d.h && dt.hTotal() == d.hTotal && dt.vTotal() == d.vTotal,
+		       "DMT geometry matches the VESA table");
+		expect(dt.refreshMilliHz() / 10u == d.hz / 10u, "DMT refresh matches the VESA table");
+	}
 	expect_u("Type X RB3 vblank", t[0].vBlank, plain.vBlank);
 	expect_u("Type X 4:2:0 entry refresh", (t[1].refreshMilliHz() + 500u) / 1000u, 60u);
 

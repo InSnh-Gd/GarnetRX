@@ -9,9 +9,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define GARNET_CL_PROBE_MAX_CANDIDATES 32u
 #define GARNET_CL_PROBE_PATH_MAX       512u
+
+/* The only compiler a release build runs: this library loads into other programs, so nothing the
+ * calling process or its user controls may choose what gets executed. */
+#define GARNET_CL_CLSPV_INSTALL_PATH "/Library/Application Support/Garnet/bin/clspv"
 
 /* OpenCL 3.0 requires a non-zero CL_DEVICE_MAX_CLOCK_FREQUENCY; use a conservative
  * 1000 MHz fallback when OS/driver telemetry and core-clock timestampPeriod are unavailable. */
@@ -183,8 +189,31 @@ static inline size_t garnet_cl_vk_collect_icd_candidates(
     return count;
 }
 
-/* Builds the ordered clspv discovery list.
- * Explicit GARNET_OPENCL_CLSPV or GARNET_CLSPV overrides are fail-closed. */
+/* True when `root` itself and every component of the absolute `path` below it belong to `owner`,
+ * are not writable by group or others and are not symlinks, and the last one is an executable
+ * regular file. Release code passes an empty root and uid 0. */
+static inline bool garnet_cl_probe_trusted_exec(const char *root, const char *path, uid_t owner) {
+    char full[GARNET_CL_PROBE_PATH_MAX];
+    if (!root || !path || path[0] != '/') return false;
+    const int n = snprintf(full, sizeof(full), "%s%s", root, path);
+    if (n <= 0 || (size_t)n >= sizeof(full)) return false;
+    for (size_t i = strlen(root); i <= (size_t)n; ++i) {
+        if (full[i] != '/' && full[i] != '\0') continue;
+        char part[GARNET_CL_PROBE_PATH_MAX];
+        const size_t len = i > 0u ? i : 1u; /* the root directory keeps its slash */
+        memcpy(part, full, len);
+        part[len] = '\0';
+        struct stat st;
+        if (lstat(part, &st) != 0 || st.st_uid != owner || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            return false;
+        }
+        if (i == (size_t)n ? !S_ISREG(st.st_mode) : !S_ISDIR(st.st_mode)) return false;
+    }
+    return access(full, X_OK) == 0;
+}
+
+/* Builds the ordered clspv discovery list. Release builds pass no environment values, leaving the
+ * installed compiler alone; test builds may add explicit overrides (fail-closed) and PATH. */
 static inline size_t garnet_cl_collect_clspv_candidates(
     const char *opencl_clspv_env,
     const char *garnet_clspv_env,
@@ -203,19 +232,8 @@ static inline size_t garnet_cl_collect_clspv_candidates(
         return count;
     }
 
-    garnet_cl_probe_push_unique(
-        out, max_out, &count,
-        "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/clspv");
-    garnet_cl_probe_push_unique(
-        out, max_out, &count,
-        "/Library/Application Support/Garnet/bin/clspv");
-    garnet_cl_probe_push_unique(
-        out, max_out, &count,
-        "/Library/Application Support/Garnet/clspv");
-    garnet_cl_probe_push_unique(out, max_out, &count, "/opt/garnet/bin/clspv");
-
+    garnet_cl_probe_push_unique(out, max_out, &count, GARNET_CL_CLSPV_INSTALL_PATH);
     garnet_cl_probe_append_dir_list(path_env, "clspv", out, max_out, &count);
-    garnet_cl_probe_push_unique(out, max_out, &count, "/usr/local/bin/clspv");
     return count;
 }
 

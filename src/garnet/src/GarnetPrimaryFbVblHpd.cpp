@@ -828,6 +828,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                 // Headless boot or port swap onto an unlit connector: perform AtomBIOS
                 // cold-bringup and fail closed (fDisplayConnected=false) if bringup fails.
                 fActiveOutput = rdna4aux::ActiveOutput {};
+                syncFrlDigAtomicLocked();
                 const uint32_t wantHpd = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
                 if (coldBringupPrimaryLocked(drv, wantHpd)) {
                     coldBroughtUp = true;
@@ -876,8 +877,14 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                             if (rdna4aux::dpcdRead(hw.auxIo, fActiveOutput.aux,
                                                    fActiveOutput.hpd,
                                                    rdna4hdcp::kDpcdDeviceServiceIrq, st, 4u)) {
-                                if ((st[0] & rdna4hdcp::kDpcdIrqCpBit) != 0u) {
+                                const uint8_t ack = st[0] & rdna4hdcp::kDpcdIrqCpBit;
+                                if (ack != 0u) {
                                     sawCpIrq = true;
+                                    // Write 1 to clear only the consumed CP_IRQ bit so unread bits
+                                    // (MST DOWN_REP/UP_REQ, AUTOMATED_TEST, SINK_SPECIFIC_IRQ) stay intact.
+                                    (void)rdna4aux::dpcdWrite(hw.auxIo, fActiveOutput.aux,
+                                                              fActiveOutput.hpd,
+                                                              rdna4hdcp::kDpcdDeviceServiceIrq, &ack, 1u);
                                 }
                                 const uint8_t lanes = (fTrainedLanes >= 1u && fTrainedLanes <= 4u)
                                                           ? fTrainedLanes

@@ -10,11 +10,23 @@ SIGN_ID ?= -
 SIGN_IDENTITY ?= $(SIGN_ID)
 GARNET_SIGN_CA_DIR ?=
 RCODESIGN ?= rcodesign
+PYTHON3 ?= python3
 
 CORE_SRCS := $(sort $(wildcard Sources/GarnetCore/*.swift))
 CLI_SRCS := $(sort $(wildcard Sources/GarnetCLI/*.swift))
 APP_SRCS := $(sort $(wildcard Sources/GarnetApp/*.swift))
 TEST_SRCS := $(sort $(wildcard Tests/GarnetCoreTests/*.swift))
+
+PINNED_ANCHOR_GEN := $(BUILD)/generated/GarnetPinnedRootAnchorGenerated.swift
+ifneq ($(strip $(GARNET_SIGN_CA_DIR)),)
+PINNED_ANCHOR_FLAGS := -DGARNET_HAS_PINNED_ROOT_ANCHOR
+PINNED_ANCHOR_SRCS := $(PINNED_ANCHOR_GEN)
+PINNED_ANCHOR_DEPS := $(PINNED_ANCHOR_GEN)
+else
+PINNED_ANCHOR_FLAGS :=
+PINNED_ANCHOR_SRCS :=
+PINNED_ANCHOR_DEPS :=
+endif
 
 CLI_BIN := $(BUILD)/garnetctl
 TEST_BIN := $(BUILD)/GarnetCoreTests
@@ -27,10 +39,18 @@ all: cli app
 $(BUILD):
 	mkdir -p $(BUILD)
 
+ifneq ($(strip $(GARNET_SIGN_CA_DIR)),)
+$(PINNED_ANCHOR_GEN): $(GARNET_SIGN_CA_DIR)/root.cert.pem scripts/gen_pinned_anchor.py | $(BUILD)
+	mkdir -p $(dir $@)
+	$(PYTHON3) -B scripts/gen_pinned_anchor.py \
+		--certificate "$(GARNET_SIGN_CA_DIR)/root.cert.pem" \
+		--out "$@"
+endif
+
 cli: $(CLI_BIN)
 
-$(CLI_BIN): $(CORE_SRCS) $(CLI_SRCS) | $(BUILD)
-	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(CLI_SRCS) \
+$(CLI_BIN): $(CORE_SRCS) $(PINNED_ANCHOR_DEPS) $(CLI_SRCS) | $(BUILD)
+	$(SWIFTC) $(SWIFT_FLAGS) $(PINNED_ANCHOR_FLAGS) $(CORE_SRCS) $(PINNED_ANCHOR_SRCS) $(CLI_SRCS) \
 		-framework Foundation -framework CoreGraphics -framework CryptoKit -framework IOKit -framework Security \
 		-o $@
 	strip -x $@
@@ -56,12 +76,12 @@ test: $(TEST_BIN)
 
 app: $(APP_BUNDLE)
 
-$(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist Resources/AppIcon.icns | $(BUILD)
+$(APP_BUNDLE): $(CORE_SRCS) $(PINNED_ANCHOR_DEPS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist Resources/AppIcon.icns | $(BUILD)
 	rm -rf $(APP_BUNDLE)
 	mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	cp Resources/Info.plist $(APP_BUNDLE)/Contents/Info.plist
 	cp Resources/AppIcon.icns $(APP_BUNDLE)/Contents/Resources/AppIcon.icns
-	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(APP_SRCS) \
+	$(SWIFTC) $(SWIFT_FLAGS) $(PINNED_ANCHOR_FLAGS) $(CORE_SRCS) $(PINNED_ANCHOR_SRCS) $(APP_SRCS) \
 		-framework SwiftUI -framework AppKit -framework Foundation -framework CryptoKit -framework IOKit -framework Security \
 		-o $(APP_BUNDLE)/Contents/MacOS/Garnet
 	strip -x $(APP_BUNDLE)/Contents/MacOS/Garnet

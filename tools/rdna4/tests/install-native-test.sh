@@ -588,6 +588,7 @@ elif mode == "add-payload-audio-opencl":
     ocl.mkdir(parents=True)
     (ocl / "libgarnetopencl.dylib").write_text("fixture library\n")
     (ocl / "garnet.icd").write_text("/usr/local/lib/libgarnetopencl.dylib\n")
+    (ocl / "clspv").write_text("fixture compiler\n")
     write_checksums(payload)
 elif mode == "check-audio-opencl-modes":
     hal = root / "Library/Audio/Plug-Ins/HAL"
@@ -600,6 +601,9 @@ elif mode == "check-audio-opencl-modes":
     assert_mode(audio / "Contents/Info.plist", 0o644)
     assert_mode(root / "usr/local/lib/libgarnetopencl.dylib", 0o755)
     assert_mode(root / "etc/OpenCL/vendors/garnet.icd", 0o644)
+    compiler = root / "Library/Application Support/Garnet/bin/clspv"
+    for path in (compiler.parent.parent, compiler.parent, compiler):
+        assert_mode(path, 0o755)
     assert_mode(support / "MANIFEST.txt", 0o644)
 elif mode == "check-vadriver-installed":
     va = root / "Library/GPUBundles/GarnetVADriver.bundle"
@@ -785,8 +789,12 @@ elif mode == "check-vulkan-installed":
         assert l1.is_symlink() and os.readlink(l1) == "/Library/Vulkan/lib/libvulkan.1.dylib"
         assert l0.is_symlink() and os.readlink(l0) == "/Library/Vulkan/lib/libvulkan.1.dylib"
 elif mode == "check-vulkan-uninstalled":
+    if sys.argv[3] == "all-owned":
+        assert not (root / "Library/Vulkan/icd.d").exists()
+    else:
+        assert (root / "Library/Vulkan/icd.d/other_icd.json").is_file()
     for rel in (
-        "Library/Vulkan/icd.d",
+        "Library/Vulkan/icd.d/radeon_icd.x86_64.json",
         "Library/Vulkan/lib",
         "Library/Vulkan/garnet-mvk-bridge",
         "Library/Vulkan/garnet-cxroot",
@@ -1666,7 +1674,9 @@ case_bootkc_install_full_sip() {
     cmp "$base/payload/optional/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio" \
         "$base/root/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio"
     check check-audio-opencl-modes
+    cmp "$base/payload/optional/opencl/clspv" "$base/root/Library/Application Support/Garnet/bin/clspv"
     chmod 700 "$base/root/etc/OpenCL" "$base/root/etc/OpenCL/vendors"
+    chmod 777 "$base/root/Library/Application Support/Garnet/bin"
     deploy install --mode bootkc
     check check-audio-opencl-modes
 }
@@ -1766,6 +1776,7 @@ case_vulkan_install_and_uninstall() {
     : > "$base/trace"
     deploy uninstall
     check check-vulkan-uninstalled all-owned
+    [ ! -e "$base/root/Library/Vulkan" ]
 }
 case_vulkan_preserve_foreign_usr_local() {
     fresh vulkan-preserve-foreign
@@ -1776,6 +1787,7 @@ case_vulkan_preserve_foreign_usr_local() {
 
     deploy install
     check check-vulkan-installed foreign-preserved
+    printf '{}\n' > "$base/root/Library/Vulkan/icd.d/other_icd.json"
     [ -f "$base/root/usr/local/lib/libvulkan.1.dylib" ] && [ ! -L "$base/root/usr/local/lib/libvulkan.1.dylib" ]
     [ "$(readlink "$base/root/usr/local/lib/libvulkan.dylib")" = /usr/local/Cellar/vulkan-loader/libvulkan.1.dylib ]
 

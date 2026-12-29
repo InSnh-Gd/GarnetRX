@@ -3196,7 +3196,8 @@ static void test_inband_param_sets_and_h264_mmco_dpb(void) {
     const uint32_t unmarkDist[] = { 1u };
     slen = build_h264_slice_mmco(sb + 4, sizeof(sb) - 4, 2, 1, 0, 0, 3, 12, true, unmarkDist, 1);
     assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &dpb, &plan) == VK_SUCCESS);
-    assert(plan.picture.hasAdaptiveMarking && plan.picture.unmarkedCount == 1 && plan.picture.unmarked[0] == 2u);
+    assert(plan.picture.hasAdaptiveMarking && plan.picture.markingCount == 1 &&
+           plan.picture.markings[0].operation == 1u && plan.picture.markings[0].target == 2u);
     assert(plan.setupSlot == 3u);
     assert((plan.nextDpb.active & (1u << 0)) != 0 && plan.nextDpb.references[0].FrameNum == 0u);
     assert((plan.nextDpb.active & (1u << 1)) != 0 && plan.nextDpb.references[1].FrameNum == 1u);
@@ -3207,6 +3208,109 @@ static void test_inband_param_sets_and_h264_mmco_dpb(void) {
     slen = build_h264_slice_mmco(sb + 4, sizeof(sb) - 4, 2, 1, 0, 0, 3, 12, true, NULL, 0);
     assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &dpb, &plan) ==
            VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
+}
+
+struct test_mark { uint32_t operation, first, second; };
+
+/* A P reference slice with the given memory management operations; "first" is coded as in the bitstream. */
+static size_t build_h264_marked_slice(uint8_t *out, size_t cap, uint32_t frameNum, uint32_t pocLsb,
+                                      const struct test_mark *marks, size_t count) {
+    struct bit_writer w = {0};
+    bw_ue(&w, 0); bw_ue(&w, 0); bw_ue(&w, 0); /* first_mb, P slice, PPS 0 */
+    bw_put(&w, frameNum, 4);
+    bw_put(&w, pocLsb, 4);
+    bw_put(&w, 0, 2); /* no override, no list modification */
+    bw_put(&w, count ? 1u : 0u, 1);
+    for (size_t i = 0; i < count; ++i) {
+        bw_ue(&w, marks[i].operation);
+        if (marks[i].operation != 5u) bw_ue(&w, marks[i].first);
+        if (marks[i].operation == 3u) bw_ue(&w, marks[i].second);
+    }
+    if (count) bw_ue(&w, 0);
+    bw_rbsp_trailing(&w);
+    const size_t len = w.bits / 8;
+    assert(1 + len <= cap);
+    out[0] = (2u << 5) | 1u;
+    memcpy(out + 1, w.data, len);
+    return 1 + len;
+}
+
+static void test_h264_long_term_marking_and_frame_num_gaps(void) {
+    uint8_t sps[128], pps[64], sb[128] = { 0, 0, 0, 1 };
+    const size_t spsLen = build_h264_sps(sps, sizeof(sps), 0, 20, 12, 3, false, false);
+    const size_t ppsLen = build_h264_pps(pps, sizeof(pps), 0, 0, false);
+    struct garnet_vt_h264_parameters params;
+    assert(garnet_vt_h264_parameters_init(&params, sps, spsLen, pps, ppsLen) == VK_SUCCESS);
+    struct garnet_vt_h264_native_plan plan;
+    struct garnet_vt_h264_dpb idr = {0}, dpb;
+    const uint32_t off = 0;
+    size_t len = build_h264_slice_mmco(sb + 4, sizeof(sb) - 4, 3, 5, 2, 0, 0, 0, false, NULL, 0);
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &idr, &plan) == VK_SUCCESS);
+    idr = plan.nextDpb;
+
+    /* fn=1 turns fn=0 into long-term index 1 and becomes index 0 itself. */
+    const struct test_mark assign[] = { { 4u, 2u, 0u }, { 3u, 0u, 1u }, { 6u, 0u, 0u } };
+    len = build_h264_marked_slice(sb + 4, sizeof(sb) - 4, 1, 2, assign, 3);
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &idr, &plan) == VK_SUCCESS);
+    dpb = plan.nextDpb;
+    assert(dpb.active == 3u && dpb.references[0].flags.used_for_long_term_reference && dpb.references[0].FrameNum == 1u);
+    assert(dpb.references[1].flags.used_for_long_term_reference && dpb.references[1].FrameNum == 0u);
+
+    /* The sliding window drops short-term frames only. */
+    for (uint32_t fn = 2; fn < 5u; ++fn) {
+        len = build_h264_marked_slice(sb + 4, sizeof(sb) - 4, fn, fn * 2u, NULL, 0);
+        assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &dpb, &plan) == VK_SUCCESS);
+        dpb = plan.nextDpb;
+        assert(__builtin_popcount(dpb.active) == 3 && (dpb.active & 3u) == 3u);
+        assert(dpb.references[plan.setupSlot].FrameNum == fn);
+    }
+
+    /* Drop long-term index 1; reuse of index 0 replaces its owner. */
+    const struct test_mark drop[] = { { 2u, 1u, 0u }, { 6u, 0u, 0u } };
+    len = build_h264_marked_slice(sb + 4, sizeof(sb) - 4, 5, 10, drop, 2);
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    assert((plan.nextDpb.active & 3u) == 0u && __builtin_popcount(plan.nextDpb.active) == 2);
+    assert(plan.nextDpb.references[plan.setupSlot].flags.used_for_long_term_reference);
+
+    /* A lower long-term limit frees the indices at or above it. */
+    const struct test_mark limit[] = { { 4u, 1u, 0u } };
+    len = build_h264_marked_slice(sb + 4, sizeof(sb) - 4, 5, 10, limit, 1);
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    assert((plan.nextDpb.active & 3u) == 2u);
+
+    /* Operation 5 acts like an IDR for every later frame. */
+    const struct test_mark clear[] = { { 5u, 0u, 0u } };
+    len = build_h264_marked_slice(sb + 4, sizeof(sb) - 4, 5, 10, clear, 1);
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    assert(plan.refCount == 3u && plan.picture.std.frame_num == 5u && plan.picture.std.PicOrderCnt[0] == 10);
+    dpb = plan.nextDpb;
+    assert(dpb.active == 1u << plan.setupSlot && dpb.references[plan.setupSlot].FrameNum == 0u &&
+           dpb.references[plan.setupSlot].PicOrderCnt[0] == 0);
+    len = build_h264_marked_slice(sb + 4, sizeof(sb) - 4, 1, 2, NULL, 0);
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    assert(plan.picture.std.PicOrderCnt[0] == 2);
+
+    /* A gap is an error unless the SPS allows it; then the missing frames take part in the window. */
+    len = build_h264_marked_slice(sb + 4, sizeof(sb) - 4, 3, 6, NULL, 0);
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &idr, &plan) != VK_SUCCESS);
+    params.spsList[0].flags.gaps_in_frame_num_value_allowed_flag = 1;
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &idr, &plan) == VK_SUCCESS);
+    assert(plan.refCount == 3u && plan.setupSlot == 3u);
+    assert(!plan.refInfos[0].flags.is_non_existing && plan.refInfos[1].flags.is_non_existing &&
+           plan.refInfos[1].FrameNum == 1u && plan.refInfos[2].flags.is_non_existing && plan.refInfos[2].FrameNum == 2u);
+    assert(plan.nextDpb.active == 0xeu && plan.nextDpb.lastReference == 3u);
+
+    /* A gap longer than the window, across the frame_num wrap, leaves only missing frames. */
+    dpb = plan.nextDpb;
+    len = build_h264_marked_slice(sb + 4, sizeof(sb) - 4, 1, 2, NULL, 0);
+    assert(garnet_vt_h264_plan_frame(&params, sb, 4 + len, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    assert(plan.refCount == 3u);
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        assert(plan.refInfos[i].flags.is_non_existing);
+        seen |= 1u << plan.refInfos[i].FrameNum;
+    }
+    assert(seen == ((1u << 14) | (1u << 15) | 1u));
 }
 
 static void test_presubmit_failure_dpb_mutation_matrix(void) {
@@ -3382,6 +3486,129 @@ static size_t build_av1_keyframe_obu_with_grain(uint8_t *out, size_t cap, uint32
     out[1] = (uint8_t)pLen;
     memcpy(out + 2, w.data, pLen);
     return pLen + 2;
+}
+
+/* A shown INTER or SWITCH frame without loop filter deltas. SWITCH carries no update_grain bit. */
+static size_t build_av1_inter_obu_with_grain(uint8_t *out, size_t cap, const struct garnet_vt_av1_parameters *params,
+                                             uint32_t width, uint32_t height, bool switchFrame, bool lossless,
+                                             uint16_t seed) {
+    struct bit_writer w = {0};
+    bw_put(&w, 0, 1); /* show_existing_frame */
+    bw_put(&w, switchFrame ? 3 : 1, 2);
+    bw_put(&w, 1, 1); /* show_frame */
+    if (!switchFrame) bw_put(&w, 0, 1); /* error_resilient_mode, implied by SWITCH */
+    bw_put(&w, 0, 1); /* disable_cdf_update */
+    bw_put(&w, 0, 1); /* allow_screen_content_tools */
+    if (!switchFrame) bw_put(&w, 0, 1); /* frame_size_override_flag, implied by SWITCH */
+    bw_put(&w, 0, 8); /* order_hint */
+    if (!switchFrame) {
+        bw_put(&w, 0, 3); /* primary_ref_frame */
+        bw_put(&w, 0xff, 8); /* refresh_frame_flags */
+    } else {
+        for (int r = 0; r < 8; ++r) bw_put(&w, 0, 8); /* ref_order_hint */
+    }
+    bw_put(&w, 0, 1); /* frame_refs_short_signaling */
+    for (int r = 0; r < 7; ++r) bw_put(&w, 0, 3);
+    if (switchFrame) {
+        bw_put(&w, width - 1u, params->sequence.frame_width_bits_minus_1 + 1u);
+        bw_put(&w, height - 1u, params->sequence.frame_height_bits_minus_1 + 1u);
+    }
+    bw_put(&w, 0, 1); /* render_and_frame_size_different */
+    bw_put(&w, 0, 1); /* allow_high_precision_mv */
+    bw_put(&w, 1, 1); /* is_filter_switchable */
+    bw_put(&w, 0, 1); /* is_motion_mode_switchable */
+    bw_put(&w, 0, 1); /* disable_frame_end_update_cdf */
+    bw_put(&w, 1, 1); /* uniform tiles */
+    if (width > 64u) bw_put(&w, 0, 1);
+    if (height > 64u) bw_put(&w, 0, 1);
+    bw_put(&w, lossless ? 0u : 100u, 8); /* base_q_idx */
+    bw_put(&w, 0, 3); /* delta_coded */
+    bw_put(&w, 0, 1); /* using_qmatrix */
+    bw_put(&w, 0, 1); /* segmentation_enabled */
+    if (!lossless) {
+        bw_put(&w, 0, 1); /* delta_q_present */
+        bw_put(&w, 0, 12); /* loop_filter_level */
+        bw_put(&w, 0, 3); /* sharpness */
+        bw_put(&w, 0, 1); /* loop_filter_delta_enabled */
+        bw_put(&w, 0, 1); /* tx_mode_select */
+    }
+    bw_put(&w, 0, 1); /* reference_select */
+    bw_put(&w, 0, 1); /* reduced_tx_set */
+    bw_put(&w, 0, 7); /* is_global */
+    bw_put(&w, 1, 1); /* apply_grain */
+    bw_put(&w, seed, 16);
+    if (!switchFrame) bw_put(&w, 1, 1); /* update_grain */
+    bw_put(&w, 1, 4); /* num_y_points */
+    bw_put(&w, 33, 8); bw_put(&w, 77, 8);
+    bw_put(&w, 1, 1); /* chroma_scaling_from_luma */
+    bw_put(&w, 1, 2); /* grain_scaling_minus_8 */
+    bw_put(&w, 0, 2); /* ar_coeff_lag */
+    bw_put(&w, 90, 8); bw_put(&w, 91, 8); /* cb and cr coefficients */
+    bw_put(&w, 1, 2); /* ar_coeff_shift_minus_6 */
+    bw_put(&w, 0, 2); /* grain_scale_shift */
+    bw_put(&w, 1, 1); /* overlap_flag */
+    bw_put(&w, 0, 1); /* clip_to_restricted_range */
+    while (w.bits & 7u) bw_put(&w, 0, 1);
+    bw_put(&w, 0xaabb, 16);
+    const size_t pLen = w.bits / 8;
+    assert(pLen < 128 && pLen + 2 <= cap);
+    out[0] = (6u << 3) | 0x02u;
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    return pLen + 2;
+}
+
+static void test_av1_switch_grain_and_lossless_filter_deltas(void) {
+    uint8_t obu[128], seqPayload[64];
+    size_t seqLen = 0;
+    struct garnet_vt_av1_parameters params;
+    build_av1_seq_obu_fg(obu, sizeof(obu), 640, 360, true, seqPayload, &seqLen);
+    assert(garnet_vt_av1_parse_sequence(&params, seqPayload, seqLen) == VK_SUCCESS);
+    struct garnet_vt_av1_dpb dpb = {0};
+    struct garnet_vt_av1_native_plan plans[2];
+    uint32_t count = 0;
+    size_t len = build_av1_keyframe_obu_with_grain(obu, sizeof(obu), 640, 360, 0x5A3Cu);
+    assert(garnet_vt_av1_plan_tu(&params, obu, len, (VkExtent2D){640, 360}, &dpb, plans, 2, &count, NULL) == VK_SUCCESS);
+    dpb = plans[0].nextDpb;
+
+    len = build_av1_inter_obu_with_grain(obu, sizeof(obu), &params, 640, 360, true, false, 0x7123u);
+    assert(garnet_vt_av1_plan_tu(&params, obu, len, (VkExtent2D){640, 360}, &dpb, plans, 2, &count, NULL) == VK_SUCCESS);
+    assert(count == 1u && plans[0].hasFilmGrain && plans[0].filmGrain.flags.update_grain);
+    assert(plans[0].filmGrain.grain_seed == 0x7123u && plans[0].filmGrain.num_y_points == 1u &&
+           plans[0].filmGrain.point_y_value[0] == 33u && plans[0].filmGrain.point_y_scaling[0] == 77u);
+
+    /* A lossless frame codes no deltas, so it must not pass on those of its primary reference. */
+    const unsigned ref = dpb.map[0];
+    dpb.slots[ref].filter.loop_filter_ref_deltas[1] = 7;
+    dpb.slots[ref].filter.loop_filter_mode_deltas[0] = 3;
+    len = build_av1_inter_obu_with_grain(obu, sizeof(obu), &params, 640, 360, false, false, 1u);
+    assert(garnet_vt_av1_plan_tu(&params, obu, len, (VkExtent2D){640, 360}, &dpb, plans, 2, &count, NULL) == VK_SUCCESS);
+    const StdVideoAV1LoopFilter *kept = &plans[0].nextDpb.slots[plans[0].setupSlot].filter;
+    assert(kept->loop_filter_ref_deltas[1] == 7 && kept->loop_filter_mode_deltas[0] == 3);
+    len = build_av1_inter_obu_with_grain(obu, sizeof(obu), &params, 640, 360, false, true, 1u);
+    assert(garnet_vt_av1_plan_tu(&params, obu, len, (VkExtent2D){640, 360}, &dpb, plans, 2, &count, NULL) == VK_SUCCESS);
+    const StdVideoAV1LoopFilter *reset = &plans[0].nextDpb.slots[plans[0].setupSlot].filter;
+    assert(reset->loop_filter_ref_deltas[0] == 1 && reset->loop_filter_ref_deltas[1] == 0 &&
+           reset->loop_filter_ref_deltas[4] == -1 && reset->loop_filter_mode_deltas[0] == 0);
+}
+
+static bool read_flat_sample(const void *sample, size_t offset, void *output, size_t length) {
+    memcpy(output, (const uint8_t *)sample + offset, length);
+    return true;
+}
+
+static void test_hevc_rasl_sample(void) {
+    /* SEI, then RASL_R and RASL_N slices, then an enhancement-layer TRAIL_R that does not count. */
+    const uint8_t rasl[] = { 0, 3, 39u << 1, 1u, 0xAA, 0, 3, 9u << 1, 1u, 0xAA, 0, 3, 8u << 1, 1u, 0xAA,
+                             0, 3, 1u << 1, (1u << 3) | 1u, 0xAA };
+    const uint8_t mixed[] = { 0, 3, 9u << 1, 1u, 0xAA, 0, 3, 1u << 1, 1u, 0xAA };
+    const uint8_t radl[] = { 0, 3, 7u << 1, 1u, 0xAA };
+    assert(garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, rasl, sizeof(rasl)));
+    assert(!garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, mixed, sizeof(mixed)));
+    assert(!garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, radl, sizeof(radl)));
+    assert(!garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, rasl, 5u)); /* SEI only */
+    assert(!garnet_vt_nal_sample_is_rasl(2u, read_flat_sample, rasl, sizeof(rasl) - 1u)); /* truncated */
+    assert(!garnet_vt_nal_sample_is_rasl(3u, read_flat_sample, rasl, sizeof(rasl)));
 }
 
 static void test_screen_sharing_444_av1_grain_and_hevc_resize(void) {
@@ -4062,9 +4289,12 @@ int main(void) {
     test_native_dpb_planners_multi_idr_and_show_existing();
     puts("PASS 10/12 Native DPB planners: multi-IDR reset, AV1 hidden/show_existing_frame/resize, H.264 stale-slot pruning");
     test_inband_param_sets_and_h264_mmco_dpb();
+    test_h264_long_term_marking_and_frame_num_gaps();
     puts("PASS 11/12 In-band H.264/HEVC parameter set skipping and H.264 adaptive MMCO vs sliding-window DPB");
     test_presubmit_failure_dpb_mutation_matrix();
     puts("PASS 12/13 Pre-submit failure DPB mutation matrix and reset invariants across H.264/HEVC/VP9/AV1");
+    test_av1_switch_grain_and_lossless_filter_deltas();
+    test_hevc_rasl_sample();
     test_screen_sharing_444_av1_grain_and_hevc_resize();
     puts("PASS 13/14 Screen Sharing pixel-rate, 4:4:4 probe, AV1 film grain meta, HEVC BLA+LTR & mid-stream resize");
     test_h264_idr_resize_and_inband_sps_pps();

@@ -22,8 +22,12 @@
 #define GARNET_CL_MAX_SPIRV_BYTES (64u * 1024u * 1024u)
 
 static bool token_has_forbidden_chars(const char *tok) {
-    for (const unsigned char *p = (const unsigned char *)tok; *p; ++p) {
+    /* The compiler is started without a shell, so an expression is safe as the value of a macro. */
+    const char *value = strncmp(tok, "-D", 2u) == 0 ? strchr(tok, '=') : NULL;
+    for (const char *c = tok; *c; ++c) {
+        const unsigned char *p = (const unsigned char *)c;
         if (*p < 0x21u || *p > 0x7Eu) return true;
+        if (value && c > value && (*c == '(' || *c == ')' || *c == '*')) continue;
         switch (*p) {
             case ';':
             case '|':
@@ -90,28 +94,36 @@ static bool token_is_allowed_option(const char *tok) {
     return false;
 }
 
+/* Options that ask for nothing here: aliasing rules have been fixed since OpenCL 1.1. */
+static bool token_is_ignored_option(const char *tok) { return strcmp(tok, "-cl-strict-aliasing") == 0; }
+
 static bool parse_option_tokens(const char *options, char tokens[GARNET_CL_MAX_OPT_TOKENS][GARNET_CL_MAX_OPT_LEN],
                                 size_t *count_out) {
     *count_out = 0u;
     if (!options || options[0] == '\0') return true;
 
     const char *p = options;
+    size_t joined = 0u; /* length of a "-D" or "-I" whose value is the next word, as OpenCL writes them */
     while (*p) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
         const char *start = p;
         while (*p && !isspace((unsigned char)*p)) p++;
         const size_t len = (size_t)(p - start);
-        if (len == 0u || len >= GARNET_CL_MAX_OPT_LEN || *count_out >= GARNET_CL_MAX_OPT_TOKENS) {
-            return false;
-        }
+        if (*count_out >= GARNET_CL_MAX_OPT_TOKENS || len >= GARNET_CL_MAX_OPT_LEN - joined) return false;
         char *dst = tokens[*count_out];
-        memcpy(dst, start, len);
-        dst[len] = '\0';
+        memcpy(dst + joined, start, len);
+        dst[joined + len] = '\0';
+        if (joined == 0u && (strcmp(dst, "-D") == 0 || strcmp(dst, "-I") == 0)) {
+            joined = len;
+            continue;
+        }
+        joined = 0u;
+        if (token_is_ignored_option(dst)) continue;
         if (!token_is_allowed_option(dst)) return false;
         (*count_out)++;
     }
-    return true;
+    return joined == 0u;
 }
 
 bool garnet_cl_validate_build_options(const char *options) {
@@ -122,15 +134,23 @@ bool garnet_cl_validate_build_options(const char *options) {
 
 bool garnet_cl_compiler_available(char *path_out, size_t path_cap) {
     char candidates[GARNET_CL_PROBE_MAX_CANDIDATES][GARNET_CL_PROBE_PATH_MAX];
-    const size_t n = garnet_cl_collect_clspv_candidates(
-        getenv("GARNET_OPENCL_CLSPV"),
-        getenv("GARNET_CLSPV"),
-        getenv("PATH"),
-        candidates,
-        GARNET_CL_PROBE_MAX_CANDIDATES);
+    const char *opencl_env = NULL;
+    const char *garnet_env = NULL;
+    const char *path_env = NULL;
+#ifdef GARNET_OPENCL_TEST_CLSPV_LOOKUP /* set by tests/Makefile only */
+    opencl_env = getenv("GARNET_OPENCL_CLSPV");
+    garnet_env = getenv("GARNET_CLSPV");
+    path_env = getenv("PATH");
+#endif
+    const size_t n = garnet_cl_collect_clspv_candidates(opencl_env, garnet_env, path_env, candidates,
+                                                        GARNET_CL_PROBE_MAX_CANDIDATES);
     for (size_t i = 0u; i < n; ++i) {
         struct stat st;
-        if (stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode) && access(candidates[i], X_OK) == 0) {
+        const bool usable =
+            strcmp(candidates[i], GARNET_CL_CLSPV_INSTALL_PATH) == 0
+                ? garnet_cl_probe_trusted_exec("", candidates[i], 0)
+                : stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode) && access(candidates[i], X_OK) == 0;
+        if (usable) {
             if (path_out && path_cap > 0u) snprintf(path_out, path_cap, "%s", candidates[i]);
             return true;
         }
@@ -173,8 +193,9 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
     if (!garnet_cl_compiler_available(compiler_path, sizeof(compiler_path))) {
         if (log_out && log_cap > 0u) {
             snprintf(log_out, log_cap,
-                     "garnet-opencl: online OpenCL C compiler (clspv) unavailable; set GARNET_CLSPV (or put clspv on "
-                     "PATH) or use clCreateProgramWithIL with SPIR-V");
+                     "garnet-opencl: online OpenCL C compiler (clspv) unavailable; it has to be installed at "
+                     GARNET_CL_CLSPV_INSTALL_PATH " with every path component owned by root, not writable by "
+                     "others and not a symlink. clCreateProgramWithIL with SPIR-V needs no compiler");
         }
         return CL_COMPILER_NOT_AVAILABLE;
     }
@@ -215,12 +236,22 @@ cl_int garnet_cl_compile_opencl_c(const char *source, size_t source_len, const c
     }
 
     /* Build argv directly without any shell invocation */
-    char *argv[GARNET_CL_MAX_OPT_TOKENS + 6u];
+    char *argv[GARNET_CL_MAX_OPT_TOKENS + 9u];
     size_t argc = 0u;
     argv[argc++] = compiler_path;
     argv[argc++] = src_path;
     argv[argc++] = "-o";
     argv[argc++] = spv_path;
+    /* Without this clspv compiles get_global_offset() to 0 and ignores the enqueued offset. */
+    static char global_offset_flag[] = "-global-offset";
+    argv[argc++] = global_offset_flag;
+    /* Without region offsets (which clspv otherwise emits only from CL2.0 on) a range above the
+     * device's group-count limit cannot be split. */
+    static char region_offsets_flag[] = "-cl-arm-non-uniform-work-group-size";
+    argv[argc++] = region_offsets_flag;
+    /* without it clspv refuses 8 and 16-component vectors, which every OpenCL version has */
+    static char wide_vectors_flag[] = "-long-vector";
+    argv[argc++] = wide_vectors_flag;
     for (size_t i = 0u; i < opt_count; ++i) {
         argv[argc++] = opt_tokens[i];
     }

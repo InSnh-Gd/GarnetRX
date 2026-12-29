@@ -986,6 +986,51 @@ GARNET_CL_EXPORT cl_int clEnqueueMigrateMemObjects(cl_command_queue command_queu
                                                    cl_uint num_events_in_wait_list, const cl_event *event_wait_list,
                                                    cl_event *event);
 
+GARNET_CL_EXPORT cl_int clEnqueueFillImage(cl_command_queue command_queue, cl_mem image, const void *fill_color,
+                                           const size_t *origin, const size_t *region, cl_uint num_events_in_wait_list,
+                                           const cl_event *event_wait_list, cl_event *event);
+GARNET_CL_EXPORT cl_int clEnqueueCopyImageToBuffer(cl_command_queue command_queue, cl_mem src_image, cl_mem dst_buffer,
+                                                   const size_t *src_origin, const size_t *region, size_t dst_offset,
+                                                   cl_uint num_events_in_wait_list, const cl_event *event_wait_list,
+                                                   cl_event *event);
+GARNET_CL_EXPORT cl_int clEnqueueCopyBufferToImage(cl_command_queue command_queue, cl_mem src_buffer, cl_mem dst_image,
+                                                   size_t src_offset, const size_t *dst_origin, const size_t *region,
+                                                   cl_uint num_events_in_wait_list, const cl_event *event_wait_list,
+                                                   cl_event *event);
+GARNET_CL_EXPORT void *clEnqueueMapImage(cl_command_queue command_queue, cl_mem image, cl_bool blocking_map,
+                                         cl_map_flags map_flags, const size_t *origin, const size_t *region,
+                                         size_t *image_row_pitch, size_t *image_slice_pitch,
+                                         cl_uint num_events_in_wait_list, const cl_event *event_wait_list,
+                                         cl_event *event, cl_int *errcode_ret);
+
+/* Deprecated calls old applications still use */
+GARNET_CL_EXPORT cl_mem clCreateImage2D(cl_context context, cl_mem_flags flags, const cl_image_format *image_format,
+                                        size_t image_width, size_t image_height, size_t image_row_pitch, void *host_ptr,
+                                        cl_int *errcode_ret);
+GARNET_CL_EXPORT cl_mem clCreateImage3D(cl_context context, cl_mem_flags flags, const cl_image_format *image_format,
+                                        size_t image_width, size_t image_height, size_t image_depth,
+                                        size_t image_row_pitch, size_t image_slice_pitch, void *host_ptr,
+                                        cl_int *errcode_ret);
+GARNET_CL_EXPORT cl_int clEnqueueMarker(cl_command_queue command_queue, cl_event *event);
+GARNET_CL_EXPORT cl_int clEnqueueBarrier(cl_command_queue command_queue);
+GARNET_CL_EXPORT cl_int clEnqueueWaitForEvents(cl_command_queue command_queue, cl_uint num_events,
+                                               const cl_event *event_list);
+GARNET_CL_EXPORT cl_int clSetCommandQueueProperty(cl_command_queue command_queue, cl_command_queue_properties properties,
+                                                  cl_bool enable, cl_command_queue_properties *old_properties);
+
+/* Optional features this device reports as unsupported: these calls only return the error OpenCL 3.0 gives them */
+GARNET_CL_EXPORT cl_int clCreateSubDevices(cl_device_id in_device, const cl_device_partition_property *properties,
+                                           cl_uint num_devices, cl_device_id *out_devices, cl_uint *num_devices_ret);
+GARNET_CL_EXPORT cl_program clCreateProgramWithBuiltInKernels(cl_context context, cl_uint num_devices,
+                                                              const cl_device_id *device_list,
+                                                              const char *kernel_names, cl_int *errcode_ret);
+GARNET_CL_EXPORT void *clSVMAlloc(cl_context context, cl_bitfield flags, size_t size, cl_uint alignment);
+GARNET_CL_EXPORT void clSVMFree(cl_context context, void *svm_pointer);
+GARNET_CL_EXPORT cl_mem clCreatePipe(cl_context context, cl_mem_flags flags, cl_uint pipe_packet_size,
+                                     cl_uint pipe_max_packets, const cl_pipe_properties *properties,
+                                     cl_int *errcode_ret);
+GARNET_CL_EXPORT cl_int clSetKernelArgSVMPointer(cl_kernel kernel, cl_uint arg_index, const void *arg_value);
+
 #ifdef __cplusplus
 }
 #endif

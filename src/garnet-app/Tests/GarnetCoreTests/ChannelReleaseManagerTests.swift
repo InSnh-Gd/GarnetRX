@@ -142,11 +142,36 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     TARGET_SILICON=rdna4
     """
     let parsedManifest = try ChannelReleaseManager.parseManifest(manifestText)
-    check("MANIFEST.txt parser extracts format, channel, display version, and target silicon",
+    let betaManifestText = """
+    FORMAT=garnet-delivery-v1
+    GARNET_CHANNEL=beta
+    GARNET_VERSION=0.3.2b3
+    TARGET_SILICON=rdna4
+
+    SHA256 content files (SHA256SUMS also covers MANIFEST.txt):
+    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ./Garnet.kext/Contents/Info.plist
+    """
+    let rcManifestText = """
+    FORMAT=garnet-delivery-v1
+    CHANNEL=rc
+    GARNET_VERSION=0.3.2rc1
+    TARGET_SILICON=rdna4
+    """
+    let parsedBetaManifest = try ChannelReleaseManager.parseManifest(betaManifestText)
+    let parsedRCManifest = try ChannelReleaseManager.parseManifest(rcManifestText)
+    var rejectedUnknownChannel = false
+    do { _ = try ChannelReleaseManager.parseManifest("GARNET_CHANNEL=nightly\nGARNET_VERSION=0.3.2\n") }
+    catch ChannelReleaseError.invalidManifest(_) { rejectedUnknownChannel = true }
+    check("MANIFEST.txt parser extracts format, channel (including beta/rc and trailing SHA256 section), display version, and rejects unknown channels",
           parsedManifest.format == "garnet-delivery-v1"
           && parsedManifest.channel == .cuttingEdge
           && parsedManifest.displayVersion == "0.3.0-ce.20261203.3481c18"
-          && parsedManifest.targetSilicon == "rdna4")
+          && parsedManifest.targetSilicon == "rdna4"
+          && parsedBetaManifest.channel == .cuttingEdge
+          && parsedBetaManifest.displayVersion == "0.3.2b3"
+          && parsedRCManifest.channel == .cuttingEdge
+          && parsedRCManifest.displayVersion == "0.3.2rc1"
+          && rejectedUnknownChannel)
 
     // 3. SHA256SUMS verification, tamper detection, path traversal rejection, and symlink rejection.
     let bundleDir = workDir.appendingPathComponent("release-bundle")
@@ -230,6 +255,98 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
           && v030CE1.ceStamp == CuttingEdgeStamp(dateYYYYMMDD: 20261203, gitSha: "3481c18")
           && rejectedBadCE && rejectedUpperCESha)
 
+    // 4b. Compact Apple-style prerelease suffixes (0.3.2b3, 0.3.2a1, 0.3.2rc1, 0.3.2d1) and downgradeWarning.
+    let v032a1 = try GarnetReleaseVersion.parse("0.3.2a1")
+    let v032b2 = try GarnetReleaseVersion.parse("0.3.2b2")
+    let v032b3 = try GarnetReleaseVersion.parse("0.3.2b3")
+    let v032b3Tag = try GarnetReleaseVersion.parse("v0.3.2b3")
+    let v032b10 = try GarnetReleaseVersion.parse("0.3.2b10")
+    let v032d1 = try GarnetReleaseVersion.parse("0.3.2d1")
+    let v032rc1 = try GarnetReleaseVersion.parse("0.3.2rc1")
+    let v032GA = try GarnetReleaseVersion.parse("0.3.2")
+
+    var rejectedCompactBad = true
+    for badRaw in ["0.3.2b", "0.3.2x1", "0.3.02b3", "0.3.2b01", "0.3.2b3-rc.1"] {
+        do {
+            _ = try GarnetReleaseVersion.parse(badRaw)
+            rejectedCompactBad = false
+        } catch ChannelReleaseError.invalidVersionString(_) {}
+    }
+    check("GarnetReleaseVersion parses compact Apple-style prereleases (a/b/rc/d), orders 0.3.2b2 < 0.3.2b3 < 0.3.2b10 < 0.3.2rc1 < 0.3.2, and rejects malformed suffixes",
+          v032b3 == v032b3Tag
+          && v032b3.canonicalString == "0.3.2-beta.3"
+          && v032a1 < v032b2
+          && v032b2 < v032b3
+          && v032b3 < v032b10
+          && v032b10 < v032rc1
+          && v032d1 < v032GA
+          && v032rc1 < v032GA
+          && v032b3 < v032GA
+          && rejectedCompactBad)
+
+    let betaFeedJSON = """
+    [
+      {
+        "tag_name": "v0.3.2b2",
+        "name": "Garnet 0.3.2b2",
+        "prerelease": true,
+        "draft": false,
+        "html_url": "https://github.com/InSnh-Gd/GarnetRX/releases/tag/v0.3.2b2",
+        "published_at": "2026-12-20T10:00:00Z"
+      },
+      {
+        "tag_name": "v0.3.2b3",
+        "name": "Garnet 0.3.2b3",
+        "prerelease": true,
+        "draft": false,
+        "html_url": "https://github.com/InSnh-Gd/GarnetRX/releases/tag/v0.3.2b3",
+        "published_at": "2026-12-22T10:00:00Z"
+      }
+    ]
+    """
+    let bestBetaTag = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaFeedJSON.utf8), for: .cuttingEdge)
+    check("GitHub release feed parses v0.3.2b3 compact beta tags cleanly",
+          bestBetaTag.tagName == "v0.3.2b3"
+          && bestBetaTag.descriptor.version == v032b3
+          && bestBetaTag.descriptor.channel == .cuttingEdge)
+
+    // Downgrade warning behavior for 0.3.2b2 / 0.3.2b3 <-> 0.3.2 using beta/stable manifests.
+    let dgSysRoot = workDir.appendingPathComponent("downgrade-sysroot")
+    let dgEnv = HostEnvironment(sysRoot: dgSysRoot, runner: ChannelTestMockRunner(), effectiveUID: 501)
+    let dgInstalledManifest = dgEnv.url(forSystemPath: GarnetPaths.manifestPath)
+    try fm.createDirectory(at: dgInstalledManifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    let payload032b2 = workDir.appendingPathComponent("payload-032b2")
+    let payload032b3 = workDir.appendingPathComponent("payload-032b3")
+    let payload032GA = workDir.appendingPathComponent("payload-032ga")
+    try fm.createDirectory(at: payload032b2, withIntermediateDirectories: true)
+    try fm.createDirectory(at: payload032b3, withIntermediateDirectories: true)
+    try fm.createDirectory(at: payload032GA, withIntermediateDirectories: true)
+    try Data("FORMAT=garnet-delivery-v1\nGARNET_CHANNEL=beta\nGARNET_VERSION=0.3.2b2\n".utf8)
+        .write(to: payload032b2.appendingPathComponent("MANIFEST.txt"))
+    try Data("FORMAT=garnet-delivery-v1\nGARNET_CHANNEL=beta\nGARNET_VERSION=0.3.2b3\n".utf8)
+        .write(to: payload032b3.appendingPathComponent("MANIFEST.txt"))
+    try Data("FORMAT=garnet-delivery-v1\nGARNET_CHANNEL=stable\nGARNET_VERSION=0.3.2\n".utf8)
+        .write(to: payload032GA.appendingPathComponent("MANIFEST.txt"))
+
+    // Installed 0.3.2b3 -> candidate 0.3.2 (upgrade, no warning); candidate 0.3.2b2 (downgrade, warns).
+    try Data("FORMAT=garnet-delivery-v1\nGARNET_CHANNEL=beta\nGARNET_VERSION=0.3.2b3\n\nSHA256 content files (SHA256SUMS also covers MANIFEST.txt):\n".utf8)
+        .write(to: dgInstalledManifest)
+    let warnB3toGA = ChannelReleaseManager.downgradeWarning(payloadURL: payload032GA, env: dgEnv)
+    let warnB3toB2 = ChannelReleaseManager.downgradeWarning(payloadURL: payload032b2, env: dgEnv)
+
+    // Installed 0.3.2 -> candidate 0.3.2b3 (downgrade, warns); candidate 0.3.2 (same version, no warning).
+    try Data("FORMAT=garnet-delivery-v1\nGARNET_CHANNEL=stable\nGARNET_VERSION=0.3.2\n".utf8)
+        .write(to: dgInstalledManifest)
+    let warnGAtoB3 = ChannelReleaseManager.downgradeWarning(payloadURL: payload032b3, env: dgEnv)
+    let warnGAtoGA = ChannelReleaseManager.downgradeWarning(payloadURL: payload032GA, env: dgEnv)
+
+    check("downgradeWarning handles 0.3.2b3 -> 0.3.2 upgrades silently and warns on 0.3.2 -> 0.3.2b3 and 0.3.2b3 -> 0.3.2b2 downgrades",
+          warnB3toGA == nil
+          && (warnB3toB2?.contains("downgrade") ?? false)
+          && (warnGAtoB3?.contains("downgrade") ?? false)
+          && warnGAtoGA == nil)
+
     let instStable025 = ChannelReleaseDescriptor(version: v025, channel: .stable)
     let instCE1 = ChannelReleaseDescriptor(version: v030CE1, channel: .cuttingEdge)
     let candCE2 = ChannelReleaseDescriptor(version: v030CE2, channel: .cuttingEdge)
@@ -264,6 +381,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
         "garnetctl",
         "GarnetDisplayAudio.driver",
         "libgarnetopencl.dylib",
+        "clspv",
         "libgarnet_afmf_layer.dylib"
     ]
     let allRequiredPresent = requiredNames.allSatisfy { targetNames.contains($0) }
@@ -489,6 +607,12 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     // 8. ChannelCLIArgs parsing.
     let cliStatus = try ChannelCLIArgs.parse(["status", "--json", "--sysroot", "/tmp/sr"])
     let cliSet = try ChannelCLIArgs.parse(["set", "cutting-edge", "--json"])
+    let feedPage = URL(string: "https://api.github.com/repos/InSnh-Gd/GarnetRX/releases")!
+    let customFeed = URL(string: "https://example.com/feed.json")!
+    check("Release feed asks GitHub for 100 entries and leaves other feeds alone",
+          ChannelReleaseManager.releaseFeedPageURL(feedPage).absoluteString == feedPage.absoluteString + "?per_page=100"
+          && ChannelReleaseManager.releaseFeedPageURL(customFeed) == customFeed)
+
     let cliCheck = try ChannelCLIArgs.parse(["check", "--channel", "stable", "--releases-json", "/tmp/r.json", "--force-channel"])
     var rejectedBadChannel = false
     do { _ = try ChannelCLIArgs.parse(["set", "nightly"]) }

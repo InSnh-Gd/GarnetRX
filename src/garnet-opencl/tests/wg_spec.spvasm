@@ -1,0 +1,34 @@
+; Work-group size left to specialisation constants 0..2 (the layout an OpenCL C
+; kernel without reqd_work_group_size compiles to).
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "wg_spec" %gid
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %lx SpecId 0
+               OpDecorate %ly SpecId 1
+               OpDecorate %lz SpecId 2
+               OpDecorate %wgs BuiltIn WorkgroupSize
+               OpDecorate %arr ArrayStride 4
+               OpDecorate %st Block
+               OpMemberDecorate %st 0 Offset 0
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+      %v3u32 = OpTypeVector %u32 3
+         %lx = OpSpecConstant %u32 1
+         %ly = OpSpecConstant %u32 1
+         %lz = OpSpecConstant %u32 1
+        %wgs = OpSpecConstantComposite %v3u32 %lx %ly %lz
+     %p_in_v3 = OpTypePointer Input %v3u32
+        %arr = OpTypeRuntimeArray %u32
+         %st = OpTypeStruct %arr
+       %p_st = OpTypePointer StorageBuffer %st
+        %gid = OpVariable %p_in_v3 Input
+        %buf = OpVariable %p_st StorageBuffer
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

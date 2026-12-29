@@ -90,6 +90,7 @@ constexpr uint32_t kOptcWriteClearMask  = 0x80003C00u;
 // DCN 4.01 (dcn401_hubbub.h) full hardware CRB budget = 21 x 64 KiB segments (1344 KiB).
 // UEFI GOP conservative budget = 13 segments (832 KiB) for single-pipe legacy expand_single_pipe_det0.
 constexpr uint32_t kHardwareCrbBudgetSegs = 21u;       // DCN4_01_CRB_SIZE_KB (1344) / 64
+constexpr uint32_t kMinDmlDetSegs         = 2u;        // 128 KiB — DCN 4.01 DML2.1 minimum per dml2_core_dcn4_calcs.c
 constexpr uint32_t kDisp2DetSegs          = 3u;
 constexpr uint32_t kUefiCrbBudgetSegs     = 13u;
 constexpr uint32_t kTargetDet0Segs        = 9u;
@@ -458,7 +459,7 @@ inline CrbPlan plan_single_pipe_crb(uint32_t activePipe, uint32_t compbufSegs,
 	if (activePipe >= kNumPipes || compbufSegs >= kHardwareCrbBudgetSegs) return CrbPlan {};
 	const uint32_t avail = kHardwareCrbBudgetSegs - compbufSegs;
 	const uint32_t segs = (targetDetSegs == 0u) ? avail : targetDetSegs;
-	if (segs < kDisp2DetSegs || segs > avail) return CrbPlan {};
+	if (segs < kMinDmlDetSegs || segs > avail) return CrbPlan {};
 	uint32_t dets[kNumPipes] {};
 	dets[activePipe] = segs;
 	return plan_crb_distribution(1u << activePipe, compbufSegs, dets, false);
@@ -486,7 +487,7 @@ inline CrbPlan plan_odm_split_crb(uint32_t primaryPipe, uint32_t partnerPipe,
 	} else if (d0 == 0u) {
 		d0 = d1;
 	}
-	if (d0 < kDisp2DetSegs || d1 < kDisp2DetSegs || (d0 + d1) > avail) {
+	if (d0 < kMinDmlDetSegs || d1 < kMinDmlDetSegs || (d0 + d1) > avail) {
 		return CrbPlan {};
 	}
 	uint32_t dets[kNumPipes] {};
@@ -501,7 +502,7 @@ inline bool can_coexist_with_secondary(const Hw &hw,
                                        uint32_t primaryPipe,
                                        uint32_t secondaryPipe,
                                        uint32_t secondaryMinSegs = kDisp2DetSegs,
-                                       uint32_t primaryMinSegs = kDisp2DetSegs) {
+                                       uint32_t primaryMinSegs = kMinDmlDetSegs) {
 	if (!hw.rdSeg2 || primaryPipe >= kNumPipes || secondaryPipe >= kNumPipes ||
 	    primaryPipe == secondaryPipe || secondaryMinSegs == 0u || primaryMinSegs == 0u) {
 		return false;

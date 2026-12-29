@@ -4,6 +4,10 @@ import CryptoKit
 import GarnetCore
 #endif
 
+private final class BootKCRootPinRecorder: @unchecked Sendable {
+    var names: [String] = []
+}
+
 private final class BootKCRunnerTestMock: CommandRunning, @unchecked Sendable {
     var darwinRelease: String = "25.1.0"
     var optionsIoreg: String = "\"csr-active-config\" = <03000000>\n\"boot-args\" = \"-v amfi=0x80\"\n"
@@ -743,9 +747,12 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
           && statusFinal.nextAction == .completed
           && resetRemoved && statusReset.state == .notStarted)
 
-    // 12. BootKCMigrateCLIArgs parsing.
+    // 12. BootKCMigrateCLIArgs parsing (including --no-codesign-verify and --allow-untrusted-payload).
     let cliSt = try BootKCMigrateCLIArgs.parse(["status", "--config", "/Volumes/EFI", "--json"])
     let cliStage = try BootKCMigrateCLIArgs.parse(["stage", "--config", "/Volumes/EFI", "--payload", "/tmp/p", "--dry-run", "--without-hdau"])
+    let cliStageOverrides = try BootKCMigrateCLIArgs.parse([
+        "stage", "--config", "/Volumes/EFI", "--no-codesign-verify", "--allow-untrusted-payload"
+    ])
     let cliPurge = try BootKCMigrateCLIArgs.parse(["purge-legacy", "--dry-run", "--json"])
     let cliTighten = try BootKCMigrateCLIArgs.parse(["tighten-sip", "--config", "/Volumes/EFI", "--dry-run"])
     let cliReset = try BootKCMigrateCLIArgs.parse(["reset-state", "--json"])
@@ -764,6 +771,20 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
               includeOptionalHDAUKext: false,
               dryRun: true,
               sysRoot: nil,
+              noCodesignVerify: false,
+              allowUntrustedPayload: false,
+              allowNonRootSandbox: false,
+              json: false
+          )
+          && cliStageOverrides == .stage(
+              configPath: "/Volumes/EFI",
+              payloadPath: nil,
+              useAMFIAnchor: true,
+              includeOptionalHDAUKext: nil,
+              dryRun: false,
+              sysRoot: nil,
+              noCodesignVerify: true,
+              allowUntrustedPayload: true,
               allowNonRootSandbox: false,
               json: false
           )
@@ -772,6 +793,7 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
               dryRun: true,
               sysRoot: nil,
               noCodesignVerify: false,
+              allowUntrustedPayload: false,
               allowNonRootSandbox: false,
               json: true
           )
@@ -784,4 +806,144 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
           )
           && cliReset == .resetState(sysRoot: nil, allowNonRootSandbox: false, json: true)
           && rejectedMissingCfg && rejectedBadSub)
+
+    // 13. BootKCMigrationRunner Root-CA pin pinned Root CA validation before copying to EFI/OC/Kexts/.
+    let rootPin = GarnetPinnedRootAnchor(
+        rootCertDER: Data(repeating: 0x30, count: 128),
+        rootSPKIDER: Data(repeating: 0x55, count: 294),
+        rootSKIDHex: "0102030405060708090a0b0c0d0e0f1011121314"
+    )
+    let rootPinEFIRoot = workDir.appendingPathComponent("rootpin-efi/EFI/OC")
+    try fm.createDirectory(at: rootPinEFIRoot.appendingPathComponent("Kexts"), withIntermediateDirectories: true)
+    let rootPinConfig = rootPinEFIRoot.appendingPathComponent("config.plist")
+    try makeMigrationFixturePlist().write(to: rootPinConfig)
+
+    let rootPinSysRoot = workDir.appendingPathComponent("rootpin-sysroot")
+    try fm.createDirectory(at: rootPinSysRoot, withIntermediateDirectories: true)
+    let rootPinEnv = HostEnvironment(sysRoot: rootPinSysRoot, runner: runnerMock, effectiveUID: 501)
+
+    // Missing GarnetAnchorInjector.kext when pinned -> fails before mutating EFI/OC/Kexts/.
+    var rejectedMissingInj = false
+    do {
+        _ = try BootKCMigrationRunner.stageBootKC(
+            configURL: rootPinConfig,
+            payloadURL: runnerPayload,
+            useAMFIAnchor: true,
+            includeOptionalHDAUKext: false,
+            dryRun: false,
+            verifyCodeSignatures: true,
+            allowNonRootSandbox: true,
+            expectedRootAnchor: rootPin,
+            signerChainVerifier: { _, _ in },
+            env: rootPinEnv
+        )
+    } catch BootKCMigrationError.payloadVerificationFailed(_) {
+        rejectedMissingInj = true
+    }
+
+    // Add valid GarnetAnchorInjector.kext matching rootPin SPKI + SKID to a copy of runnerPayload.
+    let rootPinPayload = workDir.appendingPathComponent("rootpin-payload")
+    try fm.copyItem(at: runnerPayload, to: rootPinPayload)
+    let injDir = rootPinPayload.appendingPathComponent("optional/GarnetAnchorInjector.kext/Contents")
+    try fm.createDirectory(at: injDir, withIntermediateDirectories: true)
+    let skidData = Data([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+                         0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14])
+    func writeInjPlist(spki: Data) throws {
+        let p: [String: Any] = [
+            "CFBundleIdentifier": "org.garnet.anchor-injector",
+            "OSBundleRequired": "Root",
+            "OSBundleLibraries": ["org.b00t0x.AMFIAnchor": "0.1.0"],
+            "IOKitPersonalities": [
+                "org.garnet.anchor-injector": [
+                    "CFBundleIdentifier": "org.b00t0x.AMFIAnchor",
+                    "IOClass": "AMFIAnchorProvider",
+                    "AMFIAnchorConfig": [
+                        "SchemaVersion": 1,
+                        "Anchors": [
+                            "org.garnet.code-signing": [
+                                "Enabled": true,
+                                "SPKI": spki,
+                                "SKID": skidData
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        try PropertyListSerialization.data(fromPropertyList: p, format: .xml, options: 0)
+            .write(to: injDir.appendingPathComponent("Info.plist"))
+    }
+
+    // SPKI-swapped injector -> rejected before copying anything to EFI/OC/Kexts/.
+    try writeInjPlist(spki: Data(repeating: 0xAA, count: 294))
+    var rejectedSwappedInj = false
+    do {
+        _ = try BootKCMigrationRunner.stageBootKC(
+            configURL: rootPinConfig,
+            payloadURL: rootPinPayload,
+            useAMFIAnchor: true,
+            includeOptionalHDAUKext: false,
+            dryRun: false,
+            verifyCodeSignatures: true,
+            allowNonRootSandbox: true,
+            expectedRootAnchor: rootPin,
+            signerChainVerifier: { _, _ in },
+            env: rootPinEnv
+        )
+    } catch BootKCMigrationError.payloadVerificationFailed(_) {
+        rejectedSwappedInj = true
+    }
+
+    // Valid injector + failing BootKC kext signer chain -> rejected before copying anything to EFI/OC/Kexts/.
+    try writeInjPlist(spki: rootPin.rootSPKIDER)
+    var rejectedBadBootKCSigner = false
+    do {
+        _ = try BootKCMigrationRunner.stageBootKC(
+            configURL: rootPinConfig,
+            payloadURL: rootPinPayload,
+            useAMFIAnchor: true,
+            includeOptionalHDAUKext: false,
+            dryRun: false,
+            verifyCodeSignatures: true,
+            allowNonRootSandbox: true,
+            expectedRootAnchor: rootPin,
+            signerChainVerifier: { url, _ in
+                if url.lastPathComponent == "Garnet.kext" {
+                    throw PayloadVerifyError.failed("wrong signer on BootKC Garnet.kext")
+                }
+            },
+            env: rootPinEnv
+        )
+    } catch BootKCMigrationError.payloadVerificationFailed(_) {
+        rejectedBadBootKCSigner = true
+    }
+    let nothingCopiedBeforePass = !fm.fileExists(atPath: rootPinEFIRoot.appendingPathComponent("Kexts/Garnet.kext").path)
+
+    // Valid injector + passing signer chain (same Root CA as 0.3.2b3 -> 0.3.2 upgrade) -> succeeds and verifies all staged BootKC kexts!
+    let bootKCRecorder = BootKCRootPinRecorder()
+    let stagedPinned = try BootKCMigrationRunner.stageBootKC(
+        configURL: rootPinConfig,
+        payloadURL: rootPinPayload,
+        useAMFIAnchor: true,
+        includeOptionalHDAUKext: false,
+        dryRun: false,
+        verifyCodeSignatures: true,
+        allowNonRootSandbox: true,
+        expectedRootAnchor: rootPin,
+        signerChainVerifier: { url, _ in
+            bootKCRecorder.names.append(url.lastPathComponent)
+        },
+        env: rootPinEnv
+    )
+    let verifiedNames = bootKCRecorder.names
+    check("BootKCMigrationRunner validates pinned Root CA SPKI/SKID + BootKC kext signer chain before mutating EFI/OC/Kexts/",
+          rejectedMissingInj
+          && rejectedSwappedInj
+          && rejectedBadBootKCSigner
+          && nothingCopiedBeforePass
+          && stagedPinned.executed
+          && verifiedNames.contains("GarnetPCIBarCompat.kext")
+          && verifiedNames.contains("Garnet.kext")
+          && verifiedNames.contains("GarnetAccel.kext")
+          && fm.fileExists(atPath: rootPinEFIRoot.appendingPathComponent("Kexts/GarnetAnchorInjector.kext/Contents/Info.plist").path))
 }

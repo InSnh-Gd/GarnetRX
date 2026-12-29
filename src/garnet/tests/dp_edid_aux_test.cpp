@@ -58,6 +58,8 @@ struct FakeAuxHw {
 	uint8_t i2cOff = 0u;
 	bool ignoreSegment = false;
 	uint32_t deferEveryN = 0u;
+	uint32_t deferredWrites = 0u;
+	uint32_t statusUpdates = 0u;
 	uint32_t xferCount = 0u;
 	uint32_t shortReadBytes = 0u; // if non-zero, cap I2C reads to this chunk size
 	bool corruptNextBlockOnce = false;
@@ -91,6 +93,11 @@ struct FakeAuxHw {
 
 		if (deferEveryN && (xferCount % deferEveryN) == 0u) {
 			rxBuf[0] = (cmd & 0x80u) ? 0x20u : 0x80u; // AUX_DEFER (2) or I2C_DEFER (8)
+			if (cmd == 0x40u && len == 1u) {
+				++deferredWrites;
+				if (addr == 0x30u && !ignoreSegment) i2cSeg = txBuf[4];
+				if (addr == 0x50u) i2cOff = txBuf[4];
+			}
 			rxLen = 1u;
 			rxPos = 0u;
 			auxSwStat[inst] = 1u | (rxLen << 24);
@@ -121,6 +128,10 @@ struct FakeAuxHw {
 				rxBuf[1u + i] = v;
 			}
 			rxLen = 1u + len;
+		} else if (cmd == 0x60u || cmd == 0x20u) { // I2C write status update
+			++statusUpdates;
+			rxBuf[0] = len == 0u ? 0x00u : 0x10u;
+			rxLen = 1u;
 		} else if (cmd == 0x40u || cmd == 0x00u) { // I2C write
 			if (addr == 0x30u && len == 1u && !ignoreSegment) i2cSeg = txBuf[4];
 			if (addr == 0x50u && len == 1u) i2cOff = txBuf[4];
@@ -342,6 +353,8 @@ int main() {
 	expect_u("3-block E-DDC read succeeds despite DEFERs, short reads, and 1 checksum retry", rc, rdna4aux::kOk);
 	expect_u("3-block E-DDC length is 384 bytes", edidLen, 384u);
 	expect(!wrapped, "3-block read did not wrap");
+	expect(hw.deferredWrites > 0u && hw.statusUpdates == hw.deferredWrites,
+	       "a deferred I2C write is followed by a status update, not by the bytes again");
 	expect(hw.stopSeen, "I2C-over-AUX 0-byte STOP issued");
 	expect_u("AUX arbitration released after EDID read", hw.auxArb[1], 0u);
 	expect(std::memcmp(edid, hw.edid, 384u) == 0, "384-byte EDID matches sink byte-for-byte");

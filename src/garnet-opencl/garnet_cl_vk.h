@@ -93,12 +93,22 @@ typedef struct garnet_vk_dev_fns {
     PFN_vkCmdWriteTimestamp cmd_write_timestamp;
 } garnet_vk_dev_fns;
 
+typedef struct garnet_vk_buffer {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint64_t size;
+    void *mapped_ptr;
+    bool host_visible;
+    bool host_cached;
+} garnet_vk_buffer;
+
 typedef struct garnet_vk_device {
     VkPhysicalDevice physical;
     VkDevice device;
     VkQueue compute_queue;
     VkCommandPool command_pool;
     VkDescriptorPool descriptor_pool;
+    garnet_vk_buffer null_buffer; /* bound for a buffer argument set to NULL */
     pthread_mutex_t queue_lock;
     garnet_vk_dev_fns fn;
 
@@ -117,6 +127,7 @@ typedef struct garnet_vk_device {
     uint32_t subgroup_size;
     uint32_t max_work_group_size;
     uint32_t max_work_item_sizes[3];
+    uint32_t max_work_group_count[3]; /* per vkCmdDispatch */
     uint32_t max_push_constant_size;
     uint64_t global_mem_size;
     uint64_t max_mem_alloc_size;
@@ -132,6 +143,9 @@ typedef struct garnet_vk_device {
     bool has_int64;
     bool has_int64_atomics;
     bool has_subgroups;
+    /* SPIR-V capabilities a module may declare: what the enabled features and properties cover */
+    uint32_t spirv_caps[64];
+    uint32_t spirv_cap_count;
 
     VkPhysicalDeviceMemoryProperties mem_props;
 } garnet_vk_device;
@@ -145,14 +159,6 @@ typedef struct garnet_vk_instance {
     bool initialized;
 } garnet_vk_instance;
 
-typedef struct garnet_vk_buffer {
-    VkBuffer buffer;
-    VkDeviceMemory memory;
-    uint64_t size;
-    void *mapped_ptr;
-    bool host_visible;
-} garnet_vk_buffer;
-
 typedef struct garnet_vk_image {
     VkImage image;
     VkImageView view;
@@ -163,10 +169,12 @@ typedef struct garnet_vk_image {
     uint32_t height;
     uint32_t depth;
     uint32_t array_layers;
+    bool is_array; /* origin[2] and region[2] of a copy count layers */
     uint32_t element_size;
 } garnet_vk_image;
 
 typedef struct garnet_vk_desc_binding {
+    uint32_t set; /* below the set_count of the dispatch */
     uint32_t binding;
     VkDescriptorType type;
     VkBuffer buffer;
@@ -197,19 +205,30 @@ bool garnet_vk_buffer_fill(garnet_vk_device *dev, garnet_vk_buffer *dst, uint64_
                            const void *pattern, size_t pattern_size, bool profile, garnet_vk_dispatch_timestamps *ts);
 
 bool garnet_vk_image_create(garnet_vk_device *dev, VkImageType type, VkFormat format, uint32_t width, uint32_t height,
-                            uint32_t depth, uint32_t layers, uint32_t elem_size, garnet_vk_image *out);
+                            uint32_t depth, uint32_t layers, bool is_array, uint32_t elem_size, garnet_vk_image *out);
 void garnet_vk_image_destroy(garnet_vk_device *dev, garnet_vk_image *img);
 bool garnet_vk_image_transfer(garnet_vk_device *dev, garnet_vk_image *img, const size_t origin[3],
                               const size_t region[3], size_t row_pitch, size_t slice_pitch, void *host_ptr,
                               bool is_write, bool profile, garnet_vk_dispatch_timestamps *ts);
+/* Tightly packed; offset is a multiple of the texel size. */
+bool garnet_vk_image_buffer_copy(garnet_vk_device *dev, garnet_vk_image *img, const size_t origin[3],
+                                 const size_t region[3], garnet_vk_buffer *buf, uint64_t offset, bool to_image,
+                                 bool profile, garnet_vk_dispatch_timestamps *ts);
 bool garnet_vk_image_copy(garnet_vk_device *dev, garnet_vk_image *src, const size_t src_origin[3],
                           garnet_vk_image *dst, const size_t dst_origin[3], const size_t region[3], bool profile,
                           garnet_vk_dispatch_timestamps *ts);
 
+typedef struct garnet_vk_ndrange {
+    uint32_t groups[3]; /* of the whole range; recorded in parts if above the device limit */
+    size_t local[3];
+    size_t offset[3]; /* global_work_offset; clspv expects it inside the region offset */
+    const garnet_spv_ndrange *layout; /* where the part offsets go in the push constants */
+} garnet_vk_ndrange;
+
 bool garnet_vk_compute_dispatch(garnet_vk_device *dev, VkPipeline pipeline, VkPipelineLayout pipeline_layout,
-                                VkDescriptorSetLayout desc_layout, const garnet_vk_desc_binding *bindings,
-                                uint32_t binding_count, const void *push_data, uint32_t push_size, uint32_t group_x,
-                                uint32_t group_y, uint32_t group_z, bool profile, garnet_vk_dispatch_timestamps *ts);
+                                const VkDescriptorSetLayout *set_layouts, uint32_t set_count,
+                                const garnet_vk_desc_binding *bindings, uint32_t binding_count, const void *push_data, uint32_t push_size,
+                                const garnet_vk_ndrange *range, bool profile, garnet_vk_dispatch_timestamps *ts);
 
 uint64_t garnet_cl_monotonic_ns(void);
 

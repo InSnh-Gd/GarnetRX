@@ -263,6 +263,7 @@ API_AVAILABLE(macos(26.0))
                         maxCount:(uint32_t)maxCount
                         retained:(nonnull NSMutableArray *)retained;
 - (void)rdna4Unsubmit;
+- (nonnull RDNA4MTL4CommandBuffer *)rdna4DetachSubmission;
 - (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs;
 - (VkResult)rdna4CollectExtWaits:(nonnull rdna4mtl4_ext_wait_list *)outWaits;
 - (void)rdna4BeginAsyncResSyncCommit;
@@ -483,6 +484,36 @@ API_AVAILABLE(macos(26.0))
 
 - (void)rdna4Unsubmit { @synchronized (self) { [_allocator rdna4Unsubmit:&_recording]; } }
 
+// Move everything the GPU still needs into a second object. The app may begin this command buffer
+// again as soon as commit returns, with a different allocator for each frame in flight.
+- (nonnull RDNA4MTL4CommandBuffer *)rdna4DetachSubmission {
+    RDNA4MTL4CommandBuffer *submission = [[RDNA4MTL4CommandBuffer alloc] initWithDevice:_device];
+    submission.label = self.label;
+    @synchronized (self) {
+        rdna4mtl4_command_detach(&_recording, &submission->_recording);
+        submission->_allocator = _allocator;
+        submission->_renderChain = _renderChain;
+        submission->_residency = _residency;
+        submission->_resources = _resources;
+        submission->_encoderRecordings = _encoderRecordings;
+        submission->_lastSegmentCount = _lastSegmentCount;
+        submission->_lastUsedCompute = _lastUsedCompute;
+        submission->_logState = _logState;
+        submission->_logRingBuf = _logRingBuf;
+        submission->_logDicts = _logDicts;
+        _allocator = nil;
+        _renderChain = (rdna4mtl4_render_chain_entry){0};
+        _residency = nil;
+        _resources = nil;
+        _encoderRecordings = nil;
+        _activeRecording = nil;
+        _logState = nil;
+        _logRingBuf = nil;
+        _logDicts = nil;
+    }
+    return submission;
+}
+
 - (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs {
     @synchronized (self) {
         for (RDNA4CommandBuffer *rec in _encoderRecordings) [rec rdna4CollectMetal4SurfaceIDs:surfaceIDs];
@@ -499,15 +530,8 @@ API_AVAILABLE(macos(26.0))
             for (uint32_t i = 0u; i < n; ++i) {
                 if (!rdna4mtl4_ext_wait_add(outWaits, sems[i], vals[i], stages[i], false)) {
                     if (RDNA4R.ok && RDNA4R.coreDev.vk.wait_semaphores) {
-                        VkSemaphoreWaitInfo wi = {
-                            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                            .semaphoreCount = 1u,
-                            .pSemaphores = &sems[i],
-                            .pValues = &vals[i],
-                        };
-                        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-                        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
-                        if (wr == VK_ERROR_DEVICE_LOST) return wr;
+                        VkResult wr = rdna4_wait_timelines(1u, &sems[i], &vals[i]);
+                        if (wr == VK_ERROR_DEVICE_LOST || (wr != VK_SUCCESS && !rdna4_is_ws())) return wr;
                     }
                 }
             }
@@ -892,7 +916,7 @@ GARNET_INTERNAL NSArray *rdna4_mtl4_queue_residency_snapshots(id device) {
 
 static VkResult rdna4_mtl4_wait_external_fences(NSArray<RDNA4FenceCheckpoint *> *waits, _Atomic int *queueFault) {
     if (!waits.count) return VK_SUCCESS;
-    const uint64_t deadline = rdna4_now() + UINT64_C(60000000000);
+    const uint64_t deadline = rdna4_now() + GM_TL_WAIT_STALL_NS;
     useconds_t delayUs = 100;
     for (;;) {
         VkResult fault = (VkResult)atomic_load(queueFault);
@@ -943,7 +967,7 @@ static uint32_t rdna4_mtl4_validate_drawable(id<MTLDrawable> _Nullable drawable,
 
 static VkResult rdna4_mtl4_wait_surface(uint32_t surfaceID, uint64_t targetSeq, _Atomic int *queueFault) {
     if (!surfaceID || !targetSeq) return VK_SUCCESS;
-    const uint64_t deadline = rdna4_now() + UINT64_C(60000000000);
+    const uint64_t deadline = rdna4_now() + GM_TL_WAIT_STALL_NS;
     pthread_mutex_lock(&rdna4_mtl4_surfaces_lock);
     VkResult result = VK_SUCCESS;
     for (;;) {
@@ -1163,6 +1187,9 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                 if (cp) [externalWaits addObject:cp];
             }
         }
+        // The batch is accepted: from here on it works on the submissions, not on the app's objects.
+        for (NSUInteger index = 0; index < count; ++index)
+            batch[index] = [batch[index] rdna4DetachSubmission];
         for (RDNA4ResidencySet *set in _residency) [retained addObject:[set rdna4CommittedSnapshot]];
         NSMutableSet<NSNumber *> *touchedSurfaces = [NSMutableSet set];
         for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4CollectSurfaceIDs:touchedSurfaces];
@@ -1332,15 +1359,11 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                                                         extWaits.vals[ew], extWaits.stages[ew],
                                                         isComp ? true : false)) {
                                 if (RDNA4R.coreDev.vk.wait_semaphores) {
-                                    VkSemaphoreWaitInfo wi = {
-                                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                                        .semaphoreCount = 1u,
-                                        .pSemaphores = &extWaits.sems[ew],
-                                        .pValues = &extWaits.vals[ew],
-                                    };
-                                    const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
-                                    VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
-                                    if (wr == VK_ERROR_DEVICE_LOST) { result = wr; break; }
+                                    VkResult wr = rdna4_wait_timelines(1u, &extWaits.sems[ew], &extWaits.vals[ew]);
+                                    if (wr == VK_ERROR_DEVICE_LOST || (wr != VK_SUCCESS && !rdna4_is_ws())) {
+                                        result = wr;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1430,10 +1453,10 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
                 double times[2] = {0};
                 uint64_t retiredHost = 0;
                 if (retired == VK_SUCCESS) {
-                    const uint64_t retireWaitNs = rdna4_is_ws()
-                        ? GM_AZERO_DRAIN_BUDGET_WS_NS
-                        : UINT64_C(30000000000);
-                    retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, retireWaitNs);
+                    const BOOL isWs = rdna4_is_ws();
+                    retired = isWs
+                        ? RDNA4R.coreDev.vk.wait_for_fences(RDNA4R.coreDev.dev, 1u, &fence, VK_TRUE, GM_AZERO_DRAIN_BUDGET_WS_NS)
+                        : rdna4_wait_fence(fence);
                     if (retired == VK_SUCCESS) retiredHost = rdna4_now();
                 }
                 if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, retiredHost, times);

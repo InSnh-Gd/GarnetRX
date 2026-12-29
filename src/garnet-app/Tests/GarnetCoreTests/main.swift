@@ -2296,6 +2296,13 @@ struct GarnetCoreTestsRunner {
               && strippedTokens.contains("alcid=11") && !strippedTokens.contains("garnet=1")
               && extraGarnetTokens.allSatisfy { !strippedTokens.contains($0) }
               && strippedResizeApple == 0 && strippedResizeUefi == -1)
+        let strippedVars = ((strippedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any]
+        let strippedCSR = (strippedVars?["csr-active-config"] as? Data).map(Array.init) ?? []
+        check("OC restore --strip-only names the relaxed security settings it leaves",
+              strippedTokens.contains("amfi=0x80") == stripRes.remainingSecuritySettings.contains("amfi=0x80")
+              && strippedCSR.contains(where: { $0 != 0 })
+                  == stripRes.remainingSecuritySettings.contains(where: { $0.hasPrefix("csr-active-config = ") }),
+              detail: "\(stripRes.remainingSecuritySettings)")
 
         var refusedRestoreSym = false
         do { _ = try OpenCoreValidator.restore(targetURL: symLink) } catch { refusedRestoreSym = true }
@@ -2739,10 +2746,18 @@ struct GarnetCoreTestsRunner {
               && !skipFlagBootouts.contains("com.garnet.recovery") && skipFlagBootouts.contains("com.garnet.native")
               && !skipEnvBootouts.contains("com.garnet.recovery") && skipEnvBootouts.contains("com.garnet.native-translate"))
 
+        let foreignICDURL = sysRoot.appendingPathComponent("Library/Vulkan/icd.d/other_icd.json")
+        try fm.createDirectory(at: foreignICDURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: foreignICDURL)
         let unRes = try SystemDiskInstaller.uninstall(
             options: UninstallOptions(removeDenylist: false, dryRun: false, allowNonRootSandbox: true, skipRecoveryDaemonBootout: true),
             env: env
         )
+        check("Uninstall keeps another vendor's Vulkan driver file and removes the empty directories",
+              fm.fileExists(atPath: foreignICDURL.path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/lib").path))
+        try fm.removeItem(at: sysRoot.appendingPathComponent("Library/Vulkan"))
         check("Uninstall removed Garnet.kext, recovery daemon, self-contained garnetctl & preserved foreign AuxKC",
               unRes.executed && !unRes.auxKCRemoved && unRes.preservedForeignAuxKexts.count == 1
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext").path)
@@ -7694,6 +7709,8 @@ struct GarnetCoreTestsRunner {
         let oclICDText = "/usr/local/lib/libgarnetopencl.dylib\n"
         try oclDylibBytes.write(to: oclPayloadDir.appendingPathComponent("libgarnetopencl.dylib"))
         try Data(oclICDText.utf8).write(to: oclPayloadDir.appendingPathComponent("garnet.icd"))
+        let oclCompilerBytes = Data("clspv\n".utf8)
+        try oclCompilerBytes.write(to: oclPayloadDir.appendingPathComponent("clspv"))
 
         let afmfPayloadDir = auxFix.payloadDir.appendingPathComponent("optional/afmf")
         try fm.createDirectory(at: afmfPayloadDir, withIntermediateDirectories: true)
@@ -7762,6 +7779,8 @@ struct GarnetCoreTestsRunner {
         let auxKCRaw = (try? String(contentsOf: installedAuxKC, encoding: .utf8)) ?? ""
         let installedOclLib = auxRoot.appendingPathComponent("usr/local/lib/libgarnetopencl.dylib")
         let installedOclICD = auxRoot.appendingPathComponent("private/etc/OpenCL/vendors/garnet.icd")
+        let installedOclCompiler = auxRoot.appendingPathComponent("Library/Application Support/Garnet/bin/clspv")
+        let oclCompilerMode = (try? fm.attributesOfItem(atPath: installedOclCompiler.path))?[.posixPermissions] as? Int
         let installedSelfCLI = auxRoot.appendingPathComponent("Library/Application Support/Garnet/native/garnetctl")
         let activeAFMFPrimary = auxRoot.appendingPathComponent("Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json")
         let allLegacyRemoved = legacyRemnants.allSatisfy {
@@ -7775,6 +7794,8 @@ struct GarnetCoreTestsRunner {
               && auxKCRaw.contains("org.garnet.accel")
               && (try? Data(contentsOf: installedOclLib)) == oclDylibBytes
               && (try? String(contentsOf: installedOclICD, encoding: .utf8)) == oclICDText
+              && (try? Data(contentsOf: installedOclCompiler)) == oclCompilerBytes
+              && oclCompilerMode == 0o755
               && (try? Data(contentsOf: installedSelfCLI)) == payloadCLIBytes
               && fm.fileExists(atPath: activeAFMFPrimary.path)
               && allLegacyRemoved)
@@ -7807,6 +7828,7 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: auxRoot.appendingPathComponent("Library/Extensions/GarnetHDAU.kext").path)
               && !fm.fileExists(atPath: installedOclLib.path)
               && !fm.fileExists(atPath: installedOclICD.path)
+              && !fm.fileExists(atPath: installedOclCompiler.path)
               && !fm.fileExists(atPath: activeAFMFPrimary.path)
               && !fm.fileExists(atPath: auxRoot.appendingPathComponent("Library/Vulkan/implicit_layer.d").path)
               && !fm.fileExists(atPath: cxRootMirror.path)
@@ -8878,6 +8900,7 @@ struct GarnetCoreTestsRunner {
             try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFXPluginManagerTests(tempRoot: tempRoot)
             try runBootKCMigratorTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runPayloadRootPinTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runChannelReleaseManagerTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFanControlTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runTuningProfileStoreTests(tempRoot: tempRoot) { name, result in check(name, result) }

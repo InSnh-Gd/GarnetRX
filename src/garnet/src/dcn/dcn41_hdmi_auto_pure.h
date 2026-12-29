@@ -30,8 +30,8 @@ constexpr uint32_t kDefaultMaxFailures        = 3u;
 constexpr uint32_t kShortPulseWakeCooldownMs  = 2000u;
 constexpr uint32_t kMaxSecondaryFallbackModes = 6u;
 constexpr uint32_t kSecondaryFallbackBudgetMs = 3000u;
-constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs; // 3 segments (192 KiB)
-constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kDisp2DetSegs; // Never starve primary below 3 segs
+constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs;  // 3 segments (192 KiB)
+constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kMinDmlDetSegs; // 2 segments (128 KiB, DCN 4.01 DML2.1 minimum)
 
 // Compute a fair total CRB DET segment reserve for `secondaryHeadCount` secondary
 // pipes so high-bandwidth secondary displays (e.g. 4K60 HDMI) are not starved at 3
@@ -1349,14 +1349,14 @@ inline rdna4det::CrbPlan plan_primary_cold_crb_preserving_siblings(const rdna4de
 			activeMask |= (1u << p);
 		}
 	}
-	if (siblingDetSum + rdna4det::kDisp2DetSegs + 1u > rdna4det::kHardwareCrbBudgetSegs) {
+	if (siblingDetSum + kMinPrimaryDetSegs + 1u > rdna4det::kHardwareCrbBudgetSegs) {
 		return rdna4det::CrbPlan {};
 	}
-	if (siblingDetSum + compSegs + rdna4det::kDisp2DetSegs > rdna4det::kHardwareCrbBudgetSegs) {
+	if (siblingDetSum + compSegs + kMinPrimaryDetSegs > rdna4det::kHardwareCrbBudgetSegs) {
 		compSegs = 1u;
 	}
 	const uint32_t availPrimary = rdna4det::kHardwareCrbBudgetSegs - compSegs - siblingDetSum;
-	if (availPrimary < rdna4det::kDisp2DetSegs) {
+	if (availPrimary < kMinPrimaryDetSegs) {
 		return rdna4det::CrbPlan {};
 	}
 	dets[primaryPipe] = availPrimary;
@@ -1375,6 +1375,22 @@ inline bool allow_secondary_hdmi_frl(rdna4atom::FrlEncoderBudget &budget,
 	}
 	if (!frlOptIn || secondaryDig >= 4u) return false;
 	return budget.try_acquire(secondaryDig);
+}
+
+// The same limit for a mode change: `userDigs` holds the DIG of every output that runs FRL now.
+inline bool hdmi_frl_free_for(uint32_t dig, const uint32_t *userDigs, uint32_t count) {
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (userDigs[i] < 4u && userDigs[i] != dig) return false;
+	}
+	return true;
+}
+
+// Same single-FRL-encoder arbitration using an atomic primary FRL DIG and secondary FRL DIG bitmask.
+inline bool hdmi_frl_free_for_masks(uint32_t dig, uint32_t primaryFrlDig, uint32_t secondaryFrlDigMask) {
+	if (dig >= 4u) return false;
+	if (primaryFrlDig < 4u && primaryFrlDig != dig) return false;
+	const uint32_t otherMask = secondaryFrlDigMask & 0x0Fu & ~(1u << dig);
+	return otherMask == 0u;
 }
 
 inline rdna4aux::ActiveOutput active_output_for_route(const SecondaryRoute &sec, bool isHdmiMode) {

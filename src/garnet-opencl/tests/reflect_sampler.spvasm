@@ -1,0 +1,64 @@
+; Four samplers declared in the source (the masks of clspv test/Reflection/literal_sampler.cl), shared
+; by every kernel of the module. Kernel arguments start at set 1.
+               OpCapability Shader
+               OpExtension "SPV_KHR_non_semantic_info"
+       %refl = OpExtInstImport "NonSemantic.ClspvReflection.5"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %first "reflect_sampler"
+               OpEntryPoint GLCompute %second "noargs"
+               OpExecutionMode %first LocalSize 1 1 1
+               OpExecutionMode %second LocalSize 1 1 1
+     %n_first = OpString "reflect_sampler"
+    %n_second = OpString "noargs"
+       %n_out = OpString "out"
+               OpDecorate %st Block
+               OpMemberDecorate %st 0 Offset 0
+               OpDecorate %rt ArrayStride 4
+               OpDecorate %s0 DescriptorSet 0
+               OpDecorate %s0 Binding 0
+               OpDecorate %s1 DescriptorSet 0
+               OpDecorate %s1 Binding 1
+               OpDecorate %s2 DescriptorSet 0
+               OpDecorate %s2 Binding 2
+               OpDecorate %s3 DescriptorSet 0
+               OpDecorate %s3 Binding 3
+               OpDecorate %out DescriptorSet 1
+               OpDecorate %out Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %u32 = OpTypeInt 32 0
+    %lit_set = OpConstant %u32 0
+         %c0 = OpConstant %u32 0
+         %c1 = OpConstant %u32 1
+         %c2 = OpConstant %u32 2
+         %c3 = OpConstant %u32 3
+        %m37 = OpConstant %u32 37
+        %m19 = OpConstant %u32 19
+        %m20 = OpConstant %u32 20
+        %m21 = OpConstant %u32 21
+         %rt = OpTypeRuntimeArray %u32
+         %st = OpTypeStruct %rt
+       %p_st = OpTypePointer StorageBuffer %st
+    %sampler = OpTypeSampler
+     %p_samp = OpTypePointer UniformConstant %sampler
+         %s0 = OpVariable %p_samp UniformConstant
+         %s1 = OpVariable %p_samp UniformConstant
+         %s2 = OpVariable %p_samp UniformConstant
+         %s3 = OpVariable %p_samp UniformConstant
+        %out = OpVariable %p_st StorageBuffer
+      %first = OpFunction %void None %fn
+         %l1 = OpLabel
+               OpReturn
+               OpFunctionEnd
+     %second = OpFunction %void None %fn
+         %l2 = OpLabel
+               OpReturn
+               OpFunctionEnd
+         %l37 = OpExtInst %void %refl LiteralSampler %lit_set %c0 %m37
+         %l19 = OpExtInst %void %refl LiteralSampler %lit_set %c1 %m19
+         %l20 = OpExtInst %void %refl LiteralSampler %lit_set %c2 %m20
+         %l21 = OpExtInst %void %refl LiteralSampler %lit_set %c3 %m21
+          %k1 = OpExtInst %void %refl Kernel %first %n_first %c1 %c0
+       %i_out = OpExtInst %void %refl ArgumentInfo %n_out
+          %a0 = OpExtInst %void %refl ArgumentStorageBuffer %k1 %c0 %c1 %c0 %i_out
+          %k2 = OpExtInst %void %refl Kernel %second %n_second %c0 %c0

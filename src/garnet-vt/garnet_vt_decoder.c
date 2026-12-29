@@ -1624,6 +1624,7 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
                 return VTDecoderSessionEmitDecodedFrame(output, frame, kVTAllocationFailedErr, 0, NULL);
             }
         }
+        const bool prevFullRange = state->video.fullRange;
         const VkResult resizeRes = garnet_vt_h265_resize_session(
             &state->owner.handles, &state->profile, &nextParams, state->pixelFormat,
             &state->h265, &state->video, &state->dpb, &state->hevc,
@@ -1641,8 +1642,10 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
         state->format = (CMVideoFormatDescriptionRef)CFRetain(format);
         if (state->aperture) CFRelease(state->aperture);
         state->aperture = nextAperture;
+        const bool rangeChanged = prevFullRange != nextParams.fullRange;
         state->video.fullRange = nextParams.fullRange;
-        if (state->pixelPoolExtent.width != matchedVisible.width ||
+        if (rangeChanged ||
+            state->pixelPoolExtent.width != matchedVisible.width ||
             state->pixelPoolExtent.height != matchedVisible.height) {
             if (state->pixels) {
                 CVPixelBufferPoolRelease(state->pixels);
@@ -1738,11 +1741,17 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
         invalidate_h26x_dpb_on_presubmit_failure(state, sample);
     }
 
-    const OSStatus status = (OSStatus)garnet_vt_decode_error_status(result, VK_SUCCESS, false, state->poisoned);
+    /* After a start or a seek to a CRA picture, its RASL pictures refer to frames that were never decoded.
+     * Skipping them is normal, so report a dropped frame and not bad data. */
+    const bool skipRasl = result == VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR && !state->poisoned &&
+                          state->codec == kCMVideoCodecType_HEVC && garnet_vt_hevc_sample_is_rasl(sample);
+    const OSStatus status = skipRasl ? noErr
+        : (OSStatus)garnet_vt_decode_error_status(result, VK_SUCCESS, false, state->poisoned);
+    const VTDecodeInfoFlags emitFlags = skipRasl ? kVTDecodeInfo_FrameDropped : 0;
     const VTVideoDecoderSession output = state->output;
     pthread_mutex_unlock(&state->frameLock);
-    if (info) *info = 0;
-    const OSStatus emitted = VTDecoderSessionEmitDecodedFrame(output, frame, status, 0, NULL);
+    if (info) *info = emitFlags;
+    const OSStatus emitted = VTDecoderSessionEmitDecodedFrame(output, frame, status, emitFlags, NULL);
     if (buffer) CVPixelBufferRelease(buffer);
     return emitted;
 }

@@ -148,6 +148,8 @@ public enum BootKCMigrateCLIAction: Equatable, Sendable {
         includeOptionalHDAUKext: Bool?,
         dryRun: Bool,
         sysRoot: String?,
+        noCodesignVerify: Bool,
+        allowUntrustedPayload: Bool,
         allowNonRootSandbox: Bool,
         json: Bool
     )
@@ -156,6 +158,7 @@ public enum BootKCMigrateCLIAction: Equatable, Sendable {
         dryRun: Bool,
         sysRoot: String?,
         noCodesignVerify: Bool,
+        allowUntrustedPayload: Bool,
         allowNonRootSandbox: Bool,
         json: Bool
     )
@@ -221,6 +224,8 @@ public enum BootKCMigrateCLIArgs {
             var includeHDAU: Bool? = nil
             var dryRun = false
             var sysRoot: String?
+            var noCodesignVerify = false
+            var allowUntrustedPayload = false
             var allowSandbox = false
             var json = false
             var i = 0
@@ -232,6 +237,8 @@ public enum BootKCMigrateCLIArgs {
                 else if a == "--no-amfi-anchor" { useAMFIAnchor = false; i += 1 }
                 else if a == "--with-hdau" { includeHDAU = true; i += 1 }
                 else if a == "--without-hdau" { includeHDAU = false; i += 1 }
+                else if a == "--no-codesign-verify" { noCodesignVerify = true; i += 1 }
+                else if a == "--allow-untrusted-payload" { allowUntrustedPayload = true; i += 1 }
                 else if a == "--allow-nonroot-sandbox" { allowSandbox = true; i += 1 }
                 else if a == "--config" {
                     guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --config") }
@@ -258,6 +265,8 @@ public enum BootKCMigrateCLIArgs {
                 includeOptionalHDAUKext: includeHDAU,
                 dryRun: dryRun,
                 sysRoot: sysRoot,
+                noCodesignVerify: noCodesignVerify,
+                allowUntrustedPayload: allowUntrustedPayload,
                 allowNonRootSandbox: allowSandbox,
                 json: json
             )
@@ -267,6 +276,7 @@ public enum BootKCMigrateCLIArgs {
             var dryRun = false
             var sysRoot: String?
             var noCodesignVerify = false
+            var allowUntrustedPayload = false
             var allowSandbox = false
             var json = false
             var i = 0
@@ -276,6 +286,7 @@ public enum BootKCMigrateCLIArgs {
                 else if a == "--dry-run" { dryRun = true; i += 1 }
                 else if a == "--json" { json = true; i += 1 }
                 else if a == "--no-codesign-verify" { noCodesignVerify = true; i += 1 }
+                else if a == "--allow-untrusted-payload" { allowUntrustedPayload = true; i += 1 }
                 else if a == "--allow-nonroot-sandbox" { allowSandbox = true; i += 1 }
                 else if a == "--payload" {
                     guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --payload") }
@@ -292,6 +303,7 @@ public enum BootKCMigrateCLIArgs {
                 dryRun: dryRun,
                 sysRoot: sysRoot,
                 noCodesignVerify: noCodesignVerify,
+                allowUntrustedPayload: allowUntrustedPayload,
                 allowNonRootSandbox: allowSandbox,
                 json: json
             )
@@ -656,7 +668,11 @@ public enum BootKCMigrationRunner {
         useAMFIAnchor: Bool = true,
         includeOptionalHDAUKext: Bool? = nil,
         dryRun: Bool = false,
+        verifyCodeSignatures: Bool = true,
         allowNonRootSandbox: Bool = false,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        allowUntrustedPayload: Bool = false,
+        signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
         env: HostEnvironment = HostEnvironment(),
         statePath: String? = nil
     ) throws -> BootKCMigrationExecutionResult {
@@ -684,6 +700,19 @@ public enum BootKCMigrationRunner {
         )
         let includeHDAU = includeOptionalHDAUKext ?? hdauPayloadExists
         let digests = try collectPayloadBootKCDigests(payloadURL: payloadRoot, includeOptionalHDAUKext: includeHDAU)
+
+        // Validate pinned Root CA SPKI/SKID on GarnetAnchorInjector.kext and signer chain on
+        // BootKC kexts before touching the ESP (never blocks upgrades signed by the same Root CA).
+        let effectiveAnchor: GarnetPinnedRootAnchor? = allowUntrustedPayload ? nil : expectedRootAnchor
+        try verifyStageBootKCPayloadTrust(
+            payloadRoot: payloadRoot,
+            useAMFIAnchor: useAMFIAnchor,
+            includeHDAU: includeHDAU,
+            verifyCodeSignatures: verifyCodeSignatures,
+            expectedRootAnchor: effectiveAnchor,
+            signerChainVerifier: signerChainVerifier,
+            runner: env.runner
+        )
 
         let espRecovery: BootKCESPRecoveryState
         if dryRun {
@@ -810,6 +839,9 @@ public enum BootKCMigrationRunner {
         dryRun: Bool = false,
         verifyCodeSignatures: Bool = true,
         allowNonRootSandbox: Bool = false,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        allowUntrustedPayload: Bool = false,
+        signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
         env: HostEnvironment = HostEnvironment(),
         statePath: String? = nil
     ) throws -> BootKCMigrationExecutionResult {
@@ -844,7 +876,10 @@ public enum BootKCMigrationRunner {
                     dryRun: false,
                     verifyCodeSignatures: verifyCodeSignatures,
                     allowNonRootSandbox: allowNonRootSandbox,
-                    installMode: .bootkc
+                    installMode: .bootkc,
+                    allowUntrustedPayload: allowUntrustedPayload,
+                    expectedRootAnchor: expectedRootAnchor,
+                    signerChainVerifier: signerChainVerifier
                 )
                 _ = try SystemDiskInstaller.install(payloadURL: payloadURL, options: opts, env: env)
             } else {
@@ -1032,6 +1067,64 @@ public enum BootKCMigrationRunner {
     }
 
     // MARK: - Private helpers
+
+    private static func verifyStageBootKCPayloadTrust(
+        payloadRoot: URL,
+        useAMFIAnchor: Bool,
+        includeHDAU: Bool,
+        verifyCodeSignatures: Bool,
+        expectedRootAnchor: GarnetPinnedRootAnchor?,
+        signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)?,
+        runner: CommandRunning
+    ) throws {
+        guard let anchor = expectedRootAnchor else { return }
+        guard anchor.isWellFormed else {
+            throw BootKCMigrationError.payloadVerificationFailed("Pinned Root CA anchor metadata is malformed")
+        }
+        if useAMFIAnchor {
+            let injPlist = payloadRoot.appendingPathComponent("optional/GarnetAnchorInjector.kext/Contents/Info.plist")
+            guard isRegularFileNoFollow(injPlist.path) else {
+                throw BootKCMigrationError.payloadVerificationFailed(
+                    "Missing optional/GarnetAnchorInjector.kext in payload (required when Root CA pin is active)"
+                )
+            }
+            do {
+                try PayloadVerifier.verifyAnchorInjectorPlist(
+                    at: injPlist,
+                    expectedAnchorID: anchor.anchorID,
+                    expectedSKIDHex: anchor.rootSKIDHex,
+                    expectedRootAnchor: anchor
+                )
+            } catch {
+                throw BootKCMigrationError.payloadVerificationFailed("\(error)")
+            }
+        }
+        if verifyCodeSignatures {
+            var kextsToVerify: [URL] = [
+                payloadRoot.appendingPathComponent("optional/GarnetPCIBarCompat.kext"),
+                payloadRoot.appendingPathComponent("optional/bootkc/Garnet.kext"),
+                payloadRoot.appendingPathComponent("optional/bootkc/GarnetAccel.kext")
+            ]
+            if includeHDAU {
+                kextsToVerify.append(payloadRoot.appendingPathComponent("optional/bootkc/GarnetHDAU.kext"))
+            }
+            let bridgedVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = signerChainVerifier.map { fn in
+                { try fn($0, $1) }
+            }
+            for kextURL in kextsToVerify {
+                do {
+                    try PayloadVerifier.verifySignedBundle(
+                        at: kextURL,
+                        runner: runner,
+                        expectedRootAnchor: anchor,
+                        signerChainVerifier: bridgedVerifier
+                    )
+                } catch {
+                    throw BootKCMigrationError.payloadVerificationFailed("\(error)")
+                }
+            }
+        }
+    }
 
     private static func detectLegacyExtensionPaths(env: HostEnvironment) -> [String] {
         let fm = FileManager.default

@@ -16,7 +16,8 @@ SRCS := \
 	garnet_cl_compiler.c \
 	garnet_cl_runtime.c \
 	garnet_cl_mem.c \
-	garnet_cl_program.c
+	garnet_cl_program.c \
+	garnet_cl_optional.c
 
 HEADERS := \
 	garnet_cl_types.h \
