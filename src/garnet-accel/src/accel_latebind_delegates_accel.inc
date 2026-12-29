@@ -1193,7 +1193,14 @@ void late_stats_write_perf(void *self, OSDictionary *dict, bool reset) {
                 late_dict_set_u64(dict, "vramUsedBytes", t.vram_used_bytes);
                 late_dict_set_u64(dict, "inUseVidMemoryBytes", t.vram_used_bytes);
             }
-            if (t.valid_mask & GARNET_TELEM2_SYS_USED) late_dict_set_u64(dict, "inUseSysMemoryBytes", t.sys_used_bytes);
+            if ((t.valid_mask & (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED)) ==
+                (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED)) {
+                late_dict_set_u64(dict, "vramTotalBytes", t.vram_used_bytes + t.vram_free_bytes);
+            }
+            if (t.valid_mask & GARNET_TELEM2_SYS_USED) {
+                late_dict_set_u64(dict, "inUseSysMemoryBytes", t.sys_used_bytes);
+                late_dict_set_u64(dict, "inUseSystemMemory", t.sys_used_bytes);
+            }
         }
         if (garnetaccel::telemetry_v3_enabled(gLate.ops)) {
             GarnetTelemetryV3 t3 {};

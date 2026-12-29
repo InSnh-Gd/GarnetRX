@@ -24,6 +24,7 @@
 #include "dcn/dcn41_hazard_pure.h"
 #include "dcn/dcn_hdr_refwhite.hpp"
 #include "dcn41_allow.h"
+#include "garnet_uc_readonly_pure.h"
 
 #define super IOUserClient
 
@@ -34,9 +35,10 @@ constexpr uint32_t kMemFBVram    = 0x46425652u; // 'FBVR'
 
 OSDefineMetaClassAndStructors(GarnetUserClient, IOUserClient)
 
-GarnetUserClient *GarnetUserClient::withDriver(GarnetDriver *driver, task_t task) {
+GarnetUserClient *GarnetUserClient::withDriver(GarnetDriver *driver, task_t task, bool readOnly) {
     if (!driver || !task) return nullptr;
-    if (IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+    if (!readOnly &&
+        IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
         return nullptr;
     }
     GarnetUserClient *uc = OSTypeAlloc(GarnetUserClient);
@@ -46,9 +48,10 @@ GarnetUserClient *GarnetUserClient::withDriver(GarnetDriver *driver, task_t task
         return nullptr;
     }
     driver->retain();
-    uc->fDriver = driver;
-    uc->fTask   = task;
-    uc->fLock   = IOLockAlloc();
+    uc->fDriver   = driver;
+    uc->fTask     = task;
+    uc->fReadOnly = readOnly;
+    uc->fLock     = IOLockAlloc();
     if (!uc->fLock) {
         uc->release();
         return nullptr;
@@ -114,6 +117,9 @@ void GarnetUserClient::free(void) {
 IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                           IOExternalMethodDispatch *, OSObject *, void *) {
     if (!args || !fDriver || !fLock) return kIOReturnBadArgument;
+    if (fReadOnly && !garnet_uc_readonly::selector_allowed(selector)) {
+        return kIOReturnNotPrivileged;
+    }
     if (args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) {
         return kIOReturnBadArgument;
     }
@@ -680,6 +686,9 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 
 IOReturn GarnetUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
                                                IOMemoryDescriptor **memory) {
+    if (fReadOnly && !garnet_uc_readonly::client_memory_allowed(type)) {
+        return kIOReturnNotPrivileged;
+    }
     if (!memory || !fDriver) return kIOReturnBadArgument;
     *memory = nullptr;
     if (type != kMemFBScanout && type != kMemFBVram) return kIOReturnUnsupported;

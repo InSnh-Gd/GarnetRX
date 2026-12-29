@@ -1852,8 +1852,9 @@ IOReturn GarnetDriver::newUserClient(task_t owningTask, void *securityID, UInt32
         return kIOReturnSuccess;
     }
 
-    if (type == 0u) {
-        GarnetUserClient *uc = GarnetUserClient::withDriver(this, owningTask);
+    if (type == 0u || type == RDNA4_UC_TYPE_TELEMETRY) {
+        const bool readOnly = (type == RDNA4_UC_TYPE_TELEMETRY);
+        GarnetUserClient *uc = GarnetUserClient::withDriver(this, owningTask, readOnly);
         if (!uc) return kIOReturnNotPrivileged;
         if (!uc->attach(this) || !uc->start(this)) {
             uc->detach(this);
