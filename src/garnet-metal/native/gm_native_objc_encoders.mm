@@ -810,20 +810,29 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                   GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
     item.bindingRefs.reserve(_maxBoundSlotPlusOne);
     item.bufferRanges.reserve(_maxBoundSlotPlusOne);
+    const bool usePostNirMasks = bindings != nullptr && !bindings->uses_heap &&
+                                 !bindings->reads_pointers && !bindings->writes_pointers &&
+                                 !bindings->stage_input;
     uint32_t tensorMask = 0;
     for (uint32_t i = 0u; i < _maxBoundSlotPlusOne; ++i) {
         const uint64_t tensor = _slots[i].tensorVA;
         if (tensor) tensorMask |= 1u << i;
         item.bufferVAs[i] = tensor ? tensor : _slots[i].effectiveVA;
-        const uint32_t flags = (i < 31u && (resources.bufferReadOnlyMask & (1u << i)) != 0u)
+        const bool isRoMeta = (i < 31u && (resources.bufferReadOnlyMask & (1u << i)) != 0u);
+        const bool isRoPostNir = (usePostNirMasks && i < 31u && (bindings->written_buffer_mask & (1u << i)) == 0u);
+        const uint32_t flags = (isRoMeta || isRoPostNir)
                                    ? GM_NATIVE_HAZARD_ACCESS_READ
                                    : (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
         item.bufferAccessFlags[i] = flags;
         if (_slots[i].backingBaseVA != 0ull) {
             item.bindingRefs.push_back(
                 {_slots[i].backingBaseVA, _slots[i].backingOffset, _slots[i].backingSpan});
-            item.bufferRanges.push_back(
-                {_slots[i].backingBaseVA, _slots[i].backingOffset, _slots[i].backingSpan, flags});
+            const bool isLiveHazard = !usePostNirMasks || i >= 31u ||
+                                      (bindings->live_buffer_mask & (1u << i)) != 0u;
+            if (isLiveHazard) {
+                item.bufferRanges.push_back(
+                    {_slots[i].backingBaseVA, _slots[i].backingOffset, _slots[i].backingSpan, flags});
+            }
         }
         if (_slots[i].buffer) {
             if (i < 32u && (resources.bufferWriteMask & (1u << i)) && [_slots[i].buffer gmIsReadOnly]) {

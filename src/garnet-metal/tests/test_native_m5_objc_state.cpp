@@ -10,6 +10,7 @@
 #include "native/gm_native_mtl_state.h"
 #include "native/gm_native_mtl_gfx_state.h"
 #include "native/gm_native_compute_bindings.h"
+#include "native/gm_native_kernel_bindings.h"
 #include "native/gm_native_resource_sync_pure.h"
 
 #include <cassert>
@@ -673,6 +674,46 @@ static void test_inline_commit_and_shared_write_detection() {
     assert(ComputeImageTable::compactSizeBytes(1u, true, true, false, false) == ComputeImageTable::fullSizeBytes);
     assert(ComputeImageTable::compactSizeBytes(1u, true, false, true, false) == ComputeImageTable::fullSizeBytes);
     assert(ComputeImageTable::compactSizeBytes(1u, true, false, false, true) == ComputeImageTable::fullSizeBytes);
+
+    /* Post-NIR NativeKernelBindings live/written buffer mask serialization + legacy backwards compat. */
+    gm::native::NativeKernelBindings kb{};
+    assert(kb.live_buffer_mask == 0x7FFFFFFFu && kb.written_buffer_mask == 0x7FFFFFFFu);
+    const auto legacyWords = kb.to_words();
+    assert(legacyWords.size() == 4u && (legacyWords[1] & 256u) == 0u);
+    gm::native::NativeKernelBindings kbDec{};
+    assert(gm::native::NativeKernelBindings::from_words(legacyWords, kbDec));
+    assert(kbDec.live_buffer_mask == 0x7FFFFFFFu && kbDec.written_buffer_mask == 0x7FFFFFFFu);
+
+    kb.live_buffer_mask = 0x5u;    /* slots 0, 2 live */
+    kb.written_buffer_mask = 0x4u; /* slot 2 written, slot 0 RO */
+    const auto maskWords = kb.to_words();
+    assert(maskWords.size() == 6u && (maskWords[1] & 256u) != 0u);
+    assert(gm::native::NativeKernelBindings::from_words(maskWords, kbDec));
+    assert(kbDec.live_buffer_mask == 0x5u && kbDec.written_buffer_mask == 0x4u);
+
+    /* GARNET_COMPUTE_INTERLEAVE env parsing & UMQ IB-end barrier elision helper. */
+    assert(gm_native_compute_interleave_from_env(nullptr) == 64u);
+    assert(gm_native_compute_interleave_from_env("") == 64u);
+    assert(gm_native_compute_interleave_from_env("64") == 64u);
+    assert(gm_native_compute_interleave_from_env("128") == 128u);
+    assert(gm_native_compute_interleave_from_env("256") == 256u);
+    assert(gm_native_compute_interleave_from_env("512") == 512u);
+    assert(gm_native_compute_interleave_from_env("999") == 64u);
+
+    assert(gm_native_umq_skip_ib_end_barrier(true, false, nullptr));
+    assert(gm_native_umq_skip_ib_end_barrier(true, false, "0"));
+    assert(!gm_native_umq_skip_ib_end_barrier(true, false, "1"));
+    assert(!gm_native_umq_skip_ib_end_barrier(true, true, nullptr));
+    assert(!gm_native_umq_skip_ib_end_barrier(false, false, nullptr));
+
+    uint32_t ibBuf[64] = {};
+    gm_native_compute_ib_t ib{};
+    assert(gm_native_ib_init(&ib, ibBuf, 64u));
+    assert(gm_native_ib_emit_preamble(&ib, 0ull, 0u));
+    const uint32_t preLen = ib.len_dw;
+    assert(gm_native_ib_pad_only(&ib));
+    assert((ib.len_dw & 7u) == 0u && ib.len_dw >= preLen && ib.len_dw < preLen + 8u);
+    for (uint32_t k = preLen; k < ib.len_dw; ++k) assert(ibBuf[k] == GM_NATIVE_PM4_PKT3_NOP1);
 }
 
 } // namespace

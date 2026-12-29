@@ -408,12 +408,12 @@ inline void maybe_trace_compute_gl2_detail(
         for (size_t bi = 0u; bi < item.retainedBuffers.size(); ++bi) {
             GarnetNativeBuffer *rb = item.retainedBuffers[bi];
             if (!rb) continue;
-            std::fprintf(stderr, " buf[%zu](sm=%lu mvram=%d mdual=%d ro=%d va=0x%llx len=%llu)",
+            /* Never call [rb gmBaseGpuVA] here: caller holds _core->runnerMutex. */
+            std::fprintf(stderr, " buf[%zu](sm=%lu mvram=%d mdual=%d ro=%d len=%llu)",
                          bi, static_cast<unsigned long>(rb.storageMode),
                          [rb gmIsManagedVramResident] ? 1 : 0,
                          [rb gmIsManagedDualCopy] ? 1 : 0,
                          [rb gmIsReadOnly] ? 1 : 0,
-                         static_cast<unsigned long long>([rb gmBaseGpuVA]),
                          static_cast<unsigned long long>(rb.length));
         }
         std::fprintf(stderr, "\n");

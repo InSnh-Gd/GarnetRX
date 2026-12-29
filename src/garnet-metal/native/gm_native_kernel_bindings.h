@@ -39,18 +39,32 @@ struct NativeKernelBindings {
     bool logs = false; /* os_log: reads the address of the log buffer */
     bool rt_uses_multi_level = false; /* RT shader compiled with MLAS SW stack */
     uint32_t imageblock_stride = 0u;  /* bytes per pixel of the compute imageblock, 0 = none */
+    uint32_t live_buffer_mask = 0x7FFFFFFFu;    /* post-NIR live Metal buffer slots [0..30] */
+    uint32_t written_buffer_mask = 0x7FFFFFFFu; /* post-NIR written Metal buffer slots [0..30] */
+
+    template <typename T>
+    auto copy_buffer_masks_from(const T &c, int = 0)
+        -> decltype((void)c.live_buffer_mask, (void)c.written_buffer_mask, void()) {
+        live_buffer_mask = c.live_buffer_mask & 0x7FFFFFFFu;
+        written_buffer_mask = c.written_buffer_mask & 0x7FFFFFFFu;
+    }
+    template <typename T>
+    void copy_buffer_masks_from(const T &, long) {}
 
     bool needs_table() const { return !images.empty() || !inline_samplers.empty() || sampler_mask != 0u ||
                                       threadgroup_offsets || stage_input || logs || imageblock_stride != 0u ||
                                       uses_buffer_lengths; }
 
     std::vector<uint32_t> to_words() const {
+        const bool has_buf_masks =
+            (live_buffer_mask & 0x7FFFFFFFu) != 0x7FFFFFFFu ||
+            (written_buffer_mask & 0x7FFFFFFFu) != 0x7FFFFFFFu;
         std::vector<uint32_t> w = {
             sampler_mask,
             (uses_heap ? 1u : 0u) | (reads_pointers ? 2u : 0u) | (writes_pointers ? 4u : 0u) |
                 (threadgroup_offsets ? 8u : 0u) | (stage_input ? 16u : 0u) | (logs ? 32u : 0u) |
                 (rt_uses_multi_level ? 64u : 0u) | (uses_buffer_lengths ? 128u : 0u) |
-                (imageblock_stride << 16),
+                (has_buf_masks ? 256u : 0u) | (imageblock_stride << 16),
             static_cast<uint32_t>(images.size()), static_cast<uint32_t>(inline_samplers.size())};
         for (const Image &i : images)
             w.push_back(i.slot | (uint32_t{i.dim} << 8) | (uint32_t{i.access} << 16));
@@ -61,13 +75,19 @@ struct NativeKernelBindings {
                 w.push_back(static_cast<uint32_t>(v >> 32));
             }
         }
+        if (has_buf_masks) {
+            w.push_back(live_buffer_mask & 0x7FFFFFFFu);
+            w.push_back(written_buffer_mask & 0x7FFFFFFFu);
+        }
         return w;
     }
 
     static bool from_words(const std::vector<uint32_t> &w, NativeKernelBindings &out) {
         out = {};
-        if (w.size() < 4u || w[2] > 128u || w[3] > 16u || (w[1] & 0xFF00u) != 0u || (w[1] >> 16) > 32768u || w[0] > 0xFFFFu ||
-            w.size() != 4u + w[2] + 5u * size_t{w[3]})
+        if (w.size() < 4u || w[2] > 128u || w[3] > 16u || (w[1] & 0xFE00u) != 0u || (w[1] >> 16) > 32768u || w[0] > 0xFFFFu)
+            return false;
+        const bool has_buf_masks = (w[1] & 256u) != 0u;
+        if (w.size() != 4u + w[2] + 5u * size_t{w[3]} + (has_buf_masks ? 2u : 0u))
             return false;
         out.sampler_mask = w[0];
         out.uses_heap = (w[1] & 1u) != 0u;
@@ -89,6 +109,10 @@ struct NativeKernelBindings {
             if (w[p] >= 16u) return false;
             out.inline_samplers.push_back({w[p], {w[p + 1u] | (uint64_t{w[p + 2u]} << 32),
                                                   w[p + 3u] | (uint64_t{w[p + 4u]} << 32)}});
+        }
+        if (has_buf_masks) {
+            out.live_buffer_mask = w[p] & 0x7FFFFFFFu;
+            out.written_buffer_mask = w[p + 1u] & 0x7FFFFFFFu;
         }
         return true;
     }

@@ -94,6 +94,7 @@ struct NativeComputeRunner::Impl {
     bool meta_copy_ready = false;
     NativeCompiledKernel meta_fill_kernel;
     bool meta_fill_ready = false;
+    bool last_compute_used_umq = false;
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
     NativeTimelineRoPage tl_ro_page;
 #endif
@@ -1272,6 +1273,7 @@ static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const gm::air
     out->reads_pointers = compiled.reads_memory_pointers;
     out->writes_pointers = compiled.writes_memory_pointers;
     out->uses_buffer_lengths = compiled.uses_buffer_lengths;
+    out->copy_buffer_masks_from(compiled, 0);
     return out;
 }
 #endif
@@ -2229,6 +2231,7 @@ NativeSubmitResult NativeComputeRunner::submit_timestamp_write_async(uint64_t ds
     out_seq = submit_out.seqno;
     res.ok = true;
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    impl_->last_compute_used_umq = res.used_umq;
     res.seqno = submit_out.seqno;
     res.ib_ring_slot = ring_slot;
     res.ib_dwords = ib.len_dw;
@@ -2664,9 +2667,12 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         }
     }
 
-    const bool can_skip_end_wb = opts.skip_end_host_barrier && opts.waits.empty() && opts.signals.empty();
-    if (!gm_native_ib_finalize_ex(&ib, can_skip_end_wb ? GM_NATIVE_BARRIER_L0_COHERENT
-                                                       : GM_NATIVE_BARRIER_GL2_WB)) {
+    static const char *const kForceIbEndBarrier = std::getenv("GARNET_NATIVE_IB_END_BARRIER");
+    const bool has_tl_deps = !opts.waits.empty() || !opts.signals.empty();
+    const bool skip_ib_end = gm_native_umq_skip_ib_end_barrier(impl_->last_compute_used_umq, has_tl_deps, kForceIbEndBarrier);
+    const bool can_skip_end_wb = opts.skip_end_host_barrier && !has_tl_deps;
+    if (!(skip_ib_end ? gm_native_ib_pad_only(&ib)
+                      : gm_native_ib_finalize_ex(&ib, can_skip_end_wb ? GM_NATIVE_BARRIER_L0_COHERENT : GM_NATIVE_BARRIER_GL2_WB))) {
         res.error = "gm_native_ib_finalize_ex failed";
         return res;
     }
@@ -2760,6 +2766,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
 
     res.ok = true;
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    impl_->last_compute_used_umq = res.used_umq;
     res.is_sdma = false;
     res.seqno = submit_out.seqno;
     res.ib_ring_slot = ring_slot;
@@ -3437,9 +3444,12 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
         }
     }
 
-    const bool can_skip_end_wb = opts.skip_end_host_barrier && opts.waits.empty() && opts.signals.empty();
-    if (!gm_native_ib_finalize_ex(&ib, can_skip_end_wb ? GM_NATIVE_BARRIER_L0_COHERENT
-                                                       : GM_NATIVE_BARRIER_GL2_WB)) {
+    static const char *const kForceIbEndBarrier = std::getenv("GARNET_NATIVE_IB_END_BARRIER");
+    const bool has_tl_deps = !opts.waits.empty() || !opts.signals.empty();
+    const bool skip_ib_end = gm_native_umq_skip_ib_end_barrier(impl_->last_compute_used_umq, has_tl_deps, kForceIbEndBarrier);
+    const bool can_skip_end_wb = opts.skip_end_host_barrier && !has_tl_deps;
+    if (!(skip_ib_end ? gm_native_ib_pad_only(&ib)
+                      : gm_native_ib_finalize_ex(&ib, can_skip_end_wb ? GM_NATIVE_BARRIER_L0_COHERENT : GM_NATIVE_BARRIER_GL2_WB))) {
         res.error = "gm_native_ib_finalize_ex failed";
         return res;
     }
@@ -3474,6 +3484,7 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
 
     res.ok = true;
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    impl_->last_compute_used_umq = res.used_umq;
     res.seqno = submit_out.seqno;
     res.ib_dwords = ib.len_dw;
     res.dispatches_emitted = ib.dispatches_emitted;

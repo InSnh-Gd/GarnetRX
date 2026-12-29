@@ -1103,6 +1103,26 @@ static inline void gm_native_ib_emit_sh_seq(gm_native_compute_ib_t *ib,
  * - When scratch_tmpring_size != 0: R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO/HI +
  *   R_00B860_COMPUTE_TMPRING_SIZE (never legacy shader-symbol scratch patching).
  */
+static inline uint32_t gm_native_compute_interleave_from_env(const char *env_val) {
+    if (!env_val || env_val[0] == '\0')
+        return GM_NATIVE_COMPUTE_DISPATCH_INTERLEAVE_1D_64;
+    if (strcmp(env_val, "64") == 0)  return 64u;
+    if (strcmp(env_val, "128") == 0) return 128u;
+    if (strcmp(env_val, "256") == 0) return 256u;
+    if (strcmp(env_val, "512") == 0) return 512u;
+    return GM_NATIVE_COMPUTE_DISPATCH_INTERLEAVE_1D_64;
+}
+
+static inline bool gm_native_umq_skip_ib_end_barrier(bool umq_active,
+                                                     bool has_waits_or_signals,
+                                                     const char *force_ib_end_env) {
+    if (!umq_active || has_waits_or_signals)
+        return false;
+    if (force_ib_end_env && force_ib_end_env[0] == '1' && force_ib_end_env[1] == '\0')
+        return false;
+    return true;
+}
+
 static inline bool gm_native_ib_emit_preamble(gm_native_compute_ib_t *ib,
                                               uint64_t scratch_gpu_va,
                                               uint32_t scratch_tmpring_size) {
@@ -1120,7 +1140,7 @@ static inline bool gm_native_ib_emit_preamble(gm_native_compute_ib_t *ib,
         return false;
 
     const uint32_t se_all[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    const uint32_t interleave = GM_NATIVE_COMPUTE_DISPATCH_INTERLEAVE_1D_64;
+    const uint32_t interleave = gm_native_compute_interleave_from_env(getenv("GARNET_COMPUTE_INTERLEAVE"));
     const uint32_t start_zero[3] = {0u, 0u, 0u};
 
     gm_native_ib_emit_sh_seq(ib, GM_NATIVE_R_00B858_COMPUTE_STATIC_THREAD_MGMT_SE0, se_all, 2u);
@@ -1326,17 +1346,23 @@ static inline bool gm_native_ib_emit_release_mem_timestamp(gm_native_compute_ib_
     return true;
 }
 
-/* Emit IB-end visibility barrier and pad to 8-dword MEC alignment. */
-static inline bool gm_native_ib_finalize_ex(gm_native_compute_ib_t *ib,
-                                            gm_native_barrier_kind_t end_kind) {
-    if (!gm_native_ib_emit_barrier(ib, end_kind))
-        return false;
+/* Pad IB to 8-dword MEC alignment without an IB-end barrier (for UMQ submits
+ * where ac_darwin_umq.c emits RELEASE_MEM(CS_DONE|GL2_WB) immediately after IB). */
+static inline bool gm_native_ib_pad_only(gm_native_compute_ib_t *ib) {
     const uint32_t pad = (8u - (ib->len_dw & 7u)) & 7u;
     if (!gm_native_ib_reserve(ib, pad))
         return false;
     for (uint32_t i = 0u; i < pad; ++i)
         gm_native_ib_put(ib, GM_NATIVE_PM4_PKT3_NOP1);
     return true;
+}
+
+/* Emit IB-end visibility barrier and pad to 8-dword MEC alignment. */
+static inline bool gm_native_ib_finalize_ex(gm_native_compute_ib_t *ib,
+                                            gm_native_barrier_kind_t end_kind) {
+    if (!gm_native_ib_emit_barrier(ib, end_kind))
+        return false;
+    return gm_native_ib_pad_only(ib);
 }
 
 /* Emit IB-end host-visibility flush (0x1C1C1) and pad to 8-dword MEC alignment. */
