@@ -122,6 +122,41 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
           && parsedLegacyV02.displayVersion == "0.2.7"
           && rejectedMissingAbi && rejectedZeroAbi)
 
+    let v036BetaVersionJSON = """
+    {
+      "schema": "garnet-version-v1",
+      "semver": { "major": 0, "minor": 3, "patch": 6 },
+      "channel": "beta",
+      "prerelease": "b1",
+      "bundle_build": 30601,
+      "abi": {
+        "native_grnt": "2.2",
+        "metal_ops": 8,
+        "m2vrt_abi": 2,
+        "fx_plugin": 1
+      },
+      "min_darwin_kernel": "24.0.0",
+      "max_darwin_kernel": "25.99.99"
+    }
+    """
+    let parsedV036Beta = try ChannelReleaseManager.parseVersionJSON(Data(v036BetaVersionJSON.utf8))
+    let badBetaEmptyPre = v036BetaVersionJSON.replacingOccurrences(of: "\"prerelease\": \"b1\"", with: "\"prerelease\": \"\"")
+    let badZeroDisplayOps = stableVersionJSON.replacingOccurrences(of: "\"display_ops\": 3,", with: "\"display_ops\": 0,")
+    var rejectedBetaEmptyPre = false
+    do { _ = try ChannelReleaseManager.parseVersionJSON(Data(badBetaEmptyPre.utf8)) }
+    catch ChannelReleaseError.invalidVersionJSON(_) { rejectedBetaEmptyPre = true }
+    var rejectedZeroDisplayOps = false
+    do { _ = try ChannelReleaseManager.parseVersionJSON(Data(badZeroDisplayOps.utf8)) }
+    catch ChannelReleaseError.invalidVersionJSON(_) { rejectedZeroDisplayOps = true }
+    check("VERSION.json parser decodes 0.3.6 beta schema without display_ops and rejects empty beta prerelease or zero display_ops",
+          parsedV036Beta.channel == .beta
+          && parsedV036Beta.prerelease == "b1"
+          && parsedV036Beta.displayVersion == "0.3.6-b1"
+          && parsedV036Beta.abi.displayOps == nil
+          && parsedV036Beta.abi.metalOps == 8
+          && rejectedBetaEmptyPre
+          && rejectedZeroDisplayOps)
+
     let badStableWithPre = stableVersionJSON.replacingOccurrences(of: "\"prerelease\": \"\"", with: "\"prerelease\": \"beta.1\"")
     let badInvertedKernel = stableVersionJSON.replacingOccurrences(of: "\"min_darwin_kernel\": \"24.0.0\"", with: "\"min_darwin_kernel\": \"26.0.0\"")
     var rejectedBadStable = false
@@ -167,9 +202,9 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
           && parsedManifest.channel == .cuttingEdge
           && parsedManifest.displayVersion == "0.3.0-ce.20261203.3481c18"
           && parsedManifest.targetSilicon == "rdna4"
-          && parsedBetaManifest.channel == .cuttingEdge
+          && parsedBetaManifest.channel == .beta
           && parsedBetaManifest.displayVersion == "0.3.2b3"
-          && parsedRCManifest.channel == .cuttingEdge
+          && parsedRCManifest.channel == .beta
           && parsedRCManifest.displayVersion == "0.3.2rc1"
           && rejectedUnknownChannel)
 
@@ -607,6 +642,38 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     // 8. ChannelCLIArgs parsing.
     let cliStatus = try ChannelCLIArgs.parse(["status", "--json", "--sysroot", "/tmp/sr"])
     let cliSet = try ChannelCLIArgs.parse(["set", "cutting-edge", "--json"])
+    let cliSetBeta = try ChannelCLIArgs.parse(["set", "beta", "--json"])
+    let cliCheckBeta = try ChannelCLIArgs.parse(["check", "--channel", "beta"])
+    let betaFeedJSON = """
+    [
+      { "tag_name": "v0.3.5", "prerelease": false, "draft": false },
+      { "tag_name": "v0.3.6b1", "prerelease": true, "draft": false },
+      { "tag_name": "v0.4.0-alpha", "prerelease": true, "draft": false }
+    ]
+    """
+    let betaPick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaFeedJSON.utf8), for: .beta)
+    let cePick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaFeedJSON.utf8), for: .cuttingEdge)
+    let stablePick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaFeedJSON.utf8), for: .stable)
+    let betaSavedCfg = GarnetChannelConfig(channel: .beta)
+    _ = try ChannelReleaseManager.saveChannelConfig(betaSavedCfg, env: chEnv)
+    let betaLoadedCfg = try ChannelReleaseManager.loadChannelConfig(env: chEnv)
+    check("beta channel persists, selects beta over stable while excluding alpha, and parses via CLI",
+          cliSetBeta == .set(channel: .beta, configPath: nil, sysRoot: nil, json: true)
+          && cliCheckBeta == .check(
+              channelOverride: .beta,
+              candidatePath: nil,
+              releasesJSONPath: nil,
+              releasesURL: nil,
+              forceChannel: false,
+              configPath: nil,
+              sysRoot: nil,
+              json: false
+          )
+          && betaPick.descriptor.channel == .beta
+          && betaPick.descriptor.version.canonicalString == "0.3.6-beta.1"
+          && cePick.descriptor.version.canonicalString == "0.4.0-alpha"
+          && stablePick.descriptor.version.canonicalString == "0.3.5"
+          && betaLoadedCfg.config.channel == .beta)
     let feedPage = URL(string: "https://api.github.com/repos/InSnh-Gd/GarnetRX/releases")!
     let customFeed = URL(string: "https://example.com/feed.json")!
     check("Release feed asks GitHub for 100 entries and leaves other feeds alone",

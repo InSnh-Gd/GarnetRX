@@ -47,10 +47,15 @@ public enum ChannelReleaseError: Error, CustomStringConvertible, Equatable, Send
 
 public enum ReleaseChannel: String, Codable, CaseIterable, Equatable, Sendable {
     case stable = "stable"
+    case beta = "beta"
     case cuttingEdge = "cutting-edge"
 
     public var displayName: String {
-        self == .stable ? "Stable" : "Cutting Edge"
+        switch self {
+        case .stable: return "Stable"
+        case .beta: return "Beta"
+        case .cuttingEdge: return "Cutting Edge"
+        }
     }
 }
 
@@ -77,7 +82,7 @@ public struct GarnetSemVerTriplet: Codable, Equatable, Comparable, Sendable {
 public struct GarnetABIVersions: Codable, Equatable, Sendable {
     public let nativeGrnt: String
     public let metalOps: Int
-    public let displayOps: Int
+    public let displayOps: Int?
     public let m2vrtAbi: Int
     public let fxPlugin: Int
     public let coreHwOps: Int?
@@ -85,7 +90,7 @@ public struct GarnetABIVersions: Codable, Equatable, Sendable {
     public init(
         nativeGrnt: String,
         metalOps: Int,
-        displayOps: Int,
+        displayOps: Int? = nil,
         m2vrtAbi: Int,
         fxPlugin: Int,
         coreHwOps: Int? = nil
@@ -112,7 +117,7 @@ public struct GarnetABIVersions: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.nativeGrnt = try container.decode(String.self, forKey: .nativeGrnt)
         self.metalOps = try container.decode(Int.self, forKey: .metalOps)
-        self.displayOps = try container.decode(Int.self, forKey: .displayOps)
+        self.displayOps = try container.decodeIfPresent(Int.self, forKey: .displayOps)
         // Prefer m2vrt_abi; accept legacy xlate_v4 for v0.2.x release manifests.
         if let m2vrt = try container.decodeIfPresent(Int.self, forKey: .m2vrtAbi) {
             self.m2vrtAbi = m2vrt
@@ -135,7 +140,7 @@ public struct GarnetABIVersions: Codable, Equatable, Sendable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(nativeGrnt, forKey: .nativeGrnt)
         try container.encode(metalOps, forKey: .metalOps)
-        try container.encode(displayOps, forKey: .displayOps)
+        try container.encodeIfPresent(displayOps, forKey: .displayOps)
         try container.encode(m2vrtAbi, forKey: .m2vrtAbi)
         try container.encode(fxPlugin, forKey: .fxPlugin)
         try container.encodeIfPresent(coreHwOps, forKey: .coreHwOps)
@@ -617,6 +622,10 @@ public enum ChannelReleaseManager {
             guard decoded.prerelease.isEmpty else {
                 throw ChannelReleaseError.invalidVersionJSON("stable channel requires empty prerelease")
             }
+        case .beta:
+            guard !decoded.prerelease.isEmpty else {
+                throw ChannelReleaseError.invalidVersionJSON("beta channel requires non-empty prerelease")
+            }
         case .cuttingEdge:
             guard !decoded.prerelease.isEmpty else {
                 throw ChannelReleaseError.invalidVersionJSON("cutting-edge channel requires non-empty prerelease")
@@ -630,10 +639,12 @@ public enum ChannelReleaseManager {
             throw ChannelReleaseError.invalidVersionJSON("abi.native_grnt must match X.Y")
         }
         guard decoded.abi.metalOps >= 1,
-              decoded.abi.displayOps >= 1,
               decoded.abi.m2vrtAbi >= 1,
               decoded.abi.fxPlugin >= 1 else {
             throw ChannelReleaseError.invalidVersionJSON("abi version integers must be >= 1")
+        }
+        if let displayOps = decoded.abi.displayOps, displayOps < 1 {
+            throw ChannelReleaseError.invalidVersionJSON("abi.display_ops must be >= 1 when present")
         }
         if let coreHw = decoded.abi.coreHwOps, coreHw < 1 {
             throw ChannelReleaseError.invalidVersionJSON("abi.core_hw_ops must be >= 1 when present")
@@ -651,7 +662,9 @@ public enum ChannelReleaseManager {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "stable":
             return .stable
-        case "cutting-edge", "beta", "rc":
+        case "beta", "rc":
+            return .beta
+        case "cutting-edge":
             return .cuttingEdge
         default:
             return nil
