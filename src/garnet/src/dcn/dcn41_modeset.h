@@ -3311,9 +3311,15 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			}
 			// Clamp primary (and optional ODM partner) DET and COMPBUF to remaining CRB budget when peer pipes are live.
 			if (peerSegs > 0u) {
-				const uint32_t minOwnDet = (plan.useOdmCombine && targetPartner < rdna4det::kNumPipes)
-				                               ? (2u * rdna4det::kDisp2DetSegs)
-				                               : rdna4det::kDisp2DetSegs;
+				const bool isOdm = plan.useOdmCombine && targetPartner < rdna4det::kNumPipes;
+				const uint32_t hardMinOwn = isOdm ? (2u * rdna4det::kMinDmlDetSegs) : rdna4det::kMinDmlDetSegs;
+				const uint32_t prefCap = isOdm ? (2u * rdna4det::kDisp2DetSegs) : rdna4det::kDisp2DetSegs;
+				const uint32_t reqOwn = isOdm
+				                            ? (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner])
+				                            : crb.detSegs[primaryPipe];
+				const uint32_t minOwnDet = (reqOwn < prefCap)
+				                               ? ((reqOwn > hardMinOwn) ? reqOwn : hardMinOwn)
+				                               : prefCap;
 				if (crb.compbufSegs > 1u &&
 				    crb.compbufSegs + peerSegs + minOwnDet > rdna4det::kHardwareCrbBudgetSegs) {
 					const uint32_t targetComp =
@@ -3328,12 +3334,12 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				                           : 0u;
 				if (plan.useOdmCombine && targetPartner < rdna4det::kNumPipes) {
 					if (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner] > avail &&
-					    avail >= 2u * rdna4det::kDisp2DetSegs) {
+					    avail >= 2u * rdna4det::kMinDmlDetSegs) {
 						const uint32_t half = avail / 2u;
 						crb.detSegs[primaryPipe] = half;
 						crb.detSegs[targetPartner] = half;
 					}
-				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kDisp2DetSegs) {
+				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kMinDmlDetSegs) {
 					crb.detSegs[primaryPipe] = avail;
 				}
 			}
