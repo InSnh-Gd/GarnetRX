@@ -924,6 +924,19 @@ void test_mps_gemm_native_matching_and_planning() {
                plan.groups[0] == 16u && plan.groups[1] == 16u && plan.threads[0] == 256u,
            "FP16 128x128 WMMA plan fields");
 
+    /* 64-CU Navi 48 occupancy scaling: 1024^3 (64 tiles < 128) uses 64x64; 2048^3 (256 >= 128) uses 128x128. */
+    gm_native_gpu_profile_t prof64 = prof;
+    prof64.num_cu = 64u;
+    NativeMpsGemmParams mp1024 = mp16;
+    mp1024.result_rows = 1024u; mp1024.result_cols = 1024u; mp1024.inner_dim = 1024u;
+    mp1024.lda_bytes = 1024u * 2u; mp1024.ldb_bytes = 1024u * 2u; mp1024.ldd_bytes = 1024u * 2u;
+    NativeWmmaDispatchInput in1024 = in16;
+    in1024.params_ptr = reinterpret_cast<const uint8_t *>(&mp1024);
+    EXPECT(native_ai_wmma_plan_mps_gemm_dispatch(match, prof64, in1024, plan), "plan 64-CU FP16 1024^3");
+    EXPECT(!plan.tile_128x128 && plan.aligned_64x64x32, "64-CU 1024^3 selects 64x64 tile");
+    EXPECT(native_ai_wmma_plan_mps_gemm_dispatch(match, prof64, in16, plan), "plan 64-CU FP16 2048^3");
+    EXPECT(plan.tile_128x128 && plan.aligned_64x64x32, "64-CU 2048^3 selects 128x128 tile");
+
     /* Fail-closed checks: alpha != 1, beta != 0, M < 16, batch > 1, misaligned stride, aliasing */
     NativeMpsGemmParams mp_bad = mp16;
     mp_bad.alpha = 2.0f;

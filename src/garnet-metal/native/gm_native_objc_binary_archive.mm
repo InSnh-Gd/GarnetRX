@@ -190,7 +190,8 @@ uint64_t descriptor_option_value(id descriptor, SEL selector) {
     }
     outEnv.gfx_level = static_cast<uint32_t>(radInfo->gfx_level);
     outEnv.garnet_abi_version = kNativeBinaryArchiveAbiVer;
-    outEnv.compiler_info_digest = gm::native::compute_compiler_info_digest(&radInfo->compiler_info);
+    outEnv.compiler_info_digest = gm::native::compute_compiler_info_digest(
+        &radInfo->compiler_info, static_cast<uint32_t>(radInfo->family), radInfo->chip_rev);
 #ifdef GARNET_MESA_COMMIT
     outEnv.mesa_commit = GARNET_MESA_COMMIT;
 #else

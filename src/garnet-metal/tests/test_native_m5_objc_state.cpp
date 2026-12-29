@@ -8,6 +8,7 @@
  * the M5 pure-native Objective-C++ GarnetMetal.bundle shell.
  */
 #include "native/gm_native_mtl_state.h"
+#include "native/gm_native_managed_lifecycle.h"
 #include "native/gm_native_mtl_gfx_state.h"
 #include "native/gm_native_compute_bindings.h"
 #include "native/gm_native_kernel_bindings.h"
@@ -710,6 +711,12 @@ static void test_inline_commit_and_shared_write_detection() {
     assert(gm_native_ib_start_barrier_kind(true, true) == GM_NATIVE_BARRIER_HOST_VISIBLE);
     assert(gm_native_ib_start_barrier_kind(false, false) == GM_NATIVE_BARRIER_GL2_INV);
     assert(gm_native_ib_start_barrier_kind(false, true) == GM_NATIVE_BARRIER_L0_COHERENT);
+
+    /* ManagedDualCopy > 1 GiB GTT shadow BO cap gate (16/32 GiB Full-BAR Navi 48). */
+    assert(!gm::native::managed_dualcopy_length_eligible(32ull * 1024ull));
+    assert(gm::native::managed_dualcopy_length_eligible(64ull * 1024ull));
+    assert(gm::native::managed_dualcopy_length_eligible(1024ull * 1024ull * 1024ull));
+    assert(!gm::native::managed_dualcopy_length_eligible(1024ull * 1024ull * 1024ull + 4096ull));
 
     uint32_t ibBuf[64] = {};
     gm_native_compute_ib_t ib{};

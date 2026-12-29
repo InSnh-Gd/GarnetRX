@@ -363,6 +363,13 @@ std::string native_ai_wmma_bundle_name(const NativeWmmaKernelMatch &match,
     return std::string("mlx_gemm_") + dt_str + "_" + lay + suffix;
 }
 
+static inline bool gemm_128x128_occupancy_ok(uint32_t m, uint32_t n, uint32_t batch_cnt, uint32_t num_cu) {
+    const uint64_t tiles = static_cast<uint64_t>(m / 128u) * static_cast<uint64_t>(n / 128u) *
+                           static_cast<uint64_t>(batch_cnt ? batch_cnt : 1u);
+    const uint64_t min_tiles = static_cast<uint64_t>(num_cu ? num_cu : 32u) * 2ull;
+    return tiles >= min_tiles;
+}
+
 bool native_ai_wmma_plan_dispatch(const NativeWmmaKernelMatch &match,
                                   const gm_native_gpu_profile_t &profile,
                                   const NativeWmmaDispatchInput &in,
@@ -467,6 +474,7 @@ bool native_ai_wmma_plan_dispatch(const NativeWmmaKernelMatch &match,
     const bool use_128x128 = aligned && m >= 128u && n >= 128u &&
                              ((m & 127u) == 0u) && ((n & 127u) == 0u) &&
                              ((k & (bk_128 - 1u)) == 0u) &&
+                             gemm_128x128_occupancy_ok(m, n, batch_cnt, profile.num_cu) &&
                              batch_aligned(gp.batch_stride_d, out_eb) && ((ldd * out_eb) & 15u) == 0u &&
                              ((out_plan.d_effective_va & 15ull) == 0ull);
 
@@ -575,6 +583,7 @@ bool native_ai_wmma_plan_mps_gemm_dispatch(const NativeWmmaKernelMatch &match,
     if (match.dtype == NativeWmmaDtype::Fp32) {
         const bool fast_128 = (m >= 128u) && (n >= 128u) && ((m & 127u) == 0u) &&
                               ((n & 127u) == 0u) && ((k & 7u) == 0u) &&
+                              gemm_128x128_occupancy_ok(m, n, 1u, profile.num_cu) &&
                               ((mp.lda_bytes & 15u) == 0u) && ((mp.ldb_bytes & 15u) == 0u) &&
                               ((mp.ldd_bytes & 15u) == 0u) &&
                               ((out_plan.a_effective_va & 15ull) == 0ull) &&
@@ -591,6 +600,7 @@ bool native_ai_wmma_plan_mps_gemm_dispatch(const NativeWmmaKernelMatch &match,
         const uint32_t bk_128 = (in_eb == 1u) ? 64u : 32u;
         use_128x128 = aligned && m >= 128u && n >= 128u &&
                       ((m & 127u) == 0u) && ((n & 127u) == 0u) && ((k & (bk_128 - 1u)) == 0u) &&
+                      gemm_128x128_occupancy_ok(m, n, 1u, profile.num_cu) &&
                       ((mp.ldd_bytes & 15u) == 0u) && ((out_plan.d_effective_va & 15ull) == 0ull);
         threads_x = use_128x128 ? 256u : 128u;
     }

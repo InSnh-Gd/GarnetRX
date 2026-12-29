@@ -436,10 +436,14 @@ std::string Sha256::to_hex(const Sha256Digest &d) {
 
 /* ---- Compiler Info Digest & Shader Config ---- */
 
-Sha256Digest compute_compiler_info_digest(const struct ac_compiler_info *info) {
+Sha256Digest compute_compiler_info_digest(const struct ac_compiler_info *info,
+                                          uint32_t family,
+                                          uint32_t chip_rev) {
     Sha256 h;
-    static constexpr char kTag[] = "GRBA-AC-COMPILER-INFO-V3";
+    static constexpr char kTag[] = "GRBA-AC-COMPILER-INFO-V4";
     h.update(kTag, sizeof(kTag) - 1u);
+    h.update_u32(family);
+    h.update_u32(chip_rev);
     if (!info)
         return h.finish();
 

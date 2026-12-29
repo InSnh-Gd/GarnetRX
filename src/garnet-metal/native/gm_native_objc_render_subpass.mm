@@ -2477,7 +2477,8 @@ NSError *begin_render_occlusion(
         occ->rbCount = info->max_render_backends;
     }
     if (occ->rbCount == 0u) {
-        occ->rbCount = occ->family == CHIP_GFX1201 ? 16u : 8u;
+        return gm::native::mtl::make_native_objc_error(
+            2, @"render backend count unavailable for occlusion queries");
     }
     const std::vector<uint8_t> zero(
         gm_native_occlusion_query_bytes(occ->rbCount) * queries.size());

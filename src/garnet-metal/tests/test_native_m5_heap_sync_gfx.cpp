@@ -560,6 +560,31 @@ static int test_depth24_msaa_resolve_and_gfx_packets() {
     dt.mip_level = 3u;
     CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &dt));
     CHECK(ctx_val(GM_NATIVE_R_028008_DB_DEPTH_VIEW1) == 3u << 26); /* bits 24 and 25 are the read-only flags */
+
+    /* GFX12 SW_256KB_2D (swizzle_mode=4) requires 256 KiB alignment on depth and color targets. */
+    CHECK(gm_native_gfx12_swizzle_align_mask(0u) == 0ull);
+    CHECK(gm_native_gfx12_swizzle_align_mask(1u) == 0xFFull);
+    CHECK(gm_native_gfx12_swizzle_align_mask(2u) == 0xFFFull);
+    CHECK(gm_native_gfx12_swizzle_align_mask(3u) == 0xFFFFull);
+    CHECK(gm_native_gfx12_swizzle_align_mask(4u) == 0x3FFFFull);
+    dt.z_swizzle_mode = 4u;
+    dt.z_gpu_va = 0x40010000ull; /* 64 KiB only -> must reject */
+    CHECK(!gm_native_gfx_encoder_set_depth_target(&enc, &dt));
+    dt.z_gpu_va = 0x40040000ull; /* 256 KiB aligned -> must accept */
+    CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &dt));
+
+    /* MtlHeapAllocator aligns automatic allocations to absolute GPU VA and rejects misaligned placement. */
+    MtlHeapAllocator ha;
+    std::string herr;
+    CHECK(ha.init(1024ull * 1024ull, 0x40010000ull, MtlStorageMode::Private,
+                  MtlCpuCacheMode::DefaultCache, MtlHeapType::Automatic, herr) == MtlStatus::Ok);
+    uint64_t aoff = 0ull, ahdl = 0ull;
+    CHECK(ha.alloc_automatic(262144ull, 262144ull, aoff, ahdl, herr) == MtlStatus::Ok);
+    CHECK(((0x40010000ull + aoff) & 0x3FFFFull) == 0ull);
+    MtlHeapAllocator hp;
+    CHECK(hp.init(1024ull * 1024ull, 0x40010000ull, MtlStorageMode::Private,
+                  MtlCpuCacheMode::DefaultCache, MtlHeapType::Placement, herr) == MtlStatus::Ok);
+    CHECK(hp.alloc_placement(0ull, 262144ull, 262144ull, ahdl, herr) == MtlStatus::InvalidArgument);
     return 0;
 }
 

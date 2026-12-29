@@ -883,7 +883,7 @@ static bool probe_host_range_readonly(const void *ptr,
         (dec.storage_mode == gm::native::mtl::MtlStorageMode::Managed) &&
         kManagedDualCopyAllowed &&
         isFullBar &&
-        (static_cast<uint64_t>(length) >= gm::native::kManagedDualCopyMinBytes);
+        gm::native::managed_dualcopy_length_eligible(static_cast<uint64_t>(length));
 
     {
         std::lock_guard<std::mutex> lock(core->runnerMutex);

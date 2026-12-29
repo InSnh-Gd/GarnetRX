@@ -414,10 +414,12 @@ MtlStatus MtlHeapAllocator::alloc_automatic(uint64_t size,
 
     for (size_t i = 0; i < free_blocks_.size(); ++i) {
         const auto &blk = free_blocks_[i];
-        uint64_t aligned_start = 0ull;
-        if (!align_up_u64_ok(blk.offset, eff_align, aligned_start)) {
+        uint64_t blk_va = 0ull, aligned_va = 0ull;
+        if (!add_u64_ok(base_gpu_va_, blk.offset, blk_va) ||
+            !align_up_u64_ok(blk_va, eff_align, aligned_va)) {
             continue;
         }
+        const uint64_t aligned_start = aligned_va - base_gpu_va_;
         const uint64_t blk_end = blk.offset + blk.size;
         if (aligned_start >= blk_end || size > blk_end - aligned_start) {
             continue;
@@ -473,7 +475,8 @@ MtlStatus MtlHeapAllocator::alloc_placement(uint64_t offset,
         out_error = "heap placement alignment must be a power of two";
         return MtlStatus::InvalidArgument;
     }
-    if ((offset & (eff_align - 1ull)) != 0ull) {
+    if ((offset & (eff_align - 1ull)) != 0ull ||
+        (base_gpu_va_ != 0ull && ((base_gpu_va_ + offset) & (eff_align - 1ull)) != 0ull)) {
         out_error = "heap placement offset is not aligned to required resource alignment";
         return MtlStatus::InvalidArgument;
     }

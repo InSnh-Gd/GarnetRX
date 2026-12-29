@@ -164,7 +164,7 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
             }
             return nil;
         }
-        static constexpr uint64_t kHeapBackingAlign = 65536ull; /* GFX12 SW_64KB_2D placement alignment */
+        static constexpr uint64_t kHeapBackingAlign = 262144ull; /* GFX12 SW_256KB_2D placement alignment */
         const bool ok = isPrivate
                             ? core->runner->alloc_private_buffer_aligned(vhd.aligned_size, kHeapBackingAlign, _bo, err)
                             : core->runner->alloc_buffer_aligned(vhd.aligned_size, preferVram, kHeapBackingAlign, _bo, err);

@@ -66,7 +66,9 @@ private:
  * Deterministic digest of Mesa struct ac_compiler_info (serializes every
  * semantic field explicitly; never hashes uninitialized padding bytes).
  */
-Sha256Digest compute_compiler_info_digest(const struct ac_compiler_info *info);
+Sha256Digest compute_compiler_info_digest(const struct ac_compiler_info *info,
+                                          uint32_t family = 0u,
+                                          uint32_t chip_rev = 0u);
 
 /* Fixed little-endian serialization of Mesa struct ac_shader_config (64 bytes). */
 struct NativeShaderConfig {

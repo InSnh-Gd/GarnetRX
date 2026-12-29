@@ -1188,6 +1188,13 @@ static int test_grba_v3_cache_and_pretranslate() {
         CHECK(compute_isa_cache_key(m) != k_base);
     }
     {
+        /* Multi-SKU cache isolation: family and chip_rev must differentiate digests. */
+        const auto d_n44 = compute_compiler_info_digest(&ci, 1u, 1u);
+        const auto d_n48 = compute_compiler_info_digest(&ci, 2u, 1u);
+        const auto d_rev = compute_compiler_info_digest(&ci, 2u, 2u);
+        CHECK(d_n44 != d_n48 && d_n48 != d_rev);
+    }
+    {
         IsaCacheKeyInput m = base; m.mesa_commit = "deadbeef0000";
         CHECK(compute_isa_cache_key(m) != k_base);
     }

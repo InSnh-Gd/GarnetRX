@@ -16,7 +16,15 @@ namespace gm::native {
 
 inline constexpr const char *kManagedDualCopyEnvVar      = "GARNET_NATIVE_MANAGED_DUALCOPY";
 inline constexpr uint64_t    kManagedDualCopyMinBytes    = 64ull * 1024ull; /* 64 KiB */
+inline constexpr uint64_t    kManagedDualCopyMaxBytes    = 1024ull * 1024ull * 1024ull; /* 1 GiB GTT shadow BO cap */
 inline constexpr uint64_t    kManagedWcFastUploadMaxBytes = 64ull * 1024ull; /* 64 KiB WC BAR0 fast path */
+
+inline bool managed_dualcopy_length_eligible(uint64_t length, uint64_t gtt_max_bo = kManagedDualCopyMaxBytes) {
+    const uint64_t cap = (gtt_max_bo > 0ull && gtt_max_bo < kManagedDualCopyMaxBytes)
+                             ? gtt_max_bo
+                             : kManagedDualCopyMaxBytes;
+    return length >= kManagedDualCopyMinBytes && length <= cap;
+}
 inline constexpr uint32_t    kManagedVramDemoteHighPct   = 85u;
 inline constexpr uint32_t    kManagedVramDemoteLowPct    = 70u;
 inline constexpr uint32_t    kManagedAdaptivePromoteReads = 2u;

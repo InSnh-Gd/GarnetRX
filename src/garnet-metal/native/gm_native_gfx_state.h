@@ -1647,6 +1647,14 @@ static inline bool gm_native_gfx_apply_hiz_wa_if_needed(gm_native_gfx_encoder_t 
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
+static inline uint64_t gm_native_gfx12_swizzle_align_mask(uint32_t swizzle_mode) {
+    if (swizzle_mode >= 4u) return 0x3FFFFull; /* SW_256KB_2D: 256 KiB */
+    if (swizzle_mode == 3u) return 0xFFFFull;  /* SW_64KB_2D:  64 KiB */
+    if (swizzle_mode == 2u) return 0xFFFull;   /* SW_4KB_2D:    4 KiB */
+    if (swizzle_mode == 1u) return 0xFFull;    /* SW_256B_2D:  256 B */
+    return 0ull;                               /* Linear */
+}
+
 static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_t *enc,
                                                           const gm_native_gfx_depth_target_t *dt) {
     if (!enc)
@@ -1679,11 +1687,12 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         dt->width == 0u || dt->height == 0u) {
         return false;
     }
-    if (dt->z_swizzle_mode != 0u && dt->z_gpu_va != 0ull && (dt->z_gpu_va & 0xFFFFull) != 0ull)
-        return false; /* SW_64KB_2D depth plane requires 64 KiB alignment */
-    /* A stencil plane starts on a swizzle block: 256 B, 4 KiB or 64 KiB by its mode. */
-    const uint64_t s_align = dt->s_swizzle_mode >= 3u ? 0xFFFFull : dt->s_swizzle_mode == 2u ? 0xFFFull : 0xFFull;
-    if (dt->s_swizzle_mode != 0u && dt->stencil_gpu_va != 0ull && (dt->stencil_gpu_va & s_align) != 0ull)
+    if (dt->z_swizzle_mode != 0u && dt->z_gpu_va != 0ull &&
+        (dt->z_gpu_va & gm_native_gfx12_swizzle_align_mask(dt->z_swizzle_mode)) != 0ull)
+        return false;
+    /* A stencil plane starts on a swizzle block: 256 B, 4 KiB, 64 KiB, or 256 KiB by its mode. */
+    if (dt->s_swizzle_mode != 0u && dt->stencil_gpu_va != 0ull &&
+        (dt->stencil_gpu_va & gm_native_gfx12_swizzle_align_mask(dt->s_swizzle_mode)) != 0ull)
         return false;
 
     uint32_t z_fmt = GM_NATIVE_DB_Z_FMT_INVALID;
@@ -1715,8 +1724,9 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
     if (want_hiz && dt->hiz_gpu_va != 0ull) {
         if (!gm_native_va_is_canonical_48(dt->hiz_gpu_va) || (dt->hiz_gpu_va & 0xFFull) != 0ull)
             return false; /* PA_SC_HIZ_BASE encodes 256-byte units */
-        if (dt->hiz_swizzle_mode >= 3u && (dt->hiz_gpu_va & 0xFFFFull) != 0ull)
-            return false; /* SW_64KB_2D HiZ requires 64 KiB alignment */
+        if (dt->hiz_swizzle_mode != 0u &&
+            (dt->hiz_gpu_va & gm_native_gfx12_swizzle_align_mask(dt->hiz_swizzle_mode)) != 0ull)
+            return false;
         if (dt->hiz_metadata_va != 0ull &&
             (!gm_native_va_is_canonical_48(dt->hiz_metadata_va) || (dt->hiz_metadata_va & 3ull) != 0ull)) {
             return false; /* COND_EXEC / WRITE_DATA require 4B-aligned canonical VA */
@@ -2197,9 +2207,9 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
             return false;
         }
         const bool is_linear = (rt->swizzle_mode == 0u);
-        if (!is_linear && (rt->gpu_va & 0xFFFFull) != 0ull) {
+        if (!is_linear && (rt->gpu_va & gm_native_gfx12_swizzle_align_mask(rt->swizzle_mode)) != 0ull) {
             (void)gm_native_gfx_encoder_end_batch(enc);
-            return false; /* SW_64KB_2D requires 64 KiB alignment */
+            return false;
         }
 
         uint32_t cb_info = 0u;
