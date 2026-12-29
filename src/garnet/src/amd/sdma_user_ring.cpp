@@ -249,6 +249,18 @@ uint32_t SdmaUserRingManager::activeSlots() const {
     return pool_.active_slots;
 }
 
+uint64_t SdmaUserRingManager::nowNs() const {
+    if (clockFn_) return clockFn_();
+#ifdef KERNEL
+    uint64_t ticks = 0ull, ns = 0ull;
+    clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks, &ns);
+    return ns;
+#else
+    return 0ull;
+#endif
+}
+
 bool SdmaUserRingManager::hasSlotFor(uint64_t sessionToken) {
     if (!inited_ || !lock_) return false;
     IOLockLock(lock_);
@@ -701,6 +713,11 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
     } else {
         // Select or auto-lease a kernel-async slot owned by this session.
         uint32_t slotIdx = req.slot_index;
+        // The slot of an earlier part can have moved on. That part has finished then, so any slot will do.
+        if (slotIdx < pool_.active_slots && pool_.slots[slotIdx].leased && pool_.slots[slotIdx].auto_leased &&
+            pool_.slots[slotIdx].session_token != sessionToken) {
+            slotIdx = GARNET_SDMA_SLOT_ANY;
+        }
         if (slotIdx == GARNET_SDMA_SLOT_ANY) {
             for (uint32_t i = 0u; i < pool_.active_slots; ++i) {
                 if (pool_.slots[i].leased &&
@@ -716,7 +733,16 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                                                             kSDMARingDefaultBytes, 0x10000ull, 0x20000ull,
                                                             GARNET_SDMA_RING_F_KERNEL_ASYNC,
                                                             GARNET_SDMA_SLOT_ANY, &desc);
-                if (lrc != GARNET_SDMA_OK) {
+                if (lrc == GARNET_SDMA_ERR_NO_RES) {
+                    // Sessions stay open for hours, and Navi 44 has only two slots for all of them.
+                    refreshGlobalRetired();
+                    slotIdx = garnet_sdma_pool_take_idle(&pool_, sessionToken, vmid, nowNs());
+                    if (slotIdx == GARNET_SDMA_SLOT_ANY) {
+                        rc = pure_rc_to_kr(lrc);
+                    } else {
+                        __atomic_store_n(&slotOwnerToken_[slotIdx], sessionToken, __ATOMIC_RELEASE);
+                    }
+                } else if (lrc != GARNET_SDMA_OK) {
                     rc = pure_rc_to_kr(lrc);
                 } else {
                     uint64_t actualRingVa = 0ull;
@@ -739,6 +765,7 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                             __atomic_store_n(&slotPubRptr_[desc.slot_index], 0ull, __ATOMIC_RELEASE);
                             __atomic_store_n(&slotPubFence_[desc.slot_index], 0ull, __ATOMIC_RELEASE);
                             __atomic_store_n(&slotOwnerToken_[desc.slot_index], sessionToken, __ATOMIC_RELEASE);
+                            pool_.slots[desc.slot_index].auto_leased = true;
                             slotIdx = desc.slot_index;
                         }
                     }
@@ -941,6 +968,7 @@ kern_return_t SdmaUserRingManager::submitAsyncIb(DeviceContext &dev, GMCContext 
                         rc = sdma_ext_queue_kick_doorbell(dev, hw.doorbell_dword, wptrBytes);
                         if (rc == kIOReturnSuccess) {
                             slot.wptr_dw = wptrDw;
+                            slot.last_submit_ns = nowNs();
                             (void)garnet_sdma_slot_record_emit(&slot, nextRawSeq);
                             pool_.next_sdma_seq = nextRawSeq + 1ull;
                             rt.last_poll_regmem_count = emittedPolls;

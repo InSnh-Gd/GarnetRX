@@ -11,6 +11,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Version is now `0.4.0-alpha`. Includes every `main` change up to and including `0.3.2`.
 - Moved the shared RADV library to `/Library/GPUBundles/GarnetVulkan.bundle` so Safari's sandboxed GPU process can load it for hardware video decode.
 - Fixed long chains of large GPU copies stalling for seconds and then failing: the kernel driver now enables SDMA completion interrupts and keeps its queue of waiting jobs moving.
+- Fixed most programs losing SDMA copies on Navi 44: the first two programs kept both hardware queues until they quit. An idle queue now moves to the program that needs it.
 
 ## [0.3.2] - 2026-12-29
 

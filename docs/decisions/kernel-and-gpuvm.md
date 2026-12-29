@@ -209,6 +209,13 @@ Only buffers whose size was an exact multiple of 2 MiB were placed on a 2 MiB bo
 - **Rejected**: The contiguous watermark. It stops at the oldest unfinished job of any session, so one long copy would make every other session wait, time out on unmap, and hold its VMID.
 - **Cost**: Submit does one extra 8-byte store under a lock it already holds. No added lock, register access or wait. A session grows by 32 bytes and each VMID entry by about 32.
 
+### Idle SDMA slots move between sessions
+
+- **Decision**: When no slot is free, a submit takes over the slot that was idle for longest. The hardware queue keeps running.
+- **Why**: Navi 44 has two slots for all processes, and desktop processes stay open. The kernel owns the rings and each job names its VMID, so a new owner needs no register write.
+- **Rejected**: Several sessions on one busy ring. Closing one session stops the ring and would have to wait for the others.
+- **Cost**: One pass over at most four slots, only when all are taken. While every slot is busy, copies still use compute.
+
 ### SDMA work that never finishes
 
 - **Decision**: If a queue does not drain when its session closes, its jobs count as running until their fence arrives, in practice until reboot. The slot, the ring and the session's memory are kept.

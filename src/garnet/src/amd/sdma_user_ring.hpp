@@ -96,6 +96,8 @@ public:
     uint32_t activeSlots() const;
     // False when other sessions hold every slot, so a submit could only fail.
     bool hasSlotFor(uint64_t sessionToken);
+    // Replaces the clock for offline tests.
+    void setClockForTest(uint64_t (*fn)()) { clockFn_ = fn; }
     bool isQuarantined() const;
     bool isS3Quiesced() const;
     bool isSeqRetired(uint64_t rawSeq);
@@ -182,6 +184,8 @@ private:
     volatile uint32_t    inFlight_ { 0u };
     volatile uint64_t    globalRetired_ { 0ull };
     volatile uint64_t    globalEmitted_ { 0ull };
+    uint64_t             nowNs() const;
+    uint64_t           (*clockFn_)() { nullptr };
     volatile uint64_t    slotOwnerToken_[GARNET_SDMA_MAX_SLOTS] {};
     volatile uint64_t    slotPubRptr_[GARNET_SDMA_MAX_SLOTS] {};
     volatile uint64_t    slotPubFence_[GARNET_SDMA_MAX_SLOTS] {};

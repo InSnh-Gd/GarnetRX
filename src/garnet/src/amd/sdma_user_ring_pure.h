@@ -450,6 +450,7 @@ static inline bool garnet_sdma_ring_can_fit(uint64_t wptr_dw, uint64_t rptr_dw,
 struct GarnetSdmaSlotState {
     bool     leased;
     bool     hw_armed;
+    bool     auto_leased;       /* leased by a submit, not by a ring allocation: may move to another session */
     bool     unresolved_fence;
     uint32_t mode_flags;
     uint32_t vmid;
@@ -460,6 +461,7 @@ struct GarnetSdmaSlotState {
     uint64_t wptr_dw;
     uint64_t emitted_seq;
     uint64_t retired_seq;
+    uint64_t last_submit_ns;
     uint32_t inflight_head;
     uint32_t inflight_count;
     uint64_t inflight_seqs[GARNET_SDMA_SLOT_INFLIGHT_CAP];
@@ -493,6 +495,8 @@ static inline void garnet_sdma_pool_init(struct GarnetSdmaSlotPool *pool,
     for (uint32_t i = 0u; i < GARNET_SDMA_MAX_SLOTS; ++i) {
         pool->slots[i].leased = false;
         pool->slots[i].hw_armed = false;
+        pool->slots[i].auto_leased = false;
+        pool->slots[i].last_submit_ns = 0ull;
         pool->slots[i].unresolved_fence = false;
         pool->slots[i].mode_flags = 0u;
         pool->slots[i].vmid = 0u;
@@ -570,15 +574,42 @@ static inline bool garnet_sdma_pool_seq_is_inflight(const struct GarnetSdmaSlotP
     return garnet_sdma_pool_find_inflight_slot(pool, raw_seq) != GARNET_SDMA_SLOT_ANY;
 }
 
-/* A kernel-async slot the session holds, or one it could still lease. */
+/* A kernel-async slot the session holds, one it could lease, or one that moves to it once idle. */
 static inline bool garnet_sdma_pool_has_slot_for(const struct GarnetSdmaSlotPool *pool, uint64_t session_token) {
     for (uint32_t i = 0u; i < pool->active_slots; ++i) {
         const struct GarnetSdmaSlotState *s = &pool->slots[i];
-        if (s->leased ? (s->session_token == session_token &&
-                         (s->mode_flags & GARNET_SDMA_RING_F_KERNEL_ASYNC) != 0u)
+        if (s->leased ? ((s->session_token == session_token &&
+                          (s->mode_flags & GARNET_SDMA_RING_F_KERNEL_ASYNC) != 0u) ||
+                         (s->auto_leased && s->hw_armed && !s->unresolved_fence))
                       : !s->unresolved_fence) return true;
     }
     return false;
+}
+
+/* A submission split into several calls names the slot of its first part: do not move it in between. */
+#define GARNET_SDMA_SLOT_IDLE_BEFORE_MOVE_NS 1000000ull
+
+/*
+ * Moves the slot that was idle for longest to `session_token`. The kernel owns the ring and every
+ * job names its own VMID, so the hardware queue stays as it is. Call after retiring finished jobs.
+ */
+static inline uint32_t garnet_sdma_pool_take_idle(struct GarnetSdmaSlotPool *pool, uint64_t session_token,
+                                                  uint32_t vmid, uint64_t now_ns) {
+    uint32_t best = GARNET_SDMA_SLOT_ANY;
+    if (!pool || pool->quarantined || pool->s3_quiesced || session_token == 0ull ||
+        !garnet_sdma_vmid_valid_user(vmid)) return best;
+    for (uint32_t i = 0u; i < pool->active_slots; ++i) {
+        const struct GarnetSdmaSlotState *s = &pool->slots[i];
+        if (!s->leased || !s->auto_leased || !s->hw_armed || s->unresolved_fence || s->inflight_count != 0u ||
+            now_ns < s->last_submit_ns ||
+            now_ns - s->last_submit_ns < GARNET_SDMA_SLOT_IDLE_BEFORE_MOVE_NS) continue;
+        if (best == GARNET_SDMA_SLOT_ANY || s->last_submit_ns < pool->slots[best].last_submit_ns) best = i;
+    }
+    if (best != GARNET_SDMA_SLOT_ANY) {
+        pool->slots[best].session_token = session_token;
+        pool->slots[best].vmid = vmid;
+    }
+    return best;
 }
 
 static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
@@ -652,6 +683,8 @@ static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
 
     pool->slots[chosen].leased = true;
     pool->slots[chosen].hw_armed = false;
+    pool->slots[chosen].auto_leased = false;
+    pool->slots[chosen].last_submit_ns = 0ull;
     pool->slots[chosen].mode_flags = mode_flags;
     pool->slots[chosen].vmid = vmid;
     pool->slots[chosen].session_token = session_token;
@@ -693,6 +726,7 @@ static inline uint32_t garnet_sdma_pool_release(struct GarnetSdmaSlotPool *pool,
     }
     pool->slots[slot_index].leased = false;
     pool->slots[slot_index].hw_armed = false;
+    pool->slots[slot_index].auto_leased = false;
     pool->slots[slot_index].mode_flags = 0u;
     pool->slots[slot_index].vmid = 0u;
     pool->slots[slot_index].session_token = 0ull;

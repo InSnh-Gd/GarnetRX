@@ -1034,6 +1034,99 @@ static void test_sdma_timeline_packet_and_tracking() {
     mgr.shutdown(rig.dev, rig.gmc);
 }
 
+uint64_t gTestNowNs = 0ull;
+
+// Two slots serve every process on Navi 44: a session that stays open must not keep one for good.
+void test_idle_slot_moves_between_sessions() {
+    TestRig rig;
+    rig.setup(12u, 0u, 0u, 1u);
+    SdmaUserRingManager mgr;
+    check(mgr.init(rig.dev, rig.sdma) == kIOReturnSuccess, "manager init for idle slot transfer");
+    gTestNowNs = 1000000000ull;
+    mgr.setClockForTest([] { return gTestNowNs; });
+
+    rdna4n_cs_ib ib{};
+    ib.va_start = 0x1000000ull;
+    ib.ib_bytes = 64u;
+    ib.ip_type = GARNET_HW_IP_SDMA;
+    CrossQueueFenceMap fmap{};
+    garnet_sdma_submit_in req{};
+    req.abi = RDNA4N_ABI_VERSION;
+    req.slot_index = GARNET_SDMA_SLOT_ANY;
+    req.num_ibs = 1u;
+    garnet_sdma_submit_out a{}, b{}, c{}, d{};
+    auto submit = [&](uint64_t token, uint32_t vmid, const garnet_sdma_submit_in &in, garnet_sdma_submit_out &out) {
+        return mgr.submitAsyncIb(rig.dev, rig.gmc, token, vmid, in, &ib, fmap, &out);
+    };
+    auto finish = [&](const garnet_sdma_submit_out &out) {
+        *reinterpret_cast<volatile uint32_t *>(
+            static_cast<uint8_t *>(mgr.slotRuntime(out.slot_index).wb_cpu) + GARNET_SDMA_WB_FENCE_OFFSET) =
+            static_cast<uint32_t>(garnet_seq_raw(out.seqno));
+    };
+
+    check(submit(0xAull, 4u, req, a) == kIOReturnSuccess && submit(0xBull, 5u, req, b) == kIOReturnSuccess &&
+          a.slot_index != b.slot_index, "two sessions take both slots");
+    gTestNowNs += 10000000ull;
+    check(submit(0xCull, 6u, req, c) == kIOReturnNoResources && mgr.hasSlotFor(0xCull),
+          "a busy slot stays with its session, and a queued job may wait for it");
+    finish(b);
+    gTestNowNs += 1ull;
+    check(submit(0xCull, 6u, req, c) == kIOReturnSuccess && c.slot_index == b.slot_index,
+          "a third session gets the idle slot");
+    check(mgr.poolState().slots[c.slot_index].session_token == 0xCull &&
+          mgr.poolState().slots[c.slot_index].vmid == 6u && c.seqno > b.seqno,
+          "the slot belongs to the third session");
+    bool busy = true;
+    uint64_t retired = 0ull, emitted = 0ull;
+    check(mgr.waitSeq(rig.dev, b.seqno, 0u, &busy, &retired, &emitted) == kIOReturnSuccess && !busy,
+          "the finished job of the previous session still counts as finished");
+    check(mgr.waitSeq(rig.dev, c.seqno, 0u, &busy, &retired, &emitted) == kIOReturnSuccess && busy,
+          "the new job on the moved slot is pending");
+
+    // Closing the previous owner leaves the slot and its running job alone.
+    check(mgr.releaseSession(rig.dev, rig.gmc, 0xBull) && mgr.poolState().slots[c.slot_index].hw_armed,
+          "closing the previous session leaves the moved slot running");
+
+    // B submits the next part of a split submission and names the slot it no longer has.
+    finish(a);
+    garnet_sdma_submit_in part = req;
+    part.slot_index = b.slot_index;
+    check(submit(0xBull, 5u, part, d) == kIOReturnSuccess && d.slot_index == a.slot_index,
+          "a stale slot number is served from another idle slot");
+
+    // Just finished is not idle yet: the next part of a split submission may follow.
+    finish(c);
+    finish(d);
+    gTestNowNs += 999999ull;
+    check(submit(0xAull, 4u, req, a) == kIOReturnNoResources, "a slot used within the last millisecond does not move");
+    gTestNowNs += 1ull;
+    check(submit(0xAull, 4u, req, a) == kIOReturnSuccess, "it moves after one millisecond");
+    mgr.shutdown(rig.dev, rig.gmc);
+
+    // A slot from an explicit ring allocation belongs to its session until it is freed.
+    SdmaUserRingManager fixedMgr;
+    check(fixedMgr.init(rig.dev, rig.sdma) == kIOReturnSuccess, "manager init for explicit rings");
+    fixedMgr.setClockForTest([] { return gTestNowNs; });
+    garnet_sdma_ring_alloc_in alloc{};
+    alloc.abi = RDNA4N_ABI_VERSION;
+    alloc.ring_size_bytes = 16384u;
+    alloc.preferred_slot = GARNET_SDMA_SLOT_ANY;
+    alloc.flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
+    garnet_sdma_ring_alloc_out ring{};
+    check(fixedMgr.allocUserRing(rig.dev, rig.gmc, 0xAull, 4u, alloc, &ring) == kIOReturnSuccess &&
+          fixedMgr.allocUserRing(rig.dev, rig.gmc, 0xBull, 5u, alloc, &ring) == kIOReturnSuccess,
+          "two explicit rings");
+    gTestNowNs += 1000000000ull;
+    check(!fixedMgr.hasSlotFor(0xCull) &&
+          fixedMgr.submitAsyncIb(rig.dev, rig.gmc, 0xCull, 6u, req, &ib, fmap, &c) == kIOReturnNoResources,
+          "explicit rings do not move");
+    garnet_sdma_submit_in foreign = req;
+    foreign.slot_index = ring.slot_index;
+    check(fixedMgr.submitAsyncIb(rig.dev, rig.gmc, 0xCull, 6u, foreign, &ib, fmap, &c) == kSdmaKrNotPermitted,
+          "another session cannot submit to an explicit ring");
+    fixedMgr.shutdown(rig.dev, rig.gmc);
+}
+
 int main() {
     test_multi_sku_slot_gating();
     test_privilege_vmid_session_and_bounds();
@@ -1042,6 +1135,7 @@ int main() {
     test_sdma_timeline_packet_and_tracking();
     test_fixed_gart_slot_reuse_and_dummy_unbind();
     test_out_of_order_slots_keep_session_busy();
+    test_idle_slot_moves_between_sessions();
     check(gGfxOffGuardEnterCount > 0u && gGfxOffGuardEnterCount == gGfxOffGuardExitCount,
           "sdma_ext_queue_program/quiesce symmetrically acquire and release ScopedGfxOffGuard");
 
