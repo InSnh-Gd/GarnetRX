@@ -1739,7 +1739,7 @@ static const void *gm_resource_root(id obj) {
                             gm::native::NativeSubmitResult &result) {
         // A synchronous wait can fail after submission has returned a ticket.
         if (seq || compSeq) {
-            outPending.tickets.push_back({engine, seq, compSeq});
+            outPending.addSubmitted({engine, seq, compSeq});
         } else if (result.ok && !result.completed) {
             _retirementUnconfirmed = YES;
             result.ok = false;
@@ -2990,7 +2990,7 @@ static const void *gm_resource_root(id obj) {
                     _postRetireCallbacks.push_back([wout.post_retire_block copy]);
                 }
                 if (wout.ticket.seqno != 0ull || wout.ticket.comp_seqno != 0ull) {
-                    outPending.tickets.push_back(wout.ticket);
+                    outPending.addSubmitted(wout.ticket);
                     if (queue && wout.ticket.engine == gm::native::PendingGpuEngine::Sdma) {
                         [queue gmSetLastSdmaSeq:wout.ticket.seqno];
                     } else if (queue && wout.ticket.engine == gm::native::PendingGpuEngine::Compute) {
@@ -3326,7 +3326,7 @@ static bool cached_commit_hold_env_ready() {
         return;
     }
 
-    const double submitted = CACurrentMediaTime();
+    const double submitted = pending.firstSubmitTime > 0.0 ? pending.firstSubmitTime : CACurrentMediaTime();
     _kernelEndTime.store(submitted);
     _gpuStartTime.store(submitted);
 

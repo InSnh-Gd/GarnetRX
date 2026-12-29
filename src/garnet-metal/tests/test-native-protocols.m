@@ -349,6 +349,39 @@ static void objects(id<MTLDevice> device, id<MTLCommandQueue> queue) {
           [pso conformsToProtocol:@protocol(MTLComputePipelineState)], @"async pipeline");
 }
 
+/* The readback is a submission of its own. The GPU time has to include the compute work before it. */
+static void command_times(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    NSError *error = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:
+        @"kernel void spin(device uint *o [[buffer(0)]], uint g [[thread_position_in_grid]]) {"
+         "uint x = g; for (uint i = 0; i < 4000; i++) x = x * 1664525 + 1013904223; o[g] = x; }" options:nil error:&error];
+    id<MTLComputePipelineState> pso =
+        [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"spin"] error:&error];
+    CHECK(pso, @"spin pipeline %@", error);
+    if (!pso) return;
+    const NSUInteger count = 1u << 20;
+    id<MTLBuffer> buf = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeManaged];
+    double best[2] = {1e9, 1e9};
+    for (int i = 0; i < 10; i++) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:buf offset:0 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        if (i & 1) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit synchronizeResource:buf];
+            [blit endEncoding];
+        }
+        CHECK(run_cb(cb), @"spin");
+        CHECK(cb.kernelStartTime <= cb.kernelEndTime && cb.kernelEndTime <= cb.GPUStartTime &&
+              cb.GPUStartTime <= cb.GPUEndTime, @"order of times");
+        best[i & 1] = MIN(best[i & 1], cb.GPUEndTime - cb.GPUStartTime);
+    }
+    CHECK(best[1] >= best[0], @"GPU time %.0f us with a readback, %.0f us without", best[1] * 1e6, best[0] * 1e6);
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2 || ![[NSBundle bundleWithPath:@(argv[1])] load]) return 2;
@@ -357,6 +390,7 @@ int main(int argc, const char **argv) {
         if (!device) { NSLog(@"no device %@", error); return 1; }
         id<MTLCommandQueue> queue = [device newCommandQueue];
         objects(device, queue);
+        command_times(device, queue);
         texture_copies(device, queue, MTLPixelFormatR8Unorm, 1);
         texture_copies(device, queue, MTLPixelFormatRG8Unorm, 2);
         texture_copies(device, queue, MTLPixelFormatRGBA8Unorm, 4);

@@ -8,6 +8,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COMMAND_RENDER_COALESCE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_COMMAND_RENDER_COALESCE_H
 
+#import <QuartzCore/QuartzCore.h>
 #import "gm_native_objc_log.h"
 #import "gm_native_objc_objects_internal.h"
 #import "gm_native_objc_render_encoder_internal.h"
@@ -68,6 +69,13 @@ struct PendingAsyncCompletion {
     std::vector<std::shared_ptr<gm::native::NativeTimelineEvent>> importedWaitTimelines;
     bool hasUnpublishedIoSurfaceWrite = false;
     uint64_t timeoutNS = process_gpu_wait_limit_ns();
+    double firstSubmitTime = 0.0; /* CACurrentMediaTime(), 0 before the first submission */
+
+    /* A command buffer can take several submissions. The GPU starts on it at the first one. */
+    void addSubmitted(const gm::native::PendingGpuTicket &ticket) {
+        if (firstSubmitTime == 0.0) firstSubmitTime = CACurrentMediaTime();
+        tickets.push_back(ticket);
+    }
 };
 
 enum class ExecBatchKind : uint8_t {
@@ -1215,7 +1223,7 @@ size_t flush_render_pass_batches(const RenderPassGroupEnv &env,
         env.postRetireCallbacks->push_back([rout.post_retire_block copy]);
     }
     if (rout.ticket.seqno != 0ull || rout.ticket.comp_seqno != 0ull) {
-        outPending.tickets.push_back(rout.ticket);
+        outPending.addSubmitted(rout.ticket);
         if (queue) {
             [queue gmSetLastGfxSeq:rout.ticket.seqno
                            compSeq:rout.ticket.comp_seqno
