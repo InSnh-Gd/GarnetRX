@@ -227,8 +227,24 @@ static void test_pure_surface_table(void) {
     CHECK(rdna4gl_clamp_line_width(2.0f, 0.0f, 0.0f) == 1.0f, "line_width: invalid range falls back to 1.0");
 }
 
+/* The assembler leaves ordinary includes alone, so append the surface bridge the device file includes. */
+static char *slurp_with_bridge(const char *assembled_path, const char *bridge) {
+    char *a = slurp_path(assembled_path);
+    char *joined = a && bridge ? (char *)calloc(1, strlen(a) + strlen(bridge) + 1) : NULL;
+    if (joined) {
+        strcpy(joined, a);
+        strcat(joined, bridge);
+    }
+    free(a);
+    return joined;
+}
+
 static void test_source_pins(const char *assembled_path, const char *dir) {
-    char *asm_src = slurp_path(assembled_path);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/garnet_gl_surface_bridge.h", dir);
+    char *bridge = slurp_path(path);
+    CHECK(bridge != NULL, "source: garnet_gl_surface_bridge.h readable");
+    char *asm_src = slurp_with_bridge(assembled_path, bridge);
     CHECK(asm_src != NULL, "source: assembled GarnetDevice.m readable");
     if (asm_src) {
         CHECK(strstr(asm_src, "- (BOOL)supportsUnalignedVertexFetch { return YES; }") != NULL,
@@ -278,7 +294,6 @@ static void test_source_pins(const char *assembled_path, const char *dir) {
         free(asm_src);
     }
 
-    char path[1024];
     snprintf(path, sizeof path, "%s/garnet_gl_surface_pure.h", dir);
     char *pure_src = slurp_path(path);
     CHECK(pure_src != NULL, "source: garnet_gl_surface_pure.h readable");
@@ -290,26 +305,17 @@ static void test_source_pins(const char *assembled_path, const char *dir) {
         free(pure_src);
     }
 
-    snprintf(path, sizeof path, "%s/garnet_device.m", dir);
-    char *impl_src = slurp_path(path);
-    CHECK(impl_src != NULL, "source: garnet_device.m readable");
-    if (impl_src) {
-        const char *gl_begin = strstr(impl_src, "rdna4_gl_surfaces");
-        const char *gl_end = gl_begin ? strstr(gl_begin, "@implementation GarnetDevice") : NULL;
-        size_t gl_len = (gl_begin && gl_end && gl_end > gl_begin) ? (size_t)(gl_end - gl_begin) : 0;
-        char *gl_sec = gl_len ? (char *)calloc(1, gl_len + 1) : NULL;
-        if (gl_sec) memcpy(gl_sec, gl_begin, gl_len);
-        CHECK(gl_sec != NULL && strstr(gl_sec, "AppleParavirt") == NULL,
-              "boundary: GL section in garnet_device.m has zero AppleParavirt references");
-        CHECK(gl_sec != NULL && strstr(gl_sec, "glProgramAir") == NULL,
-              "boundary: GL section in garnet_device.m has zero glProgramAir references");
-        const char *ctrl_fn = gl_sec ? strstr(gl_sec, "rdna4gl_surface_control(") : NULL;
+    if (bridge) {
+        CHECK(strstr(bridge, "AppleParavirt") == NULL,
+              "boundary: GL surface bridge has zero AppleParavirt references");
+        CHECK(strstr(bridge, "glProgramAir") == NULL,
+              "boundary: GL surface bridge has zero glProgramAir references");
+        const char *ctrl_fn = strstr(bridge, "rdna4gl_surface_control(");
         const char *shape_fn = ctrl_fn ? strstr(ctrl_fn, "rdna4gl_surface_set_shape(") : NULL;
         const char *ensure_call = ctrl_fn ? strstr(ctrl_fn, "rdna4gl_ensure_buffers_locked(") : NULL;
         CHECK(ctrl_fn && shape_fn && ensure_call && ensure_call < shape_fn,
               "pin: rdna4gl_surface_control ensures IOSurface buffers on GET_BUFFER");
-        free(gl_sec);
-        free(impl_src);
+        free(bridge);
     }
 }
 
