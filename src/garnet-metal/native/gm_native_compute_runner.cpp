@@ -2660,8 +2660,9 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         }
     }
 
-    if (!gm_native_ib_finalize_ex(&ib, opts.skip_end_host_barrier ? GM_NATIVE_BARRIER_L0_COHERENT
-                                                                  : GM_NATIVE_BARRIER_GL2_WB)) {
+    const bool can_skip_end_wb = opts.skip_end_host_barrier && opts.waits.empty() && opts.signals.empty();
+    if (!gm_native_ib_finalize_ex(&ib, can_skip_end_wb ? GM_NATIVE_BARRIER_L0_COHERENT
+                                                       : GM_NATIVE_BARRIER_GL2_WB)) {
         res.error = "gm_native_ib_finalize_ex failed";
         return res;
     }
@@ -3432,8 +3433,9 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
         }
     }
 
-    if (!gm_native_ib_finalize_ex(&ib, opts.skip_end_host_barrier ? GM_NATIVE_BARRIER_L0_COHERENT
-                                                                  : GM_NATIVE_BARRIER_GL2_WB)) {
+    const bool can_skip_end_wb = opts.skip_end_host_barrier && opts.waits.empty() && opts.signals.empty();
+    if (!gm_native_ib_finalize_ex(&ib, can_skip_end_wb ? GM_NATIVE_BARRIER_L0_COHERENT
+                                                       : GM_NATIVE_BARRIER_GL2_WB)) {
         res.error = "gm_native_ib_finalize_ex failed";
         return res;
     }

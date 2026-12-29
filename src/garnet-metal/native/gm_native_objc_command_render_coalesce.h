@@ -41,6 +41,7 @@ NS_ASSUME_NONNULL_BEGIN
     (const gm::native::render_detail::RenderPassPrepareBlock &)capability;
 - (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)
     gmTakeStagedRenderPassPrepareBlock;
+- (void)gmSubmitInlineOnQueue:(GarnetNativeCommandQueue *)queue;
 @end
 
 NS_ASSUME_NONNULL_END

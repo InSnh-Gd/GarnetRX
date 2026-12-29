@@ -934,6 +934,10 @@ static bool probe_host_range_readonly(const void *ptr,
     _core = std::move(core);
     if (!dec.is_private && _core) {
         _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+        if (bytes) {
+            /* Recycled MTYPE_NC VAs carry no GEM_VA ioctl; invalidate GL2 before GPU reads. */
+            _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+        }
     }
     if (_core && _managedState.dual_copy_enabled) {
         _core->managedDualCopyCount.fetch_add(1u, std::memory_order_relaxed);
@@ -1092,6 +1096,9 @@ static bool probe_host_range_readonly(const void *ptr,
         _core = std::move(core);
         if (_core) {
             _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+            if (promotedVram) {
+                _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+            }
         }
         _device = device;
         _bo = impBo;
@@ -1306,7 +1313,8 @@ static bool probe_host_range_readonly(const void *ptr,
         if (_managedState.dual_copy_enabled) {
             _managedState.record_cpu_dirty_range(
                 static_cast<uint64_t>(range.location), static_cast<uint64_t>(range.length));
-        } else if (_core) {
+        }
+        if ((!_managedState.dual_copy_enabled || !_managedState.vram_resident) && _core) {
             _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
         }
     }
@@ -1402,6 +1410,11 @@ static bool probe_host_range_readonly(const void *ptr,
     return _managedState.dual_copy_enabled ? YES : NO;
 }
 
+- (BOOL)gmIsManagedVramResident {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    return (_managedState.dual_copy_enabled && _managedState.vram_resident) ? YES : NO;
+}
+
 - (BOOL)gmConsumeManagedNeedsGl2Inv {
     std::lock_guard<std::mutex> lock(_managedMu);
     return _managedState.consume_gl2_inv() ? YES : NO;
@@ -1450,6 +1463,7 @@ static bool probe_host_range_readonly(const void *ptr,
                         static_cast<size_t>(ranges[i].length));
         }
         gm::native::flush_write_combined_store_fence();
+        _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
         std::lock_guard<std::mutex> lock(_managedMu);
         _managedState.mark_upload_completed();
         return YES;
@@ -1481,6 +1495,7 @@ static bool probe_host_range_readonly(const void *ptr,
                         static_cast<size_t>(ranges[i].length));
         }
         gm::native::flush_write_combined_store_fence();
+        _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
         sr.ok = true;
     }
     if (!sr.ok) {
@@ -2499,6 +2514,38 @@ supportIndirectCommandBuffers:supportIcb
             return nil;
         }
     }
+    {
+        NSString *archEntry = [function gmEntryName];
+        const bool isMpsConv2d =
+            gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(archEntry.UTF8String ?: "")) ||
+            gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(function.name.UTF8String ?: "")) ||
+            gm::native::native_ai_wmma_is_mps_conv2d_name(up.name);
+        if (isMpsConv2d) {
+            NSData *bc = [function gmBitcodeData];
+            gm::native::ba::ArchiveEnv archEnv{};
+            gm::native::Sha256Digest archKey{};
+            const bool hasArchKey = bc && bc.length > 0 && archEntry && archEntry.length > 0 &&
+                gm::native::mtl::build_compute_disk_cache_key(
+                    _core, function, bc, archEntry, _defaultLocal, (payload.flags & 16u) != 0u,
+                    false, supportIcb ? true : false, false, 0u, archEnv, archKey);
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            auto pit = hasArchKey ? _core->mpsConv2dProofCache.find(archKey) : _core->mpsConv2dProofCache.end();
+            if (pit != _core->mpsConv2dProofCache.end()) {
+                _defaultKernel.mps_conv2d = pit->second;
+            } else if (bc && bc.length > 0 && archEntry && archEntry.length > 0 &&
+                       _core->runner && _core->runner->is_initialized()) {
+                gm::native::NativeCompiledKernel proved{};
+                std::string perr;
+                if (_core->runner->compile_air_bitcode_fc(
+                        static_cast<const uint8_t *>(bc.bytes), static_cast<size_t>(bc.length),
+                        std::string(archEntry.UTF8String), _defaultLocal, (payload.flags & 16u) != 0u,
+                        [function gmFuncConstants], proved, perr)) {
+                    _defaultKernel.mps_conv2d = proved.mps_conv2d;
+                    if (hasArchKey) _core->mpsConv2dProofCache[archKey] = proved.mps_conv2d;
+                }
+            }
+        }
+    }
     const gm::native::mtl::PipelineVariantKey defKey{
         _defaultLocal[0], _defaultLocal[1], _defaultLocal[2], (payload.flags & 16u) != 0u,
     };
@@ -2769,7 +2816,8 @@ supportIndirectCommandBuffers:supportIcb
         /* Lookup order: (0) in-memory bounded PSO LRU cache, (1) read-only NMAIRPK1 pack,
          * (2) writable GRBA v3 disk cache, (3) live AIR->NIR->ACO compile. */
         const bool isMpsConv2d =
-            gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(entry.UTF8String ?: ""));
+            gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(entry.UTF8String ?: "")) ||
+            gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(_function.name.UTF8String ?: ""));
         std::vector<uint8_t> memBlob;
         if (_core->inMemComputePsoCache.get(cacheKey, memBlob) && !memBlob.empty()) {
             cacheHit = tryUploadPayload(memBlob.data(), memBlob.size());
@@ -2847,7 +2895,8 @@ supportIndirectCommandBuffers:supportIcb
                 return NO;
             }
             if (haveCacheKey &&
-                gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(entry.UTF8String ?: ""))) {
+                (gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(entry.UTF8String ?: "")) ||
+                 gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(_function.name.UTF8String ?: "")))) {
                 _core->mpsConv2dProofCache[cacheKey] = compiled.mps_conv2d;
             }
         }

@@ -26,9 +26,12 @@
 #include "gm_native_rt_accel_pure.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace gm::native::mtl {
@@ -831,12 +834,43 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     /* Pure-NIR MPSGraph NHWC FP32 Conv2D WMMA fast-path (default ON 3-term BF16 split
      * outside WindowServer; GARNET_MPS_WMMA=0 disables; GARNET_MPS_WMMA=2/fast/bf16
      * selects 1-pass BF16; GARNET_MPS_FP32_MODE=exact falls back to exact FP32 shader). */
+    static const bool kMpsConvLog = []() {
+        const char *e = std::getenv("GARNET_MPS_WMMA_LOG");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    auto logMpsConvOnce = [&](const char *tag, const char *detail) {
+        if (!kMpsConvLog) return;
+        static std::mutex sLogMu;
+        static std::unordered_set<uintptr_t> sLogged;
+        const uintptr_t key = reinterpret_cast<uintptr_t>((__bridge const void *)_pipeline) ^
+                              (static_cast<uintptr_t>(tag[0]) << 1u);
+        std::lock_guard<std::mutex> lk(sLogMu);
+        if (sLogged.size() < 256u && sLogged.insert(key).second) {
+            NSString *en = [[_pipeline gmFunction] gmEntryName] ?: _pipeline.label;
+            std::fprintf(stderr, "garnet-mps-conv2d-dispatch: %s fn=%s detail=%s grid=(%lu,%lu,%lu)\n",
+                         tag, en ? en.UTF8String : "?", detail,
+                         static_cast<unsigned long>(grid.width),
+                         static_cast<unsigned long>(grid.height),
+                         static_cast<unsigned long>(grid.depth));
+        }
+    };
     gm::native::NativeMpsConv2dProof convProof{};
-    if ([_pipeline gmGetMpsConv2dProof:convProof]) {
+    if (![_pipeline gmGetMpsConv2dProof:convProof]) {
+        if (kMpsConvLog) {
+            NSString *en = [[_pipeline gmFunction] gmEntryName];
+            NSString *fn = [_pipeline gmFunction].name;
+            if (gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(en.UTF8String ?: "")) ||
+                gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(fn.UTF8String ?: ""))) {
+                logMpsConvOnce("SKIP", "not_proved");
+            }
+        }
+    } else {
         const auto mode = gm::native::native_ai_wmma_mps_conv2d_mode(
             isWs, std::getenv("GARNET_MPS_WMMA"), std::getenv("GARNET_MPS_FP32_MODE"));
-        if (mode == gm::native::NativeMpsConv2dMode::Off)
+        if (mode == gm::native::NativeMpsConv2dMode::Off) {
+            logMpsConvOnce("SKIP", "mode_off");
             return NO;
+        }
         auto slotBound = [&](int slot) -> bool {
             return slot >= 0 && slot < 31 && static_cast<uint32_t>(slot) < _maxBoundSlotPlusOne &&
                    _slots[slot].effectiveVA != 0ull;
@@ -846,16 +880,17 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         const int sOut = convProof.out_slot;
         const int sBias = convProof.bias_slot;
         const int sRes = convProof.res_slot;
-        if (!slotBound(26) || !slotBound(sSrc) || !slotBound(sWt) || !slotBound(sOut))
+        if (!slotBound(26) || !slotBound(sSrc) || !slotBound(sWt) || !slotBound(sOut)) {
+            logMpsConvOnce("SKIP", "core_slot_unbound");
             return NO;
-        if (convProof.has_buf23 && !slotBound(23))
+        }
+        if (convProof.has_buf23 && !slotBound(23)) { logMpsConvOnce("SKIP", "buf23_unbound"); return NO; }
+        if (sBias >= 0 && !slotBound(sBias)) { logMpsConvOnce("SKIP", "bias_unbound"); return NO; }
+        if (sRes >= 0 && !slotBound(sRes)) { logMpsConvOnce("SKIP", "res_unbound"); return NO; }
+        if (!_slots[26].cpuPtr || (convProof.has_buf23 && !_slots[23].cpuPtr)) {
+            logMpsConvOnce("SKIP", "no_param_cpu_ptr");
             return NO;
-        if (sBias >= 0 && !slotBound(sBias))
-            return NO;
-        if (sRes >= 0 && !slotBound(sRes))
-            return NO;
-        if (!_slots[26].cpuPtr || (convProof.has_buf23 && !_slots[23].cpuPtr))
-            return NO;
+        }
 
         auto core = [_cmdBuf gmCore];
         gm_native_gpu_profile_t prof{};
@@ -899,8 +934,10 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         }
 
         gm::native::NativeMpsConv2dDispatchPlan plan{};
-        if (!gm::native::native_ai_wmma_plan_mps_conv2d_dispatch(convProof, mode, prof, cin, plan))
+        if (!gm::native::native_ai_wmma_plan_mps_conv2d_dispatch(convProof, mode, prof, cin, plan)) {
+            logMpsConvOnce("SKIP", "plan_rejected");
             return NO;
+        }
 
         gm::native::NativeMlxWmmaCompileDesc desc{};
         desc.is_mps_conv2d = true;
@@ -917,8 +954,10 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                         length:sizeof(plan.push)
                                       outGpuVA:pushVA
                                          error:&wErr]) {
+            logMpsConvOnce("SKIP", "kernel_or_push_failed");
             return NO;
         }
+        logMpsConvOnce("HIT", plan.variant_name.c_str());
 
         std::vector<uint64_t> vas = {
             plan.src_effective_va,

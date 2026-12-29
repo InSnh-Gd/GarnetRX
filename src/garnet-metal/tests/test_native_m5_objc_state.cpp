@@ -8,6 +8,7 @@
  * the M5 pure-native Objective-C++ GarnetMetal.bundle shell.
  */
 #include "native/gm_native_mtl_state.h"
+#include "native/gm_native_mtl_gfx_state.h"
 #include "native/gm_native_compute_bindings.h"
 #include "native/gm_native_resource_sync_pure.h"
 
@@ -597,6 +598,46 @@ void test_compute_gl2_barrier_policy() {
     in.has_cpu_accessible_write = false;
     d = plan_compute_gl2_barriers(in);
     assert(!d.skip_start_barrier && !d.skip_end_host_barrier);
+
+    /* Read-only Shared buffer: emits start GL2_INV, skips redundant end GL2_WB. */
+    in = {};
+    in.external_dirty_gen = 1ull;
+    in.synced_external_gen = 1ull;
+    in.cpu_wait_epoch = 1ull;
+    in.synced_cpu_wait_epoch = 1ull;
+    in.has_cpu_accessible_read = true;
+    in.has_cpu_accessible_write = false;
+    d = plan_compute_gl2_barriers(in);
+    assert(!d.skip_start_barrier);
+    assert(d.skip_end_host_barrier);
+}
+
+static void test_inline_commit_and_shared_write_detection() {
+    /* Inline commit/retire policy: default-ON outside WindowServer; kill-switch =1 disables. */
+    assert(native_inline_commit_enabled(false, nullptr));
+    assert(native_inline_commit_enabled(false, "0"));
+    assert(!native_inline_commit_enabled(false, "1"));
+    assert(!native_inline_commit_enabled(true, nullptr));
+    assert(!native_inline_commit_enabled(true, "0"));
+
+    /* Buffer write detection: RO Shared buffers return false, RW/untracked fail closed (true). */
+    const uint64_t kBase = 0x100000000ull;
+    const uint64_t kLen = 4096ull;
+    const gm_native_bo_access_t ro_ranges[1] = {{kBase, 0ull, kLen, GM_NATIVE_HAZARD_ACCESS_READ}};
+    assert(!native_compute_buffer_may_write(kBase, kLen, nullptr, 0u, nullptr, 0u, ro_ranges, 1u));
+    const gm_native_bo_access_t rw_ranges[1] = {
+        {kBase, 0ull, kLen, GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE}};
+    assert(native_compute_buffer_may_write(kBase, kLen, nullptr, 0u, nullptr, 0u, rw_ranges, 1u));
+    /* Unmatched range fails closed. */
+    const gm_native_bo_access_t other_ranges[1] = {{kBase + 0x10000ull, 0ull, kLen, GM_NATIVE_HAZARD_ACCESS_READ}};
+    assert(native_compute_buffer_may_write(kBase, kLen, nullptr, 0u, nullptr, 0u, other_ranges, 1u));
+    /* Access-flag fallback path: RO vs RW vs missing flags. */
+    const uint64_t vas[2] = {kBase + 64ull, kBase + 0x20000ull};
+    const uint32_t flags_ro[2] = {GM_NATIVE_HAZARD_ACCESS_READ, GM_NATIVE_HAZARD_ACCESS_WRITE};
+    assert(!native_compute_buffer_may_write(kBase, kLen, vas, 2u, flags_ro, 2u, nullptr, 0u));
+    const uint32_t flags_rw[2] = {GM_NATIVE_HAZARD_ACCESS_WRITE, GM_NATIVE_HAZARD_ACCESS_READ};
+    assert(native_compute_buffer_may_write(kBase, kLen, vas, 2u, flags_rw, 2u, nullptr, 0u));
+    assert(native_compute_buffer_may_write(kBase, kLen, vas, 2u, nullptr, 0u, nullptr, 0u));
 }
 
 } // namespace
@@ -613,6 +654,7 @@ int main() {
     test_batch_aliasing_and_variant_keys();
     test_cross_queue_resource_writer_tracking();
     test_compute_gl2_barrier_policy();
-    std::printf("test_native_m5_objc_state: PASS (all 11 pure-state/bounds suites)\n");
+    test_inline_commit_and_shared_write_detection();
+    std::printf("test_native_m5_objc_state: PASS (all 12 pure-state/bounds suites)\n");
     return 0;
 }

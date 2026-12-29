@@ -248,12 +248,61 @@ inline bool native_host_texture_prefer_tiled(const ValidatedTexDesc &v,
     case MtlTextureType::Tex2DArray:
     case MtlTextureType::TexCube:
     case MtlTextureType::TexCubeArray:
-    case MtlTextureType::Tex3D:
         break;
     default:
         return false;
     }
     return (v.width >= 64u || v.height >= 64u) && v.width >= 8u && v.height >= 8u;
+}
+
+/* Inline commit submission & waitUntilCompleted retirement (default-ON outside
+ * WindowServer; GARNET_NATIVE_ASYNC_COMMIT=1 kill-switch keeps GCD hops). */
+inline bool native_inline_commit_enabled(bool is_ws, const char *async_commit_env = nullptr) {
+    if (is_ws) return false;
+    if (async_commit_env && async_commit_env[0] == '1' && async_commit_env[1] == '\0')
+        return false;
+    return true;
+}
+
+/* Determine whether a CPU-accessible buffer bound to a compute dispatch may be
+ * written (requiring IB-end GL2_WB). Fails closed (returns true) when no access
+ * metadata matches the buffer. */
+inline bool native_compute_buffer_may_write(
+    uint64_t buf_base_va,
+    uint64_t buf_len,
+    const uint64_t *buffer_vas,
+    size_t buffer_vas_count,
+    const uint32_t *access_flags,
+    size_t access_flags_count,
+    const gm_native_bo_access_t *ranges,
+    size_t ranges_count) {
+    if (buf_base_va == 0ull || buf_len == 0ull)
+        return true;
+    bool matched = false;
+    if (ranges && ranges_count > 0u) {
+        for (size_t i = 0u; i < ranges_count; ++i) {
+            if (ranges[i].bo_id == buf_base_va) {
+                matched = true;
+                if ((ranges[i].flags & GM_NATIVE_HAZARD_ACCESS_WRITE) != 0u)
+                    return true;
+            }
+        }
+        return !matched;
+    }
+    if (buffer_vas && access_flags && access_flags_count >= buffer_vas_count) {
+        const uint64_t buf_end =
+            (buf_len <= UINT64_MAX - buf_base_va) ? (buf_base_va + buf_len) : UINT64_MAX;
+        for (size_t i = 0u; i < buffer_vas_count; ++i) {
+            const uint64_t va = buffer_vas[i];
+            if (va >= buf_base_va && va < buf_end) {
+                matched = true;
+                if ((access_flags[i] & GM_NATIVE_HAZARD_ACCESS_WRITE) != 0u)
+                    return true;
+            }
+        }
+        return !matched;
+    }
+    return true;
 }
 
 /* Standalone tiled Private, Shared, or Managed color/MSAA/storage textures

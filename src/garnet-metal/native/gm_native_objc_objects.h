@@ -326,6 +326,7 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmIsReadOnly;
 - (void)gmPinManagedBda:(gm::native::BdaPinSite)site;
 - (BOOL)gmIsManagedDualCopy;
+- (BOOL)gmIsManagedVramResident;
 - (BOOL)gmSyncManagedUploadIfNeeded:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmConsumeManagedNeedsGl2Inv;
 - (void)gmMarkManagedGpuWritten;

@@ -191,6 +191,8 @@ static const void *gm_resource_root(id obj) {
     bool _queueTimelineInitAttempted;
     bool _queueTimelineReady;
     std::atomic<uint64_t> _inFlightCount;
+    std::atomic<uint64_t> _asyncExecPending;
+    std::mutex _inlineSubmitMutex;
     gm::native::CommitAndHoldBatcher _holdBatcher;
     std::unordered_map<uint64_t, GarnetNativeCommandBuffer *> _heldCBs;
     uint64_t _nextHoldCbId;
@@ -329,14 +331,34 @@ static const void *gm_resource_root(id obj) {
 }
 
 - (void)gmFlushAndEnqueueImmediate:(nullable GarnetNativeCommandBuffer *)cb {
-    /* Hold _seqMutex across flush + enqueue (lock order: _seqMutex -> _stateMutex;
-     * dispatch_async to serial _execQueue is non-blocking) so concurrent commits
-     * can never interleave ahead of flushed held CBs. */
-    std::lock_guard<std::mutex> lock(_seqMutex);
-    [self gmFlushHeldLocked];
-    if (cb && _execQueue) {
-        [cb gmEnqueueOnExecQueue:_execQueue];
+    static const bool kInlineCommit = gm::native::mtl::native_inline_commit_enabled(
+        gm::native::mtl::is_current_process_window_server(),
+        std::getenv("GARNET_NATIVE_ASYNC_COMMIT"));
+    std::lock_guard<std::mutex> inlineLock(_inlineSubmitMutex);
+    bool runInline = false;
+    {
+        std::lock_guard<std::mutex> lock(_seqMutex);
+        [self gmFlushHeldLocked];
+        if (cb && _execQueue) {
+            runInline = kInlineCommit &&
+                        _asyncExecPending.load(std::memory_order_acquire) == 0ull &&
+                        ![cb gmHasEncodedWaits];
+            if (!runInline) {
+                [cb gmEnqueueOnExecQueue:_execQueue];
+            }
+        }
     }
+    if (runInline) {
+        [cb gmSubmitInlineOnQueue:self];
+    }
+}
+
+- (void)gmBeginAsyncExecPending {
+    _asyncExecPending.fetch_add(1ull, std::memory_order_acq_rel);
+}
+
+- (void)gmEndAsyncExecPending {
+    _asyncExecPending.fetch_sub(1ull, std::memory_order_acq_rel);
 }
 
 - (void)gmFlushHeldIfContains:(uint64_t)cbId {
@@ -544,6 +566,8 @@ static const void *gm_resource_root(id obj) {
     BOOL _opaqueRefs;
     BOOL _refsReleased;
     std::deque<std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>> _stagedRenderPrepares;
+    std::shared_ptr<gm::native::mtl::PendingAsyncCompletion> _pendingRetire;
+    std::atomic<bool> _retireClaimed;
 }
 
 - (void)gmStageRenderPassPrepareBlock:
@@ -1871,13 +1895,14 @@ static const void *gm_resource_root(id obj) {
         if (!_core || _core->managedDualCopyCount.load(std::memory_order_relaxed) == 0u) {
             return nil;
         }
-        for (; retainListSyncedCount < retainList.size(); ++retainListSyncedCount) {
-            id obj = retainList[retainListSyncedCount];
+        for (size_t ri = retainListSyncedCount; ri < retainList.size(); ++ri) {
+            id obj = retainList[ri];
             if (obj && [obj isKindOfClass:[GarnetNativeBuffer class]]) {
                 if (NSError *e = sync_managed_dual_copy_buf(
                         static_cast<GarnetNativeBuffer *>(obj), true, consumeGl2Inv, outNeedsGl2Inv)) return e;
             }
         }
+        if (consumeGl2Inv) retainListSyncedCount = retainList.size();
         for (const auto &d : b.dispatches) {
             for (GarnetNativeBuffer *mbuf : d.retainedBuffers) {
                 if (NSError *e = sync_managed_dual_copy_buf(mbuf, true, consumeGl2Inv, outNeedsGl2Inv)) return e;
@@ -2301,9 +2326,18 @@ static const void *gm_resource_root(id obj) {
                 if (item.indirectVA != 0ull) batchHasCpuAccessibleRead = true;
                 for (GarnetNativeBuffer *rb : item.retainedBuffers) {
                     if (!rb) continue;
-                    if (rb.storageMode != MTLStorageModePrivate && ![rb gmIsManagedDualCopy]) {
+                    if (rb.storageMode != MTLStorageModePrivate && ![rb gmIsManagedVramResident]) {
                         batchHasCpuAccessibleRead = true;
-                        batchHasCpuAccessibleWrite = true;
+                        if (gm::native::mtl::native_compute_buffer_may_write(
+                                [rb gmBaseGpuVA], static_cast<uint64_t>(rb.length),
+                                item.bufferVAs.empty() ? nullptr : item.bufferVAs.data(),
+                                item.bufferVAs.size(),
+                                item.bufferAccessFlags.empty() ? nullptr : item.bufferAccessFlags.data(),
+                                item.bufferAccessFlags.size(),
+                                item.bufferRanges.empty() ? nullptr : item.bufferRanges.data(),
+                                item.bufferRanges.size())) {
+                            batchHasCpuAccessibleWrite = true;
+                        }
                     }
                 }
                 for (size_t ti = 0; ti < item.textures.size(); ++ti) {
@@ -2595,9 +2629,9 @@ static const void *gm_resource_root(id obj) {
                         retainObj(c.dstBuf);
                         spans.push_back({c.srcVA, c.dstVA, c.size, true});
                         if (c.srcBuf && c.srcBuf.storageMode != MTLStorageModePrivate &&
-                            ![c.srcBuf gmIsManagedDualCopy]) hasCpuRead = true;
+                            ![c.srcBuf gmIsManagedVramResident]) hasCpuRead = true;
                         if (c.dstBuf && c.dstBuf.storageMode != MTLStorageModePrivate &&
-                            ![c.dstBuf gmIsManagedDualCopy]) hasCpuWrite = true;
+                            ![c.dstBuf gmIsManagedVramResident]) hasCpuWrite = true;
                     }
                     if (NSError *ret = gm::native::mtl::submit_compute_blit_run(
                             cbEnv, false, spans.data(), nullptr, spans.size(),
@@ -2745,7 +2779,7 @@ static const void *gm_resource_root(id obj) {
                         spans.push_back({0ull, f.dstVA, f.size, false});
                         fillVals.push_back(f.value);
                         if (f.dstBuf && f.dstBuf.storageMode != MTLStorageModePrivate &&
-                            ![f.dstBuf gmIsManagedDualCopy]) hasCpuWrite = true;
+                            ![f.dstBuf gmIsManagedVramResident]) hasCpuWrite = true;
                     }
                     if (NSError *fe = gm::native::mtl::submit_compute_blit_run(
                             cbEnv, true, spans.data(), fillVals.data(), spans.size(),
@@ -2968,6 +3002,7 @@ static const void *gm_resource_root(id obj) {
                     poisonAllRemaining(batchIdx, werr);
                     return werr;
                 }
+                _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::External) {
             // The block runs on the CPU: everything submitted before it on this
@@ -3002,6 +3037,7 @@ static const void *gm_resource_root(id obj) {
                     poisonAllRemaining(batchIdx, extErr);
                     return extErr;
                 }
+                _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::SignalFence) {
             if (batch.fence) {
@@ -3248,61 +3284,84 @@ static bool cached_commit_hold_env_ready() {
     [queue gmFlushAndEnqueueImmediate:self];
 }
 
+- (void)gmTryRetireWithQueue:(nullable GarnetNativeCommandQueue *)queue {
+    std::shared_ptr<gm::native::mtl::PendingAsyncCompletion> pending;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (!_pendingRetire) return;
+        if (_retireClaimed.exchange(true, std::memory_order_acq_rel)) return;
+        pending = std::move(_pendingRetire);
+    }
+    NSError *waitErr = [self gmWaitTickets:pending->tickets timeoutNS:pending->timeoutNS];
+    [self gmRunPostRetireCallbacks:(waitErr == nil && !_retirementUnconfirmed)];
+    [self gmFinalizeCompletionSignals:*pending error:waitErr];
+    [self gmFinishWithError:waitErr];
+    if (queue) [queue gmEndInFlightCB];
+}
+
+- (void)gmExecuteSubmitOnQueue:(nullable GarnetNativeCommandQueue *)queue
+                   retireQueue:(dispatch_queue_t)retireQueue
+                isAsyncPending:(BOOL)isAsyncPending {
+    gm::native::mtl::PendingAsyncCompletion pending;
+    NSError *submitErr = [self gmSubmitBatches:pending];
+    if (isAsyncPending && queue) [queue gmEndAsyncExecPending];
+    if (submitErr) {
+        NSError *waitErr = [self gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
+        NSError *finalErr = waitErr ?: submitErr;
+        [self gmFinalizeCompletionSignals:pending error:finalErr];
+        [self gmFinishWithError:finalErr];
+        if (queue) [queue gmEndInFlightCB];
+        return;
+    }
+
+    const double submitted = CACurrentMediaTime();
+    _kernelEndTime.store(submitted);
+    _gpuStartTime.store(submitted);
+
+    const BOOL scheduleAtRetire =
+        gm::native::should_defer_scheduled_until_retire(
+            pending.hasUnpublishedIoSurfaceWrite,
+            !pending.iosurfaceWriteSyncTextures.empty()) ? YES : NO;
+    if (!scheduleAtRetire) {
+        [self gmFireScheduledHandlers];
+    }
+
+    if (gm::native::native_sync_submit_enabled()) {
+        NSError *waitErr = [self gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
+        [self gmRunPostRetireCallbacks:(waitErr == nil && !_retirementUnconfirmed)];
+        [self gmFinalizeCompletionSignals:pending error:waitErr];
+        [self gmFinishWithError:waitErr];
+        if (queue) [queue gmEndInFlightCB];
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _retireClaimed.store(false, std::memory_order_release);
+        _pendingRetire = std::make_shared<gm::native::mtl::PendingAsyncCompletion>(std::move(pending));
+    }
+    GarnetNativeCommandBuffer *strongSelf = self;
+    dispatch_async(retireQueue, ^{ [strongSelf gmTryRetireWithQueue:queue]; });
+}
+
+- (void)gmSubmitInlineOnQueue:(GarnetNativeCommandQueue *)queue {
+    if (queue) [queue gmBeginInFlightCB];
+    dispatch_queue_t retireQueue = queue ? [queue gmRetireQueue]
+                                         : dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    [self gmExecuteSubmitOnQueue:queue retireQueue:retireQueue isAsyncPending:NO];
+}
+
 - (void)gmEnqueueOnExecQueue:(dispatch_queue_t)execQueue {
     GarnetNativeCommandBuffer *strongSelf = self;
     GarnetNativeCommandQueue *queue = self.commandQueue;
     if (queue) {
         [queue gmBeginInFlightCB];
+        [queue gmBeginAsyncExecPending];
     }
     dispatch_queue_t retireQueue = queue ? [queue gmRetireQueue]
                                          : dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     dispatch_async(execQueue, ^{
-        gm::native::mtl::PendingAsyncCompletion pending;
-        NSError *submitErr = [strongSelf gmSubmitBatches:pending];
-        if (submitErr) {
-            NSError *waitErr = [strongSelf gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
-            NSError *finalErr = waitErr ?: submitErr;
-            [strongSelf gmFinalizeCompletionSignals:pending error:finalErr];
-            [strongSelf gmFinishWithError:finalErr];
-            if (queue) [queue gmEndInFlightCB];
-            return;
-        }
-
-        const double submitted = CACurrentMediaTime();
-        strongSelf->_kernelEndTime.store(submitted);
-        strongSelf->_gpuStartTime.store(submitted);
-
-        /* Keep scheduled handlers non-blocking when every written IOSurface on the CB is
-         * ioaccel_vram and succeeded submit-time PUBLISH_WRITE with a kernel timeline syncobj. */
-        const BOOL scheduleAtRetire =
-            gm::native::should_defer_scheduled_until_retire(
-                pending.hasUnpublishedIoSurfaceWrite,
-                !pending.iosurfaceWriteSyncTextures.empty()) ? YES : NO;
-        /* Mark Scheduled & invoke scheduledHandlers strictly once all WaitEvents
-         * are satisfied and work is submitted to UMQ/timeline (before GPU completion). */
-        if (!scheduleAtRetire) {
-            [strongSelf gmFireScheduledHandlers];
-        }
-
-        const bool forceSync = gm::native::native_sync_submit_enabled();
-        if (forceSync) {
-            NSError *waitErr = [strongSelf gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
-            [strongSelf gmRunPostRetireCallbacks:(waitErr == nil && !strongSelf->_retirementUnconfirmed)];
-            [strongSelf gmFinalizeCompletionSignals:pending error:waitErr];
-            [strongSelf gmFinishWithError:waitErr];
-            if (queue) [queue gmEndInFlightCB];
-            return;
-        }
-
-        /* Always route completion onto per-queue FIFO serial retireQueue (even when
-         * pending.tickets is empty) so later CBs never overtake earlier in-flight CBs. */
-        dispatch_async(retireQueue, ^{
-            NSError *waitErr = [strongSelf gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
-            [strongSelf gmRunPostRetireCallbacks:(waitErr == nil && !strongSelf->_retirementUnconfirmed)];
-            [strongSelf gmFinalizeCompletionSignals:pending error:waitErr];
-            [strongSelf gmFinishWithError:waitErr];
-            if (queue) [queue gmEndInFlightCB];
-        });
+        [strongSelf gmExecuteSubmitOnQueue:queue retireQueue:retireQueue isAsyncPending:YES];
     });
 }
 
@@ -3333,6 +3392,12 @@ static bool cached_commit_hold_env_ready() {
         needsCommit = !_committed;
     }
     if (needsCommit) [self commit];
+    static const bool kInlineRetire = gm::native::mtl::native_inline_commit_enabled(
+        gm::native::mtl::is_current_process_window_server(),
+        std::getenv("GARNET_NATIVE_ASYNC_COMMIT"));
+    if (kInlineRetire) {
+        [self gmTryRetireWithQueue:self.commandQueue];
+    }
     std::unique_lock<std::mutex> lock(_stateMutex);
     _stateCV.wait(lock, [&]() { return _completed; });
 }

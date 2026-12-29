@@ -963,6 +963,8 @@ void test_mps_nhwc_conv2d_policy_and_planning() {
            "match base MPS Conv2D NHWC name");
     EXPECT(native_ai_wmma_is_mps_conv2d_name("_ZN14AMDConvolution28ndArrayConvolution2DAMD_NHWCEv"),
            "match Itanium-mangled MPS Conv2D NHWC name");
+    EXPECT(native_ai_wmma_is_mps_conv2d_name("_ZN14AMDConvolution28ndArrayConvolution2DAMD_NHWCIffEET_v"),
+           "match templated Itanium-mangled MPS Conv2D NHWC name");
     EXPECT(!native_ai_wmma_is_mps_conv2d_name("AMDConvolution::ndArrayConvolution2DAMD_NCHW"),
            "reject NCHW name");
     EXPECT(!native_ai_wmma_is_mps_conv2d_name("other_conv2d"), "reject unrelated kernel");

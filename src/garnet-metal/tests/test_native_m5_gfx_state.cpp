@@ -960,15 +960,14 @@ static int test_host_texture_prefer_tiled_and_dcc_policy() {
     ValidatedTexDesc thin = v; thin.width = 256u; thin.height = 4u;
     CHECK(!native_host_texture_prefer_tiled(thin, false, false, false, false, nullptr));
 
-    /* Supported types vs 1D / 1DArray / TexBuffer. */
+    /* Supported types vs 1D / 1DArray / Tex3D / TexBuffer. */
     for (MtlTextureType t : {MtlTextureType::Tex2D, MtlTextureType::Tex2DArray,
-                             MtlTextureType::TexCube, MtlTextureType::TexCubeArray,
-                             MtlTextureType::Tex3D}) {
+                             MtlTextureType::TexCube, MtlTextureType::TexCubeArray}) {
         ValidatedTexDesc tv = v; tv.texture_type = t;
         CHECK(native_host_texture_prefer_tiled(tv, false, false, false, false, nullptr));
     }
     for (MtlTextureType t : {MtlTextureType::Tex1D, MtlTextureType::Tex1DArray,
-                             MtlTextureType::TexBuffer}) {
+                             MtlTextureType::Tex3D, MtlTextureType::TexBuffer}) {
         ValidatedTexDesc tv = v; tv.texture_type = t;
         CHECK(!native_host_texture_prefer_tiled(tv, false, false, false, false, nullptr));
     }
