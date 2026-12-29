@@ -573,6 +573,26 @@ static int test_pm4_ib_packets_scratch_barriers_and_no_partial_tg() {
     CHECK(saw_interleave_64);
     CHECK(saw_scratch_lo && saw_scratch_hi && saw_tmpring);
     CHECK(saw_w64_dispatch && saw_w32_dispatch);
+
+    /* Verify distinct GL2_INV (0x14180) and GL2_WB (0x18180) compute IB barriers
+     * preserve I$ (no GLI_INV_ALL) and cleanly finalize without evicting GL2. */
+    {
+        uint32_t bbuf[64] = {};
+        gm_native_compute_ib_t bib{};
+        CHECK(gm_native_ib_init(&bib, bbuf, 64u));
+        CHECK(gm_native_ib_emit_barrier(&bib, GM_NATIVE_BARRIER_GL2_INV));
+        CHECK(gm_native_ib_finalize_ex(&bib, GM_NATIVE_BARRIER_GL2_WB));
+        CHECK(!bib.overflowed && (bib.len_dw & 7u) == 0u);
+        CHECK(bib.host_barriers_emitted == 2u);
+        /* First barrier: EVENT_WRITE(2 dw) + ACQUIRE_MEM(8 dw), GCR_CNTL at offset 9. */
+        CHECK(bib.buf[9] == GM_NATIVE_GCR_CNTL_GL2_INV_L0_INV);
+        CHECK((bib.buf[9] & GM_NATIVE_GCR_GLI_INV_ALL) == 0u);
+        CHECK((bib.buf[9] & GM_NATIVE_GCR_GL2_WB) == 0u);
+        /* Second barrier: offset 10 + 9 = 19. */
+        CHECK(bib.buf[19] == GM_NATIVE_GCR_CNTL_GL2_WB_L0_INV);
+        CHECK((bib.buf[19] & GM_NATIVE_GCR_GLI_INV_ALL) == 0u);
+        CHECK((bib.buf[19] & GM_NATIVE_GCR_GL2_INV) == 0u);
+    }
     CHECK(saw_l0_acquire == 1u);
     CHECK(saw_host_acquire == 1u);
     return 0;

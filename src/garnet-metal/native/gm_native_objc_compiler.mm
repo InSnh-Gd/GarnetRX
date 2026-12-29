@@ -218,6 +218,16 @@ static std::string msl_source_cache_key(NSString *source, MTLCompileOptions *opt
     h.update_u64(compile_option_uint(options, @selector(mathMode)));
     h.update_u64(compile_option_uint(options, @selector(optimizationLevel)));
     h.update_u64(compile_option_uint(options, @selector(preserveInvariance)));
+    h.update_u64(compile_option_uint(options, sel_registerName("sourceLanguage")));
+    SEL addArgsSel = sel_registerName("additionalCompilerArguments");
+    if (options && [options respondsToSelector:addArgsSel]) {
+        id addArgs = ((id (*)(id, SEL))objc_msgSend)(options, addArgsSel);
+        h.update_len_str([addArgs isKindOfClass:[NSString class]]
+                             ? std::string(static_cast<NSString *>(addArgs).UTF8String ?: "")
+                             : std::string());
+    } else {
+        h.update_len_str(std::string());
+    }
     h.update_u64(options ? static_cast<uint64_t>(options.libraryType) : 0u);
     h.update_len_str(options && options.installName
                          ? std::string(options.installName.UTF8String ?: "")

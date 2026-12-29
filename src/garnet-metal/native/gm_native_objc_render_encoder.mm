@@ -351,6 +351,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     _occCurrentQueryIdx = 0u;
     _occCurrentEmittedBegin = false;
     _ended = NO;
+    _cachedDepthBiasUnorm16 = (_depthTex && _depthTex.pixelFormat == MTLPixelFormatDepth16Unorm);
     if (rpd.tileWidth && rpd.tileHeight) [[self gmEnsureTileState] setImageblockWidth:rpd.tileWidth height:rpd.tileHeight];
     return self;
 }
@@ -365,11 +366,45 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     }
 }
 
+- (void)gmRefreshPipelineSnapshot {
+    if (_pipeline) {
+        _cachedPsoState = [_pipeline gmGfxPipelineState];
+        _cachedPsoValid = true;
+        _cachedPsoRasterDiscard = ![_pipeline gmRasterizationEnabled];
+        _cachedPsoAlphaToCoverage = [_pipeline gmAlphaToCoverage] ? true : false;
+        _cachedPsoAlphaToOne = [_pipeline gmAlphaToOne] ? true : false;
+    } else if (_meshPipeline) {
+        _cachedPsoState = [_meshPipeline gmGfxPipelineState];
+        _cachedPsoValid = true;
+        _cachedPsoRasterDiscard = false;
+        _cachedPsoAlphaToCoverage = [_meshPipeline gmAlphaToCoverage] ? true : false;
+        _cachedPsoAlphaToOne = [_meshPipeline gmAlphaToOne] ? true : false;
+    } else {
+        _cachedPsoValid = false;
+        _cachedPsoRasterDiscard = false;
+        _cachedPsoAlphaToCoverage = false;
+        _cachedPsoAlphaToOne = false;
+    }
+}
+
+- (void)gmUpdateStageBufMask:(StageBindSlot *)table index:(NSUInteger)index {
+    const bool active = (table[index].effectiveVA != 0ull || table[index].buffer != nil);
+    const uint32_t bit = 1u << static_cast<uint32_t>(index);
+    uint32_t *mask = (table == _vsBuffers) ? &_vsBufMask :
+                     (table == _fsBuffers) ? &_fsBufMask :
+                     (table == _objBuffers) ? &_objBufMask : nullptr;
+    if (mask) {
+        if (active) *mask |= bit;
+        else *mask &= ~bit;
+    }
+}
+
 - (void)setRenderPipelineState:(id)pipelineState {
     if (_ended) return;
     if ([pipelineState isKindOfClass:[GarnetNativeTileRenderPipelineState class]]) {
         _pipeline = nil;
         _meshPipeline = nil;
+        [self gmRefreshPipelineSnapshot];
         [[self gmEnsureTileState] setTilePipelineState:static_cast<GarnetNativeTileRenderPipelineState *>(pipelineState)];
         return;
     }
@@ -377,6 +412,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         _pipeline = nil;
         if (_tileState) [_tileState setTilePipelineState:nil];
         _meshPipeline = static_cast<GarnetNativeMeshRenderPipelineState *>(pipelineState);
+        [self gmRefreshPipelineSnapshot];
         return;
     }
     if (!pipelineState || ![pipelineState isKindOfClass:[GarnetNativeRenderPipelineState class]]) {
@@ -387,6 +423,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     _meshPipeline = nil;
     if (_tileState) [_tileState setTilePipelineState:nil];
     _pipeline = static_cast<GarnetNativeRenderPipelineState *>(pipelineState);
+    [self gmRefreshPipelineSnapshot];
 }
 
 - (uint32_t)gmMaxAmplificationRtSlices {
@@ -647,6 +684,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     table[index].effectiveVA = effVA;
     table[index].length = gbuf ? (static_cast<uint64_t>(gbuf.length) - offset) : 0ull;
     table[index].isTransient = false;
+    [self gmUpdateStageBufMask:table index:index];
     if (table == _vsBuffers) ++_vsBindVer;
     else if (table == _fsBuffers) ++_fsBindVer;
     else if (table == _objBuffers) ++_objBindVer;
@@ -684,6 +722,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     table[index].effectiveVA = va;
     table[index].length = length;
     table[index].isTransient = true;
+    [self gmUpdateStageBufMask:table index:index];
     if (table == _vsBuffers) ++_vsBindVer;
     else if (table == _fsBuffers) ++_fsBindVer;
     else if (table == _objBuffers) ++_objBindVer;
@@ -713,6 +752,8 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return;
     }
     _vsTextures[index] = static_cast<GarnetNativeTexture *>(texture);
+    if (texture) _vsTexMask[index >> 6] |= (1ull << (index & 63u));
+    else _vsTexMask[index >> 6] &= ~(1ull << (index & 63u));
     ++_vsBindVer;
 }
 - (void)setVertexSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
@@ -728,6 +769,8 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return;
     }
     _vsSamplers[index] = static_cast<GarnetNativeSamplerState *>(sampler);
+    if (sampler) _vsSampMask |= static_cast<uint16_t>(1u << index);
+    else _vsSampMask &= static_cast<uint16_t>(~(1u << index));
     ++_vsBindVer;
 }
 
@@ -755,6 +798,8 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return;
     }
     _fsTextures[index] = static_cast<GarnetNativeTexture *>(texture);
+    if (texture) _fsTexMask[index >> 6] |= (1ull << (index & 63u));
+    else _fsTexMask[index >> 6] &= ~(1ull << (index & 63u));
     ++_fsBindVer;
 }
 - (void)setFragmentSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
@@ -770,6 +815,8 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return;
     }
     _fsSamplers[index] = static_cast<GarnetNativeSamplerState *>(sampler);
+    if (sampler) _fsSampMask |= static_cast<uint16_t>(1u << index);
+    else _fsSampMask &= static_cast<uint16_t>(~(1u << index));
     ++_fsBindVer;
 }
 
@@ -805,6 +852,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     slot.effectiveVA = outVA;
     slot.length = outLen;
     slot.isTransient = false;
+    [self gmUpdateStageBufMask:table index:index];
     if (table == _vsBuffers) ++_vsBindVer;
     else if (table == _fsBuffers) ++_fsBindVer;
     else if (table == _objBuffers) ++_objBindVer;
@@ -865,6 +913,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     slot.effectiveVA = outVA;
     slot.length = outLen;
     slot.isTransient = false;
+    [self gmUpdateStageBufMask:table index:index];
     if (table == _vsBuffers) ++_vsBindVer;
     else if (table == _fsBuffers) ++_fsBindVer;
     else if (table == _objBuffers) ++_objBindVer;
@@ -925,6 +974,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     slot.effectiveVA = outVA;
     slot.length = outLen;
     slot.isTransient = false;
+    [self gmUpdateStageBufMask:table index:index];
     constexpr uint32_t kScSlot = gm::native::rt::kNativeRtSidecarSlot;
     const uint64_t sidecarVA = as ? [as gmSidecarGpuVA] : 0ull;
     if (sidecarVA != 0ull && index == kScSlot) {
@@ -940,6 +990,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         sc.effectiveVA = 0ull;
         sc.length = 0ull;
         sc.isTransient = false;
+        [self gmUpdateStageBufMask:table index:kScSlot];
         *scOwner = -1;
     } else if (sidecarVA != 0ull && scOwner) {
         if (*scOwner < 0 && table[kScSlot].effectiveVA != 0ull) {
@@ -959,6 +1010,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         sc.effectiveVA = sidecarVA;
         sc.length = static_cast<uint64_t>([as gmSidecarSize]);
         sc.isTransient = false;
+        [self gmUpdateStageBufMask:table index:kScSlot];
         *scOwner = static_cast<int32_t>(index);
     }
     if (table == _vsBuffers) ++_vsBindVer;
@@ -1061,6 +1113,8 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return;
     }
     _objTextures[index] = static_cast<GarnetNativeTexture *>(texture);
+    if (texture) _objTexMask[index >> 6] |= (1ull << (index & 63u));
+    else _objTexMask[index >> 6] &= ~(1ull << (index & 63u));
     ++_objBindVer;
 }
 - (void)setObjectTextures:(const id _Nullable __unsafe_unretained * _Nullable)textures
@@ -1089,6 +1143,8 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         return;
     }
     _objSamplers[index] = static_cast<GarnetNativeSamplerState *>(sampler);
+    if (sampler) _objSampMask |= static_cast<uint16_t>(1u << index);
+    else _objSampMask &= static_cast<uint16_t>(~(1u << index));
     ++_objBindVer;
 }
 - (void)setObjectSamplerStates:(const id _Nullable __unsafe_unretained * _Nullable)samplers
@@ -1414,19 +1470,19 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     d.viewport = _viewport;
     d.scissor = _scissor;
     d.raster = _raster;
-    if (_pipeline) {
-        const auto &ps = [_pipeline gmGfxPipelineState];
-        d.raster.linked_vs_out_cntl = ps.pa_cl_vs_out_cntl;
-        d.raster.point_sprite_enable = ps.fs_uses_point_coord;
-        d.raster.vs_writes_point_size = ps.vs_writes_point_size;
-        d.raster.rasterizer_discard = ![_pipeline gmRasterizationEnabled];
-    } else if (_meshPipeline) {
-        const auto &ps = [_meshPipeline gmGfxPipelineState];
-        d.raster.linked_vs_out_cntl = ps.pa_cl_vs_out_cntl;
-        d.raster.point_sprite_enable = false;
-        d.raster.vs_writes_point_size = false;
+    if (_cachedPsoValid) {
+        if (_pipeline) {
+            d.raster.linked_vs_out_cntl = _cachedPsoState.pa_cl_vs_out_cntl;
+            d.raster.point_sprite_enable = _cachedPsoState.fs_uses_point_coord;
+            d.raster.vs_writes_point_size = _cachedPsoState.vs_writes_point_size;
+            d.raster.rasterizer_discard = _cachedPsoRasterDiscard;
+        } else if (_meshPipeline) {
+            d.raster.linked_vs_out_cntl = _cachedPsoState.pa_cl_vs_out_cntl;
+            d.raster.point_sprite_enable = false;
+            d.raster.vs_writes_point_size = false;
+        }
     }
-    d.raster.depth_bias_unorm16 = _depthTex && _depthTex.pixelFormat == MTLPixelFormatDepth16Unorm;
+    d.raster.depth_bias_unorm16 = _cachedDepthBiasUnorm16;
     if (d.call.kind == gm::native::NativeGfxDrawKind::Indexed ||
         d.call.kind == gm::native::NativeGfxDrawKind::IndexedIndirect) {
         const bool strip = d.call.prim_type == GM_NATIVE_PRIM_LINESTRIP ||
@@ -1437,14 +1493,10 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             : ((d.call.index_type == GM_NATIVE_INDEX_TYPE_U16) ? 0xFFFFu : 0xFFFFFFFFu);
     }
     d.depthStencil = _depthStencil;
-    if (_meshPipeline) {
-        gm_native_gfx_ds_from_pipeline(&d.depthStencil, &[_meshPipeline gmGfxPipelineState]);
-        d.depthStencil.alpha_to_coverage = [_meshPipeline gmAlphaToCoverage] ? true : false;
-        d.depthStencil.alpha_to_one = [_meshPipeline gmAlphaToOne] ? true : false;
-    } else if (_pipeline) { /* an indirect command buffer may bring its own */
-        gm_native_gfx_ds_from_pipeline(&d.depthStencil, &[_pipeline gmGfxPipelineState]);
-        d.depthStencil.alpha_to_coverage = [_pipeline gmAlphaToCoverage] ? true : false;
-        d.depthStencil.alpha_to_one = [_pipeline gmAlphaToOne] ? true : false;
+    if (_cachedPsoValid) { /* an indirect command buffer may bring its own */
+        gm_native_gfx_ds_from_pipeline(&d.depthStencil, &_cachedPsoState);
+        d.depthStencil.alpha_to_coverage = _cachedPsoAlphaToCoverage;
+        d.depthStencil.alpha_to_one = _cachedPsoAlphaToOne;
     }
     d.depthStencil.depth_bounds_enable = _depthBoundsOn;
     d.depthStencil.depth_bounds_min = _depthBounds[0];
@@ -1475,47 +1527,61 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     if (extraBuf) {
         _pools->bufPool.push(extraBuf, d.retainedBuffers);
     }
-    for (uint32_t i = 0u; i < gm::native::mtl::kMaxBufferBindings; ++i) {
+    for (uint32_t m = _vsBufMask; m != 0u; m &= m - 1u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
         d.vsBufVAs[i] = _vsBuffers[i].effectiveVA;
         d.vsBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_vsBuffers[i].length, UINT32_MAX));
         if (_vsBuffers[i].buffer) _pools->bufPool.push(_vsBuffers[i].buffer, d.retainedBuffers);
+    }
+    for (uint32_t m = _vsStrideMask; m != 0u; m &= m - 1u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
         d.vsStrides[i] = _vsStrides[i];
+    }
+    for (uint32_t m = _fsBufMask; m != 0u; m &= m - 1u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
         d.fsBufVAs[i] = _fsBuffers[i].effectiveVA;
         d.fsBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_fsBuffers[i].length, UINT32_MAX));
         if (_fsBuffers[i].buffer) _pools->bufPool.push(_fsBuffers[i].buffer, d.retainedBuffers);
-        if (hasObj) {
+    }
+    if (hasObj) {
+        for (uint32_t m = _objBufMask; m != 0u; m &= m - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
             d.objBufVAs[i] = _objBuffers[i].effectiveVA;
             d.objBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_objBuffers[i].length, UINT32_MAX));
             if (_objBuffers[i].buffer) _pools->bufPool.push(_objBuffers[i].buffer, d.retainedBuffers);
         }
     }
-    d.vsTextures = _pools->texPool.begin_slice();
-    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxTexBindings; ++i) {
-        if (_vsTextures[i]) _pools->texPool.push(std::make_pair(i, _vsTextures[i]), d.vsTextures);
-    }
-    d.fsTextures = _pools->texPool.begin_slice();
-    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxTexBindings; ++i) {
-        if (_fsTextures[i]) _pools->texPool.push(std::make_pair(i, _fsTextures[i]), d.fsTextures);
-    }
+    auto copyTexMask = [&](const uint64_t mask[2],
+                           GarnetNativeTexture * __strong const *arr,
+                           gm::native::RenderSliceRange &dst) {
+        dst = _pools->texPool.begin_slice();
+        for (uint32_t w = 0u; w < 2u; ++w) {
+            for (uint64_t m = mask[w]; m != 0ull; m &= m - 1ull) {
+                const uint32_t i = (w << 6u) | static_cast<uint32_t>(__builtin_ctzll(m));
+                if (arr[i]) _pools->texPool.push(std::make_pair(i, arr[i]), dst);
+            }
+        }
+    };
+    copyTexMask(_vsTexMask, _vsTextures, d.vsTextures);
+    copyTexMask(_fsTexMask, _fsTextures, d.fsTextures);
     d.objTextures = _pools->texPool.begin_slice();
     if (hasObj) {
-        for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxTexBindings; ++i) {
-            if (_objTextures[i]) _pools->texPool.push(std::make_pair(i, _objTextures[i]), d.objTextures);
+        copyTexMask(_objTexMask, _objTextures, d.objTextures);
+    }
+    auto copySampMask = [&](uint16_t mask,
+                            GarnetNativeSamplerState * __strong const *arr,
+                            gm::native::RenderSliceRange &dst) {
+        dst = _pools->sampPool.begin_slice();
+        for (uint32_t m = mask; m != 0u; m &= m - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            if (arr[i]) _pools->sampPool.push(std::make_pair(i, arr[i]), dst);
         }
-    }
-    d.vsSamplers = _pools->sampPool.begin_slice();
-    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxSamplerBindings; ++i) {
-        if (_vsSamplers[i]) _pools->sampPool.push(std::make_pair(i, _vsSamplers[i]), d.vsSamplers);
-    }
-    d.fsSamplers = _pools->sampPool.begin_slice();
-    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxSamplerBindings; ++i) {
-        if (_fsSamplers[i]) _pools->sampPool.push(std::make_pair(i, _fsSamplers[i]), d.fsSamplers);
-    }
+    };
+    copySampMask(_vsSampMask, _vsSamplers, d.vsSamplers);
+    copySampMask(_fsSampMask, _fsSamplers, d.fsSamplers);
     d.objSamplers = _pools->sampPool.begin_slice();
     if (hasObj) {
-        for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxSamplerBindings; ++i) {
-            if (_objSamplers[i]) _pools->sampPool.push(std::make_pair(i, _objSamplers[i]), d.objSamplers);
-        }
+        copySampMask(_objSampMask, _objSamplers, d.objSamplers);
     }
 }
 

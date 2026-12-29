@@ -61,6 +61,28 @@ MtlStatus validate_threadgroup_dims(uint64_t local_x,
 
 } // namespace
 
+static inline uint32_t read_le32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) |
+           (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+static inline uint64_t read_le64(const uint8_t *p) {
+    return static_cast<uint64_t>(read_le32(p)) |
+           (static_cast<uint64_t>(read_le32(p + 4u)) << 32u);
+}
+
+static inline bool is_bitcode_magic4(const uint8_t *p) {
+    return (p[0] == 0xDEu && p[1] == 0xC0u && p[2] == 0x17u && p[3] == 0x0Bu) ||
+           (p[0] == 0x42u && p[1] == 0x43u && p[2] == 0xC0u && p[3] == 0xDEu);
+}
+
+static inline bool range_in_bounds(uint64_t off, uint64_t len, size_t total) {
+    return off <= static_cast<uint64_t>(total) &&
+           len <= static_cast<uint64_t>(total) - off;
+}
+
 LibraryContainerKind classify_library_data(const uint8_t *data, size_t size) {
     if (!data || size < 4u)
         return LibraryContainerKind::Invalid;
@@ -80,7 +102,157 @@ LibraryContainerKind classify_library_data(const uint8_t *data, size_t size) {
     if (data[0] == 0x42u && data[1] == 0x43u && data[2] == 0xC0u && data[3] == 0xDEu)
         return LibraryContainerKind::RawBitcode;
 
+    /* Serialized v1 library container (OpenCL-on-Metal): version=1, 12 zero bytes,
+     * bitcode section at header[0x28] holding (u32 len, bitcode[len]) records. */
+    if (size >= 0x68u &&
+        read_le32(data + 0u) == 1u &&
+        read_le32(data + 4u) == 0u &&
+        read_le32(data + 8u) == 0u &&
+        read_le32(data + 12u) == 0u) {
+        const uint32_t bc_off = read_le32(data + 0x28u);
+        const uint32_t bc_sz  = read_le32(data + 0x2Cu);
+        if (bc_sz >= 8u && range_in_bounds(bc_off, bc_sz, size)) {
+            const uint32_t rlen = read_le32(data + bc_off);
+            if (rlen >= 4u &&
+                range_in_bounds(static_cast<uint64_t>(bc_off) + 4u, rlen, static_cast<size_t>(bc_off) + bc_sz) &&
+                is_bitcode_magic4(data + bc_off + 4u)) {
+                return LibraryContainerKind::SerializedLibrary;
+            }
+        }
+    }
+
     return LibraryContainerKind::Invalid;
+}
+
+bool parse_serialized_library_v1(const uint8_t *data,
+                                 size_t size,
+                                 std::vector<SerializedLibraryEntry> &out_entries,
+                                 std::string &out_error) {
+    out_entries.clear();
+    out_error.clear();
+    if (!data || size < 0x68u ||
+        read_le32(data + 0u) != 1u ||
+        read_le32(data + 4u) != 0u ||
+        read_le32(data + 8u) != 0u ||
+        read_le32(data + 12u) != 0u) {
+        out_error = "invalid serialized v1 library header";
+        return false;
+    }
+
+    const uint32_t s10_off = read_le32(data + 0x10u);
+    const uint32_t s10_sz  = read_le32(data + 0x14u);
+    const uint32_t s28_off = read_le32(data + 0x28u);
+    const uint32_t s28_sz  = read_le32(data + 0x2Cu);
+    const uint32_t s40_off = read_le32(data + 0x40u);
+    const uint32_t s40_sz  = read_le32(data + 0x44u);
+
+    if (s28_sz < 8u || !range_in_bounds(s28_off, s28_sz, size)) {
+        out_error = "serialized v1 library bitcode section out of bounds";
+        return false;
+    }
+
+    /* Validate all length-prefixed bitcode records inside section 0x28. */
+    struct BcRecord {
+        uint64_t rel_off = 0ull;
+        uint64_t abs_bc_off = 0ull;
+        uint64_t bc_size = 0ull;
+    };
+    std::vector<BcRecord> records;
+    size_t pos = s28_off;
+    const size_t s28_end = static_cast<size_t>(s28_off) + static_cast<size_t>(s28_sz);
+    while (pos < s28_end) {
+        if (s28_end - pos < 4u) {
+            out_error = "truncated bitcode record length in serialized v1 library";
+            return false;
+        }
+        const uint32_t rlen = read_le32(data + pos);
+        const uint64_t rel_off = static_cast<uint64_t>(pos - s28_off);
+        pos += 4u;
+        if (rlen < 4u || rlen > s28_end - pos) {
+            out_error = "bitcode record exceeds serialized v1 library section bounds";
+            return false;
+        }
+        if (!is_bitcode_magic4(data + pos)) {
+            out_error = "bitcode record missing LLVM magic in serialized v1 library";
+            return false;
+        }
+        records.push_back(BcRecord{rel_off, static_cast<uint64_t>(pos), static_cast<uint64_t>(rlen)});
+        pos += rlen;
+    }
+    if (records.empty()) {
+        out_error = "serialized v1 library contains no bitcode records";
+        return false;
+    }
+
+    /* Try exact function descriptor table in section 0x10 first. */
+    if (s10_off == 0x68u && s10_sz >= 12u && range_in_bounds(s10_off, s10_sz, size)) {
+        const size_t s10_end = static_cast<size_t>(s10_off) + static_cast<size_t>(s10_sz);
+        const uint32_t fn_count = read_le32(data + s10_off + 8u);
+        if (fn_count > 0u && fn_count <= records.size()) {
+            std::vector<SerializedLibraryEntry> parsed;
+            parsed.reserve(fn_count);
+            size_t cur = static_cast<size_t>(s10_off) + 12u;
+            bool ok = true;
+            for (uint32_t i = 0u; i < fn_count; ++i) {
+                if (s10_end - cur < 28u) { ok = false; break; }
+                const uint32_t fn_type = read_le32(data + cur);
+                const uint64_t rec_rel = read_le64(data + cur + 16u);
+                cur += 28u;
+                size_t name_start = cur;
+                while (cur < s10_end && data[cur] != 0u) ++cur;
+                if (cur >= s10_end || cur == name_start) { ok = false; break; }
+                std::string name(reinterpret_cast<const char *>(data + name_start), cur - name_start);
+                ++cur; /* skip NUL */
+
+                const BcRecord *match = nullptr;
+                for (const auto &r : records) {
+                    if (r.rel_off == rec_rel) { match = &r; break; }
+                }
+                if (!match) { ok = false; break; }
+                SerializedLibraryEntry e{};
+                e.name = std::move(name);
+                e.bitcode_offset = match->abs_bc_off;
+                e.bitcode_size = match->bc_size;
+                e.mtlb_type = static_cast<uint8_t>(fn_type <= 8u ? fn_type : 2u);
+                parsed.push_back(std::move(e));
+            }
+            if (ok && cur == s10_end && !parsed.empty()) {
+                out_entries = std::move(parsed);
+                return true;
+            }
+        }
+    }
+
+    /* Fallback: pair exported function name table in section 0x40 with section 0x28 records. */
+    if (s40_sz >= 4u && range_in_bounds(s40_off, s40_sz, size)) {
+        const size_t s40_end = static_cast<size_t>(s40_off) + static_cast<size_t>(s40_sz);
+        const uint32_t n = read_le32(data + s40_off);
+        if (n == records.size()) {
+            std::vector<SerializedLibraryEntry> parsed;
+            parsed.reserve(n);
+            size_t cur = static_cast<size_t>(s40_off) + 4u;
+            bool ok = true;
+            for (uint32_t i = 0u; i < n; ++i) {
+                const size_t start = cur;
+                while (cur < s40_end && data[cur] != 0u) ++cur;
+                if (cur >= s40_end || cur == start) { ok = false; break; }
+                SerializedLibraryEntry e{};
+                e.name.assign(reinterpret_cast<const char *>(data + start), cur - start);
+                e.bitcode_offset = records[i].abs_bc_off;
+                e.bitcode_size = records[i].bc_size;
+                e.mtlb_type = 2u; /* Kernel */
+                parsed.push_back(std::move(e));
+                ++cur;
+            }
+            if (ok && !parsed.empty()) {
+                out_entries = std::move(parsed);
+                return true;
+            }
+        }
+    }
+
+    out_error = "serialized v1 library function table does not match bitcode records";
+    return false;
 }
 
 bool supports_gpu_family(int64_t mtl_gpu_family) {
@@ -112,7 +284,9 @@ MtlStatus validate_buffer_alloc(uint64_t length,
                                 uint64_t max_device_bytes,
                                 bool is_full_bar,
                                 BufferAllocDecision &out,
-                                std::string &out_error) {
+                                std::string &out_error,
+                                bool is_ws,
+                                bool allow_shared_vram) {
     out = {};
     if (length == 0ull) {
         out_error = "buffer length must be > 0";
@@ -152,13 +326,13 @@ MtlStatus validate_buffer_alloc(uint64_t length,
     out.storage_mode = storage;
     out.cache_mode = static_cast<MtlCpuCacheMode>(raw_cache);
     out.is_private = (storage == MtlStorageMode::Private);
-    /* Issue #21: Shared(DefaultCache) always uses HOST_CACHED GTT to eliminate WC BAR0
-     * CPU readback cliffs; Shared(WriteCombined) and Managed use Full-BAR VRAM when available. */
+    /* Tiered Issue #21 placement: WS, Small-BAR, and < 64 KiB Shared(DefaultCache) stay in
+     * HOST_CACHED GTT; non-WS >= 64 KiB Shared(DefaultCache) on Full-BAR prefers CPU-visible VRAM. */
     if (out.is_private) {
         out.prefer_vram = true;
     } else if (storage == MtlStorageMode::Shared &&
                out.cache_mode == MtlCpuCacheMode::DefaultCache) {
-        out.prefer_vram = false;
+        out.prefer_vram = shared_default_prefers_vram(length, is_full_bar, is_ws, allow_shared_vram);
     } else {
         out.prefer_vram = is_full_bar;
     }

@@ -42,6 +42,76 @@ void test_library_classification() {
     assert(classify_library_data(spv, sizeof(spv)) == LibraryContainerKind::Invalid);
     assert(classify_library_data(tiny, sizeof(tiny)) == LibraryContainerKind::Invalid);
     assert(classify_library_data(nullptr, 16) == LibraryContainerKind::Invalid);
+
+    /* Synthetic 2-kernel serialized v1 library container (OpenCL-on-Metal format). */
+    auto put_u32 = [](std::vector<uint8_t> &buf, size_t off, uint32_t v) {
+        buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        buf[off + 2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        buf[off + 3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+    auto append_u32 = [](std::vector<uint8_t> &buf, uint32_t v) {
+        buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    };
+    auto append_u64 = [&](std::vector<uint8_t> &buf, uint64_t v) {
+        append_u32(buf, static_cast<uint32_t>(v & 0xFFFFFFFFull));
+        append_u32(buf, static_cast<uint32_t>(v >> 32u));
+    };
+    auto append_str = [](std::vector<uint8_t> &buf, const char *s) {
+        for (const char *p = s; *p; ++p) buf.push_back(static_cast<uint8_t>(*p));
+        buf.push_back(0u);
+    };
+
+    std::vector<uint8_t> ser(0x68u, 0u);
+    put_u32(ser, 0u, 1u); /* version 1 */
+    const uint32_t s10_off = static_cast<uint32_t>(ser.size());
+    append_u32(ser, 0x00020008u);
+    append_u32(ser, 0x00010001u);
+    append_u32(ser, 2u); /* 2 functions */
+    /* Entry 0: __entry_add1 at s28 rel 0 */
+    append_u32(ser, 2u); append_u32(ser, 0u); append_u64(ser, 0ull); append_u64(ser, 0ull); append_u32(ser, 0xFCu);
+    append_str(ser, "__entry_add1");
+    /* Entry 1: __entry_mul2 at s28 rel 12 (4 + 8) */
+    append_u32(ser, 2u); append_u32(ser, 0u); append_u64(ser, 8ull); append_u64(ser, 12ull); append_u32(ser, 0xFCu);
+    append_str(ser, "__entry_mul2");
+    const uint32_t s10_sz = static_cast<uint32_t>(ser.size()) - s10_off;
+    put_u32(ser, 0x10u, s10_off);
+    put_u32(ser, 0x14u, s10_sz);
+
+    const uint32_t s28_off = static_cast<uint32_t>(ser.size());
+    append_u32(ser, 8u);
+    ser.insert(ser.end(), {0xDEu, 0xC0u, 0x17u, 0x0Bu, 0x01u, 0x02u, 0x03u, 0x04u});
+    append_u32(ser, 8u);
+    ser.insert(ser.end(), {0x42u, 0x43u, 0xC0u, 0xDEu, 0x05u, 0x06u, 0x07u, 0x08u});
+    const uint32_t s28_sz = static_cast<uint32_t>(ser.size()) - s28_off;
+    put_u32(ser, 0x28u, s28_off);
+    put_u32(ser, 0x2Cu, s28_sz);
+
+    const uint32_t s40_off = static_cast<uint32_t>(ser.size());
+    append_u32(ser, 2u);
+    append_str(ser, "__entry_add1");
+    append_str(ser, "__entry_mul2");
+    const uint32_t s40_sz = static_cast<uint32_t>(ser.size()) - s40_off;
+    put_u32(ser, 0x40u, s40_off);
+    put_u32(ser, 0x44u, s40_sz);
+
+    assert(classify_library_data(ser.data(), ser.size()) == LibraryContainerKind::SerializedLibrary);
+    std::vector<SerializedLibraryEntry> entries;
+    std::string ser_err;
+    assert(parse_serialized_library_v1(ser.data(), ser.size(), entries, ser_err));
+    assert(entries.size() == 2u);
+    assert(entries[0].name == "__entry_add1" && entries[0].bitcode_offset == s28_off + 4u && entries[0].bitcode_size == 8u && entries[0].mtlb_type == 2u);
+    assert(entries[1].name == "__entry_mul2" && entries[1].bitcode_offset == s28_off + 16u && entries[1].bitcode_size == 8u && entries[1].mtlb_type == 2u);
+
+    /* Fail-closed checks: bad bitcode magic and truncated section rejected. */
+    std::vector<uint8_t> bad_magic = ser;
+    bad_magic[s28_off + 4u] = 0x00u;
+    assert(classify_library_data(bad_magic.data(), bad_magic.size()) == LibraryContainerKind::Invalid);
+    assert(!parse_serialized_library_v1(bad_magic.data(), bad_magic.size(), entries, ser_err));
+    assert(!parse_serialized_library_v1(ser.data(), s28_off + 8u, entries, ser_err));
 }
 
 void test_honest_capabilities_and_types() {
@@ -144,6 +214,24 @@ void test_buffer_alloc_validation() {
 
     assert(validate_buffer_alloc(4096, 0x0ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
     assert(!dec.prefer_vram);
+
+    /* Non-WS >= 64 KiB Shared(DefaultCache) on Full-BAR prefers CPU-visible VRAM;
+     * WindowServer, Small-BAR, and kill-switch overrides stay in HOST_CACHED GTT. */
+    assert(validate_buffer_alloc(kSharedVramMinBytes, 0x0ull, kMaxBytes, true, dec, err, false, true) ==
+           MtlStatus::Ok);
+    assert(dec.prefer_vram);
+    assert(validate_buffer_alloc(kSharedVramMinBytes, 0x0ull, kMaxBytes, true, dec, err, true, true) ==
+           MtlStatus::Ok);
+    assert(!dec.prefer_vram);
+    assert(validate_buffer_alloc(kSharedVramMinBytes, 0x0ull, kMaxBytes, false, dec, err, false, true) ==
+           MtlStatus::Ok);
+    assert(!dec.prefer_vram);
+    assert(validate_buffer_alloc(kSharedVramMinBytes, 0x0ull, kMaxBytes, true, dec, err, false, false) ==
+           MtlStatus::Ok);
+    assert(!dec.prefer_vram);
+    assert(shared_vram_env_enabled(nullptr, nullptr));
+    assert(!shared_vram_env_enabled("0", nullptr));
+    assert(!shared_vram_env_enabled(nullptr, "0"));
 
     assert(validate_buffer_alloc(4096, 0x1ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
     assert(dec.storage_mode == MtlStorageMode::Shared);

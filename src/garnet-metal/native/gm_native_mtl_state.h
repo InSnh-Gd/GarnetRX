@@ -82,11 +82,19 @@ enum class MtlStatus : int {
 };
 
 enum class LibraryContainerKind : uint8_t {
-    Invalid     = 0,
-    Metallib    = 1, /* "MTLB" */
-    FatMetallib = 2, /* 0xCAFEBABE universal Metal library */
-    LlvmWrapper = 3, /* 0x0B17C0DE 20-byte bitcode wrapper */
-    RawBitcode  = 4, /* "BC\xC0\xDE" raw LLVM bitstream */
+    Invalid           = 0,
+    Metallib          = 1, /* "MTLB" */
+    FatMetallib       = 2, /* 0xCAFEBABE universal Metal library */
+    LlvmWrapper       = 3, /* 0x0B17C0DE 20-byte bitcode wrapper */
+    RawBitcode        = 4, /* "BC\xC0\xDE" raw LLVM bitstream */
+    SerializedLibrary = 5, /* Serialized v1 library container (e.g. OpenCL-on-Metal) */
+};
+
+struct SerializedLibraryEntry {
+    std::string name;
+    uint64_t    bitcode_offset = 0ull;
+    uint64_t    bitcode_size   = 0ull;
+    uint8_t     mtlb_type      = 2u; /* Default Kernel */
 };
 
 struct BufferAllocDecision {
@@ -150,7 +158,7 @@ struct PipelineVariantKeyHash {
 
 /* Bounded dispatch-time workgroup_size specialization policy (default-ON;
  * triage kill-switch GARNET_NATIVE_WG_SPECIALIZE=0). */
-inline constexpr size_t kMaxWgSpecializedVariants = 8u;
+inline constexpr size_t kMaxWgSpecializedVariants = 32u;
 
 inline bool native_wg_specialize_enabled(const char *env_val) {
     return !(env_val != nullptr && env_val[0] == '0' && env_val[1] == '\0');
@@ -179,6 +187,12 @@ inline WgSpecializeAction plan_wg_specialize_action(
 
 /* Classify a newLibraryWithData: payload without touching the bitcode parser. */
 LibraryContainerKind classify_library_data(const uint8_t *data, size_t size);
+
+/* Parse a serialized v1 library container (emitted by MTLCompilerService for OpenCL C). */
+bool parse_serialized_library_v1(const uint8_t *data,
+                                 size_t size,
+                                 std::vector<SerializedLibraryEntry> &out_entries,
+                                 std::string &out_error);
 
 /* Explicit subsystem readiness flags driving honest family and feature-set queries. */
 struct NativeCapabilityMatrix {
@@ -273,13 +287,39 @@ bool supports_gpu_family(int64_t mtl_gpu_family);
 /* Map MtlbFunctionEntry::type (0..8) to Apple MTLFunctionType (0 if unknown). */
 MtlFunctionType map_mtlb_function_type(uint8_t mtlb_type);
 
+/* Minimum size for promoting non-WS Shared(DefaultCache) allocations to Full-BAR VRAM. */
+inline constexpr uint64_t kSharedVramMinBytes = 65536ull;
+
+/* Env gate matching 0.3.x: default ON; GARNET_SHARED_VRAM=0 or GARNET_MLX_VRAM_RESIDENCY=0 disables. */
+inline bool shared_vram_env_enabled(const char *shared_vram_env, const char *mlx_vram_env) {
+    if (shared_vram_env && shared_vram_env[0] == '0' && shared_vram_env[1] == '\0')
+        return false;
+    if (mlx_vram_env && mlx_vram_env[0] == '0' && mlx_vram_env[1] == '\0')
+        return false;
+    return true;
+}
+
+/* Tiered Full-BAR placement for Shared(DefaultCache) resources:
+ * - WindowServer, Small-BAR, < 64 KiB buffers, and kill-switch overrides stay in HOST_CACHED GTT
+ *   to avoid Issue #21 WC BAR0 CPU readback cliffs.
+ * - Non-WS >= 64 KiB Shared(DefaultCache) resources on Full-BAR prefer CPU-visible VRAM (with GTT
+ *   fallback on VRAM exhaustion) so MPS/MLX/compute workloads hit GDDR6 + MALL instead of PCIe GTT. */
+inline bool shared_default_prefers_vram(uint64_t size_bytes,
+                                        bool is_full_bar,
+                                        bool is_ws,
+                                        bool allow_shared_vram) {
+    return is_full_bar && !is_ws && allow_shared_vram && size_bytes >= kSharedVramMinBytes;
+}
+
 /* Decode MTLResourceOptions and validate buffer allocation parameters. */
 MtlStatus validate_buffer_alloc(uint64_t length,
                                 uint64_t resource_options,
                                 uint64_t max_device_bytes,
                                 bool is_full_bar,
                                 BufferAllocDecision &out,
-                                std::string &out_error);
+                                std::string &out_error,
+                                bool is_ws = false,
+                                bool allow_shared_vram = true);
 
 /* Validate setBuffer:offset:atIndex: / setBufferOffset:atIndex:. */
 MtlStatus validate_buffer_binding(uint32_t index,

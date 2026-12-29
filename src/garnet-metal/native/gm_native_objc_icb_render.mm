@@ -654,6 +654,8 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
     using gm::native::render_detail::StageBindSlot;
     constexpr uint32_t kBindings = gm::native::mtl::kMaxBufferBindings;
     GarnetNativeRenderPipelineState *parent = _pipeline;
+    const uint32_t savedVsBufMask = _vsBufMask;
+    const uint32_t savedFsBufMask = _fsBufMask;
     std::vector<StageBindSlot> vs(_vsBuffers, _vsBuffers + kBindings);
     std::vector<StageBindSlot> fs(_fsBuffers, _fsBuffers + kBindings);
     NSArray *factors = [self gmSaveTessFactorBinding];
@@ -678,16 +680,19 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
         if (!pso) continue;
         [self setRenderPipelineState:pso];
         if (![icb gmInheritBuffers]) {
-            auto bind = [](StageBindSlot *table, const uint64_t *vas, uint32_t mask) {
+            auto bind = [](StageBindSlot *table, const uint64_t *vas, uint32_t mask, uint32_t &outMask) {
+                uint32_t active = 0u;
                 for (uint32_t b = 0; b < kBindings; ++b) {
                     table[b] = StageBindSlot{};
                     if ((mask & (1u << b)) == 0u || !vas[b]) continue;
                     table[b].baseVA = table[b].effectiveVA = vas[b];
                     table[b].length = gm::native::kNativeIcbBoundBufferLength;
+                    active |= (1u << b);
                 }
+                outMask = active;
             };
-            bind(_vsBuffers, slot.vertex_buffer_vas, slot.vertex_bind_mask);
-            bind(_fsBuffers, slot.fragment_buffer_vas, slot.fragment_bind_mask);
+            bind(_vsBuffers, slot.vertex_buffer_vas, slot.vertex_bind_mask, _vsBufMask);
+            bind(_fsBuffers, slot.fragment_buffer_vas, slot.fragment_bind_mask, _fsBufMask);
             ++_vsBindVer;
             ++_fsBindVer;
         }
@@ -744,8 +749,11 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
     }
 
     _pipeline = parent;
+    [self gmRefreshPipelineSnapshot];
     std::copy(vs.begin(), vs.end(), _vsBuffers);
     std::copy(fs.begin(), fs.end(), _fsBuffers);
+    _vsBufMask = savedVsBufMask;
+    _fsBufMask = savedFsBufMask;
     ++_vsBindVer;
     ++_fsBindVer;
     [self gmRestoreTessFactorBinding:factors];

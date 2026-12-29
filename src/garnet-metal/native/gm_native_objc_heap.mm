@@ -142,12 +142,20 @@ MTLSize gm_sparse_tile_size(MTLTextureType textureType, MTLPixelFormat pixelForm
         return nil;
     }
 
+    static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
+    static const bool kAllowSharedVram = gm::native::mtl::shared_vram_env_enabled(
+        std::getenv("GARNET_SHARED_VRAM"), std::getenv("GARNET_MLX_VRAM_RESIDENCY"));
+    const bool isFullBar = (core->barInfo.bar_class == gm::native::BarClass::FullBar);
     const bool isPrivate = (vhd.storage_mode == gm::native::mtl::MtlStorageMode::Private);
     const bool isSharedDefault =
         (vhd.storage_mode == gm::native::mtl::MtlStorageMode::Shared &&
          vhd.cpu_cache_mode == gm::native::mtl::MtlCpuCacheMode::DefaultCache);
     const bool preferVram =
-        isPrivate || (!isSharedDefault && core->barInfo.bar_class == gm::native::BarClass::FullBar);
+        isPrivate ||
+        (isSharedDefault
+             ? gm::native::mtl::shared_default_prefers_vram(
+                   vhd.aligned_size, isFullBar, kIsWs, kAllowSharedVram)
+             : isFullBar);
     {
         std::lock_guard<std::mutex> lock(core->runnerMutex);
         if (!core->runner || !core->runner->is_initialized()) {

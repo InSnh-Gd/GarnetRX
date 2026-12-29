@@ -589,6 +589,88 @@ bool native_disk_cache_ready(bool is_windowserver, const char *env_override) {
     return native_disk_cache_enabled(env_override);
 }
 
+Sha256Digest derive_compute_descriptor_cache_key(
+    const Sha256Digest &base_key,
+    bool support_icb,
+    bool thread_group_size_is_multiple,
+    uint64_t max_call_stack_depth,
+    const std::vector<std::string> &linked_names,
+    const std::unordered_map<std::string, std::vector<std::string>> &linked_groups,
+    const std::vector<ComputeLinkedTargetKey> &external_targets) {
+    Sha256 h;
+    const bool has_linked =
+        !linked_names.empty() || !linked_groups.empty() || !external_targets.empty();
+    if (!has_linked) {
+        static constexpr char kDomain[] = "GARNET-GRBA-V3-CS-DESC";
+        h.update(kDomain, sizeof(kDomain) - 1u);
+    } else {
+        static constexpr char kDomainLinked[] = "GARNET-GRBA-V3-CS-DESC-LINKED";
+        h.update(kDomainLinked, sizeof(kDomainLinked) - 1u);
+    }
+    h.update(base_key.data(), base_key.size());
+    h.update_u32(support_icb ? 1u : 0u);
+    h.update_u32(thread_group_size_is_multiple ? 1u : 0u);
+    h.update_u64(max_call_stack_depth);
+    if (!has_linked) {
+        return h.finish();
+    }
+
+    h.update_u32(static_cast<uint32_t>(linked_names.size()));
+    for (const auto &n : linked_names) {
+        h.update_len_str(n);
+    }
+
+    std::vector<std::string> group_keys;
+    group_keys.reserve(linked_groups.size());
+    for (const auto &kv : linked_groups) {
+        group_keys.push_back(kv.first);
+    }
+    std::sort(group_keys.begin(), group_keys.end());
+    h.update_u32(static_cast<uint32_t>(group_keys.size()));
+    for (const auto &gk : group_keys) {
+        h.update_len_str(gk);
+        const auto &members = linked_groups.at(gk);
+        h.update_u32(static_cast<uint32_t>(members.size()));
+        for (const auto &m : members) {
+            h.update_len_str(m);
+        }
+    }
+
+    h.update_u32(static_cast<uint32_t>(external_targets.size()));
+    for (const auto &et : external_targets) {
+        h.update_len_str(et.entry_name);
+        h.update_len_str(et.link_name);
+        h.update_u64(static_cast<uint64_t>(et.bitcode_size));
+        Sha256 bc_hash;
+        if (et.bitcode && et.bitcode_size > 0u) {
+            bc_hash.update(et.bitcode, et.bitcode_size);
+        }
+        const Sha256Digest bc_digest = bc_hash.finish();
+        h.update(bc_digest.data(), bc_digest.size());
+
+        std::vector<const FunctionConstantEntry *> sorted_fc;
+        sorted_fc.reserve(et.func_constants.size());
+        for (const auto &fc : et.func_constants) {
+            sorted_fc.push_back(&fc);
+        }
+        std::sort(sorted_fc.begin(), sorted_fc.end(),
+                  [](const FunctionConstantEntry *a, const FunctionConstantEntry *b) {
+                      if (a->index != b->index) return a->index < b->index;
+                      return a->type < b->type;
+                  });
+        h.update_u32(static_cast<uint32_t>(sorted_fc.size()));
+        for (const auto *fc : sorted_fc) {
+            h.update_u32(fc->index);
+            h.update_u32(fc->type);
+            h.update_u32(static_cast<uint32_t>(fc->data.size()));
+            if (!fc->data.empty()) {
+                h.update(fc->data.data(), fc->data.size());
+            }
+        }
+    }
+    return h.finish();
+}
+
 Sha256Digest derive_compute_variant_cache_key(const Sha256Digest &base_key,
                                               const uint32_t local_size[3],
                                               bool partial,

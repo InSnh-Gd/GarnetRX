@@ -1229,6 +1229,10 @@ static inline bool gm_native_ib_emit_barrier(gm_native_compute_ib_t *ib,
         gcr_cntl = GM_NATIVE_GCR_CNTL_HOST_VISIBLE;
     else if (kind == GM_NATIVE_BARRIER_INDIRECT)
         gcr_cntl = GM_NATIVE_GCR_CNTL_INDIRECT;
+    else if (kind == GM_NATIVE_BARRIER_GL2_WB)
+        gcr_cntl = GM_NATIVE_GCR_CNTL_GL2_WB_L0_INV;
+    else if (kind == GM_NATIVE_BARRIER_GL2_INV)
+        gcr_cntl = GM_NATIVE_GCR_CNTL_GL2_INV_L0_INV;
 
     /* EVENT_WRITE(CS_PARTIAL_FLUSH) */
     gm_native_ib_put(ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_EVENT_WRITE, 0u));
@@ -1244,7 +1248,9 @@ static inline bool gm_native_ib_emit_barrier(gm_native_compute_ib_t *ib,
     gm_native_ib_put(ib, GM_NATIVE_ACQUIRE_POLL_INTERVAL);
     gm_native_ib_put(ib, gcr_cntl);
 
-    if (kind == GM_NATIVE_BARRIER_HOST_VISIBLE)
+    if (kind == GM_NATIVE_BARRIER_HOST_VISIBLE ||
+        kind == GM_NATIVE_BARRIER_GL2_WB ||
+        kind == GM_NATIVE_BARRIER_GL2_INV)
         ib->host_barriers_emitted++;
     else if (kind == GM_NATIVE_BARRIER_INDIRECT)
         ib->indirect_barriers_emitted++;
@@ -1320,9 +1326,10 @@ static inline bool gm_native_ib_emit_release_mem_timestamp(gm_native_compute_ib_
     return true;
 }
 
-/* Emit IB-end host-visibility flush (0x1C1C1) and pad to 8-dword MEC alignment. */
-static inline bool gm_native_ib_finalize(gm_native_compute_ib_t *ib) {
-    if (!gm_native_ib_emit_barrier(ib, GM_NATIVE_BARRIER_HOST_VISIBLE))
+/* Emit IB-end visibility barrier and pad to 8-dword MEC alignment. */
+static inline bool gm_native_ib_finalize_ex(gm_native_compute_ib_t *ib,
+                                            gm_native_barrier_kind_t end_kind) {
+    if (!gm_native_ib_emit_barrier(ib, end_kind))
         return false;
     const uint32_t pad = (8u - (ib->len_dw & 7u)) & 7u;
     if (!gm_native_ib_reserve(ib, pad))
@@ -1330,6 +1337,11 @@ static inline bool gm_native_ib_finalize(gm_native_compute_ib_t *ib) {
     for (uint32_t i = 0u; i < pad; ++i)
         gm_native_ib_put(ib, GM_NATIVE_PM4_PKT3_NOP1);
     return true;
+}
+
+/* Emit IB-end host-visibility flush (0x1C1C1) and pad to 8-dword MEC alignment. */
+static inline bool gm_native_ib_finalize(gm_native_compute_ib_t *ib) {
+    return gm_native_ib_finalize_ex(ib, GM_NATIVE_BARRIER_HOST_VISIBLE);
 }
 
 /* ---- Stateful compute encoder with dirty-state elision & hazard tracking ---- */

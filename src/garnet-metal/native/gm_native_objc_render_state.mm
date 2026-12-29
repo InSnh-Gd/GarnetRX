@@ -197,6 +197,8 @@ GM_SAMPLER_LOD(Tile)
         return NO;
     }
     _vsStrides[index] = static_cast<uint32_t>(stride);
+    if (stride != 0u) _vsStrideMask |= (1u << static_cast<uint32_t>(index));
+    else _vsStrideMask &= ~(1u << static_cast<uint32_t>(index));
     ++_vsBindVer;
     return YES;
 }

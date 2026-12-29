@@ -174,6 +174,52 @@ void test_variant_keys_and_partition_isolation() {
     check(k0 != k_dyn, "different dynamic_wg flag must produce distinct key");
     check(k0 != k_rt, "different rt_sidecar flag must produce distinct key");
 
+    /* Linked-function compute descriptor cache key: backward-compatible when
+     * empty, deterministic, order-sensitive on linked names, canonical across
+     * group map insertion order, and collision-resistant on external targets. */
+    Sha256 legacy_desc;
+    static constexpr char kLegacyDomain[] = "GARNET-GRBA-V3-CS-DESC";
+    legacy_desc.update(kLegacyDomain, sizeof(kLegacyDomain) - 1u);
+    legacy_desc.update(base.data(), base.size());
+    legacy_desc.update_u32(1u);
+    legacy_desc.update_u32(0u);
+    legacy_desc.update_u64(4u);
+    const Sha256Digest d_empty = derive_compute_descriptor_cache_key(base, true, false, 4u);
+    check(d_empty == legacy_desc.finish(),
+          "empty linked descriptor key must stay byte-identical to legacy GRBA-V3-CS-DESC");
+
+    const std::vector<std::string> names_ab = {"fn_a", "fn_b"};
+    const std::vector<std::string> names_ba = {"fn_b", "fn_a"};
+    std::unordered_map<std::string, std::vector<std::string>> grp1;
+    grp1["g1"] = {"fn_a"};
+    grp1["g2"] = {"fn_b"};
+    std::unordered_map<std::string, std::vector<std::string>> grp2;
+    grp2["g2"] = {"fn_b"};
+    grp2["g1"] = {"fn_a"};
+    const uint8_t ext_bc_a[] = {0x42, 0x43, 0xC0, 0xDE, 0x10};
+    const uint8_t ext_bc_b[] = {0x42, 0x43, 0xC0, 0xDE, 0x20};
+    ComputeLinkedTargetKey et_a;
+    et_a.bitcode = ext_bc_a;
+    et_a.bitcode_size = sizeof(ext_bc_a);
+    et_a.entry_name = "callee_entry";
+    et_a.link_name = "callee_alias";
+    et_a.func_constants.push_back(FunctionConstantEntry{2u, 1u, {1u}});
+    et_a.func_constants.push_back(FunctionConstantEntry{0u, 1u, {7u}});
+    ComputeLinkedTargetKey et_a_reordered = et_a;
+    std::swap(et_a_reordered.func_constants[0], et_a_reordered.func_constants[1]);
+    ComputeLinkedTargetKey et_b = et_a;
+    et_b.bitcode = ext_bc_b;
+    et_b.bitcode_size = sizeof(ext_bc_b);
+
+    const Sha256Digest d_l1 = derive_compute_descriptor_cache_key(base, false, false, 1u, names_ab, grp1, {et_a});
+    const Sha256Digest d_l1_canon = derive_compute_descriptor_cache_key(base, false, false, 1u, names_ab, grp2, {et_a_reordered});
+    const Sha256Digest d_l_order = derive_compute_descriptor_cache_key(base, false, false, 1u, names_ba, grp1, {et_a});
+    const Sha256Digest d_l_bc = derive_compute_descriptor_cache_key(base, false, false, 1u, names_ab, grp1, {et_b});
+    check(d_l1 == d_l1_canon, "linked descriptor key must canonicalize group keys and function constants");
+    check(d_l1 != d_empty, "linked descriptor key must be domain-separated from unlinked key");
+    check(d_l1 != d_l_order, "linked descriptor key must distinguish linked function name order");
+    check(d_l1 != d_l_bc, "linked descriptor key must distinguish external target bitcode");
+
     const std::string root = make_temp_dir("cache-part");
     NativeIsaDiskCache cA, cB;
     std::string err;

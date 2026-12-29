@@ -123,13 +123,13 @@ struct RecordedDraw {
     uint64_t vsBindVer = 0ull;
     uint64_t fsBindVer = 0ull;
     uint64_t objBindVer = 0ull;
-    uint64_t vsBufVAs[gm::native::mtl::kMaxBufferBindings];
-    uint32_t vsBufLens[gm::native::mtl::kMaxBufferBindings];
-    uint32_t vsStrides[gm::native::mtl::kMaxBufferBindings]; /* dynamic vertex strides */
-    uint64_t fsBufVAs[gm::native::mtl::kMaxBufferBindings];
-    uint32_t fsBufLens[gm::native::mtl::kMaxBufferBindings];
-    uint64_t objBufVAs[gm::native::mtl::kMaxBufferBindings];
-    uint32_t objBufLens[gm::native::mtl::kMaxBufferBindings];
+    uint64_t vsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t vsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t vsStrides[gm::native::mtl::kMaxBufferBindings] = {}; /* dynamic vertex strides */
+    uint64_t fsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t fsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    uint64_t objBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t objBufLens[gm::native::mtl::kMaxBufferBindings] = {};
     gm::native::RenderSliceRange vsTextures;
     gm::native::RenderSliceRange fsTextures;
     gm::native::RenderSliceRange objTextures;
@@ -479,7 +479,25 @@ using gm::native::render_detail::StageBindSlot;
     bool _depthBoundsOn;
     float _depthBounds[2];
     bool _parallelChild; /* The parallel encoder takes the recorded draws; ending submits nothing. */
+    uint32_t _vsBufMask;
+    uint32_t _fsBufMask;
+    uint32_t _objBufMask;
+    uint32_t _vsStrideMask;
+    uint64_t _vsTexMask[2];
+    uint64_t _fsTexMask[2];
+    uint64_t _objTexMask[2];
+    uint16_t _vsSampMask;
+    uint16_t _fsSampMask;
+    uint16_t _objSampMask;
+    gm_native_gfx_pipeline_state_t _cachedPsoState;
+    bool _cachedPsoValid;
+    bool _cachedPsoRasterDiscard;
+    bool _cachedPsoAlphaToCoverage;
+    bool _cachedPsoAlphaToOne;
+    bool _cachedDepthBiasUnorm16;
 }
+- (void)gmRefreshPipelineSnapshot;
+- (void)gmUpdateStageBufMask:(gm::native::render_detail::StageBindSlot *)table index:(NSUInteger)index;
 - (void)setObjectSamplerState:(nullable id)sampler atIndex:(NSUInteger)index;
 - (void)setObjectVisibleFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;
 - (void)setObjectIntersectionFunctionTable:(nullable id)table atBufferIndex:(NSUInteger)index;

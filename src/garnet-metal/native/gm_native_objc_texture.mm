@@ -1053,16 +1053,24 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         allocBytes = _surfaceLayout.total_size;
     }
     allocBytes = std::max<uint64_t>(allocBytes, 4096ull);
+    static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
+    static const bool kAllowSharedVram = gm::native::mtl::shared_vram_env_enabled(
+        std::getenv("GARNET_SHARED_VRAM"), std::getenv("GARNET_MLX_VRAM_RESIDENCY"));
+    const bool isFullBar = (core->barInfo.bar_class == gm::native::BarClass::FullBar);
     const bool isPrivate = (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Private ||
                             _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless);
     const bool isSharedDefault =
         (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Shared &&
          _desc.cpu_cache == gm::native::mtl::MtlCpuCacheMode::DefaultCache);
-    /* Non-ioaccel_vram IOSurface linear mirrors and Shared(DefaultCache) stay in GTT
-     * on both Full-BAR and Small-BAR to prevent Issue #21 WC BAR0 CPU readback cliffs. */
+    /* Non-ioaccel_vram IOSurface linear mirrors stay in GTT; non-WS >= 64 KiB Shared(DefaultCache)
+     * textures on Full-BAR prefer CPU-visible VRAM while WS / Small-BAR / < 64 KiB stay in GTT. */
     const bool preferVram =
         !_hasIoSurface &&
-        (isPrivate || (!isSharedDefault && core->barInfo.bar_class == gm::native::BarClass::FullBar));
+        (isPrivate ||
+         (isSharedDefault
+              ? gm::native::mtl::shared_default_prefers_vram(
+                    allocBytes, isFullBar, kIsWs, kAllowSharedVram)
+              : isFullBar));
 
     {
         std::lock_guard<std::mutex> runLock(core->runnerMutex);

@@ -2249,7 +2249,7 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               "WgSpecialize: specializes (16,16,1) when enabled and below cap");
         CHECK(plan_wg_specialize_action(true, false, false, false, kMaxWgSpecializedVariants) ==
                   WgSpecializeAction::UseDynamicFallback,
-              "WgSpecialize: falls back to dynamic-WG once variant cap (8) is reached");
+              "WgSpecialize: falls back to dynamic-WG once variant cap (32) is reached");
         CHECK(plan_wg_specialize_action(false, false, false, false, 1u) ==
                   WgSpecializeAction::UseDynamicFallback,
               "WgSpecialize: GARNET_NATIVE_WG_SPECIALIZE=0 routes non-default shapes to dynamic-WG");

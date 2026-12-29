@@ -149,6 +149,28 @@ enum class CacheStatus : uint8_t {
 bool native_disk_cache_enabled(const char *env_override = nullptr);
 bool native_disk_cache_ready(bool is_windowserver, const char *env_override = nullptr);
 
+struct ComputeLinkedTargetKey {
+    const uint8_t                     *bitcode = nullptr;
+    size_t                             bitcode_size = 0u;
+    std::string                        entry_name;
+    std::string                        link_name;
+    std::vector<FunctionConstantEntry> func_constants;
+};
+
+/*
+ * Fold compute pipeline descriptor flags and optional linked-function targets
+ * onto a base ISA cache key. When linked inputs are all empty, the output is
+ * byte-identical to the legacy "GARNET-GRBA-V3-CS-DESC" descriptor digest.
+ */
+Sha256Digest derive_compute_descriptor_cache_key(
+    const Sha256Digest &base_key,
+    bool support_icb,
+    bool thread_group_size_is_multiple,
+    uint64_t max_call_stack_depth,
+    const std::vector<std::string> &linked_names = {},
+    const std::unordered_map<std::string, std::vector<std::string>> &linked_groups = {},
+    const std::vector<ComputeLinkedTargetKey> &external_targets = {});
+
 /*
  * Derive a domain-separated SHA-256 key for a specialized compute variant so
  * distinct local_size, partial, dynamic_wg, or rt_sidecar settings never alias.
