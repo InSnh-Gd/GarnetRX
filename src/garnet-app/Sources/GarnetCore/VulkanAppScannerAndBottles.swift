@@ -1212,7 +1212,7 @@ extension VulkanRoutingManager {
 
     /// Takes Garnet's changes out of `current` and keeps what was changed since in CrossOver itself.
     /// With no such change the result is `original`, byte for byte.
-    static func restoredCxBottleConf(current: String, original: String) -> String {
+    public static func restoredCxBottleConf(current: String, original: String) -> String {
         let written = [
             "VK_DRIVER_FILES": GarnetPaths.vulkanICDPath,
             "VK_ICD_FILENAMES": GarnetPaths.vulkanICDPath,
