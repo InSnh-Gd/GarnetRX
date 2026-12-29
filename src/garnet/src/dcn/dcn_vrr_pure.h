@@ -750,6 +750,7 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 	const bool sendDpAsSdp = out.isDp && caps.dpAdaptiveSyncSdpSupported;
 	const bool frl = hdmiRunsFrl(hw, out);
 	const bool sendVtem = !out.isDp && caps.hasHdmiForumVrr;
+	const bool sendSpd = !out.isDp && (caps.hasAmdVsdb || !sendVtem);
 	const struct dcn41_hdmi_frl_io frlIo { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
 
 	// 1. Upload VRR packets via VPG SRAM wake + conflict-checked write FIRST,
@@ -796,17 +797,20 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 			res.sdpUploaded = true;
 		}
 	} else if (!frl) {
-		uint8_t hdmiFs[36] {};
-		packHdmiFreeSyncSpd(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, hdmiFs);
-		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotHdmiFreeSyncSpd, hdmiFs)) {
-			return res;
+		if (sendSpd) {
+			uint8_t hdmiFs[36] {};
+			packHdmiFreeSyncSpd(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, hdmiFs);
+			if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotHdmiFreeSyncSpd, hdmiFs)) {
+				return res;
+			}
+			res.sdpUploaded = true;
 		}
 		if (sendVtem) {
 			uint8_t vtem[36] {};
 			packHdmiVtem(bounds, vtem);
 			if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotHdmiVtem, vtem)) return res;
+			res.sdpUploaded = true;
 		}
-		res.sdpUploaded = true;
 	}
 
 	// 2. Snapshot prior OTG registers for rollback BEFORE touching DPCD or OTG.
@@ -945,40 +949,58 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 		if (sendVtem) {
 			packHdmiVtem(bounds, pkt);
 			sent = dcn41_hpo_hdmi_upload_vpg4_packet(&frlIo, kVpg4SlotVtem, pkt, kHdmiVrrPacketLine,
-			                                         false, true) == DCN41_FRL_OK;
+			                                         /*is_emp=*/true, true) == DCN41_FRL_OK;
 		}
-		if (sent) {
+		if (sent && sendSpd) {
 			packHdmiFreeSyncSpd(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, pkt);
 			sent = dcn41_hpo_hdmi_upload_vpg4_packet(&frlIo, kVpg4SlotFreeSyncSpd, pkt, kHdmiVrrPacketLine,
-			                                         false, true) == DCN41_FRL_OK;
+			                                         /*is_emp=*/false, true) == DCN41_FRL_OK;
 		}
 		if (!sent) {
-			(void)dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpg4SlotVtem);
-			(void)dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpg4SlotFreeSyncSpd);
+			if (sendVtem) (void)dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpg4SlotVtem);
+			if (sendSpd)  (void)dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpg4SlotFreeSyncSpd);
 			rollbackAll(/*lockAlreadyHeld=*/false);
 			return res;
 		}
 		res.sdpUploaded = true;
 	} else {
-		const uint32_t gen3Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db);
-		const uint32_t gen0Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
+		const uint32_t gen3Prev = sendSpd  ? hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db) : 0u;
 		const uint32_t gen4Prev = sendVtem ? hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl4 + db) : 0u;
-		if (gen3Prev == 0xffffffffu || gen0Prev == 0xffffffffu || gen4Prev == 0xffffffffu) {
+		const uint32_t gen0Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
+		if ((sendSpd && gen3Prev == 0xffffffffu) ||
+		    (sendVtem && gen4Prev == 0xffffffffu) ||
+		    gen0Prev == 0xffffffffu) {
 			rollbackAll(/*lockAlreadyHeld=*/false);
 			return res;
 		}
-		const uint32_t gen3Next = (gen3Prev & ~kHdmiGeneric4LineMask) | kHdmiGeneric4LineNum;
-		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db, gen3Next)) {
+		bool wroteGen3 = false;
+		bool wroteGen4 = false;
+		auto rollbackHdmiGen = [&]() {
+			if (wroteGen4) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl4 + db, gen4Prev);
+			if (wroteGen3) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db, gen3Prev);
 			rollbackAll(/*lockAlreadyHeld=*/false);
-			return res;
+		};
+		if (sendSpd) {
+			const uint32_t gen3Next = (gen3Prev & ~kHdmiGeneric4LineMask) | kHdmiGeneric4LineNum;
+			if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db, gen3Next)) {
+				rollbackHdmiGen();
+				return res;
+			}
+			wroteGen3 = true;
 		}
-		if ((sendVtem &&
-		     !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl4 + db,
-		               (gen4Prev & ~kHdmiGeneric6LineMask) | kHdmiVrrPacketLine)) ||
-		    !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
-		              gen0Prev | kHdmiGeneric4Mask | (sendVtem ? kHdmiGeneric6Mask : 0u))) {
-			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db, gen3Prev);
-			rollbackAll(/*lockAlreadyHeld=*/false);
+		if (sendVtem) {
+			const uint32_t gen4Next = (gen4Prev & ~kHdmiGeneric6LineMask) | kHdmiVrrPacketLine;
+			if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl4 + db, gen4Next)) {
+				rollbackHdmiGen();
+				return res;
+			}
+			wroteGen4 = true;
+		}
+		const uint32_t gen0Next = gen0Prev |
+		                          (sendSpd  ? kHdmiGeneric4Mask : 0u) |
+		                          (sendVtem ? kHdmiGeneric6Mask : 0u);
+		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, gen0Next)) {
+			rollbackHdmiGen();
 			return res;
 		}
 	}
@@ -1072,6 +1094,11 @@ inline bool disableVrrHardware(const rdna4modeset::Hw &hw,
 		if (gen3Prev != 0xffffffffu) {
 			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db,
 			              gen3Prev & ~kHdmiGeneric4LineMask) && ok;
+		}
+		const uint32_t gen4Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl4 + db);
+		if (gen4Prev != 0xffffffffu) {
+			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl4 + db,
+			              gen4Prev & ~kHdmiGeneric6LineMask) && ok;
 		}
 	}
 	return ok;

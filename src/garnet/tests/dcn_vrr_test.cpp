@@ -722,27 +722,75 @@ void testHardwareProgramTeardownAndVpgSafety() {
 		{
 			MockVrrHw mock {};
 			const rdna4modeset::Hw hw = makeMockHw(&mock);
+			mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] = 0x00440000u;
 			mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] = 0x00550000u;
 			assert(rdna4vrr::configureVrrHardware(hw, out, caps, bounds).ok);
 			assert(mock.vpgDataWords.size() == 18u);
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db] == 0x03030000u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] == 0x00440002u);
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] == 0x00550002u);
 			assert(rdna4vrr::disableVrrHardware(hw, out, nomVTotal));
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db] == 0u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] == 0x00440000u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] == 0x00550000u);
 		}
+		// TMDS rollback: if writing Ctrl0 fails after Ctrl3 + Ctrl4 succeeded, both Ctrl3 and Ctrl4 restore.
+		{
+			MockVrrHw mock {};
+			const rdna4modeset::Hw hw = makeMockHw(&mock);
+			mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] = 0x00440011u;
+			mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] = 0x00550022u;
+			mock.failWriteSeg2Off = rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db;
+			const auto r = rdna4vrr::configureVrrHardware(hw, out, caps, bounds);
+			assert(!r.ok && !r.otgProgrammed);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] == 0x00440011u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] == 0x00550022u);
+		}
+		// FRL with both AMD VSDB + HF-VRR: VTEM in slot 12 (EMP bit set) and FreeSync SPD in slot 10 (non-EMP).
 		{
 			MockVrrHw mock {};
 			const rdna4modeset::Hw hw = makeMockHw(&mock);
 			mock.regs[base2 + rdna4modeset::kSeg2Otg0Control + out.otg * rdna4vrr::kSeg2OtgStride] =
 			    DCN41_OTG_OUT_MUX_HPO << DCN41_OTG_OUT_MUX_SHIFT;
 			assert(rdna4vrr::configureVrrHardware(hw, out, caps, bounds).ok);
-			// VTEM in slot 12 and the FreeSync SPD in slot 10; nothing in the unclocked DIG.
 			assert(mock.regs[base3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1] == 0x00030300u);
+			assert(mock.regs[base3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + (rdna4vrr::kVpg4SlotVtem / 2u)] ==
+			       (0x8000u | rdna4vrr::kHdmiVrrPacketLine));
+			assert(mock.regs[base3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + (rdna4vrr::kVpg4SlotFreeSyncSpd / 2u)] ==
+			       rdna4vrr::kHdmiVrrPacketLine);
 			assert(mock.findEvent(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db) < 0);
 			assert(mock.vpgDataWords.empty());
 			assert(rdna4vrr::disableVrrHardware(hw, out, nomVTotal));
 			assert(mock.regs[base3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1] == 0u);
 			assert(mock.findEvent(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db) < 0);
+		}
+		// Non-AMD HDMI Forum VRR sink (hasAmdVsdb=false, hasHdmiForumVrr=true): VTEM only, no FreeSync SPD.
+		{
+			rdna4vrr::VrrCaps hfOnly = baseCaps;
+			hfOnly.hasAmdVsdb = false;
+			hfOnly.hasHdmiForumVrr = true;
+			hfOnly.source = rdna4vrr::VrrSource::HdmiForumVsdb;
+
+			// TMDS path: only GENERIC6 (VTEM), never GENERIC4 (FreeSync SPD).
+			MockVrrHw mockTmds {};
+			const rdna4modeset::Hw hwTmds = makeMockHw(&mockTmds);
+			mockTmds.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] = 0x00440000u;
+			mockTmds.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] = 0x00550000u;
+			assert(rdna4vrr::configureVrrHardware(hwTmds, out, hfOnly, bounds).ok);
+			assert(mockTmds.vpgDataWords.size() == 9u);
+			assert(mockTmds.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db] == rdna4vrr::kHdmiGeneric6Mask);
+			assert(mockTmds.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] == 0x00440000u);
+			assert(mockTmds.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl4 + db] == 0x00550002u);
+
+			// FRL path: only VPG4 slot 12 (VTEM, is_emp=true), never slot 10 (FreeSync SPD).
+			MockVrrHw mockFrl {};
+			const rdna4modeset::Hw hwFrl = makeMockHw(&mockFrl);
+			mockFrl.regs[base2 + rdna4modeset::kSeg2Otg0Control + out.otg * rdna4vrr::kSeg2OtgStride] =
+			    DCN41_OTG_OUT_MUX_HPO << DCN41_OTG_OUT_MUX_SHIFT;
+			assert(rdna4vrr::configureVrrHardware(hwFrl, out, hfOnly, bounds).ok);
+			assert(mockFrl.regs[base3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1] == 0x00030000u);
+			assert(mockFrl.regs[base3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + (rdna4vrr::kVpg4SlotVtem / 2u)] ==
+			       (0x8000u | rdna4vrr::kHdmiVrrPacketLine));
 		}
 	}
 
