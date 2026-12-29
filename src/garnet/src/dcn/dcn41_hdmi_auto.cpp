@@ -2444,13 +2444,13 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 				cpTarget.isDp    = true;
 				cpTarget.auxInst = static_cast<uint8_t>(activeRt.auxLine);
 				cpTarget.hpdInst = static_cast<uint8_t>(activeRt.hpd);
-				if (rdna4dcn::hdcp_dpcd_read(cpTarget, rdna4hdcp::kDpcdDeviceServiceIrq, &irqVec, 1u) &&
-				    irqVec != 0u) {
-					// Write 1 to clear, or the next pulse reports the same event again.
-					(void)rdna4dcn::hdcp_dpcd_write(cpTarget, rdna4hdcp::kDpcdDeviceServiceIrq, &irqVec, 1u);
-				}
-				if ((irqVec & rdna4hdcp::kDpcdIrqCpBit) != 0u) {
-					(void)garnet::dcn::sharedDisplayHdcpController().onCpIrq(sl.displayIndex);
+				if (rdna4dcn::hdcp_dpcd_read(cpTarget, rdna4hdcp::kDpcdDeviceServiceIrq, &irqVec, 1u)) {
+					const uint8_t ack = irqVec & rdna4hdcp::kDpcdIrqCpBit;
+					if (ack != 0u) {
+						// Write 1 to clear only the consumed CP_IRQ bit so unread bits stay intact.
+						(void)rdna4dcn::hdcp_dpcd_write(cpTarget, rdna4hdcp::kDpcdDeviceServiceIrq, &ack, 1u);
+						(void)garnet::dcn::sharedDisplayHdcpController().onCpIrq(sl.displayIndex);
+					}
 				}
 			}
 			continue;
