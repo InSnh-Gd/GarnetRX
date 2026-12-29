@@ -58,6 +58,8 @@ public enum GarnetPaths {
     public static let sharedPipeCachePrefix = "garnet-pipecache.bin"
 
     public static let supportRoot = "/Library/Application Support/Garnet"
+    public static let psoPrewarmCacheDir = "/Library/Application Support/Garnet/cache/pso-prewarm"
+    public static let shaderPrewarmBinPath = "/Library/Application Support/Garnet/native/garnet-shader-prewarm"
     public static let bootKCMigrationStatePath = "/Library/Application Support/Garnet/bootkc-migration.json"
     public static let channelConfigPath = "/Library/Application Support/Garnet/channel.json"
     public static let userChannelConfigRelPath = "Library/Application Support/Garnet/channel.json"

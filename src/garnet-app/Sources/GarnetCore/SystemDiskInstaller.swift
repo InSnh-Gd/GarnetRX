@@ -2169,6 +2169,8 @@ public enum SystemDiskInstaller {
         } else {
             watchdogNote = ""
         }
+        let prewarmResult = runShaderPrewarmBestEffort(env: env)
+        let prewarmNote = prewarmResult.installSummarySuffix
 
         let usrLocalVulkanNote = skipUsrLocalVulkanICDSymlink
             ? "; skipped optional /usr/local/share/vulkan/icd.d convenience link because a parent Vulkan directory is a symlink (primary ICD installed under /Library/Vulkan/icd.d)"
@@ -2204,8 +2206,8 @@ public enum SystemDiskInstaller {
             mediaExtension: mediaExtReg.status,
             backupDirectory: backupDir.path,
             message: isBootKC
-                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; \(bootKCAuxNote))\(cacheNote)\(watchdogNote)\(usrLocalVulkanNote)\(usrLocalAFMFNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot."
-                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote)\(watchdogNote)\(usrLocalVulkanNote)\(usrLocalAFMFNote); reboot required to activate. ESP was not modified."
+                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; \(bootKCAuxNote))\(cacheNote)\(watchdogNote)\(prewarmNote)\(usrLocalVulkanNote)\(usrLocalAFMFNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot."
+                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote)\(watchdogNote)\(prewarmNote)\(usrLocalVulkanNote)\(usrLocalAFMFNote); reboot required to activate. ESP was not modified."
         )
     }
 
@@ -2917,6 +2919,115 @@ public enum SystemDiskInstaller {
         }
         _ = DiagnosticsManager.clearUnprovenWatchdogStrikeFile(env: env)
         return cleared
+    }
+
+    public struct ShaderPrewarmResult: Codable, Equatable {
+        public let status: String
+        public let cacheDir: String
+        public let detail: String
+        public let exitCode: Int32
+
+        public var installSummarySuffix: String {
+            switch status {
+            case "ok", "partial":
+                return "; precompiled local shader cache (\(cacheDir))"
+            case "skipped":
+                return "; skipped shader precompilation (\(detail))"
+            case "deferred", "unavailable":
+                return "; shader precompilation deferred (\(detail))"
+            default:
+                return "; shader precompilation warning (\(detail))"
+            }
+        }
+    }
+
+    /// Best-effort local shader precompilation into the read-only system GRBA v4
+    /// prewarm cache directory. Respects GARNET_SKIP_SHADER_PREWARM=1 and cleanly
+    /// defers without failing installation if the new GPU driver is not active yet.
+    public static func runShaderPrewarmBestEffort(
+        env: HostEnvironment,
+        cacheDir: String? = nil,
+        maxSeconds: Int? = nil,
+        maxMemoryMB: Int? = nil,
+        category: String? = nil,
+        dryRun: Bool = false
+    ) -> ShaderPrewarmResult {
+        let procEnv = ProcessInfo.processInfo.environment
+        let targetDir = (cacheDir?.isEmpty == false ? cacheDir! : nil)
+            ?? (procEnv["GARNET_PSO_PREWARM_DIR"]?.isEmpty == false ? procEnv["GARNET_PSO_PREWARM_DIR"]! : nil)
+            ?? env.url(forSystemPath: GarnetPaths.psoPrewarmCacheDir).path
+
+        if procEnv["GARNET_SKIP_SHADER_PREWARM"] == "1" {
+            return ShaderPrewarmResult(
+                status: "skipped",
+                cacheDir: targetDir,
+                detail: "GARNET_SKIP_SHADER_PREWARM=1",
+                exitCode: 0
+            )
+        }
+
+        let explicitBin = procEnv["GARNET_SHADER_PREWARM_BIN"]
+        let isSandbox = env.sysRoot.path != "/"
+        if isSandbox && (explicitBin == nil || explicitBin!.isEmpty) && !dryRun {
+            return ShaderPrewarmResult(
+                status: "skipped",
+                cacheDir: targetDir,
+                detail: "sandbox sysroot without GARNET_SHADER_PREWARM_BIN",
+                exitCode: 0
+            )
+        }
+
+        let fm = FileManager.default
+        let binPath = (explicitBin?.isEmpty == false ? explicitBin! : nil)
+            ?? env.url(forSystemPath: GarnetPaths.shaderPrewarmBinPath).path
+        guard fm.isExecutableFile(atPath: binPath) else {
+            return ShaderPrewarmResult(
+                status: "deferred",
+                cacheDir: targetDir,
+                detail: "garnet-shader-prewarm not installed yet; run garnetctl prewarm-shaders after reboot",
+                exitCode: 0
+            )
+        }
+
+        if !dryRun {
+            try? fm.createDirectory(atPath: targetDir, withIntermediateDirectories: true)
+        }
+
+        var args = ["--cache-dir", targetDir]
+        if let maxSeconds { args += ["--max-seconds", String(maxSeconds)] }
+        if let maxMemoryMB { args += ["--max-memory-mb", String(maxMemoryMB)] }
+        if let category, !category.isEmpty { args += ["--category", category] }
+        if dryRun { args.append("--dry-run") }
+
+        let res = env.runner.run(binPath, args)
+        let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if res.exitCode == 0 {
+            let status: String
+            if out.contains("status=deferred") {
+                status = "deferred"
+            } else if out.contains("status=skipped") {
+                status = "skipped"
+            } else if out.contains("status=partial") {
+                status = "partial"
+            } else if out.contains("status=dry-run") {
+                status = "dry-run"
+            } else {
+                status = "ok"
+            }
+            return ShaderPrewarmResult(
+                status: status,
+                cacheDir: targetDir,
+                detail: out.isEmpty ? "completed" : out,
+                exitCode: 0
+            )
+        }
+        return ShaderPrewarmResult(
+            status: "failed",
+            cacheDir: targetDir,
+            detail: err.isEmpty ? (out.isEmpty ? "exit \(res.exitCode)" : out) : err,
+            exitCode: res.exitCode
+        )
     }
 
     /// Best-effort deletion of macOS icon bitmap caches so iconservicesagent and Dock regenerate
