@@ -932,6 +932,17 @@ static inline uint32_t garnet_timeline_parse_submit(const void *buf,
     return GARNET_TIMELINE_OK;
 }
 
+/* Engine of the first IB in a submit buffer, or UINT32_MAX when the buffer does not parse. */
+static inline uint32_t garnet_timeline_submit_ip(const void *buf, uint32_t bytes) {
+    struct GarnetTimelineSubmitView view;
+    if (garnet_timeline_parse_submit(buf, bytes, &view) != GARNET_TIMELINE_OK) return UINT32_MAX;
+    struct rdna4n_cs_ib ib;
+    const uint8_t *src = (const uint8_t *)buf + view.ibs_offset;
+    uint8_t *dst = (uint8_t *)&ib;
+    for (size_t i = 0u; i < sizeof(ib); ++i) dst[i] = src[i];
+    return ib.ip_type;
+}
+
 /* ---- Pure per-session 4 KiB read-only timeline counter page helpers ---- */
 
 static inline uint64_t garnet_timeline_ro_pack_handle_gen(uint32_t handle, uint32_t gen) {

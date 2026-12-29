@@ -322,6 +322,7 @@ private:
     uint64_t                irqCpErrors    { 0ull };
     uint64_t                irqDce         { 0ull };
     uint64_t                irqVcn         { 0ull };
+    uint64_t                irqSdma        { 0ull };
     uint64_t                irqOther       { 0ull };
     uint32_t                irqFaultLogs   { 0u };
     uint64_t                irqPublishLastNs { 0ull };

@@ -2725,23 +2725,9 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
     }
 
     if (submit_out.seqno == 0ull) {
-        /* The kernel queued the job behind a dependency chain that is too deep for the GPU. Every
-         * awaited value is already scheduled, so its own signals confirm completion. */
-        bool confirmed = !opts.signals.empty();
-        for (const auto &s : opts.signals) {
-            confirmed = confirmed && s.event && s.event->is_valid() &&
-                        s.event->wait(s.value, opts.timeout_ns, nullptr) == TimelineWaitStatus::Satisfied;
-        }
         slot_guard.active = false;
-        if (!confirmed) {
-            impl_->ib_ring.quarantine(ring_slot); /* may still run: never reuse or block healthy slots */
-            res.error = "deferred compute submit did not confirm completion";
-            return res;
-        }
-        impl_->ib_ring.abort(ring_slot);
         out_seq = 0ull;
-        res.ok = res.completed = true;
-        return res;
+        return finish_deferred_submit(ring_slot, opts.signals, opts.timeout_ns, false);
     }
     impl_->ib_ring.commit(ring_slot, submit_out.seqno);
     slot_guard.active = false;
@@ -2812,6 +2798,26 @@ NativeSubmitResult NativeComputeRunner::run_sdma_copies_async(
     const std::vector<NativeTimelineSubmitSignal> &signals) {
     out_seq = 0ull;
     return submit_sdma_copies(copies, nullptr, timeout_ns, &out_seq, nullptr, waits, signals);
+}
+
+/* The kernel holds a job whose dependency chain is too deep for the GPU and returns no seqno. Only the
+ * job's own signals can then tell when its IB slot is free again. */
+NativeSubmitResult NativeComputeRunner::finish_deferred_submit(
+    uint32_t ring_slot, const std::vector<NativeTimelineSubmitSignal> &signals, uint64_t timeout_ns, bool sdma) {
+    NativeSubmitResult res;
+    res.is_sdma = sdma;
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!timeline_signals_reached(signals, timeout_ns)) {
+        impl_->ib_ring.quarantine(ring_slot); /* may still run */
+        res.retirement_unconfirmed = true;
+        res.error = "deferred submit did not confirm completion";
+        return res;
+    }
+    impl_->ib_ring.abort(ring_slot);
+    if (sdma) sdma_write_gen_.fetch_add(1ull, std::memory_order_release);
+    res.ok = res.completed = true;
+#endif
+    return res;
 }
 
 NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
@@ -2930,7 +2936,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
         }
         return res;
     }
-    if (!gm_native_sdma_seqno_commit_safe(seqno)) { impl_->ib_ring.quarantine(ring_slot); res.retirement_unconfirmed = true; res.error = "SDMA submit returned seqno 0; ring slot quarantined"; return res; }
+    if (!gm_native_sdma_seqno_commit_safe(seqno)) return finish_deferred_submit(ring_slot, signals, timeout_ns, true);
     impl_->ib_ring.commit(ring_slot, seqno);
     for (const auto &s : signals) if (s.event) s.event->note_scheduled(s.value);
     if (async_seq) *async_seq = seqno;
@@ -3069,7 +3075,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_const_fills(
         }
         return res;
     }
-    if (!gm_native_sdma_seqno_commit_safe(seqno)) { impl_->ib_ring.quarantine(ring_slot); res.retirement_unconfirmed = true; res.error = "SDMA constant-fill submit returned seqno 0; ring slot quarantined"; return res; }
+    if (!gm_native_sdma_seqno_commit_safe(seqno)) return finish_deferred_submit(ring_slot, signals, timeout_ns, true);
     impl_->ib_ring.commit(ring_slot, seqno);
     for (const auto &s : signals) if (s.event) s.event->note_scheduled(s.value);
     if (async_seq) {

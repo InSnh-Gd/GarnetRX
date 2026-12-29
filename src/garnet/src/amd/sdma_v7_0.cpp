@@ -229,6 +229,7 @@ kern_return_t sdma_gfx_resume_instance(const DeviceContext &dev, SDMAInstance &i
 
     WREG32(dev, reg(t.QUEUE0_MINOR_PTR_UPDATE), 0u);
 
+    WREG32(dev, reg(kSDMARegCntl), RREG32(dev, reg(kSDMARegCntl)) | kSDMACntlTrapEnable);
     {
         uint32_t wd = RREG32(dev, reg(t.WATCHDOG_CNTL));
         wd = REG_SET_FIELD(wd, SDMA0_SDMA_WATCHDOG_CNTL, QUEUE_HANG_COUNT, 1);

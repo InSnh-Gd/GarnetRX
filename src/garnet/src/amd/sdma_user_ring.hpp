@@ -94,6 +94,8 @@ public:
     void shutdown(DeviceContext &dev, GMCContext &gmc);
 
     uint32_t activeSlots() const;
+    // False when other sessions hold every slot, so a submit could only fail.
+    bool hasSlotFor(uint64_t sessionToken);
     bool isQuarantined() const;
     bool isS3Quiesced() const;
     bool isSeqRetired(uint64_t rawSeq);

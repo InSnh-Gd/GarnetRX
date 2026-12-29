@@ -3111,6 +3111,11 @@ IOReturn n1c_submit_timeline(const N1cRef &ref, const void *inBuf, uint32_t inBy
     }
     IOLockUnlock(s->lock);
     if (gateRc != kIOReturnSuccess) return gateRc;
+    // A queued SDMA job cannot fall back to compute like a direct one: refuse it here while other
+    // sessions hold every slot, instead of letting it wait until its deadline.
+    if (garnet_timeline_submit_ip(inBuf, inBytes) == RDNA4N_HW_IP_SDMA && !gSdmaUserRings.hasSlotFor(tok)) {
+        return kIOReturnNoResources;
+    }
     return gTimelineMgr.submitTimeline(tok, inBuf, inBytes, out);
 }
 

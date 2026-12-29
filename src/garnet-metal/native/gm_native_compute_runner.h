@@ -39,8 +39,7 @@ inline constexpr uint64_t kNativeComputeCodeHeapBytes = 32ull * 1024ull * 1024ul
 inline constexpr uint32_t kNativeComputeIbRingSlots   = 32u;
 inline constexpr uint32_t kNativeMaxHazardAccesses    = 64u;
 
-/* A zero SDMA timeline seqno is an unconfirmed/deferred submit.  Its ring slot
- * must be quarantined, never committed as a retireable token. */
+/* A zero SDMA timeline seqno is a deferred submit: never commit it as a retireable token. */
 static inline bool gm_native_sdma_seqno_commit_safe(uint64_t seqno) {
     return seqno != 0ull;
 }
@@ -829,6 +828,9 @@ private:
                                           const hybrid::LinearSdmaPacket *linear = nullptr,
                                           const std::vector<NativeTimelineSubmitWait> &waits = {},
                                           const std::vector<NativeTimelineSubmitSignal> &signals = {});
+    NativeSubmitResult finish_deferred_submit(uint32_t ring_slot,
+                                              const std::vector<NativeTimelineSubmitSignal> &signals,
+                                              uint64_t timeout_ns, bool sdma);
     NativeSubmitResult submit_sdma_const_fills(const std::vector<NativeSdmaFillSpec> &fills,
                                                uint64_t timeout_ns,
                                                uint64_t *async_seq,

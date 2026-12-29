@@ -757,6 +757,67 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
               "failed concurrent submitTimeline(10) releases reservation so submitTimeline(5) emits RELEASE_MEM64(5)");
     }
 
+    // 8. No progress notification ever comes: the thread waiting for a queued job's signal moves the queue on.
+    //    A new submit made while that job is being dispatched keeps its place behind it, even if the
+    //    dispatch must be retried.
+    {
+        rdna4n_timeline_create_out dep{}, first{}, second{};
+        check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &dep) == kIOReturnSuccess &&
+              h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &first) == kIOReturnSuccess &&
+              h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &second) == kIOReturnSuccess,
+              "create timelines for the missed wake-up test");
+        const size_t base = h.jobs.size();
+        auto buf1 = h.buildSubmitPayload(21u, { rdna4n_timeline_dep{ dep.handle, 0u, 1ull } },
+                                         { rdna4n_timeline_dep{ first.handle, 0u, 1ull } });
+        auto buf2 = h.buildSubmitPayload(22u, {}, { rdna4n_timeline_dep{ second.handle, 0u, 1ull } });
+        rdna4n_cs_timeline_out out1{}, out2{};
+        check(h.mgr.submitTimeline(kSessA, buf1.data(), static_cast<uint32_t>(buf1.size()), &out1) == kIOReturnSuccess &&
+              (out1.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u, "job with an unmet wait is queued");
+
+        h.enteredDispatch.store(false, std::memory_order_release);
+        h.allowDispatchExit.store(false, std::memory_order_release);
+        h.blockedDispatchResult.store(kIOReturnNoSpace, std::memory_order_release);
+        h.blockOnNextDispatch.store(true, std::memory_order_release);
+        // The GPU reaches the value. Nothing tells the manager.
+        for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL; ++i) {
+            uint64_t v = 0ull, f = 0ull;
+            volatile uint64_t *wb = h.mgr.wbCpuPtrOfSlot(i);
+            if (*wb != 0ull) continue;
+            *wb = 1ull;
+            if (h.mgr.query(kSessA, dep.handle, &v, &f) == kIOReturnSuccess && v == 1ull) break;
+            *wb = 0ull;
+        }
+
+        rdna4n_timeline_wait_in win{};
+        win.handle = second.handle;
+        win.target_value = 1ull;
+        win.timeout_ns = 1000000000ull;
+        rdna4n_timeline_wait_out wout{};
+        std::thread waiter([&]() { (void)h.mgr.waitSync(kSessA, win, &wout); });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!h.enteredDispatch.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until) {
+            std::this_thread::yield();
+        }
+        const bool pumped = h.enteredDispatch.load(std::memory_order_acquire);
+        const kern_return_t rc2 =
+            h.mgr.submitTimeline(kSessA, buf2.data(), static_cast<uint32_t>(buf2.size()), &out2);
+        h.allowDispatchExit.store(true, std::memory_order_release);
+        size_t done = 0u;
+        while (done < base + 2u && std::chrono::steady_clock::now() < until) {
+            std::this_thread::yield();
+            std::lock_guard<std::mutex> lk(h.mu);
+            done = h.jobs.size();
+        }
+        h.fakeNowNs += 2000000000ull; // ends the wait
+        waiter.join();
+        h.blockOnNextDispatch.store(false, std::memory_order_release);
+        check(pumped, "waiting for a queued job dispatches it without a progress notification");
+        check(rc2 == kIOReturnSuccess && (out2.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u,
+              "a submit made during that dispatch queues behind it");
+        check(h.jobs.size() == base + 2u && h.jobs[base].ctx_id == 21u && h.jobs[base + 1u].ctx_id == 22u,
+              "a retried dispatch loses no job and keeps the order");
+    }
+
     h.teardown();
 }
 

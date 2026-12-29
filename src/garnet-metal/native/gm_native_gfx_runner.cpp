@@ -2585,15 +2585,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         if (submit_out.seqno == 0ull) {
             /* Kernel deferred submission (RDNA4N_CS_TL_OUT_DEFERRED): confirm completion via
              * signal events before returning seqno==0; otherwise pin ring_slot and fail closed. */
-            bool all_sig_ok = !spec.signals.empty();
-            for (const auto &s : spec.signals) {
-                if (!s.event || !s.event->is_valid() ||
-                    s.event->wait(s.value, spec.timeout_ns, nullptr) !=
-                        TimelineWaitStatus::Satisfied) {
-                    all_sig_ok = false;
-                }
-            }
-            if (!all_sig_ok) {
+            if (!timeline_signals_reached(spec.signals, spec.timeout_ns)) {
                 impl_->ib_ring.quarantine(ring_slot);
                 res.ok = false;
                 res.retirement_unconfirmed = true;

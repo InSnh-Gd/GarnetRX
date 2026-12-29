@@ -83,6 +83,7 @@ void GarnetDriver::publishInterruptCounters() {
     const uint64_t cpErrors = __atomic_load_n(&irqCpErrors, __ATOMIC_RELAXED);
     const uint64_t dce      = __atomic_load_n(&irqDce, __ATOMIC_RELAXED);
     const uint64_t vcn      = __atomic_load_n(&irqVcn, __ATOMIC_RELAXED);
+    const uint64_t sdma     = __atomic_load_n(&irqSdma, __ATOMIC_RELAXED);
     const uint64_t other    = __atomic_load_n(&irqOther, __ATOMIC_RELAXED);
     uint32_t lastFaultClient = 0u;
     uint32_t lastFaultVmid   = 0u;
@@ -120,6 +121,7 @@ void GarnetDriver::publishInterruptCounters() {
     setProperty("Garnet,IRQCpErrors", cpErrors, 64);
     setProperty("Garnet,IRQDce", dce, 64);
     setProperty("Garnet,IRQVcn", vcn, 64);
+    setProperty("Garnet,IRQSdma", sdma, 64);
     setProperty("Garnet,IRQOther", other, 64);
     if (faultSnapConsistent) {
         setProperty("Garnet,LastVmFaultClient", lastFaultClient, 32);
@@ -199,6 +201,9 @@ void GarnetDriver::handleInterrupt(IOInterruptEventSource *, int) {
                 }
             } else if (rdna4native::irqwait::should_wake_on_vcn_iv(clientId, srcId)) {
                 __atomic_fetch_add(&self->irqVcn, 1ull, __ATOMIC_RELAXED);
+                b->wakeWaiters = true;
+            } else if (rdna4native::irqwait::should_wake_on_sdma_iv(clientId, srcId)) {
+                __atomic_fetch_add(&self->irqSdma, 1ull, __ATOMIC_RELAXED);
                 b->wakeWaiters = true;
             } else {
                 __atomic_fetch_add(&self->irqOther, 1ull, __ATOMIC_RELAXED);

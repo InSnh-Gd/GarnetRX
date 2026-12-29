@@ -81,6 +81,7 @@ struct DeferredJobDep {
 
 struct DeferredSubmitSlot {
     bool                 occupied      { false };
+    bool                 dispatching   { false }; // handed to the hardware with the lock dropped
     uint32_t             job_id        { 0u };
     uint64_t             session_token { 0ull };
     uint64_t             deadline_ns   { 0ull };

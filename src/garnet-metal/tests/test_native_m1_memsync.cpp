@@ -970,6 +970,10 @@ static int test_hazards_and_staging_retirement() {
     CHECK(event.wait(2, 0, &observed) == TimelineWaitStatus::Timeout);
     CHECK(observed == 1 && !ring.try_alloc(128, observed, next));
     CHECK(ring.live_slices() == 2 && ring.used_bytes() == ring.capacity());
+    /* A deferred submit has only its signals to tell that its IB slot is free again. */
+    CHECK(!timeline_signals_reached({}, 0) && !timeline_signals_reached({{nullptr, 1, 0}}, 0));
+    CHECK(timeline_signals_reached({{&event, 1, 0}}, 0) &&
+          !timeline_signals_reached({{&event, 1, 0}, {&event, 2, 0}}, 0));
     CHECK(event.signal_cpu(2, err));
     CHECK(event.wait(2, 0, &observed) == TimelineWaitStatus::Satisfied);
     CHECK(ring.try_alloc(128, observed, next));

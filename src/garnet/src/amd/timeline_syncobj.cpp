@@ -498,7 +498,8 @@ void TimelineSyncobjManager::syncAllHwSlotsLocked() {
 bool TimelineSyncobjManager::sessionHasDeferredJobLocked(uint64_t sessionToken) const {
     if (!swQueue_ || sessionToken == 0ull) return false;
     for (uint32_t i = 0u; i < GARNET_TIMELINE_SWQ_MAX_GLOBAL; ++i) {
-        if (swQueue_[i].occupied && swQueue_[i].session_token == sessionToken) return true;
+        if ((swQueue_[i].occupied || swQueue_[i].dispatching) &&
+            swQueue_[i].session_token == sessionToken) return true;
     }
     return false;
 }
@@ -515,7 +516,7 @@ uint32_t TimelineSyncobjManager::sessionDeferredCountLocked(uint64_t sessionToke
 uint32_t TimelineSyncobjManager::findFreeDeferredSlotLocked() const {
     if (!swQueue_) return GARNET_TIMELINE_SLOT_NONE;
     for (uint32_t i = 0u; i < GARNET_TIMELINE_SWQ_MAX_GLOBAL; ++i) {
-        if (!swQueue_[i].occupied) return i;
+        if (!swQueue_[i].occupied && !swQueue_[i].dispatching) return i;
     }
     return GARNET_TIMELINE_SLOT_NONE;
 }
@@ -704,6 +705,13 @@ kern_return_t TimelineSyncobjManager::waitSync(uint64_t sessionToken,
             out->satisfied = 0u;
             out->status    = GARNET_TIMELINE_ERR_ABORTED;
             return kTlKrAborted;
+        }
+        if (swQueuedCount_ > 0u) {
+            // The awaited value may come from a queued job. Its wake-up can be missed, for example
+            // when a dispatch had to be retried, so each slice also moves the queue on.
+            IOLockUnlock(lock_);
+            pumpDeferredJobs();
+            IOLockLock(lock_);
         }
         const uint64_t now = nowNs();
         const uint64_t elapsed = (now >= startNs) ? (now - startNs) : 0ull;
@@ -1387,7 +1395,7 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
             // Enforce per-session FIFO head: no earlier job_id for the same session may exist.
             bool isHead = true;
             for (uint32_t j = 0u; j < GARNET_TIMELINE_SWQ_MAX_GLOBAL; ++j) {
-                if (swQueue_[j].occupied &&
+                if ((swQueue_[j].occupied || swQueue_[j].dispatching) &&
                     swQueue_[j].session_token == d.session_token &&
                     swQueue_[j].job_id < d.job_id) {
                     isHead = false;
@@ -1517,6 +1525,7 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
         hwJob->num_gpu_sigs = nSigs;
 
         chosen.occupied = false;
+        chosen.dispatching = true; // keeps the slot and the session's order while unlocked
         if (swQueuedCount_ > 0u) swQueuedCount_--;
         IOLockUnlock(lock_);
 
@@ -1528,6 +1537,7 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
 
         bool wokeReset = false;
         IOLockLock(lock_);
+        chosen.dispatching = false;
         const bool retryableDispatch = (dkr == kIOReturnNoResources ||
                                         dkr == kIOReturnNoMemory ||
                                         dkr == kIOReturnNoSpace);

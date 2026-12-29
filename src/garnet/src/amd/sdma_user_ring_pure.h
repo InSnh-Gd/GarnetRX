@@ -570,6 +570,17 @@ static inline bool garnet_sdma_pool_seq_is_inflight(const struct GarnetSdmaSlotP
     return garnet_sdma_pool_find_inflight_slot(pool, raw_seq) != GARNET_SDMA_SLOT_ANY;
 }
 
+/* A kernel-async slot the session holds, or one it could still lease. */
+static inline bool garnet_sdma_pool_has_slot_for(const struct GarnetSdmaSlotPool *pool, uint64_t session_token) {
+    for (uint32_t i = 0u; i < pool->active_slots; ++i) {
+        const struct GarnetSdmaSlotState *s = &pool->slots[i];
+        if (s->leased ? (s->session_token == session_token &&
+                         (s->mode_flags & GARNET_SDMA_RING_F_KERNEL_ASYNC) != 0u)
+                      : !s->unresolved_fence) return true;
+    }
+    return false;
+}
+
 static inline uint32_t garnet_sdma_pool_lease(struct GarnetSdmaSlotPool *pool,
                                               uint64_t session_token,
                                               uint32_t vmid,

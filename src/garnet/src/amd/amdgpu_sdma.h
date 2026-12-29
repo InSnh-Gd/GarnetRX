@@ -117,6 +117,10 @@ inline constexpr SDMAExtSlot kSDMAExtSlots[] = {
 inline constexpr uint32_t kSDMAExtSlotCount =
     static_cast<uint32_t>(sizeof(kSDMAExtSlots) / sizeof(kSDMAExtSlots[0]));
 
+// SDMA0_CNTL, the same in every supported GC family. TRAP_ENABLE gates all SDMA fence interrupts.
+inline constexpr uint32_t kSDMARegCntl        = 0x000du;
+inline constexpr uint32_t kSDMACntlTrapEnable = 0x00000001u;
+
 // Per-GC-family SDMA register offset table selected at runtime from IP discovery.
 struct SDMARegOffsets {
     uint32_t STATUS_REG;

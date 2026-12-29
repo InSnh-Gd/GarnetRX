@@ -186,6 +186,17 @@ static void test_multi_sku_slot_gating() {
     check(garnet_sdma_max_user_slots(0x0c0001u, 0u) == 0u,
           "Zero present SDMA engines fails closed to 0 slots");
 
+    // A session without a slot learns up front that its copies cannot run on SDMA.
+    GarnetSdmaSlotPool full{};
+    full.active_slots = 2u;
+    full.slots[0].leased = true;
+    full.slots[0].session_token = 0x11ull;
+    full.slots[0].mode_flags = GARNET_SDMA_RING_F_KERNEL_ASYNC;
+    check(garnet_sdma_pool_has_slot_for(&full, 0x22ull), "a free slot can still be leased");
+    full.slots[1].unresolved_fence = true;
+    check(garnet_sdma_pool_has_slot_for(&full, 0x11ull) && !garnet_sdma_pool_has_slot_for(&full, 0x22ull),
+          "only the holder can submit once no slot is free");
+
     // Hardware manager Navi 44 (2 slots) vs Navi 48 (4 slots).
     TestRig rig44;
     rig44.setup(12u, 0u, 0u, 1u);

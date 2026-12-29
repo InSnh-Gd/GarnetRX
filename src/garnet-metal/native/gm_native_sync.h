@@ -819,6 +819,16 @@ struct NativeTimelineSubmitSignal {
     uint32_t             flags = 0;
 };
 
+/* True once every signal of a submit is reached. Without a signal nothing can be known. */
+static inline bool timeline_signals_reached(const std::vector<NativeTimelineSubmitSignal> &signals,
+                                            uint64_t timeout_ns) {
+    for (const auto &s : signals) {
+        if (!s.event || !s.event->is_valid() ||
+            s.event->wait(s.value, timeout_ns, nullptr) != TimelineWaitStatus::Satisfied) return false;
+    }
+    return !signals.empty();
+}
+
 /*
  * Submit PM4 IBs with timeline wait/signal dependencies via RDNA4N_SEL_SUBMIT_TIMELINE.
  * Already-satisfied waits (cached_value() >= wait.value) are elided before trapping

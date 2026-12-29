@@ -249,6 +249,14 @@ uint32_t SdmaUserRingManager::activeSlots() const {
     return pool_.active_slots;
 }
 
+bool SdmaUserRingManager::hasSlotFor(uint64_t sessionToken) {
+    if (!inited_ || !lock_) return false;
+    IOLockLock(lock_);
+    const bool ok = garnet_sdma_pool_has_slot_for(&pool_, sessionToken);
+    IOLockUnlock(lock_);
+    return ok;
+}
+
 bool SdmaUserRingManager::isQuarantined() const {
     return pool_.quarantined;
 }

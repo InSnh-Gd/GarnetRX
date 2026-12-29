@@ -99,6 +99,8 @@ static void test_iv_wake_and_epoch() {
     check(should_wake_on_vcn_iv(0x10, 119) && should_wake_on_vcn_iv(0x0e, 119) &&
           !should_wake_on_vcn_iv(0x0a, 119) && !should_wake_on_vcn_iv(0x10, 120),
           "only unified VCN fence traps wake video waiters");
+    check(should_wake_on_sdma_iv(0x0a, 49) && !should_wake_on_sdma_iv(0x10, 49) && !should_wake_on_sdma_iv(0x0a, 50),
+          "only SDMA fence traps wake copy waiters");
 
     check(should_sleep_for_epoch(10ull, 10ull), "same epoch allows sleep");
     check(!should_sleep_for_epoch(10ull, 11ull), "advanced epoch skips sleep (no lost wakeup)");
