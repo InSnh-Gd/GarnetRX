@@ -272,6 +272,7 @@ typedef struct {
     VkFence  fence[3];
     uint32_t pending;    /* Bit i: fence[i] is submitted and not yet seen signaled. */
     uint32_t generation; /* quarantine_gen when the fences were submitted. */
+    bool     complete;   /* Every distinct queue of that generation took its submission. */
     uint64_t last_ns;
 } gm_vk_recovery_probe_t;
 

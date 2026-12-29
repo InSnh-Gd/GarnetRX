@@ -973,6 +973,7 @@ static void test_bounded_non_sticky_device_lost_recovery_gate(void) {
 
 static struct {
     uint32_t created, destroyed, submits, waits;
+    uint32_t fail_submit; /* Number of the submission that runs out of memory; 0 for none. */
     VkResult submit_result, wait_result;
     gm_vk_device_t *fault_during_wait;
 } g_probe;
@@ -994,7 +995,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL probe_reset_fences(VkDevice d, uint32_t n,
 static VKAPI_ATTR VkResult VKAPI_CALL probe_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
     (void)q; (void)si;
     assert(n == 0u && f != VK_NULL_HANDLE);
-    g_probe.submits++;
+    if (++g_probe.submits == g_probe.fail_submit) return VK_ERROR_OUT_OF_HOST_MEMORY;
     return g_probe.submit_result;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL probe_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t ns) {
@@ -1052,6 +1053,24 @@ static void test_recovery_probe_requires_drained_queues(void) {
     gm_vk_quarantine(&d, VK_ERROR_DEVICE_LOST);
     g_probe.fault_during_wait = &d;
     assert(!gm_vk_try_recover(&d, true, t += step, 1u) && gm_vk_is_quarantined(&d));
+
+    /* The second queue does not take its submission: the fence of the first one proves nothing
+     * about it, so the next probe submits to both again. */
+    const uint32_t before = g_probe.submits;
+    g_probe.fail_submit = before + 2u;
+    assert(!gm_vk_try_recover(&d, true, t += step, 1u) && g_probe.submits == before + 2u);
+    g_probe.fail_submit = 0u;
+    g_probe.wait_result = VK_TIMEOUT;
+    assert(!gm_vk_try_recover(&d, true, t += step, 1u) && g_probe.submits == before + 2u);
+    assert(gm_vk_is_quarantined(&d));
+
+    /* A clock that runs backwards does not lift the probe interval. */
+    const uint32_t waits = g_probe.waits;
+    assert(!gm_vk_try_recover(&d, true, t - 1u, 1u) && g_probe.waits == waits);
+
+    g_probe.wait_result = VK_SUCCESS;
+    assert(gm_vk_try_recover(&d, true, t += step, 1u) && g_probe.submits == before + 4u);
+    gm_vk_quarantine(&d, VK_ERROR_DEVICE_LOST);
 
     /* A lost VkDevice rejects the submission and stays quarantined. */
     g_probe.submit_result = VK_ERROR_DEVICE_LOST;

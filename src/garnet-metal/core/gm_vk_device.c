@@ -379,6 +379,7 @@ static bool gm_vk_probe_submit(gm_vk_device_t *d, uint32_t generation) {
     const VkQueue queues[3] = { d->gfx_q, d->compute_q, d->transfer_q };
     gm_mutex_t *const locks[3] = { &d->queue_mu, &d->compute_q_mu, &d->transfer_q_mu };
     p->generation = generation;
+    p->complete = false;
     for (uint32_t i = 0u; i < 3u; ++i) {
         bool repeated = queues[i] == VK_NULL_HANDLE;
         for (uint32_t j = 0u; j < i; ++j) repeated = repeated || queues[j] == queues[i];
@@ -398,6 +399,7 @@ static bool gm_vk_probe_submit(gm_vk_device_t *d, uint32_t generation) {
         if (r != VK_SUCCESS) return false;
         p->pending |= 1u << i;
     }
+    p->complete = true;
     return true;
 }
 
@@ -410,13 +412,15 @@ bool gm_vk_try_recover(gm_vk_device_t *d, bool kernel_healthy, uint64_t now_ns, 
     if (atomic_exchange(&d->recovery_probe_busy, 1u) != 0u) return false;
     gm_vk_recovery_probe_t *p = &d->recovery_probe;
     bool recovered = false;
-    if (p->last_ns == 0ull || now_ns - p->last_ns >= GM_VK_RECOVERY_PROBE_INTERVAL_NS) {
+    if (p->last_ns == 0ull ||
+        (now_ns >= p->last_ns && now_ns - p->last_ns >= GM_VK_RECOVERY_PROBE_INTERVAL_NS)) {
         p->last_ns = now_ns;
         const uint32_t generation = atomic_load(&d->quarantine_gen);
         const bool resumed = p->pending != 0u;
         bool clean = !resumed || gm_vk_probe_wait(d, wait_ns);
-        /* Fences from before the latest fault do not cover the work of that fault. */
-        if (clean && (!resumed || p->generation != generation))
+        /* Fences from before the latest fault do not cover the work of that fault, and a submission
+         * that failed halfway does not cover the queues after it. */
+        if (clean && (!resumed || !p->complete || p->generation != generation))
             clean = gm_vk_probe_submit(d, generation) && gm_vk_probe_wait(d, wait_ns);
         recovered = clean && atomic_load(&d->quarantine_gen) == generation &&
                     gm_vk_try_clear_quarantine(d, kernel_healthy, true, now_ns);
