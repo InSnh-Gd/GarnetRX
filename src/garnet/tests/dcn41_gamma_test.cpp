@@ -900,7 +900,7 @@ void testHdr10Fp16GamutAndPqOetf() {
     EXPECT(monotonic && pq.lut_data[0][0] > 0u && pq.lut_data[0][224] == DCN41_E6M12_ONE,
            "PQ OETF 225 knots are strictly monotonic from >0 at 2^-24 to exact 1.0 at 2^0");
 
-    // 3. Hardware controller: 2:1 ODM dual-pipe HDR10 FP16 enable, ping-pong, 'w30r' bypass,
+    // 3. Hardware controller: 2:1 ODM dual-pipe HDR10 FP16 enable, ping-pong, 'l10r' PQ bypass,
     //    S3 resume + HPD reconnect replay, and clean SDR restoration.
     MockDcnHw hw;
     garnet::dcn::DisplayGammaController ctl;
@@ -969,7 +969,7 @@ void testHdr10Fp16GamutAndPqOetf() {
                 DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
            "HPD reconnect restores HDR10 FP16 PQ + HDR_MULT");
 
-    // Switching from linear FP16 ('RGhA') to pre-encoded PQ ('w30r') disables FP16 pipeline -> bypass + 1.0 mult.
+    // Switching from linear FP16 ('RGhA') to wire-format PQ ('l10r') disables FP16 pipeline -> bypass + 1.0 mult.
     EXPECT(ctl.setHdr10Fp16Mode(pipes, 2u, false, DCN41_HDR_GAMUT_P3_TO_BT2020) == DCN41_GAMMA_OK,
            "disabling HDR10 FP16 returns HDR10 pipe to PQ pass-through bypass");
     for (uint32_t p = 0u; p < 2u; ++p) {
