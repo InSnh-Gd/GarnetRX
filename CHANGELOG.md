@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - A shared surface emptied with `setPurgeable(Empty)` can be used again. It kept a buffer without memory, and every later import of it failed.
 - Unloading the accelerator while the driver reports a GPU restart no longer uses freed memory.
+- A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
 
 ### Changed
 - Enforced the 5 s WSAA Defer watchdog (`kWsaaDeferMaxHoldNs`) under `fFbLock` and auto-cleared Defer on `'powr'`/`'pwrs'=0` and `'spwr'` sleep/shutdown/teardown while preserving `'vrsv'`, `"AAPL,boot-display"`, non-native HDR10 mode flags, `'vrr?'`, `'sHDC'`, `Garnet,HdrMetaV1`, fail-closed `'hdrm'` scalar rejection, and `depth 0/1` HDR10 signaling.

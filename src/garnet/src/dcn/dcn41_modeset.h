@@ -648,7 +648,12 @@ inline uint8_t effectiveMax8b10bRate(const rdna4aux::DpcdCaps &dpcd,
 	const uint8_t ext = (dpcd.valid && dpcd.extMaxLinkRate != 0u && dpcd.extMaxLinkRate != 0xffu)
 	                        ? dpcd.extMaxLinkRate
 	                        : 0u;
-	const uint8_t best = (ext > base) ? ext : base;
+	uint8_t best = (ext > base) ? ext : base;
+	// A link repeater can be slower than the sink behind it.
+	if (dpcd.valid && dpcd.lttprPresent && dpcd.lttprMaxLinkRate >= 0x06u &&
+	    dpcd.lttprMaxLinkRate < best) {
+		best = dpcd.lttprMaxLinkRate;
+	}
 	return clamp8b10bRate(best);
 }
 
@@ -819,15 +824,8 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 	                       rdna4aux::isUhbrRateCode(dpcd.curLinkBwSet);
 	const uint8_t curRate = (dpcd.valid && dpcd.curLinkBwSet) ? dpcd.curLinkBwSet : 0x14u;
 	const uint8_t curLanes = (dpcd.valid && dpcd.curLaneCountSet) ? dpcd.curLaneCountSet : 4u;
-	const uint8_t baseMaxRate = (dpcd.valid && dpcd.maxLinkRate) ? dpcd.maxLinkRate : (curIsUhbr ? 0x1eu : curRate);
-	const uint8_t baseMaxLanes = (dpcd.valid && dpcd.maxLaneCount) ? dpcd.maxLaneCount : curLanes;
-	const uint8_t max8bRate = clamp8b10bRate((dpcd.valid && dpcd.extMaxLinkRate > baseMaxRate)
-	                                             ? dpcd.extMaxLinkRate : baseMaxRate);
-	uint8_t maxLanes = clampDpLanes((dpcd.valid && dpcd.extMaxLaneCount > baseMaxLanes)
-	                                    ? dpcd.extMaxLaneCount : baseMaxLanes);
-	if (dpcd.valid && dpcd.lttprPresent && dpcd.lttprMaxLaneCount >= 1u && dpcd.lttprMaxLaneCount < maxLanes) {
-		maxLanes = clampDpLanes(dpcd.lttprMaxLaneCount);
-	}
+	const uint8_t max8bRate = effectiveMax8b10bRate(dpcd, curIsUhbr ? 0x1eu : curRate);
+	uint8_t maxLanes = effectiveMaxLanes(dpcd, curLanes);
 	if (degradedCap && degradedCap->maxLanes != 0u && degradedCap->maxLanes < maxLanes) {
 		maxLanes = degradedCap->maxLanes;
 	}
@@ -1155,17 +1153,13 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 
 	const uint8_t curRate = (dpcd.valid && dpcd.curLinkBwSet) ? dpcd.curLinkBwSet : 0x14u;
 	const uint8_t curLanes = (dpcd.valid && dpcd.curLaneCountSet) ? dpcd.curLaneCountSet : 4u;
-	const uint8_t baseMaxRate = (dpcd.valid && dpcd.maxLinkRate) ? dpcd.maxLinkRate : curRate;
-	const uint8_t baseMaxLanes = (dpcd.valid && dpcd.maxLaneCount) ? dpcd.maxLaneCount : curLanes;
-	const uint8_t maxRate = (dpcd.valid && dpcd.extMaxLinkRate > baseMaxRate) ? dpcd.extMaxLinkRate : baseMaxRate;
-	const uint8_t maxLanes = (dpcd.valid && dpcd.extMaxLaneCount > baseMaxLanes) ? dpcd.extMaxLaneCount : baseMaxLanes;
 
 	uint64_t curCapKbps = rdna4aux::isUhbrRateCode(curRate)
 	                          ? rdna4aux::payloadKbps128b132b(curRate, curLanes)
 	                          : rdna4aux::payloadKbps8b10b(curRate, curLanes);
 	uint64_t linkCapHz = (curCapKbps * 1000ULL * 1000ULL) / (24ULL * 1005ULL);
-	const uint8_t bestRate = clamp8b10bRate(maxRate);
-	const uint8_t bestLanes = clampDpLanes(maxLanes);
+	const uint8_t bestRate = effectiveMax8b10bRate(dpcd, curRate);
+	const uint8_t bestLanes = effectiveMaxLanes(dpcd, curLanes);
 
 	auto computeSinkDscPeakHz = [&](const DscSinkStatic &dscStat) -> uint64_t {
 		uint64_t sinkPeakHz = singleEngineDscPeakHz(
