@@ -13,7 +13,7 @@
 
 namespace rdna4native { namespace s1c {
 
-constexpr uint64_t kImportMaxBo    = 256ull << 20;
+constexpr uint64_t kImportMaxBo    = 4096ull << 20;
 constexpr uint64_t kImportCap      = 4096ull << 20;
 constexpr uint32_t kImportMaxPages = (uint32_t)(kImportMaxBo / kPage);
 constexpr uint64_t kImportUserMax  = 0x0000800000000000ull; // x86-64 user half ceiling

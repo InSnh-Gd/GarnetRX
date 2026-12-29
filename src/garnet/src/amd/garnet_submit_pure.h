@@ -104,8 +104,12 @@ constexpr uint64_t kGttHostImportReserve = 256ull << 20;
 constexpr uint64_t kPtCap             = 32ull << 20;
 constexpr uint64_t kPtGlobalCapMax    = 64ull << 20;
 constexpr uint32_t kMaxMaps           = 16384u;
-constexpr uint64_t kHangNs            = 2000000000ull;
-constexpr uint64_t kWaitCapNs         = RDNA4N_WAIT_CAP_NS;
+constexpr uint64_t kHangNs               = 2000000000ull;
+constexpr uint64_t kComputeHangDefaultMs = 30000ull;
+constexpr uint64_t kComputeHangMinMs     = 2000ull;
+constexpr uint64_t kComputeHangMaxMs     = 300000ull;
+constexpr uint64_t kComputeHangNs        = kComputeHangDefaultMs * 1000000ull;
+constexpr uint64_t kWaitCapNs            = RDNA4N_WAIT_CAP_NS;
 constexpr uint32_t kRingSlackDwords   = 16u;
 constexpr uint32_t kWbOffsetNativeSeq  = 0x0C0u;
 constexpr uint32_t kWbOffsetComputeSeq = 0x0C8u;
@@ -255,21 +259,20 @@ struct GttLimits {
     uint64_t maxBo;
 };
 
-// Scale global GTT cap dynamically from host physical RAM as
-// max(512 MiB, round_up_1GiB(physMem / 3)), bounded by min(physMem / 2, 64 GiB)
-// so 64/128 GiB workstations are never artificially clamped at 8 GiB while
-// small-RAM hosts never wire more than half of physical memory.
+// Unify the global wired system-memory cap (gSysHeldBytes across GTT and
+// host-import BOs) to RAM/2 aligned to 2 MiB and bounded by kGttCapMax (64 GiB),
+// falling back to kGttCapLegacy (512 MiB) when physical RAM is unknown.
+constexpr uint64_t sys_wired_cap(uint64_t physMemBytes) {
+    if (physMemBytes == 0ull) return kGttCapLegacy;
+    uint64_t cap = (physMemBytes / 2ull) & ~(kHuge2mBytes - 1ull);
+    if (cap > kGttCapMax) cap = kGttCapMax;
+    return cap;
+}
+
 constexpr GttLimits gtt_limits(uint64_t physMemBytes, bool ws) {
     (void)ws;
     if (physMemBytes == 0ull) return GttLimits{ kGttCapLegacy, kGttMaxBoLegacy };
-    const uint64_t third = physMemBytes / 3ull;
-    uint64_t cap = (third > 0ull)
-                       ? ((((third - 1ull) / kGttCapRoundUnit) + 1ull) * kGttCapRoundUnit)
-                       : 0ull;
-    if (cap < kGttCapLegacy) cap = kGttCapLegacy;
-    const uint64_t halfCap = (physMemBytes / 2ull) & ~(kHuge2mBytes - 1ull);
-    if (cap > halfCap)       cap = halfCap;
-    if (cap > kGttCapMax)    cap = kGttCapMax;
+    const uint64_t cap = sys_wired_cap(physMemBytes);
     uint64_t maxBo = (cap / 2ull) & ~(kHuge2mBytes - 1ull);
     if (maxBo < kGttMaxBoLegacy) maxBo = cap >= kGttMaxBoLegacy ? kGttMaxBoLegacy : cap;
     if (maxBo > kGttMaxBoMax)    maxBo = kGttMaxBoMax;
@@ -1552,12 +1555,31 @@ inline void hang_note(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowN
     }
 }
 
-constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
-    if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
-    return nowNs >= h.tProgress && (nowNs - h.tProgress) >= kHangNs;
+constexpr uint64_t compute_hang_ns(bool present, uint32_t msArg) {
+    if (!present) return kComputeHangNs;
+    uint64_t ms = static_cast<uint64_t>(msArg);
+    if (ms < kComputeHangMinMs) ms = kComputeHangMinMs;
+    if (ms > kComputeHangMaxMs) ms = kComputeHangMaxMs;
+    return ms * 1000000ull;
 }
 
-inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
+// KGQ and any KCQ backlog involving WindowServer keep the 2 s hang threshold so
+// desktop compositing is never blocked; non-WS KCQ single-op compute uses the
+// longer compute threshold (default 30 s, tunable via garnet-compute-hang-ms).
+constexpr uint64_t ring_hang_threshold_ns(bool isCompute, bool wsPending,
+                                          uint64_t computeHangNs = kComputeHangNs) {
+    if (!isCompute || wsPending) return kHangNs;
+    return computeHangNs >= kHangNs ? computeHangNs : kHangNs;
+}
+
+constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted,
+                            uint64_t nowNs, uint64_t threshNs = kHangNs) {
+    if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
+    return nowNs >= h.tProgress && (nowNs - h.tProgress) >= threshNs;
+}
+
+inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted,
+                        uint64_t nowNs, uint64_t threshNs = kHangNs) {
     if (h.hung) return false;
     if (retired >= emitted) {
         h.lastRetired = retired;
@@ -1569,7 +1591,7 @@ inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted, uint64_t no
         h.tProgress   = nowNs;
         return false;
     }
-    if (nowNs >= h.tProgress && (nowNs - h.tProgress) >= kHangNs) {
+    if (nowNs >= h.tProgress && (nowNs - h.tProgress) >= threshNs) {
         h.hung = true;
         return true;
     }
@@ -1582,12 +1604,14 @@ inline bool hang_latch_wait(Hang &h) {
     return true;
 }
 
-// A wait that reached its cap: true only when the ring completed nothing for kHangNs.
+// A wait that reached its 2 s slice cap: true only when the ring completed
+// nothing for threshNs (2 s on KGQ/WS, 30 s default on non-WS KCQ).
 // A ring that is still finishing jobs is busy, not hung, and must not be reset.
-inline bool wait_cap_stalled(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
+inline bool wait_cap_stalled(Hang &h, uint64_t retired, uint64_t emitted,
+                             uint64_t nowNs, uint64_t threshNs = kHangNs) {
     if (h.tProgress == 0ull) h.tProgress = nowNs;
     hang_note(h, retired, emitted, nowNs);
-    return retired < emitted && (h.hung || hang_expired(h, retired, emitted, nowNs));
+    return retired < emitted && (h.hung || hang_expired(h, retired, emitted, nowNs, threshNs));
 }
 
 // Longest time a free, unmap, close or suspend keeps waiting for a ring that makes progress.

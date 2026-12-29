@@ -123,27 +123,31 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
     s.check(seq_ring_index(7u) == 0u && seq_tags_valid(RDNA4N_SEQ_LAST), "gfx seq & SEQ_LAST valid");
     s.check(!seq_tags_valid(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | 1u), "dual ring bits rejected");
 
-    // GTT limits scaling: max(512 MiB, round_up_1GiB(physMem / 3)), clamped to min(physMem / 2, 64 GiB)
+    // Unified global wired RAM cap (gSysHeldBytes): RAM/2 (2 MiB-aligned), clamped to 64 GiB.
     const GttLimits zero_lim = gtt_limits(0ull, true);
-    s.check(zero_lim.cap == kGttCapLegacy && zero_lim.maxBo == kGttMaxBoLegacy, "unknown physmem falls back to legacy GTT cap");
+    s.check(zero_lim.cap == kGttCapLegacy && zero_lim.maxBo == kGttMaxBoLegacy &&
+            sys_wired_cap(0ull) == kGttCapLegacy,
+            "unknown physmem falls back to legacy GTT cap");
     const GttLimits ram1_lim = gtt_limits(1ull << 30, false);
-    s.check(ram1_lim.cap == kGttCapLegacy && ram1_lim.maxBo == (256ull << 20), "1 GiB host clamps GTT cap to 512 MiB (physMem / 2)");
+    s.check(ram1_lim.cap == kGttCapLegacy && ram1_lim.maxBo == (256ull << 20), "1 GiB host clamps GTT cap to 512 MiB (RAM/2)");
     const GttLimits ram8_lim = gtt_limits(8ull << 30, false);
-    s.check(ram8_lim.cap == (3ull << 30) && ram8_lim.maxBo == kGttMaxBoMax, "8 GiB host scales GTT cap to 3 GiB / 1 GiB BO");
+    s.check(ram8_lim.cap == (4ull << 30) && ram8_lim.maxBo == kGttMaxBoMax, "8 GiB host scales wired cap to 4 GiB (RAM/2)");
     const GttLimits ram16_lim = gtt_limits(16ull << 30, false);
-    s.check(ram16_lim.cap == (6ull << 30) && ram16_lim.maxBo == kGttMaxBoMax, "16 GiB host scales GTT cap to 6 GiB / 1 GiB BO");
+    s.check(ram16_lim.cap == (8ull << 30) && ram16_lim.maxBo == kGttMaxBoMax, "16 GiB host scales wired cap to 8 GiB (RAM/2)");
     const GttLimits app_lim = gtt_limits(32ull << 30, false);
     const GttLimits ws_lim  = gtt_limits(32ull << 30, true);
-    s.check(app_lim.cap == (11ull << 30) && app_lim.maxBo == kGttMaxBoMax, "32 GiB host scales GTT cap to 11 GiB / 1 GiB BO");
+    s.check(app_lim.cap == (16ull << 30) && app_lim.maxBo == kGttMaxBoMax, "32 GiB host scales wired cap to 16 GiB (RAM/2)");
     s.check(ws_lim.cap == app_lim.cap && ws_lim.maxBo == app_lim.maxBo, "WindowServer scales with host RAM and matches app GTT cap");
     const GttLimits ram64_lim = gtt_limits(64ull << 30, false);
-    s.check(ram64_lim.cap == (22ull << 30) && ram64_lim.maxBo == kGttMaxBoMax, "64 GiB host scales GTT cap to 22 GiB / 1 GiB BO");
+    s.check(ram64_lim.cap == (32ull << 30) && ram64_lim.maxBo == kGttMaxBoMax, "64 GiB host scales wired cap to 32 GiB (RAM/2)");
     const GttLimits ram128_lim = gtt_limits(128ull << 30, false);
-    s.check(ram128_lim.cap == (43ull << 30) && ram128_lim.maxBo == kGttMaxBoMax, "128 GiB host scales GTT cap to 43 GiB / 1 GiB BO");
+    s.check(ram128_lim.cap == kGttCapMax && ram128_lim.maxBo == kGttMaxBoMax, "128 GiB host scales wired cap to 64 GiB (RAM/2 == kGttCapMax)");
     const GttLimits ram256_lim = gtt_limits(256ull << 30, false);
-    s.check(ram256_lim.cap == kGttCapMax && ram256_lim.maxBo == kGttMaxBoMax, "256 GiB host clamps GTT cap to 64 GiB architectural safety ceiling");
+    s.check(ram256_lim.cap == kGttCapMax && ram256_lim.maxBo == kGttMaxBoMax, "256 GiB host clamps wired cap to 64 GiB architectural safety ceiling");
     const GttLimits ramMax_lim = gtt_limits(~0ull, false);
-    s.check(ramMax_lim.cap == kGttCapMax && ramMax_lim.maxBo == kGttMaxBoMax, "UINT64_MAX physmem does not overflow and clamps to 64 GiB");
+    s.check(ramMax_lim.cap == kGttCapMax && ramMax_lim.maxBo == kGttMaxBoMax &&
+            sys_wired_cap(~0ull) == kGttCapMax,
+            "UINT64_MAX physmem does not overflow and clamps to 64 GiB");
     s.check(gtt_bo_global_cap(app_lim.cap) == app_lim.cap - kGttHostImportReserve &&
             gtt_bo_global_cap(ram128_lim.cap) == ram128_lim.cap - kGttHostImportReserve,
             "bulk GTT BOs reserve 256 MiB global headroom for n1c_bo_import_host");
@@ -349,6 +353,46 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
             "a wait on an unseeded tracker needs its own 2 s");
     hang.hung = true;
     s.check(wait_cap_stalled(hang, 0u, 1u, coldUptimeNs), "a stall found by the poller counts");
+
+    // Split hang thresholds: KGQ and WS-pending KCQ stay 2 s; non-WS KCQ defaults to 30 s
+    // (tunable via garnet-compute-hang-ms) while preserving 2 s interruptible wait slices.
+    s.check(kComputeHangNs == 30000000000ull && kWaitCapNs == kHangNs,
+            "default non-WS KCQ hang threshold is 30 s with 2 s wait slice cap");
+    s.check(compute_hang_ns(false, 0u) == kComputeHangNs &&
+            compute_hang_ns(true, 15000u) == 15000000000ull &&
+            compute_hang_ns(true, 0u) == kHangNs &&
+            compute_hang_ns(true, 500u) == kHangNs &&
+            compute_hang_ns(true, 999999u) == kComputeHangMaxMs * 1000000ull,
+            "garnet-compute-hang-ms boot-arg clamps cleanly to [2 s, 300 s]");
+    s.check(ring_hang_threshold_ns(false, false, kComputeHangNs) == kHangNs &&
+            ring_hang_threshold_ns(false, true, kComputeHangNs) == kHangNs &&
+            ring_hang_threshold_ns(true, true, kComputeHangNs) == kHangNs &&
+            ring_hang_threshold_ns(true, false, kComputeHangNs) == kComputeHangNs &&
+            ring_hang_threshold_ns(true, false, 1000000000ull) == kHangNs,
+            "KGQ and WS-pending KCQ stay 2 s while non-WS KCQ uses compute threshold");
+
+    Hang kcqHang{};
+    const uint64_t kcqStart = 5000ull;
+    hang_kick(kcqHang, 10u, 10u, kcqStart);
+    bool kcqStalledEarly = false;
+    for (uint64_t slice = 1u; slice <= 14u; ++slice) {
+        kcqStalledEarly |= wait_cap_stalled(kcqHang, 10u, 11u, kcqStart + slice * kWaitCapNs,
+                                            ring_hang_threshold_ns(true, false, kComputeHangNs));
+    }
+    s.check(!kcqStalledEarly && !kcqHang.hung,
+            "14 consecutive 2 s wait slices (28 s) on non-WS KCQ do not trigger hang");
+    s.check(!hang_detect(kcqHang, 10u, 11u, kcqStart + kComputeHangNs - 1ull, kComputeHangNs),
+            "non-WS KCQ does not hang 1 ns before 30 s");
+    s.check(wait_cap_stalled(kcqHang, 10u, 11u, kcqStart + 15u * kWaitCapNs, kComputeHangNs),
+            "15th 2 s wait slice (30 s without progress) flags non-WS KCQ stall");
+    s.check(hang_detect(kcqHang, 10u, 11u, kcqStart + kComputeHangNs, kComputeHangNs) && kcqHang.hung,
+            "non-WS KCQ hang_detect latches at 30 s");
+    // Same KCQ tracker with WS work pending trips at 2 s.
+    kcqHang = Hang{};
+    hang_kick(kcqHang, 10u, 10u, kcqStart);
+    s.check(wait_cap_stalled(kcqHang, 10u, 11u, kcqStart + kWaitCapNs,
+                             ring_hang_threshold_ns(true, true, kComputeHangNs)),
+            "WS-pending KCQ still trips at 2 s slice cap");
 
     s.check(busy_drain_deadline(true, 5ull) == 5ull + kBusyDrainCapNs &&
             busy_drain_deadline(false, 5ull) == 0ull, "garnet-busy-drain=0 turns the longer wait off");

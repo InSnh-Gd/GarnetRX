@@ -120,6 +120,18 @@ run_target(
   env: native_metal_env,
 )
 
+run_target(
+  'garnet-uma-sampling',
+  command: [
+    prog_bash,
+    garnet_src_root / 'src/garnet-metal/tests/run-metal-test.sh',
+    '--iokit',
+    '--build-only',
+    'test-uma-sampling',
+    macos_stage / 'uma-sampling',
+  ],
+)
+
 # Garnet.app + garnetctl (Swift CLI + SwiftUI app).
 run_target(
   'garnet-app',

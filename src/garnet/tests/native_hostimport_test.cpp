@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "GarnetNativeABI.h"
+#include "amd/garnet_dma_mapper_pure.h"
 #include "amd/native_hostimport_pure.h"
 
 namespace {
@@ -77,7 +78,51 @@ void test_args_budget_and_lifecycle(Suite &s) {
     s.check(import_args_check(0u, kPage, 0u, 0u).rc == kBadArg, "null hostVa rejected");
     s.check(import_args_check(0x10004ull, kPage, 0u, 0u).rc == kBadArg, "unaligned hostVa rejected");
     s.check(import_args_check(kImportUserMax, kPage, 0u, 0u).rc == kBadArg, "kernel-half hostVa rejected");
-    s.check(import_args_check(0x10000ull, kImportMaxBo + kPage, 0u, 0u).rc == kBadArg, "over-256MiB BO rejected");
+    s.check(import_args_check(0x10000ull, kImportMaxBo + kPage, 0u, 0u).rc == kBadArg, "over-4GiB BO rejected");
+    s.check(kImportMaxBo == (4096ull << 20) && kImportMaxPages == 1048576u, "single-BO host import cap is 4 GiB (1M pages)");
+    const ImportChk max4g = import_args_check(0x100000000ull, kImportMaxBo, rw, 0x100000000ull);
+    s.check(max4g.rc == kOk && max4g.pages == kImportMaxPages && max4g.gpuStripped == 0x100000000ull,
+            "exact 4 GiB mapped host import accepted without 32-bit truncation");
+    s.check(import_args_check(kImportUserMax - kImportMaxBo, kImportMaxBo, 0u, 0u).rc == kOk,
+            "4 GiB ending exactly at x86-64 user-half ceiling accepted");
+    s.check(import_args_check(kImportUserMax - kImportMaxBo + kPage, kImportMaxBo, 0u, 0u).rc == kBadArg,
+            "4 GiB crossing x86-64 user-half ceiling rejected");
+    s.check(import_args_check(0x100000000ull, kImportMaxBo, rw, 0x00007FFF80000000ull).rc == kBadArg,
+            "4 GiB GPU VA crossing 48-bit sign seam rejected");
+    s.check(import_check_sys(0x100000000ull, kImportMaxBo, rw, 0x100000000ull,
+                             ~0ull - kImportMaxBo + kPage, ~0ull).rc == kNoMemory,
+            "4 GiB wired budget addition overflow fails closed");
+
+    // 4 GiB page-table sizing and per-client / global PT quotas
+    const uint64_t pt4gBytes = pt_bytes_upper(kImportMaxPages);
+    s.check(pt_leaf_tables(kImportMaxPages) == 2048ull &&
+            pt_client_ok(0ull, pt4gBytes) &&
+            pt_client_ok(2ull * pt4gBytes, pt4gBytes) &&
+            !pt_client_ok(3ull * pt4gBytes, pt4gBytes),
+            "4 GiB scattered import needs 2048 leaf PTBs (~8 MiB); 3x fits kPtCap (32 MiB), 4th exceeds");
+
+    // S3 release lifecycle for 4 GiB host-import mappings & RAM/2 wired budget recovery
+    const uint64_t cap32g = sys_wired_cap(32ull << 30);
+    s.check(cap32g == (16ull << 30), "32 GiB host unified wired RAM cap is 16 GiB (RAM/2)");
+    s.check(import_check_sys(0x100000000ull, kImportMaxBo, rw, 0x100000000ull, 12ull << 30, cap32g).rc == kOk &&
+            import_check_sys(0x100000000ull, kImportMaxBo, rw, 0x100000000ull, (12ull << 30) + kPage, cap32g).rc == kNoMemory,
+            "4 GiB host import enforces RAM/2 global wired cap");
+    uint64_t heldBytes = 4ull << 30;
+    garnet_dma::MappingStateTracker s3Map{};
+    s.check(s3Map.begin_prepare(kImportMaxBo, /*epoch=*/1u, /*iommu=*/true) && s3Map.is_live_for_epoch(1u),
+            "4 GiB host DMA mapping prepared at S3 epoch 1");
+    s.check(!s3Map.is_live_for_epoch(2u), "S3 epoch bump invalidates pre-sleep 4 GiB DMA mapping");
+    s.check(host_may_release(kHostRelClosing), "S3 poisoned-session closing mode permits unwinding wired pages");
+    s.check(s3Map.complete_normal() && s3Map.state == garnet_dma::MappingLifecycle::Completed,
+            "S3 teardown completes 4 GiB DMA mapping cleanly");
+    heldBytes = import_after_free(heldBytes, kImportMaxBo);
+    s.check(heldBytes == 0ull, "S3 teardown returns full 4 GiB back to gSysHeldBytes");
+    garnet_dma::MappingStateTracker hungMap{};
+    s.check(hungMap.begin_prepare(kImportMaxBo, /*epoch=*/2u, /*iommu=*/true) &&
+            !host_may_release(kHostRelLeak) &&
+            hungMap.quarantine_on_hang() &&
+            hungMap.state == garnet_dma::MappingLifecycle::Quarantined,
+            "HUNG leak mode quarantines 4 GiB DMA mapping instead of freeing");
     s.check(import_args_check(0x10000ull, kPage, RDNA4N_VM_PAGE_PRT, 0x200000ull).rc == kBadArg,
             "PRT flag forbidden on host import");
     s.check(import_args_check(0x10000ull, kPage, RDNA4N_VM_PAGE_EXECUTABLE, 0x200000ull).rc == kBadArg,

@@ -561,7 +561,13 @@ using namespace rdna4native::s1c;
 garnets3::SuspendBarrier gPmBarrier;
 uint64_t gJobNs = 0ull, gNextJobNs = 0ull, gStopAt = 0ull, gSuspendAtNs = 0ull;
 uint64_t gKcqWaitCount = 0ull, gKcqTimeoutCount = 0ull;
+uint64_t gKcqLastWsSeq = 0ull;
+uint64_t gComputeHangNs = kComputeHangNs;
 constexpr uint32_t kHdpRingKcq = 1u;
+uint64_t kcq_hang_threshold_ns(uint64_t retired) {
+    const bool wsPending = (gKcqLastWsSeq != 0ull && retired < gKcqLastWsSeq);
+    return ring_hang_threshold_ns(true, wsPending, gComputeHangNs);
+}
 bool n1c_irq_wait_enabled(const Ctx *) { return false; }
 uint64_t n1c_irq_epoch() { return 0ull; }
 void account_retired_kcq(uint64_t, uint64_t) {}
@@ -739,6 +745,8 @@ void queue_jobs(uint64_t jobs, uint64_t jobNs, uint64_t stopAt) {
     gNextJobNs = gNowNs + jobNs;
     gStopAt = stopAt;
     gSuspendAtNs = 0ull;
+    gKcqLastWsSeq = 0ull;
+    gComputeHangNs = kComputeHangNs;
     gPmBarrier.reset();
 }
 
@@ -752,12 +760,27 @@ void test_busy_queue_is_not_reset() {
     expect(ring_drain(true, 40u, gNowNs + kBusyDrainCapNs) == kIOReturnSuccess && gResets == 0u,
            "the longer wait lets 4 s of queued work finish");
 
-    // The queue dies after job 3: reset, and the waiter still sees the timeout.
+    // A WS-pending KCQ that dies after job 3 still trips the 2 s hang threshold quickly.
     queue_jobs(40u, 100u * kMs, 3u);
+    gKcqLastWsSeq = 40u;
     uint64_t start = gNowNs;
     expect(ring_drain(true, 40u, gNowNs + kBusyDrainCapNs) == kIOReturnTimeout && gResets == 1u && gSeqSlot == 40u,
-           "a queue that stops is reset once and reported as a timeout");
-    expect(gNowNs - start <= 3u * kWaitCapNs, "a dead queue is found within three capped waits");
+           "a WS-pending queue that stops is reset once and reported as a timeout");
+    expect(gNowNs - start <= 3u * kWaitCapNs, "a dead WS-pending queue is found within three capped waits");
+
+    // A non-WS single compute op taking 10 s survives five 2 s interruptible wait slices without reset.
+    queue_jobs(1u, 10000u * kMs, 1u);
+    start = gNowNs;
+    expect(ring_drain(true, 1u, gNowNs + kBusyDrainCapNs) == kIOReturnSuccess && gResets == 0u && !gSession.poisoned,
+           "a 10 s non-WS single compute op completes across 2 s slices without false hang");
+
+    // A non-WS KCQ that genuinely stalls for 30 s resets once at the compute hang threshold.
+    queue_jobs(40u, 100u * kMs, 3u);
+    start = gNowNs;
+    expect(ring_drain(true, 40u, gNowNs + kComputeHangNs + 2u * kWaitCapNs) == kIOReturnTimeout &&
+               gResets == 1u && gSeqSlot == 40u,
+           "a dead non-WS KCQ resets once after the 30 s compute hang threshold");
+    expect(gNowNs - start >= kComputeHangNs, "non-WS KCQ does not reset before 30 s");
 
     queue_jobs(1000u, 100u * kMs, 1000u);
     start = gNowNs;

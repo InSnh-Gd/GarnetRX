@@ -599,6 +599,20 @@ public:
                           const void *in_buf, size_t in_size,
                           void *out_buf, size_t *io_out_size,
                           std::string &out_error);
+    /* Query global kernel free VRAM (rdna4n_info.vram_free_bytes via RDNA4N_SEL_QUERYINFO). */
+    bool query_kernel_vram_free_bytes(uint64_t &out_free_bytes, std::string &out_error) {
+        out_free_bytes = 0ull;
+        uint8_t info_buf[kRdna4nInfoV2Bytes]{};
+        size_t out_size = sizeof(info_buf);
+        if (!call_kext_struct(kKextSelQueryInfo, nullptr, 0u, info_buf, &out_size, out_error)) {
+            return false;
+        }
+        if (!parse_rdna4n_info_vram_free_bytes(info_buf, out_size, out_free_bytes)) {
+            out_error = "rdna4n_info too short for vram_free_bytes";
+            return false;
+        }
+        return true;
+    }
     void free_buffer(NativeBuffer &buf);
     /* Retain a buffer until the GPU retirement ticket is proven (caller holds runnerMutex). */
     void defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq);

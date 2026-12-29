@@ -36,6 +36,25 @@ void kcq_s3_reset_state_locked() {
     gKcqLastSessionId = 0u;
     gKcqLastVmid      = 0u;
     gKcqLastNSigs     = 0u;
+    __atomic_store_n(&gKcqLastWsSeq, 0ull, __ATOMIC_RELEASE);
+}
+
+uint64_t n1c_compute_hang_ns() {
+    static uint64_t cached = 0ull;
+    uint64_t v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (v == 0ull) {
+        uint32_t arg = 0u;
+        const bool present = PE_parse_boot_argn("garnet-compute-hang-ms", &arg, sizeof(arg));
+        v = compute_hang_ns(present, arg);
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    }
+    return v;
+}
+
+uint64_t kcq_hang_threshold_ns(uint64_t retired) {
+    const uint64_t wsSeq = __atomic_load_n(&gKcqLastWsSeq, __ATOMIC_ACQUIRE);
+    const bool wsPending = (wsSeq != 0ull && retired < wsSeq);
+    return ring_hang_threshold_ns(/*isCompute=*/true, wsPending, n1c_compute_hang_ns());
 }
 
 // Caller holds ScopedGfxOffGuard OUTSIDE gKcqRingLock.
@@ -199,6 +218,9 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint16_t>(s->slot), s->id,
                                     0ull, static_cast<uint8_t>(vmid), kickNs);
         ring_note_submit_stamp(taggedSeq, s->slot, kickNs);
+        if (s->ws) {
+            __atomic_store_n(&gKcqLastWsSeq, nextRaw, __ATOMIC_RELEASE);
+        }
         {
             ScopedLock hl(gHangLock);
             hang_kick(gKcqHang, retired, nextRaw - 1ull, kickNs);
@@ -276,10 +298,12 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
                                 trace_ring::kTraceFlagRetireTimeout);
             }
             if (capNs >= kHangNs) {
+                const uint64_t hangThreshNs = kcq_hang_threshold_ns(retired);
                 bool stalled = false;
                 {
                     ScopedLock hl(gHangLock);
-                    stalled = wait_cap_stalled(gKcqHang, retired, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE), nowNs);
+                    stalled = wait_cap_stalled(gKcqHang, retired, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE),
+                                               nowNs, hangThreshNs);
                 }
                 if (stalled) return hang_from_wait(1u, kMaxSessions, 0u, "kcq-wait-timeout");
             }

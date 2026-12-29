@@ -1511,7 +1511,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         return nil;
     }
-    const bool needsRepitch = (!texelBuffer && (bytesPerRow % gm::native::mtl::kGfx12LinearRowAlign) != 0u);
+    const bool needsRepitch = gm::native::buffer_texture_needs_shadow_repitch(
+        texelBuffer, subBO.gpu_va, static_cast<uint64_t>(offset), static_cast<uint64_t>(bytesPerRow));
     const uint64_t effectiveBpr =
         needsRepitch ? ((bytesPerRow + 255ull) & ~255ull) : bytesPerRow;
     const uint64_t rowCount = static_cast<uint64_t>(_desc.height);
@@ -1524,7 +1525,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return nil;
     }
     const uint64_t needed = (rowCount - 1u) * bytesPerRow + minRow;
-    if (offset > subBO.size || needed > subBO.size - offset) {
+    if (offset > subBO.size || needed > subBO.size - offset ||
+        subBO.gpu_va > UINT64_MAX - offset) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(5, @"buffer texture range out of bounds");
         }

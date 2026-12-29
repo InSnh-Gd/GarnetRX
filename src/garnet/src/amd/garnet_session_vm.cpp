@@ -124,6 +124,7 @@ uint64_t                 gS3EvictBytes { 0ull };
 
 Hang             gHang         {};
 Hang             gKcqHang      {};
+uint64_t         gKcqLastWsSeq { 0ull };
 G2ResetCounters  gG2Stat       {};
 KcqResetCounters gKcqResetStat {};
 rdna4native::g2::ResetImpact gResetImpact {};
@@ -444,7 +445,7 @@ uint64_t host_physmem_bytes() {
 }
 
 uint64_t host_cap_now() {
-    return gtt_limits(host_physmem_bytes(), false).cap;
+    return sys_wired_cap(host_physmem_bytes());
 }
 
 // ---- Session lookup & O(1) BO / MRU IB helpers -----------------------------
