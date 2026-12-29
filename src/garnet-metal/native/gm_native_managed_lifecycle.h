@@ -40,6 +40,38 @@ inline bool managed_wants_wc_fast_upload(uint64_t byte_len, bool has_shadow_cpu,
     return has_shadow_cpu && has_vram_cpu && byte_len > 0ull && byte_len <= kManagedWcFastUploadMaxBytes;
 }
 
+/* Remembers which buffers of a batch were already checked, and for what access. Dispatches mostly
+ * reuse a few buffers, and each check takes several locks. A full table only costs repeated checks. */
+class ManagedUseMemo {
+public:
+    enum class Use : uint8_t { None = 0u, Read, Write, Unmanaged };
+
+    Use seen(const void *buf) const {
+        for (uint32_t i = 0u; i < count_; ++i)
+            if (entries_[i].buf == buf) return entries_[i].use;
+        return Use::None;
+    }
+    void record(const void *buf, Use use) {
+        for (uint32_t i = 0u; i < count_; ++i) {
+            if (entries_[i].buf != buf) continue;
+            entries_[i].use = use;
+            return;
+        }
+        if (count_ < entries_.size()) entries_[count_++] = {buf, use};
+        else entries_[next_++ % entries_.size()] = {buf, use};
+    }
+    /* A readback takes the "written by the GPU" mark away: later writes must set it again. */
+    void clear() { count_ = next_ = 0u; }
+
+private:
+    struct Entry {
+        const void *buf = nullptr;
+        Use use = Use::None;
+    };
+    std::array<Entry, 16u> entries_{};
+    uint32_t count_ = 0u, next_ = 0u;
+};
+
 /* All 6 BDA-pin sites where a buffer's GPU virtual address is exposed to shaders
  * or hardware command streams and MUST NEVER migrate across shadow <-> VRAM. */
 enum class BdaPinSite : uint8_t {

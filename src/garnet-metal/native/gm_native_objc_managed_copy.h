@@ -87,12 +87,24 @@ inline GarnetNativeBuffer * _Nullable managed_buffer(id _Nullable obj) {
     return [buf gmIsManagedDualCopy] ? buf : nil;
 }
 
-/* Calls fn(buffer, may_write) for the Managed buffers of a dispatch. Stops at the first error. */
+/* Calls fn(buffer, may_write) for the Managed buffers of a dispatch that `memo` does not cover yet.
+ * Stops at the first error. */
 template <typename Fn>
-inline NSError * _Nullable for_each_managed_buffer(const ComputeDispatchItem &d, Fn &&fn) {
+inline NSError * _Nullable for_each_managed_buffer(const ComputeDispatchItem &d, ManagedUseMemo &memo, Fn &&fn) {
+    using Use = ManagedUseMemo::Use;
     for (GarnetNativeBuffer *buf : d.retainedBuffers) {
-        if (!managed_buffer(buf)) continue;
-        if (NSError *e = fn(buf, compute_dispatch_buffer_may_write(d, buf))) return e;
+        if (!buf) continue;
+        const void *key = (__bridge const void *)buf;
+        const Use seen = memo.seen(key);
+        if (seen == Use::Write || seen == Use::Unmanaged) continue;
+        if (seen == Use::None && !managed_buffer(buf)) {
+            memo.record(key, Use::Unmanaged);
+            continue;
+        }
+        const bool mayWrite = compute_dispatch_buffer_may_write(d, buf);
+        if (seen == Use::Read && !mayWrite) continue;
+        if (NSError *e = fn(buf, mayWrite)) return e;
+        memo.record(key, mayWrite ? Use::Write : Use::Read);
     }
     for (size_t i = 0u; i < d.textures.size(); ++i) {
         GarnetNativeTexture *tex = d.textures[i];
@@ -118,10 +130,14 @@ inline NSError * _Nullable sync_managed_buffers_for_batch(
             if (NSError *e = sync(buf, true)) return e;
     }
     if (consumeGl2Inv) retainListSynced = retainList.size();
+    ManagedUseMemo memo;
     for (const auto &d : b.dispatches) {
-        if (d.managedCopy == ManagedCopyKind::Readback) readback(d.managedBuf);
+        if (d.managedCopy == ManagedCopyKind::Readback) {
+            readback(d.managedBuf);
+            memo.clear();
+        }
         if (d.managedCopy != ManagedCopyKind::None) continue;
-        if (NSError *e = for_each_managed_buffer(d, sync)) return e;
+        if (NSError *e = for_each_managed_buffer(d, memo, sync)) return e;
     }
     for (const auto &c : b.copies) {
         if (c.managedCopy == ManagedCopyKind::Readback) readback(c.srcBuf);
@@ -210,8 +226,9 @@ inline NSError * _Nullable resolve_managed_copies(
             if (!batch.dispatches.empty() || !batch.copies.empty() || !batch.fills.empty() ||
                 batch.kind == ExecBatchKind::AsyncWork)
                 if (NSError *e = useRetained()) return e;
+            ManagedUseMemo memo;
             for (const auto &d : batch.dispatches)
-                if (NSError *e = for_each_managed_buffer(d, use)) return e;
+                if (NSError *e = for_each_managed_buffer(d, memo, use)) return e;
             for (const auto &f : batch.fills)
                 if (NSError *e = use(f.dstBuf, true)) return e;
             std::vector<BlitCopyItem> kept;

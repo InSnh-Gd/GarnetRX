@@ -2727,7 +2727,31 @@ static void test_gpu_wait_progress() {
     CHECK(run(50000000ull, 9, 0, 0) == 0 && slices == 1 && busy, "GpuWait: a short timeout stays exact");
 }
 
+static void test_managed_use_memo() {
+    using Use = ManagedUseMemo::Use;
+    static const char bufs[40] = {};
+    ManagedUseMemo memo;
+    CHECK(memo.seen(&bufs[0]) == Use::None, "ManagedUseMemo: an unknown buffer is checked");
+    memo.record(&bufs[0], Use::Read);
+    memo.record(&bufs[1], Use::Unmanaged);
+    CHECK(memo.seen(&bufs[0]) == Use::Read && memo.seen(&bufs[1]) == Use::Unmanaged,
+          "ManagedUseMemo: each buffer keeps its own access");
+    memo.record(&bufs[0], Use::Write);
+    CHECK(memo.seen(&bufs[0]) == Use::Write, "ManagedUseMemo: a write replaces an earlier read");
+    memo.clear();
+    CHECK(memo.seen(&bufs[0]) == Use::None && memo.seen(&bufs[1]) == Use::None,
+          "ManagedUseMemo: after a readback every write is marked again");
+    bool wrong = false;
+    for (int i = 0; i < 40; ++i) memo.record(&bufs[i], (i & 1) ? Use::Write : Use::Read);
+    for (int i = 0; i < 40; ++i) {
+        const Use u = memo.seen(&bufs[i]);
+        wrong |= u != Use::None && u != ((i & 1) ? Use::Write : Use::Read);
+    }
+    CHECK(!wrong && memo.seen(&bufs[39]) == Use::Write, "ManagedUseMemo: a full table forgets, never mixes up");
+}
+
 int main() {
+    test_managed_use_memo();
     test_enqueue_order();
     test_gpu_wait_progress();
     test_zero_alloc_hot_path();
