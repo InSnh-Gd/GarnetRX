@@ -1057,6 +1057,17 @@ bool probeDpDualModeLine(GarnetDriver *drv, uint32_t lineIdx, bool isDpFallback,
     return out->passiveDpPlus;
 }
 
+void clearHdmiSinkFrlForShutdown(GarnetDriver *drv, uint32_t ddcLine) {
+    if (!drv) return;
+    HdmiLeaseHolder lease;
+    HdmiAuditTag audit { "hdmi-s5-sink", drv, &lease };
+    rdna4hdmi::HdmiHw ops {};
+    ops.cookie    = &audit;
+    ops.scdcWrite = hdmi_scdc_write_bytes;
+    rdna4hdmi::clear_sink_frl_config(ops, ddcLine);
+    lease.release();
+}
+
 bool quiesceHdmiFrlForShutdown(GarnetDriver *drv,
                                const rdna4hdmi::HdmiRoute &route,
                                bool odmCombined,

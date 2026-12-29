@@ -3674,6 +3674,14 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 	return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, (gen0 | aviBits) & ~hdrBits);
 }
 
+// Return the sink to TMDS: it keeps its FRL state over a warm restart, and firmware sends TMDS.
+inline void clear_sink_frl_config(const HdmiHw &hw, uint32_t ddcLine) {
+	if (!hw.scdcWrite) return;
+	const uint8_t zero = 0u;
+	(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcConfig1, &zero, 1u);
+	(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcTmdsConfig, &zero, 1u);
+}
+
 // Cleanly exit HDMI 2.1 HPO FRL and clear sink SCDC Config_1 / TMDS_Config on S5
 // shutdown or warm restart so UEFI GOP / BIOS POST / OpenCore boot on a DIO TMDS
 // link instead of hitting a black screen against a sink latched in FRL mode.
@@ -3707,11 +3715,7 @@ inline bool quiesce_hdmi_frl_for_shutdown(const HdmiHw &hw,
 	(void)rdna4hdmifrl::configure_hdmi_hpo_dsc(
 	    msHw, route.otg, route.otg, false, nullptr, hasPartner, partnerPipe);
 
-	if (hw.scdcWrite) {
-		const uint8_t zero = 0u;
-		(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcConfig1, &zero, 1u);
-		(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &zero, 1u);
-	}
+	clear_sink_frl_config(hw, route.ddcLine);
 
 	// Stop OTG immediately and return OTG_OUT_MUX to DIO so VBIOS/UEFI GOP sees clean DIO state.
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff,

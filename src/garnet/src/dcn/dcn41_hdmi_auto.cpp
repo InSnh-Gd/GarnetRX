@@ -2911,7 +2911,22 @@ void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk) {
 	}
 
 	if (mmioOk && owner) {
+		uint8_t frlDdcLines[kMaxSecondarySlots] {};
+		uint32_t frlCount = 0u;
+		if (gAutoLock) {
+			IOLockLock(gAutoLock);
+			for (const ActiveSecondarySlot &sl : gActiveSlots) {
+				if (sl.active && !sl.route.isDp &&
+				    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl) {
+					frlDdcLines[frlCount++] = sl.route.ddcLine;
+				}
+			}
+			IOLockUnlock(gAutoLock);
+		}
 		teardown_active_secondary(owner, /*refreshPipes=*/false, /*forPowerEvent=*/true);
+		for (uint32_t i = 0u; i < frlCount; ++i) {
+			clearHdmiSinkFrlForShutdown(owner, frlDdcLines[i]);
+		}
 	} else {
 		teardown_active_secondary(nullptr, /*refreshPipes=*/false, /*forPowerEvent=*/true);
 	}
