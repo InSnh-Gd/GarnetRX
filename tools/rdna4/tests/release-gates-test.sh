@@ -81,9 +81,14 @@ verify_release_recover_efi_policy 0 0 0
 expect_fail "GARNET_ALLOW_NO_RECOVER_EFI=1" verify_release_recover_efi_policy 1 0 0
 expect_fail "GARNET_ALLOW_NO_RECOVER_EFI must be 0 or 1" verify_release_recover_efi_policy 1 1 bad
 
-# 5. Clean pinned mesa_rev / m2v_rev under RDNA4_RELEASE=1
+# 5. Clean pinned mesa_rev / m2v_rev under RDNA4_RELEASE=1 and pure-native default backend
 sha=0123456789abcdef0123456789abcdef01234567
+[ "$(resolve_metal_backend "")" = native ]
+[ "$(resolve_metal_backend native)" = native ]
+[ "$(resolve_metal_backend m2v)" = m2v ]
+expect_fail "GARNET_METAL_BACKEND must be native or m2v" resolve_metal_backend invalid
 verify_release_dep_revs 1 "$sha" 0 "$sha" 0
+verify_release_dep_revs 1 "$sha" 0 unknown 1 native
 verify_release_dep_revs 0 unknown 1 unknown 1
 expect_fail "mesa_rev" verify_release_dep_revs 1 unknown 0 "$sha" 0
 expect_fail "mesa_rev" verify_release_dep_revs 1 "$sha" 1 "$sha" 0

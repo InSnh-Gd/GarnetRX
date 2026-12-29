@@ -15,6 +15,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -28,7 +29,15 @@ RELEASE_TARGETS = {
 }
 RELEASE_FIRMWARE_LICENSE = "LICENSE.amdgpu"
 RELEASE_VULKAN_LIB = (
+    "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib"
+)
+LEGACY_RELEASE_VULKAN_LIB = (
     "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
+)
+PURE_NATIVE_FORBIDDEN_METAL_MEMBERS = (
+    "libvulkan_radeon.dylib",
+    "libgarnet_m2vrt.dylib",
+    "libgarnetxlate.dylib",
 )
 
 
@@ -1141,6 +1150,29 @@ def _refuse_development_metal_bundle(bundle_tar):
     print("WARNING: " + message + " (GARNET_ALLOW_DEV_BUNDLE=1)", file=sys.stderr)
 
 
+def _verify_metal_bundle_tar(bundle_tar, metal_backend):
+    _refuse_development_metal_bundle(bundle_tar)
+    if not tarfile.is_tarfile(bundle_tar):
+        return
+    with tarfile.open(bundle_tar, "r:*") as tf:
+        names = [m.name.lstrip("./") for m in tf.getmembers()]
+    if "GarnetMetal.bundle/Contents/MacOS/GarnetMetal" not in names:
+        raise IdentityError("{} missing GarnetMetal.bundle/Contents/MacOS/GarnetMetal".format(bundle_tar.name))
+    for name in names:
+        base = Path(name).name
+        if base == "libgarnetxlate.dylib":
+            raise IdentityError("{} contains forbidden retired libgarnetxlate.dylib".format(bundle_tar.name))
+        if metal_backend != "m2v":
+            if base in PURE_NATIVE_FORBIDDEN_METAL_MEMBERS:
+                raise IdentityError(
+                    "pure-native {} must not bundle {}".format(bundle_tar.name, base)
+                )
+            if "/Contents/Resources/spvcache" in name or name.endswith("/spvcache"):
+                raise IdentityError(
+                    "pure-native {} must not bundle legacy spvcache: {}".format(bundle_tar.name, name)
+                )
+
+
 def command_verify_release_payload(args):
     payload = Path(args.payload).resolve()
     if not payload.is_dir():
@@ -1230,6 +1262,7 @@ def command_verify_release_payload(args):
         "layout-fingerprint.json",
         "variants/index.json",
         "optional/vulkan/radeon_icd.x86_64.json",
+        "optional/vulkan/libvulkan_radeon.dylib",
         "optional/vulkan/radv-app.sh",
         "LOCAL-SOURCE-MANIFEST.txt",
     )
@@ -1237,7 +1270,10 @@ def command_verify_release_payload(args):
         p = payload / rel
         if not p.is_file() or p.stat().st_size == 0 and rel not in ("default-app-denylist.txt",):
             raise IdentityError("missing or empty required release file: {}".format(rel))
-    _refuse_development_metal_bundle(payload / "GarnetMetal.bundle.tar")
+    metal_backend = manifest_kv.get("METAL_BACKEND", "native")
+    if metal_backend not in ("native", "m2v"):
+        raise IdentityError("unexpected MANIFEST.txt METAL_BACKEND: {!r}".format(metal_backend))
+    _verify_metal_bundle_tar(payload / "GarnetMetal.bundle.tar", metal_backend)
     if (payload / "GarnetAccel.kext").exists():
         raise IdentityError("Release payload must place GarnetAccel.kext under variants/<shortId>/ only")
 

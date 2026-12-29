@@ -632,7 +632,7 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertNotEqual(self.run_cli("vadriver", str(bad_id)).returncode, 0)
 
         sym_res_link = va_bundle / "Contents/Resources/link.dylib"
-        sym_res_link.symlink_to("/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib")
+        sym_res_link.symlink_to("/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib")
         self.assertNotEqual(self.run_cli("vadriver", str(va_bundle)).returncode, 0)
         sym_res_link.unlink()
 
@@ -889,7 +889,7 @@ class BuildIdentityTests(unittest.TestCase):
                 {
                     "file_format_version": "1.0.1",
                     "ICD": {
-                        "library_path": "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
+                        "library_path": "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib",
                         "api_version": "1.4.305",
                         "is_portability_driver": False,
                     },
@@ -899,6 +899,7 @@ class BuildIdentityTests(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
+        (payload / "optional" / "vulkan" / "libvulkan_radeon.dylib").write_bytes(b"standalone-radv-fixture\n")
         (payload / "optional" / "vulkan" / "radv-app.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
         (payload / "LICENSE.amdgpu").write_text("AMD firmware license fixture\n", encoding="utf-8")
         (payload / "default-app-denylist.txt").write_text("# default empty\n", encoding="utf-8")
@@ -1620,6 +1621,7 @@ class BuildIdentityTests(unittest.TestCase):
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/libgarnetopencl.dylib"',
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/clspv"',
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/afmf/libgarnet_afmf_layer.dylib"',
+            '"$payload/optional/vulkan/libvulkan_radeon.dylib"',
             'sign-with-anchor.sh" \\\n            "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetVADriver.bundle"',
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetZinkGLDriver.bundle"',
             'verify_ca_signed "$bundle"',
@@ -1653,6 +1655,7 @@ class BuildIdentityTests(unittest.TestCase):
             '$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib',
             '$EMBEDDED_PAYLOAD/optional/opencl/clspv',
             '$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib',
+            '$EMBEDDED_PAYLOAD/optional/vulkan/libvulkan_radeon.dylib',
             '$EMBEDDED_PAYLOAD/garnettest',
             '$EMBEDDED_PAYLOAD/optional/gl',
             'verify_ca_signed_target "$METAL_AUDIT/GarnetMetal.bundle"',
@@ -1877,6 +1880,50 @@ class BuildIdentityTests(unittest.TestCase):
 
         # Omitting GarnetZinkGLDriver.bundle while optional/gl is shipped must fail closed.
         shutil.rmtree(zink_bundle)
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+
+    def test_verify_release_payload_pure_native_zero_vulkan_and_standalone_radv(self):
+        import tarfile
+
+        payload = self._make_release_payload(self.root / "pure-native-rel")
+        stage = self.root / "pure-native-stage"
+        bundle = stage / "GarnetMetal.bundle"
+        (bundle / "Contents/MacOS").mkdir(parents=True)
+        (bundle / "Contents/Resources").mkdir(parents=True)
+        (bundle / "Contents/Info.plist").write_bytes(b"plist\n")
+        (bundle / "Contents/MacOS/GarnetMetal").write_bytes(b"pure-native-bin\n")
+        (bundle / "Contents/MacOS/libgarnetvt.dylib").write_bytes(b"vt-bridge\n")
+
+        def pack_bundle():
+            with tarfile.open(payload / "GarnetMetal.bundle.tar", "w") as tf:
+                tf.add(bundle, arcname="GarnetMetal.bundle")
+            self._write_sha256sums(payload)
+
+        pack_bundle()
+        ok = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # Pure-native GarnetMetal.bundle.tar must reject bundled Vulkan/m2vrt/spvcache.
+        for bad_rel in (
+            "Contents/Resources/libvulkan_radeon.dylib",
+            "Contents/Resources/libgarnet_m2vrt.dylib",
+            "Contents/Resources/libgarnetxlate.dylib",
+            "Contents/Resources/spvcache/shader.spv",
+        ):
+            bad_path = bundle / bad_rel
+            bad_path.parent.mkdir(parents=True, exist_ok=True)
+            bad_path.write_bytes(b"forbidden\n")
+            pack_bundle()
+            res = self.run_cli("verify-release-payload", str(payload))
+            self.assertNotEqual(res.returncode, 0, f"expected failure for {bad_rel}")
+            bad_path.unlink()
+            if bad_path.parent.name == "spvcache":
+                bad_path.parent.rmdir()
+
+        pack_bundle()
+        # Removing standalone optional/vulkan/libvulkan_radeon.dylib must fail closed.
+        (payload / "optional/vulkan/libvulkan_radeon.dylib").unlink()
         self._write_sha256sums(payload)
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
 

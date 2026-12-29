@@ -232,6 +232,7 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         "$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib" \
         "$EMBEDDED_PAYLOAD/optional/opencl/clspv" \
         "$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/vulkan/libvulkan_radeon.dylib" \
         "$EMBEDDED_PAYLOAD/optional/vulkan/libvulkan.1.dylib" \
         "$EMBEDDED_PAYLOAD/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib" \
         "$EMBEDDED_PAYLOAD/optional/gl/garnet-gl-test"; do

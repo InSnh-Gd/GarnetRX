@@ -61,6 +61,14 @@ resolve_vk_include_dir() {
 resolve_vk_layer_include_dir() {
     resolve_vk_header_dir vulkan/vk_layer.h "$@"
 }
+resolve_metal_backend() {
+    local raw=${1:-}
+    case "$raw" in
+        ''|native) printf 'native\n' ;;
+        m2v) printf 'm2v\n' ;;
+        *) fail "GARNET_METAL_BACKEND must be native or m2v: $raw" ;;
+    esac
+}
 resolve_build_va_gva() {
     local release_mode=$1 requested=${2:-}
     case "$requested" in
@@ -208,12 +216,14 @@ verify_release_fsr3_policy() {
     fi
 }
 verify_release_dep_revs() {
-    local release_mode=$1 mesa_rev=$2 mesa_dirty=$3 m2v_rev=$4 m2v_dirty=$5
+    local release_mode=$1 mesa_rev=$2 mesa_dirty=$3 m2v_rev=$4 m2v_dirty=$5 backend=${6:-m2v}
     if [ "$release_mode" = 1 ]; then
         [ "$mesa_rev" != unknown ] && [ "$mesa_dirty" = 0 ] \
             || fail "RDNA4_RELEASE=1 requires clean pinned mesa_rev (got mesa_rev=$mesa_rev, dirty=$mesa_dirty)"
-        [ "$m2v_rev" != unknown ] && [ "$m2v_dirty" = 0 ] \
-            || fail "RDNA4_RELEASE=1 requires clean pinned m2v_rev (got m2v_rev=$m2v_rev, dirty=$m2v_dirty)"
+        if [ "$backend" = m2v ]; then
+            [ "$m2v_rev" != unknown ] && [ "$m2v_dirty" = 0 ] \
+                || fail "RDNA4_RELEASE=1 requires clean pinned m2v_rev (got m2v_rev=$m2v_rev, dirty=$m2v_dirty)"
+        fi
     fi
 }
 verify_release_clean_tree() {
@@ -424,7 +434,7 @@ verify_va_gva_bundle_layout() {
     links=$(find "$bundle_dir" -type l -print)
     [ -z "$links" ] || fail "GarnetVADriver.bundle must not contain symlinks: $links"
     dup=$(find "$bundle_dir" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnet_m2vrt.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
-    [ -z "$dup" ] || fail "GarnetVADriver.bundle must load shared GarnetMetal.bundle RADV instead of bundling duplicate dylib: $dup"
+    [ -z "$dup" ] || fail "GarnetVADriver.bundle must load shared /Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib instead of bundling duplicate dylib: $dup"
 }
 resolve_zink_gallium_dylib() {
     local dir=$1 cand
@@ -946,6 +956,16 @@ EOF
         fail 'resolve_opt_lto_passthrough accepted invalid mode'
     fi
     printf 'build-all opt/pgo passthrough self-check passed\n'
+    [ "$(resolve_metal_backend "")" = native ] \
+        || fail 'resolve_metal_backend default must be native'
+    [ "$(resolve_metal_backend native)" = native ] \
+        || fail 'resolve_metal_backend must accept native'
+    [ "$(resolve_metal_backend m2v)" = m2v ] \
+        || fail 'resolve_metal_backend must accept m2v'
+    if (resolve_metal_backend bogus) >/dev/null 2>&1; then
+        fail 'resolve_metal_backend accepted invalid backend'
+    fi
+    printf 'build-all metal backend selector self-check passed\n'
     mkdir -p "$work/ca-ok.bundle/Contents/MacOS" "$work/ca-ok.bundle/Contents/Resources"
     printf 'ca\n' > "$work/ca-ok.bundle/Contents/MacOS/GarnetMetal"
     printf 'ca\n' > "$work/ca-ok.bundle/Contents/MacOS/libgarnetvt.dylib"
@@ -1053,6 +1073,7 @@ case "$RDNA4_BUILD_PCIBARCOMPAT" in
     0|1) ;;
     *) fail "RDNA4_BUILD_PCIBARCOMPAT must be 0 or 1: $RDNA4_BUILD_PCIBARCOMPAT";;
 esac
+GARNET_METAL_BACKEND=$(resolve_metal_backend "${GARNET_METAL_BACKEND:-}")
 if [ -n "${GARNET_RADV_LIB:-}" ]; then
     require_file GARNET_RADV_LIB "$GARNET_RADV_LIB"
     GARNET_RADV_LIB=$(absolute_file "$GARNET_RADV_LIB")
@@ -1065,16 +1086,30 @@ if [ -n "${GARNET_MESA_SRC:-}" ]; then
         dep_checkout "$GARNET_MESA_SRC" "$MESA_COMMIT"
     fi
 fi
-if [ -n "${GARNET_M2VRT_LIB:-}" ]; then
-    GARNET_XLATE_LIB="$GARNET_M2VRT_LIB"
-fi
-if [ -n "${GARNET_XLATE_LIB:-}" ]; then
-    require_file GARNET_M2VRT_LIB "$GARNET_XLATE_LIB"
-    GARNET_XLATE_LIB=$(absolute_file "$GARNET_XLATE_LIB")
-    GARNET_M2VRT_LIB="$GARNET_XLATE_LIB"
+if [ "$GARNET_METAL_BACKEND" = native ]; then
+    require_dir 'GARNET_NATIVEMETAL_SRC (required for pure-native GarnetMetal.bundle)' "${GARNET_NATIVEMETAL_SRC:-}"
+    GARNET_NATIVEMETAL_SRC=$(cd "$GARNET_NATIVEMETAL_SRC" && pwd -P)
+    if [ -n "${NATIVEMETAL_AMD_COMMIT:-}" ]; then
+        dep_checkout "$GARNET_NATIVEMETAL_SRC" "$NATIVEMETAL_AMD_COMMIT"
+    fi
+    if [ -n "${GARNET_MESA_BUILD_DIR:-}" ]; then
+        require_dir GARNET_MESA_BUILD_DIR "$GARNET_MESA_BUILD_DIR"
+        GARNET_MESA_BUILD_DIR=$(cd "$GARNET_MESA_BUILD_DIR" && pwd -P)
+    else
+        require_dir 'GARNET_MESA_SRC (required to build zero-libvtn Mesa NIR/ACO archives)' "${GARNET_MESA_SRC:-}"
+    fi
 else
-    require_dir 'GARNET_M2V_SRC (or set GARNET_M2VRT_LIB)' "${GARNET_M2V_SRC:-}"
-    GARNET_M2V_SRC=$(cd "$GARNET_M2V_SRC" && pwd -P)
+    if [ -n "${GARNET_M2VRT_LIB:-}" ]; then
+        GARNET_XLATE_LIB="$GARNET_M2VRT_LIB"
+    fi
+    if [ -n "${GARNET_XLATE_LIB:-}" ]; then
+        require_file GARNET_M2VRT_LIB "$GARNET_XLATE_LIB"
+        GARNET_XLATE_LIB=$(absolute_file "$GARNET_XLATE_LIB")
+        GARNET_M2VRT_LIB="$GARNET_XLATE_LIB"
+    else
+        require_dir 'GARNET_M2V_SRC (or set GARNET_M2VRT_LIB)' "${GARNET_M2V_SRC:-}"
+        GARNET_M2V_SRC=$(cd "$GARNET_M2V_SRC" && pwd -P)
+    fi
 fi
 if [ -z "${RDNA4_VK_INC:-}" ]; then
     [ -n "${GARNET_MESA_SRC:-}" ] || fail 'Set RDNA4_VK_INC to Vulkan include flags, or set GARNET_MESA_SRC for its include directory'
@@ -1181,12 +1216,33 @@ if [ -n "${GARNET_VT_LIB:-}" ]; then
     require_file GARNET_VT_LIB "$GARNET_VT_LIB"
     GARNET_VT_LIB=$(absolute_file "$GARNET_VT_LIB")
 fi
-verify_release_fsr3_policy "$RDNA4_RELEASE" "${GARNET_FFX_SDK:-}" "${GARNET_FSR3_SHADERS:-}" "$GARNET_ALLOW_NO_FSR3"
-if [ -n "${GARNET_FFX_SDK:-}" ] || [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
-    require_dir GARNET_FFX_SDK "$GARNET_FFX_SDK"
-    require_dir GARNET_FSR3_SHADERS "$GARNET_FSR3_SHADERS"
-    GARNET_FFX_SDK=$(cd "$GARNET_FFX_SDK" && pwd -P)
-    GARNET_FSR3_SHADERS=$(cd "$GARNET_FSR3_SHADERS" && pwd -P)
+if [ "$GARNET_METAL_BACKEND" = m2v ]; then
+    verify_release_fsr3_policy "$RDNA4_RELEASE" "${GARNET_FFX_SDK:-}" "${GARNET_FSR3_SHADERS:-}" "$GARNET_ALLOW_NO_FSR3"
+    if [ -n "${GARNET_FFX_SDK:-}" ] || [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
+        require_dir GARNET_FFX_SDK "$GARNET_FFX_SDK"
+        require_dir GARNET_FSR3_SHADERS "$GARNET_FSR3_SHADERS"
+        GARNET_FFX_SDK=$(cd "$GARNET_FFX_SDK" && pwd -P)
+        GARNET_FSR3_SHADERS=$(cd "$GARNET_FSR3_SHADERS" && pwd -P)
+    fi
+else
+    if [ -n "${GARNET_FFX_SDK:-}" ]; then
+        require_dir GARNET_FFX_SDK "$GARNET_FFX_SDK"
+        GARNET_FFX_SDK=$(cd "$GARNET_FFX_SDK" && pwd -P)
+    elif [ "$RDNA4_RELEASE" = 1 ] && [ "$GARNET_ALLOW_NO_FSR3" != 1 ]; then
+        fail 'RDNA4_RELEASE=1 requires GARNET_FFX_SDK (set GARNET_ALLOW_NO_FSR3=1 only for explicit dev/CI opt-out)'
+    fi
+    if [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
+        require_dir GARNET_FSR3_SHADERS "$GARNET_FSR3_SHADERS"
+        GARNET_FSR3_SHADERS=$(cd "$GARNET_FSR3_SHADERS" && pwd -P)
+    fi
+    if [ -n "${GARNET_BVH8_NIR_BUNDLE:-}" ]; then
+        require_file GARNET_BVH8_NIR_BUNDLE "$GARNET_BVH8_NIR_BUNDLE"
+        GARNET_BVH8_NIR_BUNDLE=$(absolute_file "$GARNET_BVH8_NIR_BUNDLE")
+    fi
+    if [ -n "${GARNET_FSR3_NIR_BUNDLE:-}" ]; then
+        require_file GARNET_FSR3_NIR_BUNDLE "$GARNET_FSR3_NIR_BUNDLE"
+        GARNET_FSR3_NIR_BUNDLE=$(absolute_file "$GARNET_FSR3_NIR_BUNDLE")
+    fi
 fi
 GARNET_OPT_BASELINE=${GARNET_OPT_BASELINE:-0}
 case "$GARNET_OPT_BASELINE" in
@@ -1194,8 +1250,12 @@ case "$GARNET_OPT_BASELINE" in
     *) fail "GARNET_OPT_BASELINE must be 0 or 1: $GARNET_OPT_BASELINE" ;;
 esac
 GARNET_LTO_MODE=$(resolve_opt_lto_passthrough "$GARNET_OPT_BASELINE" "${GARNET_LTO_MODE:-thin}")
-GARNET_PGO=$(resolve_release_pgo_mode "$RDNA4_RELEASE" "$GARNET_OPT_BASELINE" "${GARNET_PGO:-}" "$GARNET_ALLOW_NO_PGO")
-verify_release_pgo_profdata "$RDNA4_RELEASE" "$GARNET_PGO" "${GARNET_PGO_DIR:-}" "$GARNET_ALLOW_NO_PGO"
+if [ "$GARNET_METAL_BACKEND" = m2v ]; then
+    GARNET_PGO=$(resolve_release_pgo_mode "$RDNA4_RELEASE" "$GARNET_OPT_BASELINE" "${GARNET_PGO:-}" "$GARNET_ALLOW_NO_PGO")
+    verify_release_pgo_profdata "$RDNA4_RELEASE" "$GARNET_PGO" "${GARNET_PGO_DIR:-}" "$GARNET_ALLOW_NO_PGO"
+else
+    GARNET_PGO=off
+fi
 GARNET_METAL_PGO=$(resolve_opt_pgo_mode GARNET_METAL_PGO "$GARNET_OPT_BASELINE" "${GARNET_METAL_PGO:-off}")
 # build.sh consumes a whitespace-separated flag string, without shell re-parsing.
 read -r -a vk_flags <<< "$RDNA4_VK_INC"
@@ -1275,28 +1335,32 @@ python3 "$helper" local-source --repo "$repo" \
     || fail 'cannot record deterministic local source snapshot'
 
 metal_cache="$repo/src/garnet-metal/spvcache"
-require_dir 'Metal shader cache' "$metal_cache"
-# Empty spvcache is valid under ABI v4 (WindowServer translates in-process); when populated,
-# verify every .spv/.v.spv/.f.spv has a matching .meta.json and vice versa.
-metal_spv_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.spv' | wc -l | tr -d ' ')
-metal_meta_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
-while IFS= read -r spv_file; do
-    [ -z "$spv_file" ] && continue
-    stem=${spv_file%.v.spv}
-    stem=${stem%.f.spv}
-    stem=${stem%.spv}
-    [ -f "$stem.meta.json" ] || fail "Metal shader cache entry missing metadata: $spv_file"
-done < <(find "$metal_cache" -maxdepth 1 -type f -name '*.spv')
-while IFS= read -r meta_file; do
-    [ -z "$meta_file" ] && continue
-    stem=${meta_file%.meta.json}
-    [ -f "$stem.spv" ] || [ -f "$stem.v.spv" ] || fail "Metal shader cache metadata missing SPIR-V: $meta_file"
-done < <(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json')
-if [ "$metal_meta_count" -gt 0 ]; then
-    read -r expected_spv_abi expected_spv_wmma < <(
-        resolve_xlate_expected_versions "$repo/src/garnet-metal/garnet_m2vrt_bind.h" "${GARNET_M2V_SRC:-}"
-    ) || fail 'cannot resolve expected translator ABI/WMMA versions for spvcache validation'
-    verify_spvcache_metadata "$RDNA4_RELEASE" "$metal_cache" "$expected_spv_abi" "$expected_spv_wmma"
+metal_spv_count=0
+metal_meta_count=0
+if [ "$GARNET_METAL_BACKEND" = m2v ]; then
+    require_dir 'Metal shader cache' "$metal_cache"
+    # Empty spvcache is valid under ABI v4 (WindowServer translates in-process); when populated,
+    # verify every .spv/.v.spv/.f.spv has a matching .meta.json and vice versa.
+    metal_spv_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.spv' | wc -l | tr -d ' ')
+    metal_meta_count=$(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
+    while IFS= read -r spv_file; do
+        [ -z "$spv_file" ] && continue
+        stem=${spv_file%.v.spv}
+        stem=${stem%.f.spv}
+        stem=${stem%.spv}
+        [ -f "$stem.meta.json" ] || fail "Metal shader cache entry missing metadata: $spv_file"
+    done < <(find "$metal_cache" -maxdepth 1 -type f -name '*.spv')
+    while IFS= read -r meta_file; do
+        [ -z "$meta_file" ] && continue
+        stem=${meta_file%.meta.json}
+        [ -f "$stem.spv" ] || [ -f "$stem.v.spv" ] || fail "Metal shader cache metadata missing SPIR-V: $meta_file"
+    done < <(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json')
+    if [ "$metal_meta_count" -gt 0 ]; then
+        read -r expected_spv_abi expected_spv_wmma < <(
+            resolve_xlate_expected_versions "$repo/src/garnet-metal/garnet_m2vrt_bind.h" "${GARNET_M2V_SRC:-}"
+        ) || fail 'cannot resolve expected translator ABI/WMMA versions for spvcache validation'
+        verify_spvcache_metadata "$RDNA4_RELEASE" "$metal_cache" "$expected_spv_abi" "$expected_spv_wmma"
+    fi
 fi
 record_input MKSDK "$MKSDK"
 record_input GARNET_LAYOUT_OUT "$GARNET_LAYOUT_OUT"
@@ -1304,7 +1368,9 @@ record_input GARNET_KC_WORK "$GARNET_KC_WORK"
 if [ -n "${GARNET_MESA_SRC:-}" ]; then
     record_input GARNET_MESA_SRC "$GARNET_MESA_SRC"
 fi
-if [ -z "${GARNET_XLATE_LIB:-}" ]; then
+if [ "$GARNET_METAL_BACKEND" = native ]; then
+    record_input GARNET_NATIVEMETAL_SRC "$GARNET_NATIVEMETAL_SRC"
+elif [ -z "${GARNET_XLATE_LIB:-}" ]; then
     record_input GARNET_M2V_SRC "$GARNET_M2V_SRC" --exclude target
 fi
 if [ -n "${RDNA4_EXTRA_VARIANTS_DIR:-}" ]; then
@@ -1312,6 +1378,8 @@ if [ -n "${RDNA4_EXTRA_VARIANTS_DIR:-}" ]; then
 fi
 if [ -n "${GARNET_FFX_SDK:-}" ]; then
     record_input GARNET_FFX_SDK "$GARNET_FFX_SDK"
+fi
+if [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
     record_input GARNET_FSR3_SHADERS "$GARNET_FSR3_SHADERS"
 fi
 if [ -n "${GARNET_GLFW_SRC:-}" ]; then
@@ -1337,16 +1405,21 @@ if [ -z "${GARNET_RADV_LIB:-}" ]; then
 else
     bash "$repo/tools/rdna4/radv-guard.sh" verify "$repo" "$GARNET_RADV_LIB"
 fi
-if [ -z "${GARNET_XLATE_LIB:-}" ]; then
-    GARNET_XLATE_LIB=$(GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
-        GARNET_LTO_MODE="$GARNET_LTO_MODE" \
-        GARNET_PGO="$GARNET_PGO" \
-        GARNET_PGO_DIR="${GARNET_PGO_DIR:-}" \
-        bash "$repo/tools/rdna4/build-m2vrt.sh" "$GARNET_M2V_SRC" "$work/m2vrt")
+if [ "$GARNET_METAL_BACKEND" = m2v ]; then
+    if [ -z "${GARNET_XLATE_LIB:-}" ]; then
+        GARNET_XLATE_LIB=$(GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
+            GARNET_LTO_MODE="$GARNET_LTO_MODE" \
+            GARNET_PGO="$GARNET_PGO" \
+            GARNET_PGO_DIR="${GARNET_PGO_DIR:-}" \
+            bash "$repo/tools/rdna4/build-m2vrt.sh" "$GARNET_M2V_SRC" "$work/m2vrt")
+    else
+        bash "$repo/tools/rdna4/m2vrt-guard.sh" verify "$repo" "$GARNET_XLATE_LIB"
+    fi
+    GARNET_M2VRT_LIB="$GARNET_XLATE_LIB"
 else
-    bash "$repo/tools/rdna4/m2vrt-guard.sh" verify "$repo" "$GARNET_XLATE_LIB"
+    GARNET_XLATE_LIB=""
+    GARNET_M2VRT_LIB=""
 fi
-GARNET_M2VRT_LIB="$GARNET_XLATE_LIB"
 if [ -z "${GARNET_VT_LIB:-}" ] && [ "${GARNET_BUILD_VT:-}" != 0 ] \
     && { [ "$RDNA4_RELEASE" = 1 ] || [ "${GARNET_BUILD_VT:-}" = 1 ]; } \
     && [ -f "$repo/src/garnet-vt/Makefile" ]; then
@@ -1485,12 +1558,14 @@ m2v_rev=unknown; m2v_dirty=unknown
 if dep_read_rev "$GARNET_RADV_LIB.garnet-rev" mesa; then
     mesa_rev=$REV_COMMIT; mesa_dirty=$REV_DIRTY
 fi
-if dep_read_rev "$GARNET_XLATE_LIB.garnet-rev" metal2vulkan; then
+if [ "$GARNET_METAL_BACKEND" = m2v ] && dep_read_rev "$GARNET_XLATE_LIB.garnet-rev" metal2vulkan; then
     m2v_rev=$REV_COMMIT; m2v_dirty=$REV_DIRTY
 fi
-verify_release_dep_revs "$RDNA4_RELEASE" "$mesa_rev" "$mesa_dirty" "$m2v_rev" "$m2v_dirty"
+verify_release_dep_revs "$RDNA4_RELEASE" "$mesa_rev" "$mesa_dirty" "$m2v_rev" "$m2v_dirty" "$GARNET_METAL_BACKEND"
 record_input GARNET_RADV_LIB "$GARNET_RADV_LIB"
-record_input GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
+if [ "$GARNET_METAL_BACKEND" = m2v ]; then
+    record_input GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
+fi
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     record_input GARNET_VT_LIB "$GARNET_VT_LIB"
 fi
@@ -1533,12 +1608,44 @@ fi
 if [ "$GARNET_BUILD_SMC" = 1 ]; then
     make -C "$repo/src/garnet-smc" all "MKSDK=$MKSDK" "BUILD=$work/smc" SIGN=1 >&2
 fi
-SIGN=1 GARNET_SIGN_CA_DIR="" RDNA4_RELEASE="$RDNA4_RELEASE" \
-    GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
-    GARNET_METAL_PGO="$GARNET_METAL_PGO" \
-    GARNET_METAL_PGO_DIR="${GARNET_METAL_PGO_DIR:-}" \
-    GARNET_METAL_ORDER_FILE="${GARNET_METAL_ORDER_FILE:-}" \
-    zsh "$repo/src/garnet-metal/build.sh" >&2
+if [ "$GARNET_METAL_BACKEND" = native ]; then
+    mesa_nir_aco_dir="${GARNET_MESA_BUILD_DIR:-}"
+    if [ -z "$mesa_nir_aco_dir" ]; then
+        GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
+            bash "$repo/tools/rdna4/build-nir-aco.sh" "$GARNET_MESA_SRC" "$work/mesa-nir-aco" --mode release >&2
+        mesa_nir_aco_dir="$work/mesa-nir-aco/release"
+    fi
+    native_metal_args=(
+        --out-dir "$work/native-metal"
+        --mesa-src "$GARNET_MESA_SRC"
+        --mesa-build-dir "$mesa_nir_aco_dir"
+        --native-metal-dir "$GARNET_NATIVEMETAL_SRC"
+        --mode release
+    )
+    [ -z "${GARNET_VT_LIB:-}" ] || native_metal_args+=(--vt-lib "$GARNET_VT_LIB")
+    [ -z "${GARNET_FFX_SDK:-}" ] || native_metal_args+=(--fsr3-sdk "$GARNET_FFX_SDK")
+    [ -z "${GARNET_BVH8_NIR_BUNDLE:-}" ] || native_metal_args+=(--bvh8-bundle "$GARNET_BVH8_NIR_BUNDLE")
+    [ -z "${GARNET_FSR3_NIR_BUNDLE:-}" ] || native_metal_args+=(--fsr3-bundle "$GARNET_FSR3_NIR_BUNDLE")
+    (
+        unset GARNET_RADV_LIB GARNET_M2VRT_LIB GARNET_XLATE_LIB
+        SIGN=1 GARNET_SIGN_CA_DIR="" \
+            GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
+            GARNET_LTO_MODE="$GARNET_LTO_MODE" \
+            GARNET_ALLOW_NO_FSR3="$GARNET_ALLOW_NO_FSR3" \
+            GARNET_ALLOW_NO_BVH8="${GARNET_ALLOW_NO_BVH8:-0}" \
+            GARNET_BUILD_UUID="$GARNET_BUILD_UUID" \
+            bash "$repo/tools/rdna4/build-native-metal.sh" "${native_metal_args[@]}"
+    ) >&2
+    metal_bundle_tar_src="$work/native-metal/GarnetMetal.bundle.tar"
+else
+    SIGN=1 GARNET_SIGN_CA_DIR="" RDNA4_RELEASE="$RDNA4_RELEASE" \
+        GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
+        GARNET_METAL_PGO="$GARNET_METAL_PGO" \
+        GARNET_METAL_PGO_DIR="${GARNET_METAL_PGO_DIR:-}" \
+        GARNET_METAL_ORDER_FILE="${GARNET_METAL_ORDER_FILE:-}" \
+        zsh "$repo/src/garnet-metal/build.sh" >&2
+    metal_bundle_tar_src="$repo/src/garnet-metal/build/GarnetMetal.bundle.tar"
+fi
 bash "$repo/tools/rdna4/build-native-tools.sh" "$work/tools" >&2
 
 payload="$out/payload"
@@ -1659,6 +1766,10 @@ if [ -n "$afmf_lib" ]; then
     install -m 755 "$afmf_lib" "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
     install -m 644 "$afmf_json" "$payload/optional/afmf/garnet_afmf_layer.json"
 fi
+mkdir -p "$payload/optional/vulkan"
+install -m 755 "$GARNET_RADV_LIB" "$payload/optional/vulkan/libvulkan_radeon.dylib"
+normalize_dylib_install_name "$payload/optional/vulkan/libvulkan_radeon.dylib"
+codesign --force --sign - "$payload/optional/vulkan/libvulkan_radeon.dylib"
 if [ -n "$vulkan_loader_lib" ]; then
     mkdir -p "$payload/optional/vulkan/garnet-mvk-bridge"
     install -m 755 "$vulkan_loader_lib" "$payload/optional/vulkan/libvulkan.1.dylib"
@@ -1670,7 +1781,7 @@ if [ "$RDNA4_RELEASE" = 1 ] && [ "$GARNET_ALLOW_NO_VULKAN_LOADER" != 1 ]; then
     [ -f "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib" ] && [ ! -L "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib" ] \
         || fail 'RDNA4_RELEASE=1 requires payload optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib (set GARNET_ALLOW_NO_VULKAN_LOADER=1 only for explicit dev/CI opt-out)'
 fi
-cp "$repo/src/garnet-metal/build/GarnetMetal.bundle.tar" "$payload/"
+cp "$metal_bundle_tar_src" "$payload/GarnetMetal.bundle.tar"
 cp "$work/LOCAL-SOURCE-MANIFEST.txt" "$payload/"
 tools=(native-bundle-check mtlprobe-direct garnettest coreml-check)
 for name in "${tools[@]}"; do cp "$work/tools/$name" "$payload/"; done
@@ -1795,15 +1906,26 @@ trap 'rm -rf "$extracted"' EXIT
 tar -xf "$payload/GarnetMetal.bundle.tar" -C "$extracted"
 bundle="$extracted/GarnetMetal.bundle"
 check_identity "$bundle" org.garnet.metal GarnetMetal
-require_file 'Bundled RADV' "$bundle/Contents/Resources/libvulkan_radeon.dylib"
-require_file 'Bundled M2VRT' "$bundle/Contents/Resources/libgarnet_m2vrt.dylib"
 [ ! -e "$bundle/Contents/Resources/libgarnetxlate.dylib" ] && [ ! -L "$bundle/Contents/Resources/libgarnetxlate.dylib" ] \
     || fail 'Forbidden retired libgarnetxlate.dylib found inside GarnetMetal.bundle'
-require_dir 'Bundled Metal shader cache' "$bundle/Contents/Resources/spvcache"
-bundle_spv_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type f -name '*.spv' | wc -l | tr -d ' ')
-bundle_meta_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
-[ "$bundle_spv_count" -eq "$metal_spv_count" ] && [ "$bundle_meta_count" -eq "$metal_meta_count" ] || \
-    fail 'Bundled Metal shader cache does not match its source asset set'
+if [ "$GARNET_METAL_BACKEND" = native ]; then
+    for forbidden_native in \
+        "$bundle/Contents/Resources/libvulkan_radeon.dylib" \
+        "$bundle/Contents/Resources/libgarnet_m2vrt.dylib" \
+        "$bundle/Contents/Resources/spvcache"; do
+        [ ! -e "$forbidden_native" ] && [ ! -L "$forbidden_native" ] \
+            || fail "Pure-native GarnetMetal.bundle must not contain legacy artifact: $forbidden_native"
+    done
+else
+    require_file 'Bundled RADV' "$bundle/Contents/Resources/libvulkan_radeon.dylib"
+    require_file 'Bundled M2VRT' "$bundle/Contents/Resources/libgarnet_m2vrt.dylib"
+    require_dir 'Bundled Metal shader cache' "$bundle/Contents/Resources/spvcache"
+    bundle_spv_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type f -name '*.spv' | wc -l | tr -d ' ')
+    bundle_meta_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
+    [ "$bundle_spv_count" -eq "$metal_spv_count" ] && [ "$bundle_meta_count" -eq "$metal_meta_count" ] || \
+        fail 'Bundled Metal shader cache does not match its source asset set'
+fi
+require_file 'Standalone RADV' "$payload/optional/vulkan/libvulkan_radeon.dylib"
 video_bridge="$bundle/Contents/MacOS/libgarnetvt.dylib"
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     require_file 'Bundled VideoToolbox bridge' "$video_bridge"
@@ -1872,6 +1994,7 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/afmf/libgarnet_afmf_layer.dylib" >&2
     fi
     for vk_dylib in \
+        "$payload/optional/vulkan/libvulkan_radeon.dylib" \
         "$payload/optional/vulkan/libvulkan.1.dylib" \
         "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"; do
         if [ -f "$vk_dylib" ] && [ ! -L "$vk_dylib" ]; then
@@ -1899,19 +2022,26 @@ else
     cp "$GARNET_RADV_LIB" "$work/signed-ref/libvulkan_radeon.dylib"
     normalize_dylib_install_name "$work/signed-ref/libvulkan_radeon.dylib"
     codesign --force --sign - "$work/signed-ref/libvulkan_radeon.dylib"
-    cmp -s "$work/signed-ref/libvulkan_radeon.dylib" "$bundle/Contents/Resources/libvulkan_radeon.dylib" \
-        || fail 'Bundled RADV differs from ad-hoc signed GARNET_RADV_LIB'
-    cp "$GARNET_M2VRT_LIB" "$work/signed-ref/libgarnet_m2vrt.dylib"
-    normalize_dylib_install_name "$work/signed-ref/libgarnet_m2vrt.dylib"
-    codesign --force --sign - "$work/signed-ref/libgarnet_m2vrt.dylib"
-    cmp -s "$work/signed-ref/libgarnet_m2vrt.dylib" "$bundle/Contents/Resources/libgarnet_m2vrt.dylib" \
-        || fail 'Bundled M2VRT differs from ad-hoc signed GARNET_M2VRT_LIB'
+    cmp -s "$work/signed-ref/libvulkan_radeon.dylib" "$payload/optional/vulkan/libvulkan_radeon.dylib" \
+        || fail 'Standalone RADV differs from ad-hoc signed GARNET_RADV_LIB'
+    if [ "$GARNET_METAL_BACKEND" = m2v ]; then
+        cmp -s "$work/signed-ref/libvulkan_radeon.dylib" "$bundle/Contents/Resources/libvulkan_radeon.dylib" \
+            || fail 'Bundled RADV differs from ad-hoc signed GARNET_RADV_LIB'
+        cp "$GARNET_M2VRT_LIB" "$work/signed-ref/libgarnet_m2vrt.dylib"
+        normalize_dylib_install_name "$work/signed-ref/libgarnet_m2vrt.dylib"
+        codesign --force --sign - "$work/signed-ref/libgarnet_m2vrt.dylib"
+        cmp -s "$work/signed-ref/libgarnet_m2vrt.dylib" "$bundle/Contents/Resources/libgarnet_m2vrt.dylib" \
+            || fail 'Bundled M2VRT differs from ad-hoc signed GARNET_M2VRT_LIB'
+    fi
 fi
 record_input OUTPUT_METAL_BUNDLE "$payload/GarnetMetal.bundle.tar"
 record_input OUTPUT_METAL_EXECUTABLE "$bundle/Contents/MacOS/GarnetMetal"
 record_input OUTPUT_METAL_INFO "$bundle/Contents/Info.plist"
-record_input OUTPUT_METAL_RADV "$bundle/Contents/Resources/libvulkan_radeon.dylib"
-record_input OUTPUT_METAL_M2VRT "$bundle/Contents/Resources/libgarnet_m2vrt.dylib"
+record_input OUTPUT_STANDALONE_RADV "$payload/optional/vulkan/libvulkan_radeon.dylib"
+if [ "$GARNET_METAL_BACKEND" = m2v ]; then
+    record_input OUTPUT_METAL_RADV "$bundle/Contents/Resources/libvulkan_radeon.dylib"
+    record_input OUTPUT_METAL_M2VRT "$bundle/Contents/Resources/libgarnet_m2vrt.dylib"
+fi
 if [ -d "$bundle/Contents/Resources/spvcache" ]; then
     record_input OUTPUT_METAL_SPVCACHE "$bundle/Contents/Resources/spvcache"
 fi
@@ -1930,6 +2060,7 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         verify_ca_signed "$payload/$name"
     done
     for vk_dylib in \
+        "$payload/optional/vulkan/libvulkan_radeon.dylib" \
         "$payload/optional/vulkan/libvulkan.1.dylib" \
         "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"; do
         if [ -f "$vk_dylib" ] && [ ! -L "$vk_dylib" ]; then
@@ -2233,7 +2364,9 @@ fi
         printf 'KEXT_SIGNING=strict-verified-after-ad-hoc-fallback\n'
         printf 'USERSPACE_SIGNING=ad-hoc-amfi-0x80\n'
     fi
-    printf 'RADV_INPUT=%s\nXLATE_INPUT=%s\n' "$GARNET_RADV_LIB" "$GARNET_XLATE_LIB"
+    printf 'METAL_BACKEND=%s\n' "$GARNET_METAL_BACKEND"
+    printf 'STANDALONE_RADV_PATH=/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib\n'
+    printf 'RADV_INPUT=%s\nXLATE_INPUT=%s\n' "$GARNET_RADV_LIB" "${GARNET_XLATE_LIB:-none}"
     printf 'DEPS_LOCK=deps/deps.lock\nMESA_COMMIT=%s\nMESA_DIRTY=%s\nM2V_COMMIT=%s\nM2V_DIRTY=%s\n' \
         "$mesa_rev" "$mesa_dirty" "$m2v_rev" "$m2v_dirty"
     for kext_ver_entry in "Garnet:$payload/Garnet.kext" "GarnetAccel:$accel_kext"; do
@@ -2260,7 +2393,7 @@ fi
         printf 'GarnetPCIBarCompat_CFBUNDLEVERSION=%s\n' "$version"
     fi
     if [ -n "$va_gva_bundle" ]; then
-        printf 'BUILD_VA_GVA=1\nVA_GVA_RADV_PATH=/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib\n'
+        printf 'BUILD_VA_GVA=1\nVA_GVA_RADV_PATH=/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib\n'
     else
         printf 'BUILD_VA_GVA=0\n'
     fi

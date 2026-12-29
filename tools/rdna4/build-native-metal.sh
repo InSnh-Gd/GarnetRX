@@ -16,16 +16,22 @@
 #
 # Usage:
 #   build-native-metal.sh --out-dir <dir> [--mesa-src <dir>] [--mesa-build-dir <dir>]
-#                         [--native-metal-dir <dir>] [--nir-bundle <file>]...
-#                         [--fsr3-sdk <dir>] [--mode release|debug] [--dry-run]
+#                         [--native-metal-dir <dir>] [--vt-lib <dylib>]
+#                         [--bvh8-bundle <file>] [--fsr3-bundle <file>]
+#                         [--nir-bundle <file>]... [--fsr3-sdk <dir>]
+#                         [--mode release|debug] [--dry-run]
 #   build-native-metal.sh --self-check
 #
 # Env vars:
 #   GARNET_MESA_SRC           Mesa 27 source checkout (fallback for --mesa-src)
 #   GARNET_MESA_BUILD_DIR     Mesa 27 zero-libvtn build dir (fallback for --mesa-build-dir)
 #   GARNET_NATIVEMETAL_SRC    NativeMetal-AMD checkout (fallback for --native-metal-dir)
+#   GARNET_VT_LIB             Optional thin x86_64 libgarnetvt.dylib (fallback for --vt-lib)
+#   GARNET_BVH8_NIR_BUNDLE    Baked bvh8_gfx12.gmnirb1 bundle (fallback for --bvh8-bundle)
+#   GARNET_FSR3_NIR_BUNDLE    Baked fsr3_gfx12.gmnirb1 bundle (fallback for --fsr3-bundle)
 #   GARNET_FFX_SDK            FidelityFX SDK 2.4.0 checkout (fallback for --fsr3-sdk)
-#   GARNET_ALLOW_NO_FSR3=1    Allow a release build without MetalFX support
+#   GARNET_ALLOW_NO_BVH8=1    Allow a release build without bvh8_gfx12.gmnirb1
+#   GARNET_ALLOW_NO_FSR3=1    Allow a release build without MetalFX support / fsr3_gfx12.gmnirb1
 #   GARNET_OPT_BASELINE=0|1   Omit -march=x86-64-v3 and ThinLTO when 1
 #   GARNET_LTO_MODE=off|thin|full  Override LTO mode (default: thin unless baseline=1)
 #   GARNET_SIGN_CA_DIR=<dir>  Optional AMFIAnchor CA signing directory
@@ -52,7 +58,10 @@ Options:
   --mesa-src <dir>          Mesa 27 source checkout (or GARNET_MESA_SRC)
   --mesa-build-dir <dir>    Mesa 27 zero-libvtn build dir (or GARNET_MESA_BUILD_DIR)
   --native-metal-dir <dir>  NativeMetal-AMD checkout (or GARNET_NATIVEMETAL_SRC)
-  --nir-bundle <file>       Baked GMNIRB1 shader bundle to stage into Resources/ (repeatable)
+  --vt-lib <dylib>          Optional x86_64 libgarnetvt.dylib to sign and stage in Contents/MacOS/
+  --bvh8-bundle <file>      Baked bvh8_gfx12.gmnirb1 to verify and stage into Resources/
+  --fsr3-bundle <file>      Baked fsr3_gfx12.gmnirb1 to verify and stage into Resources/
+  --nir-bundle <file>       Baked GMNIRB1 shader bundle to verify and stage into Resources/ (repeatable)
   --fsr3-sdk <dir>          FidelityFX SDK 2.4.0 checkout or its Kits/FidelityFX folder, needed for
                             MetalFX (or GARNET_FFX_SDK); release builds fail without it
   --mode release|debug      Build profile (default: release)
@@ -90,6 +99,54 @@ validate_export_list() {
         esac
     done < "${exp_file}"
     [ "${count}" -eq 2 ] || fail "export list must contain exactly 2 GarnetDevice ObjC symbols (got ${count})"
+}
+
+# Verify a baked GMNIRB1 shader container: regular non-symlink file, >= 128B header,
+# exact 'GMNIRB1\0' magic, format_version == 1, entry_count > 0, and zero SPIR-V magic.
+verify_gmnirb1_bundle() {
+    local path="$1"
+    [ -f "${path}" ] && [ ! -L "${path}" ] || fail "invalid GMNIRB1 bundle (must be regular non-symlink file): ${path}"
+    python3 - "${path}" <<'PY' || fail "GMNIRB1 verification failed: ${path}"
+import struct, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+data = p.read_bytes()
+if len(data) < 128:
+    sys.stderr.write(f"truncated GMNIRB1 header ({len(data)} bytes < 128): {p}\n")
+    sys.exit(1)
+if data[:8] != b"GMNIRB1\x00":
+    sys.stderr.write(f"invalid GMNIRB1 magic {data[:8]!r}: {p}\n")
+    sys.exit(1)
+fmt_ver, entry_count = struct.unpack_from("<II", data, 8)
+if fmt_ver != 1:
+    sys.stderr.write(f"unsupported GMNIRB1 format version {fmt_ver} (expected 1): {p}\n")
+    sys.exit(1)
+if entry_count == 0 or entry_count > 8192:
+    sys.stderr.write(f"invalid GMNIRB1 entry count {entry_count}: {p}\n")
+    sys.exit(1)
+if len(data) < 128 + entry_count * 128:
+    sys.stderr.write(f"truncated GMNIRB1 TOC ({len(data)} bytes for {entry_count} entries): {p}\n")
+    sys.exit(1)
+# Fail closed if any little-endian or big-endian SPIR-V magic word appears in the container.
+for magic in (b"\x03\x02\x23\x07", b"\x07\x23\x02\x03"):
+    if magic in data:
+        sys.stderr.write(f"forbidden SPIR-V magic found in GMNIRB1 container: {p}\n")
+        sys.exit(1)
+PY
+}
+
+verify_required_nir_bundles() {
+    local mode="$1" res_dir="$2" has_fsr3="$3" allow_no_bvh8="$4" allow_no_fsr3="$5"
+    [ "${mode}" = "release" ] || return 0
+    if [ "${allow_no_bvh8}" != "1" ]; then
+        [ -f "${res_dir}/bvh8_gfx12.gmnirb1" ] \
+            || fail "release mode requires baked bvh8_gfx12.gmnirb1 (--bvh8-bundle / GARNET_BVH8_NIR_BUNDLE / --nir-bundle; set GARNET_ALLOW_NO_BVH8=1 to override)"
+    fi
+    if [ "${has_fsr3}" = "1" ] && [ "${allow_no_fsr3}" != "1" ]; then
+        [ -f "${res_dir}/fsr3_gfx12.gmnirb1" ] \
+            || fail "release mode with FSR3 SDK requires baked fsr3_gfx12.gmnirb1 (--fsr3-bundle / GARNET_FSR3_NIR_BUNDLE / --nir-bundle; set GARNET_ALLOW_NO_FSR3=1 to override)"
+    fi
 }
 
 # Resolve Mesa 27 zero-libvtn static archives from a Mesa build directory.
@@ -308,13 +365,60 @@ run_self_check() {
     # 4. Verify pure-native runtime source discovery in current checkout.
     collect_garnet_native_sources
 
-    # 5. Verify native file size limits, native test registrations, and manifest self-test.
+    # 5. Verify GMNIRB1 bundle validation & release-mode required bundle gates.
+    local mock_nir_dir="${work}/nir-check"
+    mkdir -p "${mock_nir_dir}"
+    python3 - "${mock_nir_dir}" <<'PY'
+import struct, sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+valid = bytearray(256)
+valid[0:8] = b"GMNIRB1\x00"
+struct.pack_into("<II", valid, 8, 1, 1)
+(d / "bvh8_gfx12.gmnirb1").write_bytes(bytes(valid))
+(d / "fsr3_gfx12.gmnirb1").write_bytes(bytes(valid))
+
+bad_magic = bytearray(valid)
+bad_magic[0:8] = b"BADMAG1\x00"
+(d / "bad_magic.gmnirb1").write_bytes(bytes(bad_magic))
+
+bad_spirv = bytearray(valid)
+bad_spirv[200:204] = b"\x03\x02\x23\x07"
+(d / "bad_spirv.gmnirb1").write_bytes(bytes(bad_spirv))
+
+(d / "truncated.gmnirb1").write_bytes(b"GMNIRB1\x00" + b"\x00" * 32)
+PY
+    verify_gmnirb1_bundle "${mock_nir_dir}/bvh8_gfx12.gmnirb1"
+    verify_gmnirb1_bundle "${mock_nir_dir}/fsr3_gfx12.gmnirb1"
+    if (verify_gmnirb1_bundle "${mock_nir_dir}/bad_magic.gmnirb1") 2>/dev/null; then
+        fail "self-check: bad GMNIRB1 magic unexpectedly passed"
+    fi
+    if (verify_gmnirb1_bundle "${mock_nir_dir}/bad_spirv.gmnirb1") 2>/dev/null; then
+        fail "self-check: GMNIRB1 containing SPIR-V magic unexpectedly passed"
+    fi
+    if (verify_gmnirb1_bundle "${mock_nir_dir}/truncated.gmnirb1") 2>/dev/null; then
+        fail "self-check: truncated GMNIRB1 unexpectedly passed"
+    fi
+    verify_required_nir_bundles release "${mock_nir_dir}" 1 0 0
+    rm -f "${mock_nir_dir}/fsr3_gfx12.gmnirb1"
+    if (verify_required_nir_bundles release "${mock_nir_dir}" 1 0 0) 2>/dev/null; then
+        fail "self-check: missing fsr3_gfx12.gmnirb1 unexpectedly passed in release mode"
+    fi
+    verify_required_nir_bundles release "${mock_nir_dir}" 1 0 1
+    rm -f "${mock_nir_dir}/bvh8_gfx12.gmnirb1"
+    if (verify_required_nir_bundles release "${mock_nir_dir}" 0 0 0) 2>/dev/null; then
+        fail "self-check: missing bvh8_gfx12.gmnirb1 unexpectedly passed in release mode"
+    fi
+    verify_required_nir_bundles release "${mock_nir_dir}" 0 1 0
+
+    # 6. Verify native file size limits, native test registrations, and manifest self-test.
     local manifest_checker="${REPO_ROOT}/tools/ci/verify-native-manifests.py"
     [ -f "${manifest_checker}" ] || fail "missing manifest checker: ${manifest_checker}"
     python3 "${manifest_checker}" --self-test
     python3 "${manifest_checker}" --repo-root "${REPO_ROOT}"
 
-    printf 'build-native-metal.sh: SELF-CHECK PASS (exports, CLI guards, Mesa archive checks, manifest gate verified)\n'
+    printf 'build-native-metal.sh: SELF-CHECK PASS (exports, CLI guards, Mesa archive checks, GMNIRB1 checks, manifest gate verified)\n'
 }
 
 # ---------------------------------------------------------------------------
@@ -325,6 +429,9 @@ OUT_DIR=""
 MESA_SRC="${GARNET_MESA_SRC:-}"
 MESA_BUILD_DIR="${GARNET_MESA_BUILD_DIR:-}"
 NATIVEMETAL_SRC="${GARNET_NATIVEMETAL_SRC:-}"
+VT_LIB="${GARNET_VT_LIB:-}"
+BVH8_BUNDLE="${GARNET_BVH8_NIR_BUNDLE:-}"
+FSR3_BUNDLE="${GARNET_FSR3_NIR_BUNDLE:-}"
 FSR3_SDK="${GARNET_FFX_SDK:-}"
 BUILD_MODE="release"
 DRY_RUN=0
@@ -351,6 +458,21 @@ while [ "$#" -gt 0 ]; do
         --native-metal-dir)
             [ "$#" -ge 2 ] || fail "--native-metal-dir requires a value"
             NATIVEMETAL_SRC="$2"
+            shift 2
+            ;;
+        --vt-lib)
+            [ "$#" -ge 2 ] || fail "--vt-lib requires a value"
+            VT_LIB="$2"
+            shift 2
+            ;;
+        --bvh8-bundle)
+            [ "$#" -ge 2 ] || fail "--bvh8-bundle requires a value"
+            BVH8_BUNDLE="$2"
+            shift 2
+            ;;
+        --fsr3-bundle)
+            [ "$#" -ge 2 ] || fail "--fsr3-bundle requires a value"
+            FSR3_BUNDLE="$2"
             shift 2
             ;;
         --nir-bundle)
@@ -453,7 +575,8 @@ esac
 if [ "${DRY_RUN}" = "1" ]; then
     printf 'MODE=%s BASELINE=%s LTO_MODE=%s VISIBILITY=-fvisibility=hidden EXPORT_LIST=GarnetDevice_only\n' \
         "${BUILD_MODE}" "${BASELINE}" "${LTO_MODE}"
-    printf 'FSR3_SDK=%s\n' "${FSR3_SDK:-none}"
+    printf 'FSR3_SDK=%s VT_LIB=%s BVH8_BUNDLE=%s FSR3_BUNDLE=%s\n' \
+        "${FSR3_SDK:-none}" "${VT_LIB:-none}" "${BVH8_BUNDLE:-none}" "${FSR3_BUNDLE:-none}"
     printf 'OPT_FLAGS=%s\n' "${OPT_FLAGS[*]}"
     exit 0
 fi
@@ -654,11 +777,35 @@ strip -x "${BUNDLE}/Contents/MacOS/GarnetMetal"
 
 cp "${REPO_ROOT}/src/garnet-metal/Info.plist" "${BUNDLE}/Contents/Info.plist"
 
-# Stage optional pre-baked GMNIRB1 bundles (never .spv / spvcache).
+# Stage optional VideoToolbox bridge (libgarnetvt.dylib) alongside GarnetMetal in Contents/MacOS/.
+if [ -n "${VT_LIB}" ]; then
+    [ -f "${VT_LIB}" ] && [ ! -L "${VT_LIB}" ] || fail "invalid --vt-lib (must be regular non-symlink file): ${VT_LIB}"
+    if ! nm -gU "${VT_LIB}" 2>/dev/null | grep -Fq '_garnet_vt_attach_metal_v2'; then
+        fail "libgarnetvt.dylib missing _garnet_vt_attach_metal_v2: ${VT_LIB}"
+    fi
+    install -m 755 "${VT_LIB}" "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"
+    install_name_tool -id "@rpath/libgarnetvt.dylib" "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"
+fi
+
+# Stage and verify pre-baked GMNIRB1 shader bundles (never .spv / spvcache).
+if [ -n "${BVH8_BUNDLE}" ]; then
+    verify_gmnirb1_bundle "${BVH8_BUNDLE}"
+    cp "${BVH8_BUNDLE}" "${BUNDLE}/Contents/Resources/bvh8_gfx12.gmnirb1"
+fi
+if [ -n "${FSR3_BUNDLE}" ]; then
+    verify_gmnirb1_bundle "${FSR3_BUNDLE}"
+    cp "${FSR3_BUNDLE}" "${BUNDLE}/Contents/Resources/fsr3_gfx12.gmnirb1"
+fi
 for nb in "${NIR_BUNDLES[@]+"${NIR_BUNDLES[@]}"}"; do
-    [ -f "${nb}" ] && [ ! -L "${nb}" ] || fail "invalid --nir-bundle (must be regular non-symlink file): ${nb}"
+    verify_gmnirb1_bundle "${nb}"
     cp "${nb}" "${BUNDLE}/Contents/Resources/$(basename "${nb}")"
 done
+verify_required_nir_bundles \
+    "${BUILD_MODE}" \
+    "${BUNDLE}/Contents/Resources" \
+    "$([ -n "${FSR3_SDK}" ] && printf 1 || printf 0)" \
+    "${GARNET_ALLOW_NO_BVH8:-0}" \
+    "${GARNET_ALLOW_NO_FSR3:-0}"
 
 # Stamp 32-byte read-only userspace G-ABI descriptor inside the bundle.
 GABI_UC="$(awk '/^#define[[:space:]]+RDNA4_UC_ABI_VERSION[[:space:]]+/ { gsub(/[uUlL]+$/, "", $3); print $3; exit }' "${REPO_ROOT}/src/garnet/src/GarnetUserClientABI.h")"
@@ -681,6 +828,10 @@ if [ "${SIGN}" = "1" ]; then
     if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         bash "${REPO_ROOT}/tools/rdna4/sign-with-anchor.sh" "${GARNET_SIGN_CA_DIR}" "${BUNDLE}"
     else
+        if [ -f "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib" ]; then
+            codesign --force --sign - "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"
+            codesign --verify --strict "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"
+        fi
         codesign --force --deep --sign - "${BUNDLE}"
         codesign --verify --deep --strict "${BUNDLE}"
     fi
