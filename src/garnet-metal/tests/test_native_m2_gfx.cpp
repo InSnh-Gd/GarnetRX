@@ -2458,6 +2458,118 @@ static int test_store_action_writeback_decisions(void) {
     return 0;
 }
 
+static int test_gfxoff_vport_prime_packet_and_env(void) {
+    ++g_tests_run;
+
+    /* 1. Kill-switch env helper: default-ON, GARNET_NATIVE_NO_VPORT_PRIME=1 disables. */
+    CHECK(gm_native_gfx_vport_prime_enabled_env(nullptr));
+    CHECK(gm_native_gfx_vport_prime_enabled_env(""));
+    CHECK(gm_native_gfx_vport_prime_enabled_env("0"));
+    CHECK(!gm_native_gfx_vport_prime_enabled_env("1"));
+
+    /* 2. Direct packet check: exact SET_CONTEXT_REG header, 0x2843C base, 128 payload dwords. */
+    std::vector<uint32_t> buf(512u, 0u);
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000190000000ull,
+                                           static_cast<uint32_t>(buf.size())));
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+
+    CHECK(gm_native_gfx_emit_vport_prime(&enc));
+    CHECK(chain.chunks[0].len_dw == GM_NATIVE_GFX_VPORT_PRIME_PKT_DWORDS);
+    CHECK(GM_NATIVE_GFX_VPORT_PRIME_PKT_DWORDS == 130u);
+
+    const uint32_t expected_hdr =
+        gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_SET_CONTEXT_REG, 128u);
+    const uint32_t expected_off =
+        gm_native_gfx12_ctx_reg_off(GM_NATIVE_R_02843C_PA_CL_VPORT_XSCALE);
+    CHECK(buf[0] == expected_hdr);
+    CHECK(buf[1] == expected_off);
+
+    const uint32_t f_one = 0x3F800000u;
+    const uint32_t f_zero = 0x00000000u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        const uint32_t off = 2u + i * 8u;
+        CHECK(buf[off + 0u] == f_one);  /* XSCALE  = 1.0f */
+        CHECK(buf[off + 1u] == f_zero); /* XOFFSET = 0.0f */
+        CHECK(buf[off + 2u] == f_one);  /* YSCALE  = 1.0f */
+        CHECK(buf[off + 3u] == f_zero); /* YOFFSET = 0.0f */
+        CHECK(buf[off + 4u] == f_one);  /* ZSCALE  = 1.0f */
+        CHECK(buf[off + 5u] == f_zero); /* ZOFFSET = 0.0f */
+        CHECK(buf[off + 6u] == f_zero); /* ZMIN    = 0.0f */
+        CHECK(buf[off + 7u] == f_one);  /* ZMAX    = 1.0f */
+    }
+
+    /* Setting viewport 0 afterwards must override slot 0 while keeping slot 15 primed. */
+    gm_native_gfx_viewport_t vp0 = {0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f, true};
+    CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &vp0));
+    CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+
+    gm_native_gfx_ib_oracle_t oracle;
+    CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+    uint32_t v = 0u;
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02843C_PA_CL_VPORT_XSCALE, &v));
+    CHECK(v == gm_native_f32_to_u32(320.0f));
+    CHECK(gm_native_oracle_get_reg(
+        &oracle, GM_NATIVE_R_02843C_PA_CL_VPORT_XSCALE + 15u * GM_NATIVE_PA_CL_VPORT_STRIDE, &v));
+    CHECK(v == f_one);
+
+    /* 3. encode_gfx_render_pass preamble integration + GARNET_NATIVE_NO_VPORT_PRIME=1 toggle. */
+    gm_native_gpu_profile_t prof = {};
+    CHECK(gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u));
+    gm_native_gfx12_preamble_config_t pre = {};
+    pre.gpu_profile = prof;
+    pre.attr_ring_va = 0x0000000200000000ull;
+    pre.address32_hi = 0x00000002u;
+    pre.border_color_va = 0x0000000201000000ull;
+    pre.max_render_backends = 8u;
+    pre.wa = gm_native_gfx12_default_wa_config(2680u);
+
+    gm::native::NativeGfxRenderPassSpec spec;
+    spec.screen_scissor = {0u, 0u, 1280u, 720u};
+    spec.initial_viewport = {0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f, true};
+    spec.initial_scissor = {0u, 0u, 1280u, 720u};
+    spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+    spec.initial_pipeline = make_basic_pipeline(false);
+    spec.emit_preamble = true;
+    spec.validate_with_oracle = true;
+
+    unsetenv("GARNET_NATIVE_NO_VPORT_PRIME");
+    std::vector<uint32_t> ib_on(4096u, 0u);
+    gm_native_gfx_ib_chain_t chain_on;
+    gm_native_gfx_ib_chain_init(&chain_on, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain_on, ib_on.data(), 0x0000000191000000ull,
+                                           static_cast<uint32_t>(ib_on.size())));
+    gm::native::NativeGfxSubmitResult res_on;
+    CHECK(gm::native::encode_gfx_render_pass(spec, &pre, chain_on, res_on));
+    CHECK(res_on.ok);
+    uint32_t vp15_val = 0u;
+    CHECK(gm_native_oracle_get_reg(
+        &res_on.oracle,
+        GM_NATIVE_R_02843C_PA_CL_VPORT_XSCALE + 15u * GM_NATIVE_PA_CL_VPORT_STRIDE,
+        &vp15_val));
+    CHECK(vp15_val == f_one);
+
+    setenv("GARNET_NATIVE_NO_VPORT_PRIME", "1", 1);
+    std::vector<uint32_t> ib_off(4096u, 0u);
+    gm_native_gfx_ib_chain_t chain_off;
+    gm_native_gfx_ib_chain_init(&chain_off, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain_off, ib_off.data(), 0x0000000192000000ull,
+                                           static_cast<uint32_t>(ib_off.size())));
+    gm::native::NativeGfxSubmitResult res_off;
+    CHECK(gm::native::encode_gfx_render_pass(spec, &pre, chain_off, res_off));
+    unsetenv("GARNET_NATIVE_NO_VPORT_PRIME");
+    CHECK(res_off.ok);
+    CHECK(!gm_native_oracle_get_reg(
+        &res_off.oracle,
+        GM_NATIVE_R_02843C_PA_CL_VPORT_XSCALE + 15u * GM_NATIVE_PA_CL_VPORT_STRIDE,
+        &vp15_val));
+    CHECK(res_on.total_ib_dwords >= res_off.total_ib_dwords + 128u);
+
+    return 0;
+}
+
 int main() {
     if (test_icb_expander_is_ordered_in_the_render_ib() != 0)
         return 1;
@@ -2503,8 +2615,10 @@ int main() {
         return 1;
     if (test_store_action_writeback_decisions() != 0)
         return 1;
+    if (test_gfxoff_vport_prime_packet_and_env() != 0)
+        return 1;
 
-    std::printf("PASS: test_native_m2_gfx (%d/12 suites passed across all 6 RDNA 4 SKUs)\n",
+    std::printf("PASS: test_native_m2_gfx (%d suites passed across all 6 RDNA 4 SKUs)\n",
                 g_tests_run);
     return 0;
 }

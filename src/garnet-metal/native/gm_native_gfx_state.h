@@ -1291,6 +1291,51 @@ static inline bool gm_native_gfx_encoder_set_viewport(gm_native_gfx_encoder_t *e
            (!(enc->scissor_set_mask & (1u << index)) || gm_native_gfx_emit_effective_scissor(enc, index));
 }
 
+#define GM_NATIVE_GFX_VPORT_PRIME_REG_DWORDS  (GM_NATIVE_MAX_VIEWPORTS * 8u)
+#define GM_NATIVE_GFX_VPORT_PRIME_PKT_DWORDS  (GM_NATIVE_GFX_VPORT_PRIME_REG_DWORDS + 2u)
+
+static inline bool gm_native_gfx_vport_prime_enabled_env(const char *env) {
+    return !(env && env[0] == '1' && env[1] == '\0');
+}
+
+static inline bool gm_native_gfx_vport_prime_enabled(void) {
+    return gm_native_gfx_vport_prime_enabled_env(getenv("GARNET_NATIVE_NO_VPORT_PRIME"));
+}
+
+/* Prime all 16 GFX12 viewport context registers (PA_CL_VPORT_XSCALE 0x2843C,
+ * 16 * 8 = 128 dwords -> 130 dwords with SET_CONTEXT_REG header) with neutral
+ * defaults after GFXOFF wake so uninitialized viewport slots never hold stale
+ * or NaN silicon state. */
+static inline bool gm_native_gfx_emit_vport_prime(gm_native_gfx_encoder_t *enc) {
+    if (!enc || !enc->chain)
+        return false;
+    if (enc->batch_depth > 0u) {
+        if (!gm_native_gfx_encoder_flush_pending(enc))
+            return false;
+    }
+    uint32_t vals[GM_NATIVE_GFX_VPORT_PRIME_REG_DWORDS];
+    const uint32_t f_one = gm_native_f32_to_u32(1.0f);
+    const uint32_t f_zero = gm_native_f32_to_u32(0.0f);
+    for (uint32_t i = 0u; i < GM_NATIVE_MAX_VIEWPORTS; ++i) {
+        const uint32_t base = i * 8u;
+        vals[base + 0u] = f_one;  /* XSCALE  = 1.0f */
+        vals[base + 1u] = f_zero; /* XOFFSET = 0.0f */
+        vals[base + 2u] = f_one;  /* YSCALE  = 1.0f */
+        vals[base + 3u] = f_zero; /* YOFFSET = 0.0f */
+        vals[base + 4u] = f_one;  /* ZSCALE  = 1.0f */
+        vals[base + 5u] = f_zero; /* ZOFFSET = 0.0f */
+        vals[base + 6u] = f_zero; /* ZMIN    = 0.0f */
+        vals[base + 7u] = f_one;  /* ZMAX    = 1.0f */
+    }
+    const uint32_t saved_batch_depth = enc->batch_depth;
+    enc->batch_depth = 0u;
+    const bool ok = gm_native_gfx_set_ctx_reg_block(
+        enc, GM_NATIVE_R_02843C_PA_CL_VPORT_XSCALE, vals,
+        GM_NATIVE_GFX_VPORT_PRIME_REG_DWORDS);
+    enc->batch_depth = saved_batch_depth;
+    return ok;
+}
+
 static inline bool gm_native_gfx_encoder_set_scissor(gm_native_gfx_encoder_t *enc,
                                                      uint32_t index,
                                                      const gm_native_gfx_scissor_t *sc) {

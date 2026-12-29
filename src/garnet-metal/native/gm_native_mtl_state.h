@@ -337,9 +337,12 @@ struct ComputeGl2BarrierDecision {
 /* Decide whether a compute IB can keep the 4 MiB GL2 hot across consecutive command buffers:
  * - Any cross-engine (GFX/SDMA), Managed upload, IOSurface acquire, or host replaceRegion
  *   bumps external_dirty_gen and forces one GL2_INV.
- * - Any CPU completion boundary (gmFinishWithError / non-Private alloc) bumps cpu_wait_epoch
- *   and forces one GL2_INV only when the batch reads CPU-accessible resources.
- * - Private-only write batches skip redundant IB-end GL2_WB (UMQ RELEASE_MEM already WBs). */
+ * - Any read of MTYPE_NC CPU-accessible resources (Shared/single-copy Managed buffers,
+ *   host-visible textures, indirect buffers, or pointer-chasing shaders) ALWAYS forces
+ *   GL2_INV because the CPU may write double/ring-buffered Shared memory between async
+ *   command buffers without a waitUntilCompleted boundary.
+ * - Consecutive Private (+ dual-copy Managed VRAM + MTYPE_UC setBytes) batches skip
+ *   redundant GL2_INV and IB-end GL2_WB (UMQ RELEASE_MEM already WBs on retirement). */
 inline ComputeGl2BarrierDecision plan_compute_gl2_barriers(const ComputeGl2BarrierInput &in) {
     ComputeGl2BarrierDecision d{};
     if (in.strict_gl2 || in.is_window_server)
@@ -347,9 +350,8 @@ inline ComputeGl2BarrierDecision plan_compute_gl2_barriers(const ComputeGl2Barri
     const bool need_external =
         in.managed_needs_gl2_inv || in.iosurface_needs_gl2_inv ||
         (in.synced_external_gen < in.external_dirty_gen);
-    const bool need_cpu_wait =
-        in.has_cpu_accessible_read && (in.synced_cpu_wait_epoch < in.cpu_wait_epoch);
-    d.skip_start_barrier = !need_external && !need_cpu_wait;
+    const bool need_cpu_inv = in.has_cpu_accessible_read;
+    d.skip_start_barrier = !need_external && !need_cpu_inv;
     d.skip_end_host_barrier = !in.has_cpu_accessible_write;
     return d;
 }

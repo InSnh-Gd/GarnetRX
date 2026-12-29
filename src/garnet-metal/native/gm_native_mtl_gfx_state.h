@@ -223,6 +223,60 @@ inline bool native_private_texture_dcc_allowed(const ValidatedTexDesc &v,
     return (v.mipmap_levels <= 1u || v.array_length <= 1u);
 }
 
+/* Standalone non-IOSurface Shared/Managed 2D/3D/Cube color textures >= 64 px
+ * prefer GPU-tiled VRAM layout (with bounce-buffer replaceRegion/getBytes) for
+ * 2D cache locality, Inline DCC, and hot GL2 across compute CBs.
+ * Kill-switch: GARNET_NATIVE_LINEAR_HOST_TEX=1 forces linear layout. */
+inline bool native_host_texture_prefer_tiled(const ValidatedTexDesc &v,
+                                             bool is_iosurface,
+                                             bool is_buffer_backed,
+                                             bool is_heap_backed,
+                                             bool is_ws,
+                                             const char *linear_env = nullptr) {
+    if (linear_env && linear_env[0] == '1' && linear_env[1] == '\0')
+        return false;
+    if (is_iosurface || is_buffer_backed || is_heap_backed || is_ws)
+        return false;
+    if (v.storage_mode != MtlStorageMode::Shared &&
+        v.storage_mode != MtlStorageMode::Managed) {
+        return false;
+    }
+    if (v.is_depth || v.is_stencil || v.is_compressed || v.sample_count != 1u)
+        return false;
+    switch (v.texture_type) {
+    case MtlTextureType::Tex2D:
+    case MtlTextureType::Tex2DArray:
+    case MtlTextureType::TexCube:
+    case MtlTextureType::TexCubeArray:
+    case MtlTextureType::Tex3D:
+        break;
+    default:
+        return false;
+    }
+    return (v.width >= 64u || v.height >= 64u) && v.width >= 8u && v.height >= 8u;
+}
+
+/* Standalone tiled Private, Shared, or Managed color/MSAA/storage textures
+ * backed by private VRAM allow GFX12 Inline DCC (GARNET_NATIVE_NO_DCC=1 disables). */
+inline bool native_tiled_texture_dcc_allowed(const ValidatedTexDesc &v,
+                                             const char *no_dcc_env = nullptr) {
+    if (no_dcc_env && no_dcc_env[0] == '1' && no_dcc_env[1] == '\0')
+        return false;
+    if (v.prefer_linear)
+        return false;
+    if (v.storage_mode != MtlStorageMode::Private &&
+        v.storage_mode != MtlStorageMode::Shared &&
+        v.storage_mode != MtlStorageMode::Managed) {
+        return false;
+    }
+    if (v.is_depth || v.is_stencil || v.is_compressed)
+        return false;
+    if ((v.usage & static_cast<uint64_t>(MtlTextureUsage::PixelFormatView)) != 0ull)
+        return false;
+    const uint32_t slices = v.effective_slices ? v.effective_slices : v.array_length;
+    return (v.mipmap_levels <= 1u || slices <= 1u);
+}
+
 struct LinearMipLevelLayout {
     uint64_t byte_offset   = 0ull;
     uint32_t width         = 1u;

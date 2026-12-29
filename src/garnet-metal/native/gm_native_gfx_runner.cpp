@@ -983,6 +983,12 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
             out_result.error = "gm_native_gfx_emit_preamble failed";
             return false;
         }
+        if (gm_native_gfx_vport_prime_enabled()) {
+            if (!gm_native_gfx_emit_vport_prime(&enc)) {
+                out_result.error = "gm_native_gfx_emit_vport_prime failed";
+                return false;
+            }
+        }
     }
 
     bool has_task_draws = false;

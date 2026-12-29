@@ -567,12 +567,20 @@ void test_compute_gl2_barrier_policy() {
     d = plan_compute_gl2_barriers(in);
     assert(!d.skip_start_barrier);
 
-    /* Pipelined Shared CBs without an intervening CPU wait keep GL2 hot, but keep end WB on CPU writes. */
+    /* Pipelined Shared reads MUST still emit GL2_INV even without an intervening CPU wait
+     * (CPU can update double/ring-buffered MTYPE_NC Shared buffers asynchronously), and
+     * CPU-accessible writes keep IB-end GL2_WB. */
     in.synced_cpu_wait_epoch = 2ull;
     in.has_cpu_accessible_write = true;
     d = plan_compute_gl2_barriers(in);
-    assert(d.skip_start_barrier);
+    assert(!d.skip_start_barrier);
     assert(!d.skip_end_host_barrier);
+
+    /* Private-only batch again keeps GL2 hot unless external dirty/strict/WindowServer triggers. */
+    in.has_cpu_accessible_read = false;
+    in.has_cpu_accessible_write = false;
+    d = plan_compute_gl2_barriers(in);
+    assert(d.skip_start_barrier && d.skip_end_host_barrier);
 
     /* External SDMA/GFX/Managed/IOSurface dirty gen or strict/WindowServer fail closed. */
     in.external_dirty_gen = 2ull;

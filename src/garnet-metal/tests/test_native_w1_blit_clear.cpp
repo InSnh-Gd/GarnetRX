@@ -874,6 +874,100 @@ static void test_subresource_oob_bpp_msaa_and_dcc_cross_layer_matrix() {
     std::printf("[PASS] test_subresource_oob_bpp_msaa_and_dcc_cross_layer_matrix\n");
 }
 
+static void test_fast_compute_blit_threshold_overlap_and_parallel_partition() {
+    /* 1. 64 KiB threshold & GARNET_NATIVE_COMPUTE_BLIT=0 kill-switch. */
+    assert(!gm_native_compute_blit_disabled_env_val(nullptr));
+    assert(!gm_native_compute_blit_disabled_env_val(""));
+    assert(!gm_native_compute_blit_disabled_env_val("1"));
+    assert(!gm_native_compute_blit_disabled_env_val("true"));
+    assert(gm_native_compute_blit_disabled_env_val("0"));
+    assert(gm_native_compute_blit_disabled_env_val("false"));
+    assert(gm_native_compute_blit_disabled_env_val("off"));
+    assert(gm_native_compute_blit_disabled_env_val("no"));
+
+    unsetenv("GARNET_NATIVE_COMPUTE_BLIT");
+    assert(!gm_native_compute_blit_disabled_env());
+    setenv("GARNET_NATIVE_COMPUTE_BLIT", "0", 1);
+    assert(gm_native_compute_blit_disabled_env());
+    unsetenv("GARNET_NATIVE_COMPUTE_BLIT");
+
+    assert(!gm_native_compute_blit_preferred(0ull, false));
+    assert(!gm_native_compute_blit_preferred(65535ull, false));
+    assert(gm_native_compute_blit_preferred(65536ull, false));
+    assert(gm_native_compute_blit_preferred(4ull * 1024ull * 1024ull, false));
+    assert(!gm_native_compute_blit_preferred(65536ull, true));
+    assert(!gm_native_compute_blit_preferred(4ull * 1024ull * 1024ull, true));
+
+    /* 2. Self-overlap guard and unaligned >= 64 KiB eligibility. */
+    const uint64_t kA = 0x0000000100000000ull;
+    const uint64_t kB = 0x0000000101000000ull;
+    const uint64_t k64K = 65536ull;
+    assert(gm_native_blit_copy_self_overlaps(kA, kA, k64K));
+    assert(gm_native_blit_copy_self_overlaps(kA, kA + 4096ull, k64K));   /* forward overlap */
+    assert(gm_native_blit_copy_self_overlaps(kA + 4096ull, kA, k64K));   /* backward overlap */
+    assert(!gm_native_blit_copy_self_overlaps(kA, kA + k64K, k64K));     /* adjacent */
+    assert(!gm_native_blit_copy_self_overlaps(kA + k64K, kA, k64K));     /* adjacent */
+    assert(!gm_native_blit_copy_self_overlaps(kA, kB, k64K));
+
+    assert(gm_native_blit_copy_compute_eligible(kA, kB, k64K, false));
+    assert(gm_native_blit_copy_compute_eligible(kA + 3ull, kB + 5ull, k64K + 7ull, false));
+    assert(!gm_native_blit_copy_compute_eligible(kA, kB, k64K - 1ull, false));
+    assert(!gm_native_blit_copy_compute_eligible(kA, kB, k64K, true));
+    assert(!gm_native_blit_copy_compute_eligible(kA, kA + 1024ull, k64K, false));
+    assert(!gm_native_blit_copy_compute_eligible(kA + 1024ull, kA, k64K, false));
+
+    assert(gm_native_blit_fill_compute_eligible(kB, k64K, false));
+    assert(gm_native_blit_fill_compute_eligible(kB + 1ull, k64K + 3ull, false));
+    assert(!gm_native_blit_fill_compute_eligible(kB, k64K - 1ull, false));
+    assert(!gm_native_blit_fill_compute_eligible(kB, k64K, true));
+    assert(!gm_native_blit_fill_compute_eligible(0ull, k64K, false));
+
+    /* 3. Overflow-safe 4-arg range overlap and parallel barrier partitioning. */
+    assert(gm_native_blit_va_ranges_overlap(UINT64_MAX - 8ull, 16ull, 0x1000ull, 64ull));
+    assert(!gm_native_blit_va_ranges_overlap(kA, 0ull, kA, k64K));
+
+    /* Disjoint copies + fills + shared-source RAR copies all run in 1 concurrent group. */
+    const gm_native_blit_op_span_t parallel_ops[4] = {
+        {kA,        kB,              k64K, true},
+        {kA,        kB + k64K,       k64K, true}, /* RAR on kA, disjoint dst */
+        {0ull,      kB + 2u * k64K,  k64K, false},
+        {kA + k64K, kB + 3u * k64K,  k64K, true},
+    };
+    bool barriers[4] = {true, true, true, true};
+    assert(gm_native_blit_plan_parallel_barriers(parallel_ops, 4u, barriers) == 1u);
+    assert(!barriers[0] && !barriers[1] && !barriers[2] && !barriers[3]);
+
+    /* RAW (op2 reads op0.dst), followed by disjoint op3 -> 2 groups: {0,1}, {2,3}. */
+    const gm_native_blit_op_span_t raw_ops[4] = {
+        {kA,             kB,             k64K, true},
+        {0ull,           kB + k64K,      k64K, false},
+        {kB + 4096ull,   kB + 2u * k64K, k64K, true},  /* RAW with op0 */
+        {0ull,           kB + 3u * k64K, k64K, false}, /* disjoint from op2 */
+    };
+    assert(gm_native_blit_plan_parallel_barriers(raw_ops, 4u, barriers) == 2u);
+    assert(!barriers[0] && !barriers[1] && barriers[2] && !barriers[3]);
+
+    /* WAW and WAR both force barriers. */
+    const gm_native_blit_op_span_t waw_war_ops[3] = {
+        {kA,   kB,             k64K, true},
+        {0ull, kB + k64K - 1u, k64K, false}, /* WAW with op0 */
+        {0ull, kA,             k64K, false}, /* disjoint from op1 (op0 already drained by barrier at 1) */
+    };
+    assert(gm_native_blit_plan_parallel_barriers(waw_war_ops, 3u, barriers) == 2u);
+    assert(!barriers[0] && barriers[1] && !barriers[2]);
+
+    const gm_native_blit_op_span_t war_ops[2] = {
+        {kA,   kB, k64K, true},
+        {0ull, kA, k64K, false}, /* WAR with op0 */
+    };
+    assert(gm_native_blit_plan_parallel_barriers(war_ops, 2u, barriers) == 2u);
+    assert(!barriers[0] && barriers[1]);
+
+    assert(gm_native_blit_plan_parallel_barriers(nullptr, 0u, barriers) == 0u);
+
+    std::printf("[PASS] test_fast_compute_blit_threshold_overlap_and_parallel_partition\n");
+}
+
 int main() {
     test_fused_clear_and_split_edges();
     test_raw_view_tiled_2d_and_fallbacks();
@@ -883,6 +977,7 @@ int main() {
     test_buf_tex_blit_routing_and_dcc_depth();
     test_multimip_dcc_tex2d_compute_route_and_rejects();
     test_subresource_oob_bpp_msaa_and_dcc_cross_layer_matrix();
-    std::printf("test_native_w1_blit_clear: ALL 8 TEST SUITES PASS\n");
+    test_fast_compute_blit_threshold_overlap_and_parallel_partition();
+    std::printf("test_native_w1_blit_clear: ALL 9 TEST SUITES PASS\n");
     return 0;
 }

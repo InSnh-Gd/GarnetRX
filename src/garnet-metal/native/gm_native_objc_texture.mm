@@ -58,7 +58,7 @@ static gm::native::NativeTextureDesc make_native_tex_desc(
     d.sample_count = v.sample_count;
     d.linear = v.prefer_linear;
     static const char *const kNoDccEnv = std::getenv("GARNET_NATIVE_NO_DCC");
-    d.allow_dcc = gm::native::mtl::native_private_texture_dcc_allowed(v, kNoDccEnv);
+    d.allow_dcc = gm::native::mtl::native_tiled_texture_dcc_allowed(v, kNoDccEnv);
     d.storage_write = (v.usage & static_cast<uint64_t>(gm::native::mtl::MtlTextureUsage::ShaderWrite)) != 0ull;
     return d;
 }
@@ -465,6 +465,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 status_code(vst), [NSString stringWithUTF8String:err.c_str()]);
         }
         return nil;
+    }
+    static const bool kIsWsHostTex = gm::native::mtl::is_current_process_window_server();
+    static const char *const kLinearHostTexEnv = std::getenv("GARNET_NATIVE_LINEAR_HOST_TEX");
+    if (gm::native::mtl::native_host_texture_prefer_tiled(
+            _desc, surface != nullptr, false, false, kIsWsHostTex, kLinearHostTexEnv)) {
+        _desc.prefer_linear = false;
     }
     _swizzle = gm_identity_swizzle();
     if (@available(macOS 10.15, *)) {
@@ -1057,6 +1063,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     const bool isFullBar = (core->barInfo.bar_class == gm::native::BarClass::FullBar);
     const bool isPrivate = (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Private ||
                             _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless);
+    const bool usePrivateVramAlloc = isPrivate || (!_desc.prefer_linear && !_hasIoSurface);
     const bool isSharedDefault =
         (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Shared &&
          _desc.cpu_cache == gm::native::mtl::MtlCpuCacheMode::DefaultCache);
@@ -1064,7 +1071,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
      * textures on Full-BAR prefer CPU-visible VRAM while WS / Small-BAR / < 64 KiB stay in GTT. */
     const bool preferVram =
         !_hasIoSurface &&
-        (isPrivate ||
+        (usePrivateVramAlloc ||
          (isSharedDefault
               ? gm::native::mtl::shared_default_prefers_vram(
                     allocBytes, isFullBar, kIsWs, kAllowSharedVram)
@@ -1088,7 +1095,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                                      _surfaceLayout.is_linear ? 4096ull : 65536ull)
                 : (_desc.prefer_linear ? 4096ull : 65536ull);
         bool ok = false;
-        if (isPrivate) {
+        if (usePrivateVramAlloc) {
             const bool devDcc = core->runner->device_has_gfx12_dcc();
             const gm::native::PrivateTextureDccPlan dccPlan = gm::native::plan_private_texture_dcc_alloc(
                 true, _desc.prefer_linear,
@@ -1099,7 +1106,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         } else {
             ok = core->runner->alloc_buffer_aligned(allocBytes, preferVram, texAlign, _bo, err);
         }
-        if (ok && (!isPrivate || !_bo.has_gfx12_dcc) && _surfaceLayout.valid) {
+        if (ok && (!usePrivateVramAlloc || !_bo.has_gfx12_dcc) && _surfaceLayout.valid) {
             _surfaceLayout.gfx12_dcc_enabled = false;
             _surfaceLayout.dcc_max_compressed_block_size = 0u;
         }
@@ -1132,7 +1139,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         gm_sync_hw_linear_layout(_linearLayout, _desc, _surfaceLayout);
     }
     _core = std::move(core);
-    if (!isPrivate && _core) {
+    if (!usePrivateVramAlloc && _core) {
         _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
     }
     _device = device;
@@ -2588,7 +2595,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             bool copied = false;
             if (!syncOk) {
                 copied = false;
-            } else if (routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
+            } else if (_rootLevel == 0u && _rootSlice == 0u &&
+                routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
                 routePlan.tiled.valid()) {
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                 if (_core->runner) {
@@ -2779,7 +2787,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             const auto routePlan = gm::native::hybrid::plan_buf_tex_blit_route(
                 rq, _desc.is_depth, _desc.is_stencil, 1u);
             bool copied = false;
-            if (routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
+            if (_rootLevel == 0u && _rootSlice == 0u &&
+                routePlan.route == gm::native::hybrid::BufTexBlitRouteKind::SdmaTiledSubWindow &&
                 routePlan.tiled.valid()) {
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                 if (_core->runner) {

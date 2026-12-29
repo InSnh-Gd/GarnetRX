@@ -27,6 +27,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -340,6 +341,8 @@ static inline bool gm_native_blit_va_ranges_overlap(uint64_t a_start, uint64_t a
                                                     uint64_t b_start, uint64_t b_len) {
     if (a_len == 0ull || b_len == 0ull)
         return false;
+    if ((a_len - 1ull) > UINT64_MAX - a_start || (b_len - 1ull) > UINT64_MAX - b_start)
+        return true;
     const uint64_t a_last = a_start + (a_len - 1ull);
     const uint64_t b_last = b_start + (b_len - 1ull);
     return a_start <= b_last && b_start <= a_last;
@@ -1170,7 +1173,85 @@ static inline uint64_t gm_native_sdma7_next_const_fill_chunk(uint64_t rem_bytes)
 /* ---- Built-In Compute Meta-Shader Buffer Copy/Fill Policy & ABI Helpers ---- */
 
 #define GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES (1024ull * 1024ull)
+#define GM_NATIVE_COMPUTE_BLIT_FAST_MIN_BYTES    65536ull /* 64 KiB */
 #define GM_NATIVE_COMPUTE_BLIT_BYTES_PER_WG      1024ull /* 64 lanes * 16B/lane */
+
+static inline bool gm_native_compute_blit_disabled_env_val(const char *env_enable) {
+    if (!env_enable || env_enable[0] == '\0')
+        return false;
+    return strcmp(env_enable, "0") == 0 || strcmp(env_enable, "false") == 0 ||
+           strcmp(env_enable, "FALSE") == 0 || strcmp(env_enable, "off") == 0 ||
+           strcmp(env_enable, "OFF") == 0 || strcmp(env_enable, "no") == 0 ||
+           strcmp(env_enable, "NO") == 0;
+}
+
+static inline bool gm_native_compute_blit_disabled_env(void) {
+    return gm_native_compute_blit_disabled_env_val(getenv("GARNET_NATIVE_COMPUTE_BLIT"));
+}
+
+static inline bool gm_native_compute_blit_preferred(uint64_t byte_count, bool disable_env) {
+    return !disable_env && byte_count >= GM_NATIVE_COMPUTE_BLIT_FAST_MIN_BYTES;
+}
+
+static inline bool gm_native_blit_copy_self_overlaps(uint64_t src_va,
+                                                     uint64_t dst_va,
+                                                     uint64_t byte_count) {
+    return gm_native_blit_va_ranges_overlap(src_va, byte_count, dst_va, byte_count);
+}
+
+typedef struct gm_native_blit_op_span {
+    uint64_t src_va;     /* 0 for fill */
+    uint64_t dst_va;
+    uint64_t byte_count;
+    bool     is_copy;    /* true => reads [src_va, src_va+byte_count) */
+} gm_native_blit_op_span_t;
+
+static inline bool gm_native_blit_ops_conflict(const gm_native_blit_op_span_t *a,
+                                               const gm_native_blit_op_span_t *b) {
+    if (!a || !b || a->byte_count == 0ull || b->byte_count == 0ull)
+        return false;
+    if (gm_native_blit_va_ranges_overlap(a->dst_va, a->byte_count, b->dst_va, b->byte_count))
+        return true;
+    if (b->is_copy &&
+        gm_native_blit_va_ranges_overlap(a->dst_va, a->byte_count, b->src_va, b->byte_count))
+        return true;
+    if (a->is_copy &&
+        gm_native_blit_va_ranges_overlap(b->dst_va, b->byte_count, a->src_va, a->byte_count))
+        return true;
+    return false;
+}
+
+/* Partition an ordered sequence of blit ops into concurrent execution groups.
+ * out_barrier_before[i] is true iff ops[i] conflicts with any op in the active
+ * concurrent group [group_start..i-1], starting a new group at i.
+ * Returns the number of concurrent groups (0 if count == 0 or invalid args). */
+static inline size_t gm_native_blit_plan_parallel_barriers(
+    const gm_native_blit_op_span_t *ops,
+    size_t count,
+    bool *out_barrier_before) {
+    if (count == 0u || !ops || !out_barrier_before)
+        return 0u;
+    size_t group_start = 0u;
+    size_t group_count = 1u;
+    out_barrier_before[0] = false;
+    for (size_t i = 1u; i < count; ++i) {
+        bool conflict = false;
+        for (size_t j = group_start; j < i; ++j) {
+            if (gm_native_blit_ops_conflict(&ops[j], &ops[i])) {
+                conflict = true;
+                break;
+            }
+        }
+        if (conflict) {
+            out_barrier_before[i] = true;
+            group_start = i;
+            ++group_count;
+        } else {
+            out_barrier_before[i] = false;
+        }
+    }
+    return group_count;
+}
 
 typedef struct gm_native_compute_blit_config {
     bool     enabled;
@@ -1254,6 +1335,30 @@ static inline bool gm_native_blit_use_compute_fill(
     if (gm_native_compute_blit_groups_x(byte_count) == 0u)
         return false;
     return !cfg->sdma_supports_timeline_dag || byte_count < cfg->min_bytes;
+}
+
+static inline bool gm_native_blit_copy_compute_eligible(uint64_t src_va,
+                                                      uint64_t dst_va,
+                                                      uint64_t byte_count,
+                                                      bool disable_env) {
+    if (!gm_native_compute_blit_preferred(byte_count, disable_env))
+        return false;
+    if (!gm_native_blit_va_range_valid(src_va, 0ull, byte_count, NULL) ||
+        !gm_native_blit_va_range_valid(dst_va, 0ull, byte_count, NULL))
+        return false;
+    if (gm_native_blit_copy_self_overlaps(src_va, dst_va, byte_count))
+        return false;
+    return gm_native_compute_blit_groups_x(byte_count) != 0u;
+}
+
+static inline bool gm_native_blit_fill_compute_eligible(uint64_t dst_va,
+                                                      uint64_t byte_count,
+                                                      bool disable_env) {
+    if (!gm_native_compute_blit_preferred(byte_count, disable_env))
+        return false;
+    if (!gm_native_blit_va_range_valid(dst_va, 0ull, byte_count, NULL))
+        return false;
+    return gm_native_compute_blit_groups_x(byte_count) != 0u;
 }
 
 /* Pack user SGPRs for gm_meta_compile_buffer_copy (6 SGPRs):

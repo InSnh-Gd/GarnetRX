@@ -302,6 +302,205 @@ inline NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineSt
     return nil;
 }
 
+/* Shared Compute UMQ fast-path submitter for >= 64 KiB BlitCopy and BlitFill runs. */
+struct ComputeBlitRunEnv {
+    GarnetDeviceCore *core = nullptr;
+    GarnetNativeCommandQueue * _Nullable queue = nil;
+    const std::vector<ExecBatch> *work = nullptr;
+    size_t batchIdx = 0u;
+    bool hasKernelTimelineDag = false;
+    NativeTimelineEvent * _Nullable queueTl = nullptr;
+    std::vector<NativeTimelineSubmitWait> *pendingKernelWaits = nullptr;
+    uint64_t timeoutNS = 10000000000ull;
+    uint64_t remainingWaitNS = 10000000000ull;
+    bool managedNeedsGl2Inv = false;
+    std::function<NSError * _Nullable(const CrossEngineOrderPlan &, const char *)> waitCrossEngineCpu;
+    std::function<void(PendingGpuEngine, uint64_t, uint64_t, NativeSubmitResult &)> recordTicket;
+};
+
+inline NSError * _Nullable submit_compute_blit_run(
+    const ComputeBlitRunEnv &env,
+    bool isFill,
+    const gm_native_blit_op_span_t *spans,
+    const uint8_t * _Nullable fillValues,
+    size_t totalCount,
+    bool hasCpuRead,
+    bool hasCpuWrite,
+    bool commitSignal) {
+    if (!env.core || !spans || totalCount == 0u) return nil;
+    GarnetDeviceCore *core = env.core;
+    GarnetNativeCommandQueue *queue = env.queue;
+    const char *label = isFill ? "BlitFillCompute" : "BlitCopyCompute";
+
+    for (size_t chunkStart = 0u; chunkStart < totalCount; chunkStart += kMaxRegionsPerComputeIb) {
+        const size_t chunkEnd = std::min(totalCount, chunkStart + kMaxRegionsPerComputeIb);
+        const size_t count = chunkEnd - chunkStart;
+        const bool isFinalChunk = (chunkEnd == totalCount);
+
+        std::vector<NativeTimelineSubmitWait> computeKernelWaits;
+        if (env.pendingKernelWaits && !env.pendingKernelWaits->empty()) {
+            auto waitPlan = plan_compute_kernel_waits(
+                *env.pendingKernelWaits, env.hasKernelTimelineDag, kTimelineMaxDeps);
+            if (!waitPlan.ok) {
+                return make_native_objc_error(
+                    4, waitPlan.error.empty()
+                           ? @"invalid compute blit timeline wait"
+                           : [NSString stringWithUTF8String:waitPlan.error.c_str()]);
+            }
+            if (waitPlan.needs_cpu_flush) {
+                for (const auto &kw : waitPlan.cpu_fallback_waits) {
+                    if (!kw.event) continue;
+                    if (kw.event->wait(kw.value, env.remainingWaitNS, nullptr) !=
+                        TimelineWaitStatus::Satisfied) {
+                        return make_native_objc_error(4, @"compute blit timeline wait fallback failed");
+                    }
+                }
+            }
+            computeKernelWaits = std::move(waitPlan.gpu_submit_waits);
+            env.pendingKernelWaits->clear();
+        }
+
+        CrossEngineOrderPlan computeOrder{};
+        bool sdmaTimeline = false;
+        if (queue) {
+            {
+                std::lock_guard<std::mutex> lock(core->runnerMutex);
+                sdmaTimeline = core->runner && core->runner->has_sdma_timeline();
+            }
+            CrossEngineCaps caps{};
+            caps.has_kernel_timeline_dag = (env.hasKernelTimelineDag && env.queueTl != nullptr);
+            caps.sdma_supports_timeline_dag = sdmaTimeline;
+            caps.target_supports_timeline = true;
+            computeOrder = plan_cross_engine_order(
+                PendingGpuEngine::Compute, [queue gmEngineStateSnapshot], caps);
+            if (env.waitCrossEngineCpu) {
+                if (NSError *oe = env.waitCrossEngineCpu(computeOrder, label)) return oe;
+            }
+            if (computeOrder.gpu_timeline_wait_val != 0ull && env.queueTl) {
+                if (computeKernelWaits.size() < kTimelineMaxDeps) {
+                    computeKernelWaits.push_back({env.queueTl, computeOrder.gpu_timeline_wait_val, 0u});
+                } else if (env.queueTl->wait(computeOrder.gpu_timeline_wait_val,
+                                             env.remainingWaitNS, nullptr) !=
+                           TimelineWaitStatus::Satisfied) {
+                    return make_native_objc_error(
+                        4, @"cross-engine compute blit timeline wait fallback failed");
+                }
+            }
+        }
+
+        NativeSubmitOptions copts{};
+        copts.timeout_ns = env.timeoutNS;
+        copts.waits = std::move(computeKernelWaits);
+        uint64_t computeTlSig = 0ull;
+        if (commitSignal && isFinalChunk && queue && env.queueTl &&
+            computeOrder.emit_gpu_timeline_signal &&
+            copts.signals.size() < kTimelineMaxDeps) {
+            const auto qSnap = [queue gmEngineStateSnapshot];
+            bool needQueueTlSig = (qSnap.last_gfx_seq != 0ull || qSnap.last_gfx_tl_val != 0ull);
+            if (env.work) {
+                for (size_t k = env.batchIdx + 1u; !needQueueTlSig && k < env.work->size(); ++k) {
+                    const auto kind = (*env.work)[k].kind;
+                    if (kind == ExecBatchKind::RenderPass ||
+                        (sdmaTimeline && (kind == ExecBatchKind::BlitCopy ||
+                                          kind == ExecBatchKind::BlitFill))) {
+                        needQueueTlSig = true;
+                    }
+                }
+            }
+            if (needQueueTlSig) {
+                computeTlSig = [queue gmAllocQueueTimelineVal];
+                copts.signals.push_back({env.queueTl, computeTlSig, 0u});
+            }
+        }
+
+        std::unique_ptr<bool[]> barriers(new bool[count]());
+        gm_native_blit_plan_parallel_barriers(spans + chunkStart, count, barriers.get());
+
+        static const bool kEnvSyncSubmit = []() {
+            const char *v = std::getenv("GARNET_NATIVE_SYNC_SUBMIT");
+            return v && v[0] == '1';
+        }();
+        if (kEnvSyncSubmit) {
+            copts.force_async_submit = true;
+        }
+
+        std::string kerr;
+        uint64_t cseq = 0ull;
+        NativeSubmitResult cres;
+        {
+            static const bool kStrictGl2 =
+                native_strict_gl2_env_enabled(std::getenv("GARNET_NATIVE_STRICT_GL2"));
+            static const bool kIsWsGl2 = is_current_process_window_server();
+            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+            const auto *k = ensure_meta_buffer_blit_kernel_locked(*core, isFill, kerr);
+            if (!k) {
+                return make_native_objc_error(
+                    4, [NSString stringWithFormat:@"Compute blit kernel unavailable: %s", kerr.c_str()]);
+            }
+            std::vector<NativeDispatchSpec> specs;
+            specs.reserve(count);
+            for (size_t i = 0u; i < count; ++i) {
+                const auto &s = spans[chunkStart + i];
+                NativeDispatchSpec sp{};
+                sp.kernel = k;
+                sp.threads[0] = 64u;
+                sp.groups[0] = gm_native_compute_blit_groups_x(s.byte_count);
+                sp.use_raw_user_data = true;
+                sp.concurrent = true;
+                sp.barrier_before = barriers[i];
+                if (isFill) {
+                    sp.raw_num_user_sgprs = 5u;
+                    const uint8_t fv = fillValues ? fillValues[chunkStart + i] : 0u;
+                    gm_native_compute_blit_pack_fill_sgprs(s.dst_va, s.byte_count, fv, sp.raw_user_data);
+                } else {
+                    sp.raw_num_user_sgprs = 6u;
+                    gm_native_compute_blit_pack_copy_sgprs(s.src_va, s.dst_va, s.byte_count, sp.raw_user_data);
+                }
+                specs.push_back(std::move(sp));
+            }
+            const uint64_t curExtGen = core->gl2ExternalDirtyGen.load(std::memory_order_acquire);
+            const uint64_t curCpuEpoch = core->gl2CpuWaitEpoch.load(std::memory_order_acquire);
+            ComputeGl2BarrierInput gl2In{};
+            gl2In.strict_gl2 = kStrictGl2;
+            gl2In.is_window_server = kIsWsGl2;
+            gl2In.managed_needs_gl2_inv = env.managedNeedsGl2Inv;
+            gl2In.iosurface_needs_gl2_inv = false;
+            gl2In.has_cpu_accessible_read = hasCpuRead;
+            gl2In.has_cpu_accessible_write = hasCpuWrite;
+            gl2In.external_dirty_gen = curExtGen;
+            gl2In.synced_external_gen = core->gl2SyncedExternalGen;
+            gl2In.cpu_wait_epoch = curCpuEpoch;
+            gl2In.synced_cpu_wait_epoch = core->gl2SyncedCpuWaitEpoch;
+            const auto gl2Dec = plan_compute_gl2_barriers(gl2In);
+            copts.skip_start_barrier = gl2Dec.skip_start_barrier;
+            copts.skip_end_host_barrier = gl2Dec.skip_end_host_barrier;
+            cres = core->runner->run_dispatches_async(specs, copts, cseq);
+            if (cres.ok && !copts.skip_start_barrier) {
+                core->gl2SyncedExternalGen = curExtGen;
+                core->gl2SyncedCpuWaitEpoch = curCpuEpoch;
+            }
+        }
+        if (cres.ok && kEnvSyncSubmit && cseq != 0ull) {
+            std::string werr;
+            if (!core->runner->wait_seqno(cseq, copts.timeout_ns, werr)) {
+                cres.ok = false;
+                cres.error = werr.empty() ? "wait_seqno failed" : werr;
+            }
+        }
+        if (env.recordTicket) {
+            env.recordTicket(PendingGpuEngine::Compute, cseq, 0ull, cres);
+        }
+        if (!cres.ok) {
+            return make_native_objc_error(
+                4, [NSString stringWithFormat:@"Compute blit failed: %s", cres.error.c_str()]);
+        }
+        if (queue) {
+            [queue gmSetLastComputeSeq:cseq tlVal:computeTlSig];
+        }
+    }
+    return nil;
+}
+
 /* Everything the render-pass flush needs from the enclosing command-buffer submit loop. */
 struct RenderPassGroupEnv {
     GarnetDeviceCore *core = nullptr;

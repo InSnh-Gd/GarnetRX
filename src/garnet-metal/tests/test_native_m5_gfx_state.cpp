@@ -926,10 +926,96 @@ static int test_private_texture_dcc_policy() {
     return 0;
 }
 
+static int test_host_texture_prefer_tiled_and_dcc_policy() {
+    ++g_tests_run;
+    ValidatedTexDesc v{};
+    v.texture_type = MtlTextureType::Tex2D;
+    v.storage_mode = MtlStorageMode::Shared;
+    v.width = 256u;
+    v.height = 256u;
+    v.depth = 1u;
+    v.mipmap_levels = 1u;
+    v.array_length = 1u;
+    v.effective_slices = 1u;
+    v.sample_count = 1u;
+    v.usage = static_cast<uint64_t>(MtlTextureUsage::ShaderRead) |
+              static_cast<uint64_t>(MtlTextureUsage::ShaderWrite);
+
+    /* Standalone 2D/2DArray/Cube/CubeArray/3D Shared/Managed >= 64px prefer tiled. */
+    CHECK(native_host_texture_prefer_tiled(v, false, false, false, false, nullptr));
+    CHECK(native_host_texture_prefer_tiled(v, false, false, false, false, "0"));
+    CHECK(!native_host_texture_prefer_tiled(v, false, false, false, false, "1")); /* kill-switch */
+
+    ValidatedTexDesc m = v;
+    m.storage_mode = MtlStorageMode::Managed;
+    CHECK(native_host_texture_prefer_tiled(m, false, false, false, false, nullptr));
+
+    /* Wide/tall >= 64 with >= 8 on the other axis stays tiled; tiny < 64 or < 8 stays linear. */
+    ValidatedTexDesc wide = v; wide.width = 64u; wide.height = 8u;
+    CHECK(native_host_texture_prefer_tiled(wide, false, false, false, false, nullptr));
+    ValidatedTexDesc tall = v; tall.width = 8u; tall.height = 64u;
+    CHECK(native_host_texture_prefer_tiled(tall, false, false, false, false, nullptr));
+    ValidatedTexDesc tiny = v; tiny.width = 32u; tiny.height = 32u;
+    CHECK(!native_host_texture_prefer_tiled(tiny, false, false, false, false, nullptr));
+    ValidatedTexDesc thin = v; thin.width = 256u; thin.height = 4u;
+    CHECK(!native_host_texture_prefer_tiled(thin, false, false, false, false, nullptr));
+
+    /* Supported types vs 1D / 1DArray / TexBuffer. */
+    for (MtlTextureType t : {MtlTextureType::Tex2D, MtlTextureType::Tex2DArray,
+                             MtlTextureType::TexCube, MtlTextureType::TexCubeArray,
+                             MtlTextureType::Tex3D}) {
+        ValidatedTexDesc tv = v; tv.texture_type = t;
+        CHECK(native_host_texture_prefer_tiled(tv, false, false, false, false, nullptr));
+    }
+    for (MtlTextureType t : {MtlTextureType::Tex1D, MtlTextureType::Tex1DArray,
+                             MtlTextureType::TexBuffer}) {
+        ValidatedTexDesc tv = v; tv.texture_type = t;
+        CHECK(!native_host_texture_prefer_tiled(tv, false, false, false, false, nullptr));
+    }
+
+    /* IOSurface, buffer-backed, heap-backed, WindowServer, Private, depth/stencil, compressed, MSAA -> false. */
+    CHECK(!native_host_texture_prefer_tiled(v, true, false, false, false, nullptr));
+    CHECK(!native_host_texture_prefer_tiled(v, false, true, false, false, nullptr));
+    CHECK(!native_host_texture_prefer_tiled(v, false, false, true, false, nullptr));
+    CHECK(!native_host_texture_prefer_tiled(v, false, false, false, true, nullptr));
+    ValidatedTexDesc d = v; d.storage_mode = MtlStorageMode::Private;
+    CHECK(!native_host_texture_prefer_tiled(d, false, false, false, false, nullptr));
+    d = v; d.is_depth = true;
+    CHECK(!native_host_texture_prefer_tiled(d, false, false, false, false, nullptr));
+    d = v; d.is_stencil = true;
+    CHECK(!native_host_texture_prefer_tiled(d, false, false, false, false, nullptr));
+    d = v; d.is_compressed = true;
+    CHECK(!native_host_texture_prefer_tiled(d, false, false, false, false, nullptr));
+    d = v; d.sample_count = 4u;
+    CHECK(!native_host_texture_prefer_tiled(d, false, false, false, false, nullptr));
+
+    /* Tiled DCC eligibility for Private, Shared, and Managed standalone tiled textures. */
+    ValidatedTexDesc dcc = v;
+    dcc.prefer_linear = false;
+    CHECK(native_tiled_texture_dcc_allowed(dcc, nullptr));
+    CHECK(!native_tiled_texture_dcc_allowed(dcc, "1"));
+    dcc.storage_mode = MtlStorageMode::Managed;
+    CHECK(native_tiled_texture_dcc_allowed(dcc, nullptr));
+    dcc.storage_mode = MtlStorageMode::Private;
+    CHECK(native_tiled_texture_dcc_allowed(dcc, nullptr));
+    dcc.storage_mode = MtlStorageMode::Memoryless;
+    CHECK(!native_tiled_texture_dcc_allowed(dcc, nullptr));
+    dcc = v; dcc.prefer_linear = true;
+    CHECK(!native_tiled_texture_dcc_allowed(dcc, nullptr));
+    dcc = v; dcc.prefer_linear = false; dcc.usage |= static_cast<uint64_t>(MtlTextureUsage::PixelFormatView);
+    CHECK(!native_tiled_texture_dcc_allowed(dcc, nullptr));
+    dcc = v; dcc.prefer_linear = false; dcc.mipmap_levels = 4u; dcc.effective_slices = 6u;
+    CHECK(!native_tiled_texture_dcc_allowed(dcc, nullptr));
+    dcc = v; dcc.prefer_linear = false; dcc.mipmap_levels = 4u; dcc.effective_slices = 1u;
+    CHECK(native_tiled_texture_dcc_allowed(dcc, nullptr));
+    return 0;
+}
+
 int main() {
     int rc = 0;
     rc |= test_hw_linear_mip_layout();
     rc |= test_private_texture_dcc_policy();
+    rc |= test_host_texture_prefer_tiled_and_dcc_policy();
     rc |= test_format_traits_and_mappings();
     rc |= test_texture_desc_validation_all_types();
     rc |= test_linear_layout_region_cpu_roundtrip();
