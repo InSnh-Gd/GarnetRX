@@ -287,8 +287,20 @@ bool supports_gpu_family(int64_t mtl_gpu_family);
 /* Map MtlbFunctionEntry::type (0..8) to Apple MTLFunctionType (0 if unknown). */
 MtlFunctionType map_mtlb_function_type(uint8_t mtlb_type);
 
-/* Minimum size for promoting non-WS Shared(DefaultCache) allocations to Full-BAR VRAM. */
+/* Minimum size for promoting non-WS Shared(DefaultCache) allocations to Full-BAR VRAM.
+ * Optional GARNET_SHARED_VRAM_MIN_KB env override (1..65536 KiB) supports live A/B tuning. */
 inline constexpr uint64_t kSharedVramMinBytes = 65536ull;
+
+inline uint64_t shared_vram_min_bytes_from_env(const char *env_val) {
+    if (!env_val || env_val[0] == '\0') return kSharedVramMinBytes;
+    uint64_t kb = 0ull;
+    for (const char *p = env_val; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return kSharedVramMinBytes;
+        kb = kb * 10ull + static_cast<uint64_t>(*p - '0');
+        if (kb > 65536ull) return kSharedVramMinBytes;
+    }
+    return (kb >= 1ull) ? (kb * 1024ull) : kSharedVramMinBytes;
+}
 
 /* Env gate matching 0.3.x: default ON; GARNET_SHARED_VRAM=0 or GARNET_MLX_VRAM_RESIDENCY=0 disables. */
 inline bool shared_vram_env_enabled(const char *shared_vram_env, const char *mlx_vram_env) {
@@ -300,15 +312,19 @@ inline bool shared_vram_env_enabled(const char *shared_vram_env, const char *mlx
 }
 
 /* Tiered Full-BAR placement for Shared(DefaultCache) resources:
- * - WindowServer, Small-BAR, < 64 KiB buffers, and kill-switch overrides stay in HOST_CACHED GTT
+ * - WindowServer, Small-BAR, < min_bytes buffers, and kill-switch overrides stay in HOST_CACHED GTT
  *   to avoid Issue #21 WC BAR0 CPU readback cliffs.
- * - Non-WS >= 64 KiB Shared(DefaultCache) resources on Full-BAR prefer CPU-visible VRAM (with GTT
+ * - Non-WS >= min_bytes Shared(DefaultCache) resources on Full-BAR prefer CPU-visible VRAM (with GTT
  *   fallback on VRAM exhaustion) so MPS/MLX/compute workloads hit GDDR6 + MALL instead of PCIe GTT. */
 inline bool shared_default_prefers_vram(uint64_t size_bytes,
                                         bool is_full_bar,
                                         bool is_ws,
-                                        bool allow_shared_vram) {
-    return is_full_bar && !is_ws && allow_shared_vram && size_bytes >= kSharedVramMinBytes;
+                                        bool allow_shared_vram,
+                                        uint64_t min_bytes = 0ull) {
+    const uint64_t threshold = (min_bytes > 0ull)
+                                   ? min_bytes
+                                   : shared_vram_min_bytes_from_env(std::getenv("GARNET_SHARED_VRAM_MIN_KB"));
+    return is_full_bar && !is_ws && allow_shared_vram && size_bytes >= threshold;
 }
 
 /* Kill-switch forcing conservative per-CB GL2_INV / GL2_WB barriers on compute IBs. */

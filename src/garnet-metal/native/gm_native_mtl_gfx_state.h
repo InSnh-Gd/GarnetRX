@@ -218,8 +218,6 @@ inline bool native_private_texture_dcc_allowed(const ValidatedTexDesc &v,
         return false;
     if (v.is_depth || v.is_stencil || v.is_compressed)
         return false;
-    if ((v.usage & static_cast<uint64_t>(MtlTextureUsage::PixelFormatView)) != 0ull)
-        return false;
     return (v.mipmap_levels <= 1u || v.array_length <= 1u);
 }
 
@@ -252,7 +250,7 @@ inline bool native_host_texture_prefer_tiled(const ValidatedTexDesc &v,
     default:
         return false;
     }
-    return (v.width >= 64u || v.height >= 64u) && v.width >= 8u && v.height >= 8u;
+    return (v.width >= 16u || v.height >= 16u) && v.width >= 8u && v.height >= 8u;
 }
 
 /* Inline commit submission & waitUntilCompleted retirement (default-ON outside
@@ -319,8 +317,6 @@ inline bool native_tiled_texture_dcc_allowed(const ValidatedTexDesc &v,
         return false;
     }
     if (v.is_depth || v.is_stencil || v.is_compressed)
-        return false;
-    if ((v.usage & static_cast<uint64_t>(MtlTextureUsage::PixelFormatView)) != 0ull)
         return false;
     const uint32_t slices = v.effective_slices ? v.effective_slices : v.array_length;
     return (v.mipmap_levels <= 1u || slices <= 1u);

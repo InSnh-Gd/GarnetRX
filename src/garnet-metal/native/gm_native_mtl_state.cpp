@@ -333,6 +333,10 @@ MtlStatus validate_buffer_alloc(uint64_t length,
     } else if (storage == MtlStorageMode::Shared &&
                out.cache_mode == MtlCpuCacheMode::DefaultCache) {
         out.prefer_vram = shared_default_prefers_vram(length, is_full_bar, is_ws, allow_shared_vram);
+    } else if (storage == MtlStorageMode::Managed &&
+               out.cache_mode == MtlCpuCacheMode::DefaultCache) {
+        /* Keep < 64 KiB Managed buffers in cached GTT to avoid WC BAR0 CPU readback cliffs. */
+        out.prefer_vram = is_full_bar && length >= kSharedVramMinBytes;
     } else {
         out.prefer_vram = is_full_bar;
     }

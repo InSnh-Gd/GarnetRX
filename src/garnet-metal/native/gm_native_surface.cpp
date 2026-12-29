@@ -887,8 +887,9 @@ bool NativeSurfaceContext::build_sampler_descriptor(const NativeSamplerDesc &des
                                ? V_008F3C_SQ_TEX_BORDER_COLOR_TRANS_BLACK
                                : map_border_color(desc.border_color);
     ss.border_color_ptr = ss.border_color_type == V_008F3C_SQ_TEX_BORDER_COLOR_REGISTER ? desc.border_color_index : 0u;
-    ss.min_lod = std::clamp(desc.lod_min_clamp, 0.0f, 17.0f);
-    ss.max_lod = std::clamp(desc.lod_max_clamp, ss.min_lod, 17.0f);
+    const bool no_mip = (desc.mip_filter == SamplerMipFilter::NotMipmapped) || !desc.normalized_coords;
+    ss.min_lod = no_mip ? 0.0f : std::clamp(desc.lod_min_clamp, 0.0f, 17.0f);
+    ss.max_lod = no_mip ? 0.0f : std::clamp(desc.lod_max_clamp, ss.min_lod, 17.0f);
     ss.lod_bias = std::clamp(desc.lod_bias, -32.0f, 31.0f);
 
     std::memset(out_desc, 0, 4u * sizeof(uint32_t));
