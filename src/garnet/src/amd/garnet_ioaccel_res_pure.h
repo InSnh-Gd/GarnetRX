@@ -1725,7 +1725,8 @@ constexpr bool shared_bo_backed(const Bo *bo) {
 // References taken out of the resource tables under the registry lock, to release after it drops.
 template <class Bo>
 struct ReplacedBoRefs {
-    static constexpr uint32_t kCap = 3u; // gVmTable slot, storage resource, client wrapper.
+    // gVmTable slot before and after the unlocked allocation, storage resource, client wrapper.
+    static constexpr uint32_t kCap = 4u;
     Bo      *bo[kCap]   {};
     uint32_t refs[kCap] {};
 

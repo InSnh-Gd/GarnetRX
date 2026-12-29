@@ -1841,6 +1841,12 @@ void test_purged_bo_is_replaced_when_backed_again() {
     bind_backing_bo(&fresh, 1u, fresh, &next, replaced, retain);
     assert(fresh.bo == &next && next.refcnt == 4u && next.prepare_depth == 7u);
     assert(replaced.refs[0] == 2u);
+
+    // One allocation can meet four different purged BOs: the slot can hold a new one after the unlock.
+    Bo gone[4] {};
+    ReplacedBoRefs<Bo> four {};
+    for (Bo &b : gone) four.add(&b);
+    for (uint32_t i = 0u; i < 4u; ++i) assert(four.bo[i] == &gone[i] && four.refs[i] == 1u);
 }
 
 void test_umq_safe_purgeable_and_selective_s3() {
