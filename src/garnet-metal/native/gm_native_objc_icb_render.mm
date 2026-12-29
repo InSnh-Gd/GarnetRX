@@ -495,6 +495,8 @@ bool expand_render_icb(const std::shared_ptr<GarnetDeviceCore> &core,
     }
     std::memcpy(bytes + tableOfExpanderAt + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE, plan.groups,
                 sizeof(plan.groups));
+    std::memcpy(bytes + tableOfExpanderAt + GM_NATIVE_STAGE_TABLE_LOCAL_SIZE_BASE, plan.threads,
+                sizeof(plan.threads));
     dispatch.code_va = kernel.code_va;
     dispatch.rsrc1 = kernel.rsrc1;
     dispatch.rsrc2 = kernel.rsrc2;

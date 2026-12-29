@@ -2821,7 +2821,8 @@ static const void *gm_resource_root(id obj) {
                 }
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::External) {
-            // The block runs on the CPU: everything submitted before it has to finish.
+            // The block runs on the CPU: everything submitted before it on this
+            // command buffer or earlier command buffers on the same queue has to finish.
             if (NSError *he = flushPendingHostWaits()) {
                 poisonAllRemaining(batchIdx, he);
                 return he;
@@ -2829,6 +2830,18 @@ static const void *gm_resource_root(id obj) {
             if (NSError *ke = flushKernelWaitsForNonTimelineEngine()) {
                 poisonAllRemaining(batchIdx, ke);
                 return ke;
+            }
+            if (queue) {
+                const auto busy = [queue gmEngineStateSnapshot];
+                using Engine = gm::native::PendingGpuEngine;
+                if (busy.last_compute_seq)
+                    outPending.tickets.push_back({Engine::Compute, busy.last_compute_seq, 0ull});
+                if (busy.last_sdma_seq)
+                    outPending.tickets.push_back({Engine::Sdma, busy.last_sdma_seq, 0ull});
+                if (busy.last_gfx_seq || busy.last_gfx_comp_seq) {
+                    outPending.tickets.push_back({Engine::Gfx, busy.last_gfx_seq,
+                                                  busy.last_gfx_comp_seq});
+                }
             }
             if (NSError *te = flushPendingTicketsNow()) {
                 poisonAllRemaining(batchIdx, te);

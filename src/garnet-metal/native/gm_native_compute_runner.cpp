@@ -2521,7 +2521,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
                        impl_->stage_table_lru.lookup(
                            spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
                            static_cast<uint32_t>(spec.buffer_vas.size()),
-                           dt_plan.grid_dims, reg.groups, slot_va, num_wg_va)) {
+                           dt_plan.grid_dims, reg.groups, reg.local, slot_va, num_wg_va)) {
                 res.stage_table_reuses++;
             } else {
                 const bool needs_full_table = k.bindings && k.bindings->uses_buffer_lengths;
@@ -2559,15 +2559,14 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
                     }
                 }
                 std::memcpy(slot_cpu + kNumWorkgroupsOffsetInSlot, reg.groups, sizeof(reg.groups));
+                std::memcpy(slot_cpu + GM_NATIVE_STAGE_TABLE_LOCAL_SIZE_BASE, reg.local, sizeof(reg.local));
                 num_wg_va = slot_va + kNumWorkgroupsOffsetInSlot;
                 next_stage_table_offset += table_bytes;
-
                 /* An indirect slot receives GPU-written counts and cannot be shared. */
                 if (!spec.is_indirect)
-                    impl_->stage_table_lru.insert(
-                        spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
-                        static_cast<uint32_t>(spec.buffer_vas.size()),
-                        dt_plan.grid_dims, reg.groups, slot_va, num_wg_va);
+                    impl_->stage_table_lru.insert(spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
+                        static_cast<uint32_t>(spec.buffer_vas.size()), dt_plan.grid_dims,
+                        reg.groups, reg.local, slot_va, num_wg_va);
             }
 
             const uint32_t tg_threads = reg.local[0] * reg.local[1] * reg.local[2];

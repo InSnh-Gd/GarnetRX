@@ -1959,7 +1959,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
             NSError *writerError = nil;
             if (![syncTex gmWaitForPendingGpuWrites:&writerError]) return writerError;
-            if ([syncTex gmIsRepitchedShadow]) [syncTex gmFlushRepitchToParentBuffer];
+            if ([syncTex gmIsRepitchedShadow]) {
+                [syncTex gmFlushRepitchToParentBuffer];
+            } else {
+                id parent = ([syncTex gmRootTexture] ?: syncTex).buffer;
+                if (parent && [parent isKindOfClass:[GarnetNativeBuffer class]] &&
+                    [static_cast<GarnetNativeBuffer *>(parent) gmIsManagedDualCopy]) {
+                    NSError *rbErr = nil;
+                    if (![static_cast<GarnetNativeBuffer *>(parent) gmSyncManagedReadbackIfNeeded:&rbErr])
+                        return rbErr;
+                }
+            }
             if ([syncTex gmHasIoSurface]) (void)[syncTex gmSyncToIoSurfaceWithError:nil];
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_mfence();

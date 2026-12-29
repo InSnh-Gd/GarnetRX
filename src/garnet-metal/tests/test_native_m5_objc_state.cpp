@@ -408,6 +408,7 @@ static void test_compute_image_table() {
     assert(word(0) == 0x1000 && word(8) == 0x9000 && word(240) == 0x9000);
     assert(word(400) == 19 && word(404) == 32 && word(408) == 1);
     assert(word(416) == 3 && word(420) == 4 && word(424) == 1);
+    assert(word(432) == 8 && word(436) == 8 && word(440) == 1);
     assert(word(512) == 42 && word(632) == UINT32_MAX);
     assert(word(1024) == 0 && word(5120) == 0);
     const uint32_t huge[] = {3, UINT32_MAX, 1};

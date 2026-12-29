@@ -674,6 +674,7 @@ static MTLFunctionType air_stage_to_mtl_type(gm::air::AirStage stage) {
 
 static_assert(ComputeImageTable::logOffset == gm::air::kGmStageTableLogBase);
 static_assert(ComputeImageTable::numGroupsOffset == gm::air::kGmStageTableNumWorkgroupsBase);
+static_assert(ComputeImageTable::localSizeOffset == gm::air::kGmStageTableLocalSizeBase);
 static_assert(gm::air::kGmStageTableLocalSizeBase + 12u <=
               gm::native::kNativeIcbStageTableStrideBytes);
 static_assert(gm::air::kGmStageTableTotalBytes <=

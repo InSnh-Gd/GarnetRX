@@ -1031,36 +1031,40 @@ static void test_staging_hazard_and_lru() {
     CHECK(gm_native_hazard_check(&ht, &op_rd_overlap) == GM_NATIVE_HAZARD_L0_COHERENT,
           "Hazard: overlapping W->R [2048,6144) on BO 7 requires L0 barrier");
 
-    /* 4c. 16-entry ComputeStageTableLru: A-B-A hit + 16/17-way LRU eviction. */
+    /* 4c. 16-entry ComputeStageTableLru: A-B-A hit + local-size key + 16/17-way LRU eviction. */
     ComputeStageTableLru<16u> lru;
     lru.reset();
     const uint32_t g[3] = {1u, 1u, 1u};
     const uint32_t wg[3] = {64u, 1u, 1u};
+    const uint32_t loc[3] = {16u, 16u, 1u};
+    const uint32_t loc_alt[3] = {256u, 1u, 1u};
     uint64_t out_slot = 0ull, out_wg = 0ull;
 
     for (uint64_t i = 0u; i < 16u; ++i) {
         const uint64_t vas[2] = {0x1000000ull + i * 0x1000ull, 0x2000000ull + i * 0x1000ull};
-        lru.insert(vas, 2u, g, wg, 0x8000000ull + i * 0x100ull, 0x9000000ull + i * 0x100ull);
+        lru.insert(vas, 2u, g, wg, loc, 0x8000000ull + i * 0x100ull, 0x9000000ull + i * 0x100ull);
     }
     /* A-B-A alternating lookup + make entry 0 MRU so entry 1 becomes LRU. */
     const uint64_t va0[2] = {0x1000000ull, 0x2000000ull};
     const uint64_t va1[2] = {0x1001000ull, 0x2001000ull};
     const uint64_t va2[2] = {0x1002000ull, 0x2002000ull};
-    CHECK(lru.lookup(va2, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8000200ull,
+    CHECK(lru.lookup(va2, 2u, g, wg, loc, out_slot, out_wg) && out_slot == 0x8000200ull,
           "LRU: entry 2 hit");
-    CHECK(lru.lookup(va0, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8000000ull,
+    CHECK(!lru.lookup(va2, 2u, g, wg, loc_alt, out_slot, out_wg),
+          "LRU: distinct local size misses cached stage table slot");
+    CHECK(lru.lookup(va0, 2u, g, wg, loc, out_slot, out_wg) && out_slot == 0x8000000ull,
           "LRU: entry 0 A-B-A hit refreshes MRU");
-    CHECK(lru.lookup(va2, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8000200ull,
+    CHECK(lru.lookup(va2, 2u, g, wg, loc, out_slot, out_wg) && out_slot == 0x8000200ull,
           "LRU: entry 2 A-B-A repeat hit");
 
     /* Entries 3..15 had higher stamp than 1, and 0 & 2 were just touched -> entry 1 is LRU! */
     const uint64_t va16[2] = {0x1010000ull, 0x2010000ull};
-    lru.insert(va16, 2u, g, wg, 0x8001000ull, 0x9001000ull);
-    CHECK(!lru.lookup(va1, 2u, g, wg, out_slot, out_wg),
+    lru.insert(va16, 2u, g, wg, loc, 0x8001000ull, 0x9001000ull);
+    CHECK(!lru.lookup(va1, 2u, g, wg, loc, out_slot, out_wg),
           "LRU: 17th unique insert evicts least-recently-used entry 1");
-    CHECK(lru.lookup(va0, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8000000ull,
+    CHECK(lru.lookup(va0, 2u, g, wg, loc, out_slot, out_wg) && out_slot == 0x8000000ull,
           "LRU: MRU entry 0 stays cached after 17th insert");
-    CHECK(lru.lookup(va16, 2u, g, wg, out_slot, out_wg) && out_slot == 0x8001000ull,
+    CHECK(lru.lookup(va16, 2u, g, wg, loc, out_slot, out_wg) && out_slot == 0x8001000ull,
           "LRU: 17th entry 16 hits immediately");
 }
 

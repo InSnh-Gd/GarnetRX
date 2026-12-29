@@ -62,6 +62,8 @@ NSError *resolve_indirect_thread_dispatches(std::vector<ComputeDispatchItem> &di
         if (item.imageTableCpu) {
             std::memcpy(item.imageTableCpu + ComputeImageTable::numGroupsOffset, item.groups,
                         sizeof(item.groups));
+            std::memcpy(item.imageTableCpu + ComputeImageTable::localSizeOffset, item.local,
+                        sizeof(item.local));
             std::memcpy(item.imageTableCpu + GM_NATIVE_STAGE_TABLE_GRID_SIZE_BASE, item.grid,
                         sizeof(item.grid));
         }

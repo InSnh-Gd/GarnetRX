@@ -222,6 +222,7 @@ public:
         uint64_t num_wg_va = 0ull;
         uint32_t grid[3] = {0u, 0u, 0u};
         uint32_t groups[3] = {0u, 0u, 0u};
+        uint32_t local[3] = {0u, 0u, 0u};
         uint32_t num_buffers = 0u;
         uint64_t buffer_vas[GM_NATIVE_STAGE_TABLE_MAX_BUFFERS] = {};
     };
@@ -237,6 +238,7 @@ public:
                 uint32_t num_vas,
                 const uint32_t g[3],
                 const uint32_t wg[3],
+                const uint32_t loc[3],
                 uint64_t &out_slot_va,
                 uint64_t &out_num_wg_va) {
         if (num_vas > GM_NATIVE_STAGE_TABLE_MAX_BUFFERS || (num_vas > 0u && !vas)) {
@@ -245,7 +247,8 @@ public:
         for (auto &e : entries_) {
             if (!e.valid || e.num_buffers != num_vas ||
                 e.grid[0] != g[0] || e.grid[1] != g[1] || e.grid[2] != g[2] ||
-                e.groups[0] != wg[0] || e.groups[1] != wg[1] || e.groups[2] != wg[2]) {
+                e.groups[0] != wg[0] || e.groups[1] != wg[1] || e.groups[2] != wg[2] ||
+                e.local[0] != loc[0] || e.local[1] != loc[1] || e.local[2] != loc[2]) {
                 continue;
             }
             bool match = true;
@@ -269,6 +272,7 @@ public:
                 uint32_t num_vas,
                 const uint32_t g[3],
                 const uint32_t wg[3],
+                const uint32_t loc[3],
                 uint64_t slot_va,
                 uint64_t num_wg_va) {
         if (num_vas > GM_NATIVE_STAGE_TABLE_MAX_BUFFERS || (num_vas > 0u && !vas)) {
@@ -294,6 +298,9 @@ public:
         victim->groups[0] = wg[0];
         victim->groups[1] = wg[1];
         victim->groups[2] = wg[2];
+        victim->local[0] = loc[0];
+        victim->local[1] = loc[1];
+        victim->local[2] = loc[2];
         victim->num_buffers = num_vas;
         for (uint32_t i = 0u; i < num_vas; ++i) {
             victim->buffer_vas[i] = vas[i];

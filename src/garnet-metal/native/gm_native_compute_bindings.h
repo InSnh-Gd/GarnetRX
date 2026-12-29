@@ -66,6 +66,7 @@ struct ComputeResources {
 // Image kernels use a separate immutable table, including the inline sampler area.
 struct ComputeImageTable {
     static constexpr size_t numGroupsOffset = 416;
+    static constexpr size_t localSizeOffset = 432;
     static constexpr size_t logOffset = 472;
     static constexpr size_t lengthOffset = 512;
     static constexpr size_t stageInRegionOffset = 640; /* origin[3], size[3] */
@@ -82,6 +83,7 @@ struct ComputeImageTable {
         }
         if (!gm_native_build_stage_table(bytes, buffers, count, zeroPage, extent)) return false;
         std::memcpy(bytes + numGroupsOffset, groups, 3 * sizeof(uint32_t));
+        std::memcpy(bytes + localSizeOffset, local, 3 * sizeof(uint32_t));
         return true;
     }
 
