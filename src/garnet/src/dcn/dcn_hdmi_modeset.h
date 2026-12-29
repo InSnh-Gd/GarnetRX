@@ -70,6 +70,9 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *owner,
                                                   const rdna4modeset::HdrMeta *hdrMeta = nullptr,
                                                   bool coldStart = false);
 
+// Return the sink of a secondary FRL head, whose link is already off, to TMDS.
+void clearHdmiSinkFrlForShutdown(GarnetDriver *owner, uint32_t ddcLine);
+
 // Cleanly exit primary HDMI 2.1 HPO FRL and clear sink SCDC Config_1 / TMDS_Config on
 // S5 shutdown/warm restart so BIOS/OpenCore UEFI GOP does not hit a black screen.
 bool quiesceHdmiFrlForShutdown(GarnetDriver *owner,
