@@ -277,6 +277,55 @@ public struct GarnetReleaseVersion: Codable, Equatable, Comparable, Sendable {
         prerelease.isEmpty ? "\(major).\(minor).\(patch)" : "\(major).\(minor).\(patch)-\(prerelease)"
     }
 
+    private static func parseNonNegativeSemVerInt(_ part: Substring) -> Int? {
+        guard !part.isEmpty,
+              part.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+              !(part.count > 1 && part.first == "0") else {
+            return nil
+        }
+        return Int(part)
+    }
+
+    /// Parses compact Apple-style prerelease suffixes attached to the patch component
+    /// (e.g. `2b3` -> `(2, "beta.3")`, `2a1` -> `(2, "alpha.1")`, `2rc1` -> `(2, "rc.1")`, `2d1` -> `(2, "dev.1")`).
+    private static func parsePatchAndCompactPrerelease(_ part: Substring) -> (patch: Int, prerelease: String)? {
+        guard !part.isEmpty else { return nil }
+        var digitEnd = part.startIndex
+        while digitEnd < part.endIndex {
+            let b = part[digitEnd].asciiValue
+            if let b, b >= 48 && b <= 57 {
+                digitEnd = part.index(after: digitEnd)
+            } else {
+                break
+            }
+        }
+        let patchSlice = part[..<digitEnd]
+        guard let patchNum = parseNonNegativeSemVerInt(patchSlice) else { return nil }
+        if digitEnd == part.endIndex {
+            return (patchNum, "")
+        }
+        let suffix = part[digitEnd...]
+        let normalizedPrefix: String
+        let numSlice: Substring
+        if suffix.hasPrefix("rc") {
+            normalizedPrefix = "rc"
+            numSlice = suffix.dropFirst(2)
+        } else if suffix.hasPrefix("a") {
+            normalizedPrefix = "alpha"
+            numSlice = suffix.dropFirst(1)
+        } else if suffix.hasPrefix("b") {
+            normalizedPrefix = "beta"
+            numSlice = suffix.dropFirst(1)
+        } else if suffix.hasPrefix("d") {
+            normalizedPrefix = "dev"
+            numSlice = suffix.dropFirst(1)
+        } else {
+            return nil
+        }
+        guard parseNonNegativeSemVerInt(numSlice) != nil else { return nil }
+        return (patchNum, "\(normalizedPrefix).\(numSlice)")
+    }
+
     public static func parse(_ raw: String) throws -> GarnetReleaseVersion {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ChannelReleaseError.invalidVersionString(raw) }
@@ -285,20 +334,19 @@ public struct GarnetReleaseVersion: Codable, Equatable, Comparable, Sendable {
         let coreParts = mainAndPre[0].split(separator: ".", omittingEmptySubsequences: false)
         guard coreParts.count == 3 else { throw ChannelReleaseError.invalidVersionString(raw) }
 
-        var nums: [Int] = []
-        for part in coreParts {
-            guard !part.isEmpty,
-                  part.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
-                  !(part.count > 1 && part.first == "0"),
-                  let n = Int(part) else {
-                throw ChannelReleaseError.invalidVersionString(raw)
-            }
-            nums.append(n)
+        guard let major = parseNonNegativeSemVerInt(coreParts[0]),
+              let minor = parseNonNegativeSemVerInt(coreParts[1]) else {
+            throw ChannelReleaseError.invalidVersionString(raw)
         }
 
+        let patch: Int
         let prerelease: String
         var ceStamp: CuttingEdgeStamp?
         if mainAndPre.count == 2 {
+            guard let p = parseNonNegativeSemVerInt(coreParts[2]) else {
+                throw ChannelReleaseError.invalidVersionString(raw)
+            }
+            patch = p
             let pre = String(mainAndPre[1])
             guard !pre.isEmpty else { throw ChannelReleaseError.invalidVersionString(raw) }
             let preIds = pre.split(separator: ".", omittingEmptySubsequences: false)
@@ -328,13 +376,17 @@ public struct GarnetReleaseVersion: Codable, Equatable, Comparable, Sendable {
             }
             prerelease = pre
         } else {
-            prerelease = ""
+            guard let parsedPatch = parsePatchAndCompactPrerelease(coreParts[2]) else {
+                throw ChannelReleaseError.invalidVersionString(raw)
+            }
+            patch = parsedPatch.patch
+            prerelease = parsedPatch.prerelease
         }
 
         return GarnetReleaseVersion(
-            major: nums[0],
-            minor: nums[1],
-            patch: nums[2],
+            major: major,
+            minor: minor,
+            patch: patch,
             prerelease: prerelease,
             ceStamp: ceStamp
         )
@@ -594,11 +646,25 @@ public enum ChannelReleaseManager {
         return decoded
     }
 
+    /// Normalizes manifest channel tags (`stable`, `cutting-edge`, `beta`, `rc`) into a `ReleaseChannel`.
+    public static func parseManifestChannel(_ raw: String) -> ReleaseChannel? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "stable":
+            return .stable
+        case "cutting-edge", "beta", "rc":
+            return .cuttingEdge
+        default:
+            return nil
+        }
+    }
+
     public static func parseManifest(_ text: String) throws -> ReleaseManifestInfo {
         var fields: [String: String] = [:]
         for rawLine in text.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
+            // Real build-all.sh MANIFEST.txt files append a trailing SHA256 digest listing section.
+            if line.hasPrefix("SHA256 content files") { break }
             guard let eqIdx = line.firstIndex(of: "=") else {
                 throw ChannelReleaseError.invalidManifest("Malformed MANIFEST.txt line: \(rawLine)")
             }
@@ -615,7 +681,7 @@ public enum ChannelReleaseManager {
 
         var channel: ReleaseChannel?
         if let rawChan = fields["GARNET_CHANNEL"] ?? fields["CHANNEL"] {
-            guard let parsed = ReleaseChannel(rawValue: rawChan) else {
+            guard let parsed = parseManifestChannel(rawChan) else {
                 throw ChannelReleaseError.invalidManifest("Unsupported manifest channel: \(rawChan)")
             }
             channel = parsed
