@@ -701,7 +701,7 @@ inline bool wallDtoMatches(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
 // because a mode set can fall back to 4:2:0 or RGB after the caller picked its timing.
 inline uint64_t liveAudioPixelClockHz(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
                                       uint64_t pixelClockHz) {
-	if (!out.found || out.isDp || out.isHpo || !hw.rdSeg2) return pixelClockHz;
+	if (!out.found || out.isDp || out.isHpo || out.otg >= 4u || !hw.rdSeg2) return pixelClockHz;
 	const uint32_t fmt = hw.rdSeg2(hw.cookie, rdna4hdmi420::kSeg2Optc0DataFmt +
 	                                              out.otg * rdna4hdmi420::kSeg2OdmStride);
 	const bool y420 = fmt != 0xffffffffu &&

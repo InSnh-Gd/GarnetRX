@@ -822,6 +822,12 @@ void testHdmiY420AudioClockIsHalved() {
 	out.isDp = false;
 	out.isHpo = true;
 	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
+	out.isHpo = false;
+	out.otg = 4u;
+	mock.regs[rdna4hdmi420::kSeg2Optc0DataFmt + 4u * rdna4hdmi420::kSeg2OdmStride] = 2u;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
+	out.otg = 0xffffffffu;
+	assert(rdna4audio::liveAudioPixelClockHz(hw, out, 594000000ULL) == 594000000ULL);
 }
 
 void testHdmiFrlTeardownSkipsUnclockedDio() {
