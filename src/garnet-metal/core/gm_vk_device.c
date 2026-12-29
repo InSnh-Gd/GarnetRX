@@ -271,6 +271,98 @@ VkResult gm_vk_fault_code(const gm_vk_device_t *d) {
     return (VkResult)atomic_load_explicit(&d->submit_fault, memory_order_acquire);
 }
 
+static void gm_vk_recovery_lock(gm_vk_device_t *d) {
+    while (atomic_exchange_explicit(&d->recovery_lock, 1u, memory_order_acquire) != 0u) {
+        /* spin */
+    }
+}
+
+static void gm_vk_recovery_unlock(gm_vk_device_t *d) {
+    atomic_store_explicit(&d->recovery_lock, 0u, memory_order_release);
+}
+
+static uint32_t gm_vk_recovery_count_active(const gm_vk_recovery_budget_t *b,
+                                            uint64_t now_ns,
+                                            bool *out_clock_regressed) {
+    const uint32_t n = b->count <= GM_VK_RECOVERY_MAX_ATTEMPTS
+                           ? b->count
+                           : GM_VK_RECOVERY_MAX_ATTEMPTS;
+    uint32_t used = 0u;
+    bool regressed = false;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint64_t s = b->stamps[i];
+        if (now_ns < s) {
+            regressed = true;
+            ++used;
+        } else if ((now_ns - s) < GM_VK_RECOVERY_WINDOW_NS) {
+            ++used;
+        }
+    }
+    if (out_clock_regressed) *out_clock_regressed = regressed;
+    return used;
+}
+
+uint32_t gm_vk_recovery_budget_used(gm_vk_device_t *d, uint64_t now_ns) {
+    if (!d) return GM_VK_RECOVERY_MAX_ATTEMPTS;
+    gm_vk_recovery_lock(d);
+    const uint32_t used = gm_vk_recovery_count_active(&d->recovery_budget, now_ns, NULL);
+    gm_vk_recovery_unlock(d);
+    return used;
+}
+
+bool gm_vk_recovery_allowed(gm_vk_device_t *d,
+                            bool kernel_healthy,
+                            bool clean_probe_ok,
+                            uint64_t now_ns) {
+    if (!d || !kernel_healthy || !clean_probe_ok) return false;
+    if (atomic_load_explicit(&d->submit_fault, memory_order_acquire) != (int)VK_ERROR_DEVICE_LOST) {
+        return false;
+    }
+    gm_vk_recovery_lock(d);
+    bool regressed = false;
+    const uint32_t used = gm_vk_recovery_count_active(&d->recovery_budget, now_ns, &regressed);
+    gm_vk_recovery_unlock(d);
+    return !regressed && used < GM_VK_RECOVERY_MAX_ATTEMPTS;
+}
+
+bool gm_vk_try_clear_quarantine(gm_vk_device_t *d,
+                                bool kernel_healthy,
+                                bool clean_probe_ok,
+                                uint64_t now_ns) {
+    if (!d || !kernel_healthy || !clean_probe_ok) return false;
+    gm_vk_recovery_lock(d);
+    if (atomic_load_explicit(&d->submit_fault, memory_order_acquire) != (int)VK_ERROR_DEVICE_LOST) {
+        gm_vk_recovery_unlock(d);
+        return false;
+    }
+    gm_vk_recovery_budget_t *b = &d->recovery_budget;
+    const uint32_t n = b->count <= GM_VK_RECOVERY_MAX_ATTEMPTS
+                           ? b->count
+                           : GM_VK_RECOVERY_MAX_ATTEMPTS;
+    gm_vk_recovery_budget_t next;
+    memset(&next, 0, sizeof(next));
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint64_t s = b->stamps[i];
+        if (now_ns < s) {
+            gm_vk_recovery_unlock(d);
+            return false;
+        }
+        if ((now_ns - s) < GM_VK_RECOVERY_WINDOW_NS) {
+            next.stamps[next.count++] = s;
+        }
+    }
+    if (next.count >= GM_VK_RECOVERY_MAX_ATTEMPTS) {
+        *b = next;
+        gm_vk_recovery_unlock(d);
+        return false;
+    }
+    next.stamps[next.count++] = now_ns;
+    *b = next;
+    atomic_store_explicit(&d->submit_fault, (int)VK_SUCCESS, memory_order_release);
+    gm_vk_recovery_unlock(d);
+    return true;
+}
+
 int gm_vk_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp,
                         uint32_t type_bits,
                         VkMemoryPropertyFlags required,
@@ -780,6 +872,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->is_ws = is_ws;
     d->cache_max_bytes = is_ws ? GM_PIPECACHE_CAP_WS : GM_PIPECACHE_CAP_APP;
     atomic_init(&d->submit_fault, (int)VK_SUCCESS);
+    atomic_init(&d->recovery_lock, 0u);
+    memset(&d->recovery_budget, 0, sizeof(d->recovery_budget));
     atomic_init(&d->save_pending, 0);
     atomic_init(&d->compiles_since_save, 0u);
     atomic_init(&d->last_save_ns, 0ull);

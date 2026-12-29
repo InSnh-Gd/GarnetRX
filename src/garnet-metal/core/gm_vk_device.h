@@ -257,6 +257,14 @@ typedef struct VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR {
 #define GM_BAR_FULL_MIN_BYTES     (512ull << 20)
 #define GM_BAR_FULL_MAX_BYTES     (2048ull << 20)
 
+#define GM_VK_RECOVERY_MAX_ATTEMPTS 3u
+#define GM_VK_RECOVERY_WINDOW_NS    UINT64_C(300000000000) /* 5 min sliding window */
+
+typedef struct {
+    uint64_t stamps[GM_VK_RECOVERY_MAX_ATTEMPTS];
+    uint32_t count;
+} gm_vk_recovery_budget_t;
+
 #define GM_T1_BUCKETS 8u
 
 typedef struct {
@@ -518,8 +526,10 @@ typedef struct {
     _Atomic uint64_t     hic_host_write_gen;
     _Atomic uint64_t     hic_host_synced_gen[2];
 
-    /* Device-lost quarantine latch (Rank infinity: atomic only). */
-    _Atomic int          submit_fault; /* VkResult stored as int */
+    /* Device-lost quarantine latch & bounded 5-minute sliding-window recovery gate (Rank infinity: atomic only). */
+    _Atomic int             submit_fault; /* VkResult stored as int */
+    _Atomic uint32_t        recovery_lock;
+    gm_vk_recovery_budget_t recovery_budget;
 
     /* Async VkPipelineCache save coalescing state. */
     _Atomic int          save_pending;
@@ -585,6 +595,19 @@ void gm_vk_device_close(gm_vk_device_t *d);
 GM_COLD void gm_vk_quarantine(gm_vk_device_t *d, VkResult fault);
 bool gm_vk_is_quarantined(const gm_vk_device_t *d);
 VkResult gm_vk_fault_code(const gm_vk_device_t *d);
+
+/* Bounded non-sticky VK_ERROR_DEVICE_LOST recovery gate (5-minute sliding window).
+ * Fails closed whenever kernel_healthy or clean_probe_ok is false, when the sliding-window
+ * budget is exhausted, or on clock regression (now_ns < any recorded stamp). */
+uint32_t gm_vk_recovery_budget_used(gm_vk_device_t *d, uint64_t now_ns);
+bool gm_vk_recovery_allowed(gm_vk_device_t *d,
+                            bool kernel_healthy,
+                            bool clean_probe_ok,
+                            uint64_t now_ns);
+bool gm_vk_try_clear_quarantine(gm_vk_device_t *d,
+                                bool kernel_healthy,
+                                bool clean_probe_ok,
+                                uint64_t now_ns);
 
 /* Pipeline cache framing: load/validate and Seatbelt-safe atomic save (non-fatal fsync). */
 int gm_pipecache_load_blob(const gm_vk_device_t *d,
