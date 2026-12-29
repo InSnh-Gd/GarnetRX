@@ -162,6 +162,14 @@ constexpr bool fams2PermittedWithVrr(uint32_t vrrActiveMask) {
 	return vrrActiveMask == 0u;
 }
 
+// The secondary head turns FAMS2 off on the primary head before it arms VRR. Whether the primary has
+// to evaluate FAMS2 again afterwards. `disarmTried` counts a failed disarm too: it can already have
+// pinned UCLK.
+constexpr bool secondaryVrrNeedsFams2Rearm(bool vrrWasActive, bool disarmTried, bool vrrActive,
+                                           uint32_t vrrActiveMask) {
+	return (vrrWasActive || disarmTried) && !vrrActive && fams2PermittedWithVrr(vrrActiveMask);
+}
+
 // ---- DCN 4.01 OTG / VPG / DP / HDMI VRR register offsets (DMU segment 2, dcn_4_1_0_offset.h) ----
 constexpr uint32_t kMaxOtgInstances          = 4u;
 constexpr uint32_t kMaxDigInstances          = 4u;
