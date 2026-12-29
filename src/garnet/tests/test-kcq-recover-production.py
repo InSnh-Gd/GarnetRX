@@ -10,6 +10,13 @@ def function(path, signature):
     return source[begin:source.index("\n}\n", begin) + 3]
 
 
+if len(sys.argv) == 3:
+    Path(sys.argv[1]).write_text("\n".join([
+        function(sys.argv[2], "void n1c_set_gpu_restart_callback("),
+        function(sys.argv[2], "void n1c_notify_gpu_restart("),
+    ]))
+    sys.exit(0)
+
 Path(sys.argv[1]).write_text("\n".join([
     function(sys.argv[2], "IOReturn kcq_recover("),
     function(sys.argv[2], "IOReturn kcq_wait("),

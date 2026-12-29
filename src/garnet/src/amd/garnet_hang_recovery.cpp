@@ -214,9 +214,12 @@ void n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const char *r
         ScopedLock hl(gHangLock);
         fn  = __atomic_load_n(&gGpuRestartFn, __ATOMIC_ACQUIRE);
         ctx = __atomic_load_n(&gGpuRestartCtx, __ATOMIC_ACQUIRE);
+        // The accelerator can unregister and go away as soon as the lock is dropped.
+        if (fn != nullptr && ctx != nullptr) static_cast<OSObject *>(ctx)->retain();
     }
     if (fn != nullptr) {
         fn(ctx, ringKind, guiltyPid, reason ? reason : "gpu-restart");
+        if (ctx != nullptr) static_cast<OSObject *>(ctx)->release();
     }
 }
 

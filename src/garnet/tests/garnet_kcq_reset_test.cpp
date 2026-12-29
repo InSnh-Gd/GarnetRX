@@ -815,7 +815,51 @@ void test_busy_queue_is_not_reset() {
 }
 } // namespace recover_host
 
+// The production restart notification, against an accelerator that goes away while it is told.
+namespace restart_host {
+struct IOLock { bool held { false }; };
+struct ScopedLock {
+    IOLock *lock;
+    explicit ScopedLock(IOLock *l) : lock(l) { lock->held = true; }
+    ~ScopedLock() { lock->held = false; }
+};
+struct OSObject {
+    int refs { 1 };
+    void retain() { ++refs; }
+    void release() { --refs; }
+};
+using GpuRestartNotifyFn = void (*)(void *, uint32_t, uint32_t, const char *);
+IOLock gHangStorage;
+IOLock *gHangLock = &gHangStorage;
+GpuRestartNotifyFn gGpuRestartFn = nullptr;
+void *gGpuRestartCtx = nullptr;
+
+#include "restart_notify_actual.inc"
+
+int gRefsInCallback = 0, gCalls = 0;
+bool gLockedInCallback = false;
+
+void test_accelerator_unloads_during_notification() {
+    OSObject accel;
+    n1c_set_gpu_restart_callback([](void *ctx, uint32_t, uint32_t, const char *) {
+        auto *self = static_cast<OSObject *>(ctx);
+        ++gCalls;
+        gLockedInCallback = gHangLock->held;
+        n1c_set_gpu_restart_callback(nullptr, nullptr);
+        self->release(); // the last reference of its owner
+        gRefsInCallback = self->refs;
+    }, &accel);
+    n1c_notify_gpu_restart(0u, 0u, nullptr);
+    expect(gCalls == 1 && !gLockedInCallback && gRefsInCallback == 1,
+           "the accelerator stays alive until its restart callback returns");
+    expect(accel.refs == 0, "the notification drops its reference afterwards");
+    n1c_notify_gpu_restart(0u, 0u, nullptr);
+    expect(gCalls == 1, "an unregistered callback is not called");
+}
+} // namespace restart_host
+
 int main() {
+    restart_host::test_accelerator_unloads_during_notification();
     recover_host::test_busy_queue_is_not_reset();
     recover_host::test_one_reset_per_stall();
     recover_host::test_kcq_recovery_budget_refill();

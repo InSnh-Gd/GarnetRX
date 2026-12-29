@@ -875,6 +875,7 @@ constexpr uint32_t kRestartRingKcq   = 1u;
 constexpr uint32_t kRestartRingLatch = 2u;
 
 typedef void (*GpuRestartNotifyFn)(void *ctx, uint32_t ringKind, uint32_t guiltyPid, const char *reason);
+// ctx must be an OSObject or null: it is retained while the callback runs.
 void     n1c_set_gpu_restart_callback(GpuRestartNotifyFn fn, void *ctx);
 void     n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const char *reason);
 
