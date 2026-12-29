@@ -84,6 +84,7 @@ else
     }
     candidates="$script_root/icd/rdna4-production.json
 /Library/Vulkan/icd.d/radeon_icd.x86_64.json
+/Library/Application Support/Garnet/vulkan/radeon_icd.x86_64.json
 /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/radeon_icd.x86_64.json
 /usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json"
     selected=

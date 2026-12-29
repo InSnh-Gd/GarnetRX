@@ -425,6 +425,7 @@ inline bool is_allowlisted_garnet_bundle_binary(const char *path) {
     static constexpr const char *kAllowedPaths[] = {
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
+        "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib",

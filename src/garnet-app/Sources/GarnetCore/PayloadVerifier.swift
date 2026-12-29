@@ -417,6 +417,7 @@ public enum PayloadVerifier {
                 "optional/opencl/libgarnetopencl.dylib",
                 "optional/opencl/clspv",
                 "optional/afmf/libgarnet_afmf_layer.dylib",
+                "optional/vulkan/libvulkan_radeon.dylib",
                 "optional/vulkan/libvulkan.1.dylib",
                 "optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
             ] {

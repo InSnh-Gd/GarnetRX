@@ -1128,15 +1128,17 @@ void test_amfi_autoskip_state_machine() {
     };
     const char *kMetalBin        = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
     const char *kVtBin           = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib";
+    const char *kStandaloneRadv  = "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib";
     const char *kRadvBin         = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
     const char *kM2vrtBin        = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib";
     const char *kFxBin           = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib";
     const char *kVaBin           = "/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver";
     const char *kRetiredXlateBin = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib";
 
-    check("pure v0.3.0 allowlist permits libgarnet_m2vrt.dylib and active bundle binaries only",
+    check("pure v0.3.0 allowlist permits standalone RADV and active bundle binaries only",
           is_allowlisted_garnet_bundle_binary(kMetalBin) &&
           is_allowlisted_garnet_bundle_binary(kVtBin) &&
+          is_allowlisted_garnet_bundle_binary(kStandaloneRadv) &&
           is_allowlisted_garnet_bundle_binary(kRadvBin) &&
           is_allowlisted_garnet_bundle_binary(kM2vrtBin) &&
           is_allowlisted_garnet_bundle_binary(kFxBin) &&

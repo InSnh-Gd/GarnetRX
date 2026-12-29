@@ -763,12 +763,14 @@ elif mode == "add-vulkan-payload":
     bridge_dir = vk_dir / "garnet-mvk-bridge"
     bridge_dir.mkdir(parents=True, exist_ok=True)
     (vk_dir / "radeon_icd.x86_64.json").write_text(
-        '{"file_format_version":"1.0.1","ICD":{"library_path":"/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib","api_version":"1.4.305","is_portability_driver":false}}\n'
+        '{"file_format_version":"1.0.1","ICD":{"library_path":"/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib","api_version":"1.4.305","is_portability_driver":false}}\n'
     )
+    (vk_dir / "libvulkan_radeon.dylib").write_bytes(b"standalone-radv-fixture\n")
     (vk_dir / "libvulkan.1.dylib").write_bytes(b"khronos-loader-fixture\n")
     (bridge_dir / "libMoltenVK.dylib").write_bytes(b"reexport-bridge-fixture\n")
     write_checksums(payload)
 elif mode == "check-vulkan-installed":
+    assert (root / "Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib").is_file()
     assert (root / "Library/Vulkan/icd.d/radeon_icd.x86_64.json").is_file()
     assert (root / "Library/Vulkan/lib/libvulkan.1.dylib").is_file()
     assert (root / "Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib").is_file()
@@ -794,6 +796,7 @@ elif mode == "check-vulkan-uninstalled":
     else:
         assert (root / "Library/Vulkan/icd.d/other_icd.json").is_file()
     for rel in (
+        "Library/Application Support/Garnet/vulkan",
         "Library/Vulkan/icd.d/radeon_icd.x86_64.json",
         "Library/Vulkan/lib",
         "Library/Vulkan/garnet-mvk-bridge",

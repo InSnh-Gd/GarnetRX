@@ -796,14 +796,26 @@ static void *submit_worker_fn(void *arg) {
 static void test_queue_locking_and_shared_device(void) {
     mock_init();
 
-    /* RADV path resolution supports both libgarnetvt.dylib and GarnetVADriver.bundle. */
+    /* RADV path resolution supports standalone primary path with legacy sibling fallback. */
     char path[256];
+    char primary[256];
+    char fallback[256];
     assert(garnet_vt_radv_path("/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
                                path, sizeof(path)) &&
            !strcmp(path, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
     assert(garnet_vt_radv_path("/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
                                path, sizeof(path)) &&
            !strcmp(path, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
+    assert(garnet_vt_radv_candidates("/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
+                                     primary, sizeof(primary), fallback, sizeof(fallback)) == 2u &&
+           !strcmp(primary, "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib") &&
+           !strcmp(fallback, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
+    assert(garnet_vt_radv_candidates("/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
+                                     primary, sizeof(primary), fallback, sizeof(fallback)) == 2u &&
+           !strcmp(primary, "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib") &&
+           !strcmp(fallback, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"));
+    assert(garnet_vt_radv_candidates("/Library/GPUBundles/Other.bundle/Contents/MacOS/GarnetVADriver",
+                                     primary, sizeof(primary), fallback, sizeof(fallback)) == 0u);
     assert(!garnet_vt_radv_path("/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
                                 path, 16));
     assert(!garnet_vt_radv_path("/Library/GPUBundles/Other.bundle/Contents/MacOS/GarnetVADriver",

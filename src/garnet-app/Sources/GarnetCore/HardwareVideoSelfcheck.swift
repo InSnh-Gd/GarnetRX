@@ -273,6 +273,7 @@ public enum HardwareVideoSelfcheck {
         let macosURL = contentsURL.appendingPathComponent("MacOS")
         let exeURL = macosURL.appendingPathComponent(GarnetPaths.vaDriverExecutableName)
         let sharedRadvURL = env.url(forSystemPath: GarnetPaths.sharedRadvDylibPath)
+        let legacyRadvURL = env.url(forSystemPath: GarnetPaths.legacyBundledRadvDylibPath)
 
         var rootSt = stat()
         if lstat(bundleURL.path, &rootSt) != 0 {
@@ -366,9 +367,12 @@ public enum HardwareVideoSelfcheck {
             }
         }
 
-        // Confirm the shared GarnetMetal.bundle RADV dylib is present as a regular file.
+        // Confirm the shared standalone RADV dylib (or legacy bundled fallback) is present as a regular file.
         var radvSt = stat()
-        if lstat(sharedRadvURL.path, &radvSt) != 0 || (radvSt.st_mode & S_IFMT) != S_IFREG {
+        let hasStandaloneRadv = (lstat(sharedRadvURL.path, &radvSt) == 0 && (radvSt.st_mode & S_IFMT) == S_IFREG)
+        var legacyRadvSt = stat()
+        let hasLegacyRadv = (lstat(legacyRadvURL.path, &legacyRadvSt) == 0 && (legacyRadvSt.st_mode & S_IFMT) == S_IFREG)
+        if !hasStandaloneRadv && !hasLegacyRadv {
             issues.append("shared \(GarnetPaths.sharedRadvDylibPath) missing or not a regular file")
         }
 

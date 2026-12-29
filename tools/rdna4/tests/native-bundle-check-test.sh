@@ -11,10 +11,29 @@ mkdir -p "$scratch_root"
 work=$(mktemp -d "${scratch_root%/}/rdna4-bundle-check.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 "$checker" "$bundle" > "$work/current.log" 2>&1
-grep -Fq 'PASS m2vrt ABI: 2' "$work/current.log"
 grep -Fq 'PASS load-only verification; no device instantiated' "$work/current.log"
 cp -R "$bundle" "$work/GarnetMetal.bundle"
-library="$work/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
+if [ -f "$bundle/Contents/Resources/libvulkan_radeon.dylib" ]; then
+    grep -Fq 'PASS m2vrt ABI: 2' "$work/current.log"
+    library="$work/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
+else
+    grep -Fq 'PASS pure-native GarnetMetal.bundle' "$work/current.log"
+    "$checker" --pure-native "$bundle" >/dev/null
+    : > "$work/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
+    if "$checker" --pure-native "$work/GarnetMetal.bundle" >/dev/null 2>&1; then
+        printf 'FAIL: --pure-native accepted bundled libvulkan_radeon.dylib\n' >&2
+        exit 1
+    fi
+    rm -f "$work/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
+    : > "$work/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib"
+    if "$checker" "$work/GarnetMetal.bundle" >/dev/null 2>&1; then
+        printf 'FAIL: pure-native check accepted retired libgarnetxlate.dylib\n' >&2
+        exit 1
+    fi
+    rm -f "$work/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib"
+    printf 'PASS bundle verifier: pure-native GarnetMetal.bundle verified; bundled RADV and retired libgarnetxlate.dylib refused\n'
+    exit 0
+fi
 cat > "$work/backend.c" <<'C'
 void *vk_icdGetInstanceProcAddr(void) { return 0; }
 #ifndef FOREIGN_BACKEND

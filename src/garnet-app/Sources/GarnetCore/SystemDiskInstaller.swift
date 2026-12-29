@@ -1124,10 +1124,15 @@ public enum SystemDiskInstaller {
         if !denylistExists {
             planned.append(DenylistManager.denylistPath)
         }
+        let payloadStandaloneRadvSrc = payloadRootResolved.appendingPathComponent("optional/vulkan/libvulkan_radeon.dylib")
         let payloadVulkanLoaderSrc = payloadRootResolved.appendingPathComponent("optional/vulkan/libvulkan.1.dylib")
         let payloadVulkanBridgeSrc = payloadRootResolved.appendingPathComponent("optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib")
+        let hasPayloadStandaloneRadv = FileManager.default.fileExists(atPath: payloadStandaloneRadvSrc.path)
         let hasPayloadVulkanLoader = FileManager.default.fileExists(atPath: payloadVulkanLoaderSrc.path)
         let hasPayloadVulkanBridge = FileManager.default.fileExists(atPath: payloadVulkanBridgeSrc.path)
+        if hasPayloadStandaloneRadv {
+            planned.append(GarnetPaths.sharedRadvDylibPath)
+        }
 
         let payloadGLDir = payloadRootResolved.appendingPathComponent("optional/gl")
         var payloadGLIsDir: ObjCBool = false
@@ -1348,17 +1353,36 @@ public enum SystemDiskInstaller {
                 throw SystemInstallError.payloadInvalid("GarnetMetal.bundle code signature failed: \(error)")
             }
             if effectiveAnchor != nil {
-                for requiredInner in [
-                    "Contents/Resources/libvulkan_radeon.dylib",
-                    "Contents/Resources/libgarnet_m2vrt.dylib"
-                ] {
-                    let innerURL = stagedMetal.appendingPathComponent(requiredInner)
-                    var innerSt = stat()
-                    guard lstat(innerURL.path, &innerSt) == 0, (innerSt.st_mode & S_IFMT) == S_IFREG else {
-                        throw SystemInstallError.payloadInvalid(
-                            "Extracted GarnetMetal.bundle missing required signed inner library: \(requiredInner)"
-                        )
-                    }
+                // Pure-native GarnetMetal.bundle ships zero Vulkan/m2vrt dylibs; standalone RADV is
+                // verified under optional/vulkan/libvulkan_radeon.dylib. Legacy bundles carrying either
+                // inner dylib must carry both as regular signed files.
+                let innerRadv = stagedMetal.appendingPathComponent("Contents/Resources/libvulkan_radeon.dylib")
+                let innerM2vrt = stagedMetal.appendingPathComponent("Contents/Resources/libgarnet_m2vrt.dylib")
+                var radvSt = stat()
+                var m2vrtSt = stat()
+                let hasInnerRadv = lstat(innerRadv.path, &radvSt) == 0
+                let hasInnerM2vrt = lstat(innerM2vrt.path, &m2vrtSt) == 0
+                if hasInnerRadv != hasInnerM2vrt {
+                    throw SystemInstallError.payloadInvalid(
+                        "Extracted GarnetMetal.bundle has inconsistent legacy inner libraries (libvulkan_radeon=\(hasInnerRadv), libgarnet_m2vrt=\(hasInnerM2vrt))"
+                    )
+                }
+                if hasInnerRadv && ((radvSt.st_mode & S_IFMT) != S_IFREG || (m2vrtSt.st_mode & S_IFMT) != S_IFREG) {
+                    throw SystemInstallError.payloadInvalid(
+                        "Extracted GarnetMetal.bundle inner libraries must be regular files"
+                    )
+                }
+            }
+            if hasPayloadStandaloneRadv {
+                do {
+                    try PayloadVerifier.verifySignedBinary(
+                        at: payloadStandaloneRadvSrc,
+                        runner: env.runner,
+                        expectedRootAnchor: effectiveAnchor,
+                        signerChainVerifier: bridgedSignerVerifier
+                    )
+                } catch {
+                    throw SystemInstallError.payloadInvalid("Standalone libvulkan_radeon.dylib code signature failed: \(error)")
                 }
             }
         }
@@ -1571,6 +1595,9 @@ public enum SystemDiskInstaller {
             if hasOpenCLCompiler {
                 dirsToCreate.append(GarnetPaths.openclCompilerDir)
             }
+            if hasPayloadStandaloneRadv {
+                dirsToCreate.append(GarnetPaths.vulkanSupportDir)
+            }
             if hasAFMF {
                 dirsToCreate.append(GarnetPaths.usrLocalLibDir)
                 dirsToCreate.append(GarnetPaths.vulkanRootDir)
@@ -1631,10 +1658,36 @@ public enum SystemDiskInstaller {
                 }
             }
 
-            // Copy GarnetMetal.bundle and (when bundled) GarnetVADriver.bundle
+            // Copy GarnetMetal.bundle and (when bundled) standalone RADV + GarnetVADriver.bundle
+            let stagedHasBundledRadv = fm.fileExists(atPath: stagedMetal.appendingPathComponent("Contents/Resources/libvulkan_radeon.dylib").path)
             let metalDst = env.url(forSystemPath: "\(gpuBundlesDir)/GarnetMetal.bundle")
             try recordAndBackup(target: metalDst)
             try replaceItem(from: stagedMetal, to: metalDst)
+            if !stagedHasBundledRadv {
+                for staleRel in [
+                    "Contents/Resources/libvulkan_radeon.dylib",
+                    "Contents/Resources/libgarnet_m2vrt.dylib"
+                ] {
+                    let staleURL = metalDst.appendingPathComponent(staleRel)
+                    if fm.fileExists(atPath: staleURL.path) {
+                        try? fm.removeItem(at: staleURL)
+                    }
+                }
+            }
+            if hasPayloadStandaloneRadv {
+                for dirAbs in [GarnetPaths.supportRoot, GarnetPaths.vulkanSupportDir] {
+                    let dirURL = env.url(forSystemPath: dirAbs)
+                    try assertNotSymlink(url: dirURL)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirURL.path)
+                }
+                let radvDst = env.url(forSystemPath: GarnetPaths.sharedRadvDylibPath)
+                try recordAndBackup(target: radvDst)
+                try replaceFileAtomically(
+                    from: payloadStandaloneRadvSrc,
+                    to: radvDst,
+                    posixPermissions: 0o755
+                )
+            }
             if hasVADriver {
                 let vaSrc = payloadRoot.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath)
                 try PayloadVerifier.verifyVADriverBundle(at: vaSrc)
@@ -2178,6 +2231,7 @@ public enum SystemDiskInstaller {
             openclDylibPath,
             openclPaths.icdPath,
             GarnetPaths.openclCompilerDir,
+            GarnetPaths.vulkanSupportDir,
             afmfLayerManifestPath,
             "/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json",
             afmfDylibPath,

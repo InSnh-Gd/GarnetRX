@@ -42,7 +42,8 @@ static void test_icd_candidate_priority(void) {
     assert(strcmp(out[0], "/override/icd.dylib") == 0);
 
     /* 2. macOS search order: GARNET_VK_ICD, VK_ICD_FILENAMES, DYLD_LIBRARY_PATH,
-     *    GarnetMetal.bundle, Application Support, bare dylib, THEN /usr/local fallback. */
+     *    standalone /Library/Application Support/Garnet/vulkan, legacy GarnetMetal.bundle fallback,
+     *    legacy Application Support root, bare dylib, THEN /usr/local fallback. */
     n = garnet_cl_vk_collect_icd_candidates(
         true, NULL, "/env/garnet_vk.dylib", json_path, "/opt/custom/lib:/second/lib",
         out, GARNET_CL_PROBE_MAX_CANDIDATES);
@@ -50,6 +51,7 @@ static void test_icd_candidate_priority(void) {
     const int idx_vk_icd     = find_candidate(out, n, "/tmp/custom/libvulkan_radeon.dylib");
     const int idx_dyld0      = find_candidate(out, n, "/opt/custom/lib/libvulkan_radeon.dylib");
     const int idx_dyld1      = find_candidate(out, n, "/second/lib/libvulkan_radeon.dylib");
+    const int idx_standalone = find_candidate(out, n, "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib");
     const int idx_bundle     = find_candidate(out, n, "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib");
     const int idx_support    = find_candidate(out, n, "/Library/Application Support/Garnet/libvulkan_radeon.dylib");
     const int idx_usr_local  = find_candidate(out, n, "/usr/local/lib/libvulkan_radeon.dylib");
@@ -58,7 +60,8 @@ static void test_icd_candidate_priority(void) {
     assert(idx_vk_icd > idx_garnet_env);
     assert(idx_dyld0 > idx_vk_icd);
     assert(idx_dyld1 > idx_dyld0);
-    assert(idx_bundle > idx_dyld1);
+    assert(idx_standalone > idx_dyld1);
+    assert(idx_bundle > idx_standalone);
     assert(idx_support > idx_bundle);
     assert(idx_usr_local > idx_bundle);
     assert(idx_usr_local > idx_support);

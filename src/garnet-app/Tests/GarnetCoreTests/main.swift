@@ -609,8 +609,6 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Resources"), withIntermediateDirectories: true)
         try Data("metal-info-\(version)".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Info.plist"))
         try Data("metal-bin-\(version)".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/MacOS/GarnetMetal"))
-        try Data("radv-bin".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"))
-        try Data("xlate-bin".utf8).write(to: tmpBundleRoot.appendingPathComponent("GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib"))
         let tarRes = runSystemTar([
             "-cf", payload.appendingPathComponent("GarnetMetal.bundle.tar").path,
             "-C", tmpBundleRoot.path, "GarnetMetal.bundle"
@@ -646,7 +644,9 @@ struct GarnetCoreTestsRunner {
         }
 
         try fm.createDirectory(at: payload.appendingPathComponent("optional/vulkan"), withIntermediateDirectories: true)
-        try Data("{\"file_format_version\":\"1.0.0\"}\n".utf8).write(to: payload.appendingPathComponent("optional/vulkan/radeon_icd.x86_64.json"))
+        try Data("{\"file_format_version\":\"1.0.1\",\"ICD\":{\"library_path\":\"/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib\",\"api_version\":\"1.4.305\",\"is_portability_driver\":false}}\n".utf8)
+            .write(to: payload.appendingPathComponent("optional/vulkan/radeon_icd.x86_64.json"))
+        try Data("radv-bin-\(version)".utf8).write(to: payload.appendingPathComponent("optional/vulkan/libvulkan_radeon.dylib"))
         try Data("#!/bin/bash\nexit 0\n".utf8).write(to: payload.appendingPathComponent("optional/vulkan/radv-app.sh"))
         try Data("AMD firmware redistribution license fixture\n".utf8).write(to: payload.appendingPathComponent("LICENSE.amdgpu"))
         try Data("# default denylist\nproc:DefaultBlockedApp\n".utf8).write(to: payload.appendingPathComponent("default-app-denylist.txt"))
@@ -2460,7 +2460,10 @@ struct GarnetCoreTestsRunner {
         check("Garnet.kext & GarnetAccel.kext installed", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext/Contents/Info.plist").path) && fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/GarnetAccel.kext/Contents/Info.plist").path))
         check("GarnetPCIBarCompat.kext NEVER placed in /Library/Extensions", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/GarnetPCIBarCompat.kext").path))
         check("Vulkan ICD omitted when installVulkanICD=false", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
-        check("GarnetMetal.bundle extracted", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib").path))
+        check("GarnetMetal.bundle extracted without bundled Vulkan and standalone RADV installed",
+              fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal").path)
+              && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib").path)
+              && fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib").path))
         let kextChmodIdx = mock.calls.firstIndex(where: {
             $0.exe == "/bin/chmod"
             && $0.args.count == 5

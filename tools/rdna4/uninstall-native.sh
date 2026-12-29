@@ -122,6 +122,7 @@ current_paths() {
         "$GARNET_SUPPORT_ROOT/GarnetVideoDecoder.appex" \
         "$GARNET_SUPPORT_ROOT/firmware" \
         "$GARNET_SUPPORT_ROOT/bin" \
+        "$GARNET_SUPPORT_ROOT/vulkan" \
         "$support/native-bundle-check" \
         "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" "$support/MANIFEST.txt" \
         "$support/garnetctl" \

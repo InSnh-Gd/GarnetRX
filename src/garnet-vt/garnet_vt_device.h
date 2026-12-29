@@ -42,7 +42,11 @@ void garnet_vt_attach_metal_v2(garnet_metal_video_device_fn share);
 __attribute__((visibility("default")))
 void garnet_vt_attach_standalone_v1(void);
 #endif
+#define GARNET_VT_STANDALONE_RADV_PATH "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib"
+
 bool garnet_vt_radv_path(const char *bridge, char *path, size_t capacity);
+size_t garnet_vt_radv_candidates(const char *bridge, char *primary, size_t primaryCap,
+                                 char *fallback, size_t fallbackCap);
 VkResult garnet_vt_acquire_device(struct garnet_vt_device *device, garnet_metal_video_device_fn share,
                                   PFN_vkGetInstanceProcAddr proc, VkQueueFlagBits direction, bool needTransfer);
 void garnet_vt_close_device(struct garnet_vt_device *device);

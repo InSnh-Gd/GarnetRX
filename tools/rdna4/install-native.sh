@@ -702,6 +702,7 @@ if [ -e "$zink_bundle_src" ] || [ -L "$zink_bundle_src" ]; then
 fi
 
 has_vulkan_icd=0
+has_vulkan_radv=0
 has_vulkan_loader=0
 has_vulkan_bridge=0
 audio_src="$work/optional/GarnetDisplayAudio.driver"
@@ -916,10 +917,16 @@ if [ -e "$afmf_src" ] || [ -L "$afmf_src" ]; then
 fi
 
 vulkan_icd_src="$work/optional/vulkan/radeon_icd.x86_64.json"
+vulkan_radv_src="$work/optional/vulkan/libvulkan_radeon.dylib"
 vulkan_loader_src="$work/optional/vulkan/libvulkan.1.dylib"
 vulkan_bridge_src="$work/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
 if [ -f "$vulkan_icd_src" ] && [ ! -L "$vulkan_icd_src" ]; then
     has_vulkan_icd=1
+fi
+if [ -f "$vulkan_radv_src" ] && [ ! -L "$vulkan_radv_src" ]; then
+    codesign --verify --strict "$vulkan_radv_src" \
+        || fail 'optional/vulkan/libvulkan_radeon.dylib signature failed'
+    has_vulkan_radv=1
 fi
 if [ -f "$vulkan_loader_src" ] && [ ! -L "$vulkan_loader_src" ]; then
     codesign --verify --strict "$vulkan_loader_src" \
@@ -1119,6 +1126,7 @@ if [ "$check" -eq 1 ]; then
     [ "$has_opencl" -eq 0 ] || printf 'OPENCL_LIB_INSTALL=%s\nOPENCL_ICD_INSTALL=%s\n' "$opencl_lib_dst" "$opencl_icd_dst"
     [ "$has_clspv" -eq 0 ] || printf 'OPENCL_COMPILER_INSTALL=%s\n' "$clspv_dst"
     [ "$has_afmf" -eq 0 ] || printf 'AFMF_LIB_INSTALL=%s\nAFMF_MANIFEST_INSTALL=%s\n' "$afmf_lib_dst" "$afmf_json_dst"
+    [ "$has_vulkan_radv" -eq 0 ] || printf 'VULKAN_RADV_INSTALL=%s\n' "$GARNET_SHARED_RADV_PATH"
     [ "$has_vulkan_icd" -eq 0 ] || printf 'VULKAN_ICD_INSTALL=%s\nVULKAN_AGENT_INSTALL=%s\n' \
         "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
@@ -1302,6 +1310,9 @@ fi
 if [ "$has_garnetctl" -eq 1 ]; then
     record_path "$support/garnetctl"
 fi
+if [ "$has_vulkan_radv" -eq 1 ]; then
+    record_path "$GARNET_SHARED_RADV_PATH"
+fi
 if [ "$has_vulkan_icd" -eq 1 ]; then
     record_path "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
     record_path "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
@@ -1475,7 +1486,20 @@ if [ "$bootkc_use_anchor" -eq 1 ]; then
     [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
 fi
 install_gpubundle_inplace_or_replace "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE" "MacOS/GarnetMetal"
+if [ ! -e "$extracted/$METAL_BUNDLE/Contents/Resources/libvulkan_radeon.dylib" ]; then
+    rm -f "$R/Library/GPUBundles/$METAL_BUNDLE/Contents/Resources/libvulkan_radeon.dylib" \
+          "$R/Library/GPUBundles/$METAL_BUNDLE/Contents/Resources/libgarnet_m2vrt.dylib"
+fi
 chmod 755 "$R/Library/GPUBundles" 2>/dev/null || :
+if [ "$has_vulkan_radv" -eq 1 ]; then
+    ensure_dir "$GARNET_VULKAN_SUPPORT_DIR"
+    repair_private_install_dir "$GARNET_SUPPORT_ROOT"
+    repair_private_install_dir "$GARNET_VULKAN_SUPPORT_DIR"
+    chown root:wheel "$GARNET_SUPPORT_ROOT" "$GARNET_VULKAN_SUPPORT_DIR"
+    chmod 755 "$GARNET_SUPPORT_ROOT" "$GARNET_VULKAN_SUPPORT_DIR"
+    install_item "$vulkan_radv_src" "$GARNET_SHARED_RADV_PATH"
+    chmod 755 "$GARNET_SHARED_RADV_PATH"
+fi
 if [ "$has_vadriver" -eq 1 ]; then
     va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
     install_gpubundle_inplace_or_replace "$vadriver_src" "$va_dst" "MacOS/$VADRIVER_EXECUTABLE"

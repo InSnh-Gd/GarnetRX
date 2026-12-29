@@ -12,7 +12,48 @@ static int fail(int code, NSString *message) {
     return code;
 }
 
-static int checkBundle(const char *argument) {
+static int verifyDylibExports(NSString *file, const char **requiredSymbols,
+                              const char **forbiddenSymbols, BOOL checkM2vrtAbi) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *error = nil;
+    NSDictionary *attributes = [fm attributesOfItemAtPath:file.stringByResolvingSymlinksInPath error:&error];
+    if (![attributes[NSFileType] isEqual:NSFileTypeRegular] || ![fm isReadableFileAtPath:file])
+        return fail(3, [NSString stringWithFormat:@"required readable regular file missing: %@", file]);
+    void *handle = dlopen(file.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return fail(4, [NSString stringWithFormat:@"dlopen(RTLD_NOW) %@: %s", file, dlerror()]);
+    printf("PASS dlopen(RTLD_NOW): %s\n", file.fileSystemRepresentation);
+    for (const char **name = requiredSymbols; *name; ++name) {
+        dlerror();
+        void *symbol = dlsym(handle, *name);
+        const char *detail = dlerror();
+        if (detail || !symbol)
+            return fail(4, [NSString stringWithFormat:@"dlsym %@ %s: %s", file, *name,
+                           detail ?: "NULL symbol address"]);
+        Dl_info origin = {0};
+        if (!dladdr(symbol, &origin) || !origin.dli_fname ||
+            ![[NSString stringWithUTF8String:origin.dli_fname].stringByResolvingSymlinksInPath
+              isEqualToString:file.stringByResolvingSymlinksInPath])
+            return fail(4, [NSString stringWithFormat:@"symbol %s is not defined by %@", *name, file]);
+        printf("PASS export: %s\n", *name);
+        if (checkM2vrtAbi && strcmp(*name, "gm2vrt_abi_version") == 0) {
+            uint32_t abi = ((uint32_t (*)(void))symbol)();
+            if (abi != 2) return fail(4, [NSString stringWithFormat:@"m2vrt ABI expected 2, got %u", abi]);
+            printf("PASS m2vrt ABI: %u\n", abi);
+        }
+    }
+    if (forbiddenSymbols) {
+        for (const char **bad = forbiddenSymbols; *bad; ++bad) {
+            dlerror();
+            if (dlsym(handle, *bad) != NULL) {
+                return fail(4, [NSString stringWithFormat:@"forbidden retired symbol %s exported by %@",
+                               *bad, file]);
+            }
+        }
+    }
+    return 0;
+}
+
+static int checkBundle(const char *argument, const char *radvArgument, BOOL requirePureNative) {
     NSString *path = [[NSString alloc] initWithUTF8String:argument];
     if (!path.length) return fail(2, @"bundle path is empty or is not valid UTF-8");
     if (!path.isAbsolutePath)
@@ -53,11 +94,20 @@ static int checkBundle(const char *argument) {
         return fail(3, [NSString stringWithFormat:@"forbidden retired libgarnetxlate.dylib present in bundle: %@",
                        retiredXlateFile]);
     }
-    NSArray<NSString *> *files = @[executable, radvFile, m2vrtFile];
-    for (NSString *file in files) {
-        NSDictionary *attributes = [fm attributesOfItemAtPath:file.stringByResolvingSymlinksInPath error:&error];
-        if (![attributes[NSFileType] isEqual:NSFileTypeRegular] || ![fm isReadableFileAtPath:file])
-            return fail(3, [NSString stringWithFormat:@"required readable regular file missing: %@", file]);
+    {
+        NSDictionary *execAttrs = [fm attributesOfItemAtPath:executable.stringByResolvingSymlinksInPath error:&error];
+        if (![execAttrs[NSFileType] isEqual:NSFileTypeRegular] || ![fm isReadableFileAtPath:executable])
+            return fail(3, [NSString stringWithFormat:@"required readable regular file missing: %@", executable]);
+    }
+    BOOL hasBundledRadv = [fm fileExistsAtPath:radvFile] || [fm attributesOfItemAtPath:radvFile error:nil] != nil;
+    BOOL hasBundledM2vrt = [fm fileExistsAtPath:m2vrtFile] || [fm attributesOfItemAtPath:m2vrtFile error:nil] != nil;
+    if (requirePureNative && (hasBundledRadv || hasBundledM2vrt)) {
+        return fail(3, [NSString stringWithFormat:@"pure-native GarnetMetal.bundle forbids bundled Vulkan/m2vrt dylibs in %@",
+                       path]);
+    }
+    if (hasBundledRadv != hasBundledM2vrt) {
+        return fail(3, [NSString stringWithFormat:@"inconsistent legacy bundle state in %@ (libvulkan_radeon=%d libgarnet_m2vrt=%d)",
+                       path, hasBundledRadv ? 1 : 0, hasBundledM2vrt ? 1 : 0]);
     }
 
     // A renamed MoltenVK also exports the ICD entry point and recurses through this Metal device.
@@ -89,41 +139,22 @@ static int checkBundle(const char *argument) {
         "garnetx_v4_translate_stage", "garnetx_v5_abi_version",
         NULL
     };
-    const char **symbols[] = {radvSymbols, m2vrtSymbols};
-    // Keep both handles alive through NSBundle loading; only the pure ABI query is called.
-    for (NSUInteger i = 0; i < 2; ++i) {
-        NSString *file = files[i + 1];
-        void *handle = dlopen(file.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) return fail(4, [NSString stringWithFormat:@"dlopen(RTLD_NOW) %@: %s", file, dlerror()]);
-        printf("PASS dlopen(RTLD_NOW): %s\n", file.fileSystemRepresentation);
-        for (const char **name = symbols[i]; *name; ++name) {
-            dlerror();
-            void *symbol = dlsym(handle, *name);
-            const char *detail = dlerror();
-            if (detail || !symbol)
-                return fail(4, [NSString stringWithFormat:@"dlsym %@ %s: %s", file, *name,
-                               detail ?: "NULL symbol address"]);
-            Dl_info origin = {0};
-            if (!dladdr(symbol, &origin) || !origin.dli_fname ||
-                ![[NSString stringWithUTF8String:origin.dli_fname].stringByResolvingSymlinksInPath
-                  isEqualToString:file.stringByResolvingSymlinksInPath])
-                return fail(4, [NSString stringWithFormat:@"symbol %s is not defined by %@", *name, file]);
-            printf("PASS export: %s\n", *name);
-            if (strcmp(*name, "gm2vrt_abi_version") == 0) {
-                uint32_t abi = ((uint32_t (*)(void))symbol)();
-                if (abi != 2) return fail(4, [NSString stringWithFormat:@"m2vrt ABI expected 2, got %u", abi]);
-                printf("PASS m2vrt ABI: %u\n", abi);
-            }
-        }
-        if (i == 1) {
-            for (const char **bad = forbiddenM2vrtSymbols; *bad; ++bad) {
-                dlerror();
-                if (dlsym(handle, *bad) != NULL) {
-                    return fail(4, [NSString stringWithFormat:@"forbidden retired symbol %s exported by %@",
-                                   *bad, file]);
-                }
-            }
-        }
+    if (hasBundledRadv && hasBundledM2vrt) {
+        int rc = verifyDylibExports(radvFile, radvSymbols, NULL, NO);
+        if (rc != 0) return rc;
+        rc = verifyDylibExports(m2vrtFile, m2vrtSymbols, forbiddenM2vrtSymbols, YES);
+        if (rc != 0) return rc;
+    } else {
+        printf("PASS pure-native GarnetMetal.bundle (zero bundled Vulkan/m2vrt)\n");
+    }
+    if (radvArgument && radvArgument[0]) {
+        NSString *standaloneRadv = [[NSString alloc] initWithUTF8String:radvArgument];
+        if (!standaloneRadv.length) return fail(2, @"standalone RADV path is empty or invalid UTF-8");
+        if (!standaloneRadv.isAbsolutePath)
+            standaloneRadv = [fm.currentDirectoryPath stringByAppendingPathComponent:standaloneRadv];
+        standaloneRadv = standaloneRadv.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+        int rc = verifyDylibExports(standaloneRadv, radvSymbols, NULL, NO);
+        if (rc != 0) return rc;
     }
     error = nil;
     if (![bundle loadAndReturnError:&error])
@@ -167,21 +198,40 @@ static int checkBundle(const char *argument) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-            printf("Usage: %s /path/to/GarnetMetal.bundle\nLoad-only verifier; no accelerator or device is created.\n", argv[0]);
-            return 0;
+        const char *bundlePath = NULL;
+        const char *radvPath = NULL;
+        BOOL requirePureNative = NO;
+        for (int i = 1; i < argc; ++i) {
+            if (strcmp(argv[i], "--help") == 0) {
+                printf("Usage: %s [--pure-native] [--radv /path/to/libvulkan_radeon.dylib] /path/to/GarnetMetal.bundle\n"
+                       "Load-only verifier; no accelerator or device is created.\n", argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "--pure-native") == 0) {
+                requirePureNative = YES;
+            } else if (strcmp(argv[i], "--radv") == 0) {
+                if (i + 1 >= argc || !argv[i + 1][0]) {
+                    fprintf(stderr, "--radv requires a non-empty path.\n");
+                    return 2;
+                }
+                radvPath = argv[++i];
+            } else if (argv[i][0] == '-') {
+                fprintf(stderr, "Unknown option: %s\n", argv[i]);
+                return 2;
+            } else if (!bundlePath) {
+                bundlePath = argv[i];
+            } else {
+                fprintf(stderr, "Expected exactly one bundle path; unexpected argument: %s\n", argv[i]);
+                return 2;
+            }
         }
-        if (argc != 2 || !argv[1][0] || argv[1][0] == '-') {
-            if (argc != 2) fprintf(stderr, "Expected exactly one bundle path; got %d arguments.\n", argc - 1);
-            else if (!argv[1][0]) fputs("Bundle path is empty.\n", stderr);
-            else if (strcmp(argv[1], "--help") != 0) fprintf(stderr, "Unknown option: %s\n", argv[1]);
-            fprintf(stderr, "Usage: %s /path/to/GarnetMetal.bundle\n"
+        if (!bundlePath || !bundlePath[0]) {
+            fprintf(stderr, "Usage: %s [--pure-native] [--radv /path/to/libvulkan_radeon.dylib] /path/to/GarnetMetal.bundle\n"
                     "Load-only verifier; no accelerator or device is created.\n"
                     "Exit: 0=verified, 2=usage, 3=invalid path/bundle, 4=load/export/ABI, 5=class contract.\n",
                     argv[0]);
             return 2;
         }
-        @try { return checkBundle(argv[1]); }
+        @try { return checkBundle(bundlePath, radvPath, requirePureNative); }
         @catch (NSException *exception) {
             return fail(4, [NSString stringWithFormat:@"Objective-C exception %@: %@", exception.name, exception.reason]);
         }

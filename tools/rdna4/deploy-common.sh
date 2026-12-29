@@ -6,6 +6,8 @@ buddy=${RDNA4_PLISTBUDDY:-/usr/libexec/PlistBuddy}
 guid=7C436110-AB2A-4BBB-A880-FE41995C9F82
 GARNET_SUPPORT_ROOT="$R/Library/Application Support/Garnet"
 support="$GARNET_SUPPORT_ROOT/native"
+GARNET_VULKAN_SUPPORT_DIR="$GARNET_SUPPORT_ROOT/vulkan"
+GARNET_SHARED_RADV_PATH="$GARNET_VULKAN_SUPPORT_DIR/libvulkan_radeon.dylib"
 GARNET_BACKUPS_DIR="$GARNET_SUPPORT_ROOT/backups"
 GARNET_LOGS_DIR="$R/Library/Logs/Garnet"
 GARNET_TRANSLATE_LOGS_DIR="$R/Library/Logs/GarnetTranslate"
@@ -516,7 +518,7 @@ verify_vadriver_layout() {  # $1 bundle, $2 label
     links=$(find "$bundle" -type l -print)
     [ -z "$links" ] || fail "$label must not contain symbolic links: $links"
     dup=$(find "$bundle" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnet_m2vrt.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
-    [ -z "$dup" ] || fail "$label must load shared GarnetMetal.bundle RADV instead of bundling duplicate dylib: $dup"
+    [ -z "$dup" ] || fail "$label must load shared /Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib instead of bundling duplicate dylib: $dup"
 }
 verify_zink_gl_bundle_layout() {  # $1 bundle, $2 label
     local bundle=$1 label=$2 links dup res_lib cand

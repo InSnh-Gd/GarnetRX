@@ -295,6 +295,7 @@ static void test_prologue_decoder_and_encoding() {
 static void test_runtime_policy() {
     const char *goodMetal = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
     const char *goodVt    = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib";
+    const char *goodStandaloneRadv = "/Library/Application Support/Garnet/vulkan/libvulkan_radeon.dylib";
     const char *goodRadv  = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
     const char *goodM2vrt = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib";
     const char *goodXlate = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib";
@@ -307,7 +308,9 @@ static void test_runtime_policy() {
           should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodMetal, true, 0u, 0755u, false));
     check("WebKit.GPU + libgarnetvt.dylib + root/0755 => ALLOW",
           should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodVt, true, 0u, 0755u, false));
-    check("WebKit.WebContent + libvulkan_radeon + root/0755 => ALLOW",
+    check("WebKit.WebContent + standalone libvulkan_radeon + root/0755 => ALLOW",
+          should_allow_webkit_mmap(1, true, 0x4, "com.apple.WebKit.WebContent", true, false, goodStandaloneRadv, true, 0u, 0755u, false));
+    check("WebKit.WebContent + legacy bundled libvulkan_radeon + root/0755 => ALLOW",
           should_allow_webkit_mmap(1, true, 0x4, "com.apple.WebKit.WebContent", true, false, goodRadv, true, 0u, 0755u, false));
     check("WebKit.GPU + libgarnet_m2vrt.dylib + root/0555 => ALLOW",
           should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false, goodM2vrt, true, 0u, 0555u, false));

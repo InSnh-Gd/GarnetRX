@@ -317,6 +317,24 @@ bool garnet_vt_radv_path(const char *bridge, char *path, size_t capacity) {
     return true;
 }
 
+size_t garnet_vt_radv_candidates(const char *bridge, char *primary, size_t primaryCap,
+                                 char *fallback, size_t fallbackCap) {
+    char legacy[PATH_MAX];
+    if (!garnet_vt_radv_path(bridge, legacy, sizeof(legacy))) return 0u;
+    static const char standalone[] = GARNET_VT_STANDALONE_RADV_PATH;
+    if (!primary || primaryCap < sizeof(standalone)) return 0u;
+    memcpy(primary, standalone, sizeof(standalone));
+    size_t count = 1u;
+    if (fallback && fallbackCap > 0u) {
+        const size_t legacyLen = strlen(legacy) + 1u;
+        if (legacyLen <= fallbackCap && strcmp(legacy, standalone) != 0) {
+            memcpy(fallback, legacy, legacyLen);
+            count = 2u;
+        }
+    }
+    return count;
+}
+
 static bool allowed_cache_hit(uint64_t packed, uint64_t nowNs, uint64_t ttlNs, bool *allowedOut) {
     if ((packed & 1ull) == 0ull || ttlNs == 0ull) return false;
     const uint64_t qNow = nowNs & ~3ull;
@@ -635,10 +653,17 @@ static PFN_vkGetInstanceProcAddr open_bundled_radv(struct garnet_vt_device *devi
     if (!garnet_vt_video_allowed()) return NULL;
 
     Dl_info ownImage;
-    char path[PATH_MAX];
-    if (!dladdr((const void *)&garnet_vt_attach_metal_v2, &ownImage) ||
-        !garnet_vt_radv_path(ownImage.dli_fname, path, sizeof(path))) return NULL;
-    device->library = dlopen(path, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST | RTLD_NODELETE);
+    char primary[PATH_MAX];
+    char fallback[PATH_MAX];
+    if (!dladdr((const void *)&garnet_vt_attach_metal_v2, &ownImage)) return NULL;
+    const size_t nCandidates = garnet_vt_radv_candidates(
+        ownImage.dli_fname, primary, sizeof(primary), fallback, sizeof(fallback));
+    if (nCandidates == 0u) return NULL;
+    const char *candidates[2] = { primary, fallback };
+    for (size_t i = 0u; i < nCandidates; ++i) {
+        device->library = dlopen(candidates[i], RTLD_LOCAL | RTLD_NOW | RTLD_FIRST | RTLD_NODELETE);
+        if (device->library) break;
+    }
     if (!device->library) return NULL;
     PFN_vkGetInstanceProcAddr proc =
         (PFN_vkGetInstanceProcAddr)dlsym(device->library, "radv_darwin_internal_get_instance_proc_addr");
