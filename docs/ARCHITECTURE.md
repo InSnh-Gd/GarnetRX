@@ -117,7 +117,7 @@ Userspace opens `IOAccelGarnetNativeClient` via `IOServiceOpen(..., GARNETN_UC_T
 
 `Garnet.kext` and `GarnetAccel.kext` carry byte-identical copies of three headers under `src/garnet/src/` and `src/garnet-accel/src/` (checked with `cmp -s`):
 
-- `GarnetMetalOps.h` (`garnet.metal.ops`, ABI 7, magic `'GRNO'`, 224 B): exposes `device_open`, `pre_register`, `vhook`, `disp_hook`, `native_open`, `get_telemetry` / `get_telemetry_v2` / `get_telemetry_v3`, and `submitter_*` delegation.
+- `GarnetMetalOps.h` (`garnet.metal.ops`, ABI 8, magic `'GRNO'`): exposes `device_open`, `pre_register`, `vhook`, `disp_hook`, `native_open`, `get_telemetry` / `get_telemetry_v2` / `get_telemetry_v3`, `submitter_*` delegation, and `0.3.5` native alignment hooks (`reportGPURestart`, `describeDriverAllocations`, singular `setPurgeable`, `validateTransaction`, `triage`, `reportVRRStampInfo`, `systemWillSleep`, `systemDidWake`, `displayModeWillChange`, `displayModeDidChange`, `submitSwapCopy`).
 - `GarnetDisplayOps.h` (`garnet.disp.ops`, ABI 3, magic `'GRND'`, 72 B): exposes dynamic secondary display `snapshot`, `power`, and `trace` hooks for `GarnetDisplayNub`.
 - `GarnetBootArgs.h`: force-included in both kexts so every `PE_parse_boot_argn("garnet-...")` read resolves the canonical name first and logs fallback hits on deprecated `rdna4-*` spellings.
 
@@ -155,6 +155,12 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 | Video decode/encode stutter (`GarnetVT`, `MediaExtension`, VCN 5.0) | `src/garnet-vt/garnet_vt_decoder.c`, `src/garnet-vt/garnet_vt_pipeline.c`, `src/garnet-media-ext/GarnetMediaExtDecoder.m`, `src/garnet-va-gva/garnet_va_gva_bridge.c`, `src/garnet/src/amd/garnet_vcn_ring.cpp`, `src/garnet/src/amd/vcn_v5_0_0.cpp` |
 | Installer, BootKC late-bind, `AMFIAnchor`, OpenCore, watchdog | `src/garnet/src/syskc_latebind.cpp`, `src/garnet-accel/src/accel_latebind.cpp`, `src/garnet/src/amd/garnet_boot_watchdog_pure.h`, `src/garnet-app/Sources/GarnetCore/OpenCoreValidator.swift`, `src/garnet-app/Sources/GarnetCore/SystemDiskInstaller.swift`, `tools/rdna4/recover-uninstall.sh` |
 
+### Native recovery, purgeable memory, and framebuffer contracts (`0.3.5`)
+
+- **TDR and restart notification**: `RecoveryBudget` (`garnet_multisession_pure.h`) uses a 3-entry sliding-window timestamp ring (`kMaxAutoRecoveries = 3`, `kRecoveryRefillNs = 10 min`, `garnet-recovery-refill=0` kill-switch) with fail-closed clock-regression handling. Hang detection applies tiered zero-progress thresholds (`kGfxHangNs = 8 s`, `kKcqHangNs = 20 s`) over existing `2 s` `RDNA4N_WAIT_CAP_NS` slices. `n1c_notify_gpu_restart()` fires `kRestartRingGfx` / `kRestartRingKcq` / `kRestartRingLatch` strictly outside ring, VMID, and hang locks. In `GarnetMetal`, `gm_vk_try_clear_quarantine()` gates `VK_ERROR_DEVICE_LOST` recovery on kernel health, clean probe, and a 3-attempt / 5-minute sliding window.
+- **UMQ-safe purgeable state, selective S3 discard, and accounting**: singular `ioaccel_res_set_purgeable()` fails closed (`kIOReturnBusy`) while UMQ-mapped, scanout-pinned, prepared, or under unlocked I/O, and reclaims detached `Empty` VRAM strictly outside leaf `gResRegLock` and Ranks 0..4. Quiesced S3 suspend discards non-scanout-pinned `Volatile`/`Empty` shared VRAM BOs without SDMA7 copy-out while preserving all `NonVolatile` live and orphaned `gLiveSharedBos` ranges. `ioaccel_res_describe_allocations()` aggregates per-PID and driver-private VRAM/GTT totals without double-counting aliased `sharedVramBo` handles.
+- **Primary framebuffer PM, attributes, and triage**: `AMDGarnetPrimaryFramebuffer` enforces the 5 s WSAA Defer watchdog (`kWsaaDeferMaxHoldNs`) under `fFbLock` with auto-clear on sleep/shutdown/teardown; overrides `maxCapabilityForDomainState`, `initialPowerStateForDomainState`, `powerStateForDomainState`, and `didTerminate`; preserves `IOFramebuffer::setAttribute('powr')` forwarding, `'vrsv'`, `"AAPL,boot-display"`, non-native HDR10 flags, and `depth 0/1` HDR10; validates additive `'dsdp'`/`'vrrs'`/`'fsrt'`/`'txni'`/`'hdcs'`/`'tgst'` attributes (failing closed on non-zero `'dsdp'`/`'hdrm'` scalars); and exposes non-virtual `getTriageData()` / `getVrrStampInfo()`.
+
 ### Display, scanout, HDR10, and multi-display
 
 - Call path: `WindowServer` -> `GarnetMetal` (`garnet_textures.m`, `garnet_surface.m`, `core/gm_surface_display.c`) rendering directly into `ioaccel_vram` (`GarnetSharedVramBo`, GFX12 `SW_64KB_2D` tiled VRAM with Inline DCC `PTE.DCC` mapped on MMHUB VMID 15 and DML 2.1 MCACHE allocation) -> `IOAccelDisplayPipe` (`src/garnet/src/amd/native_disp.cpp`, `native_disp_flow.h`) -> `dcn_display_pipe.cpp` and `GarnetPrimaryFbModeset.cpp` -> `src/dcn41/dcn41_hubp.c` and `dcn41_otg.c` (with native `FP16` `'RGhA'` + hardware ST.2084 PQ OETF for HDR10).
@@ -164,7 +170,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 ### Idle power, SMU clocks, DPM, GFXOFF, and UCLK
 
 - Call path: `GarnetDriverStages.cpp` + `amdgpu_init.cpp` (clock gating via `garnet_power_policy_pure.h`) -> `smu_v14_0_power.cpp` (`IdleDpmGovernor` 4000 ms drop to `SMUPowerState::Low` and opt-in `gfx_off_ctrl`) -> `GarnetPrimaryFbFams2Pm.cpp` (DET0 expansion, DML 2.1, FAMS2 v2.1, UCLK unpin guard).
-- Telemetry path: `smu_v14_0_power.cpp` (`smu_read_metrics`) -> `garnet_telemetry.cpp` -> `GarnetMetalOps` ABI 6/7 (`get_telemetry_v2`, `get_telemetry_v3`) -> `GarnetAccelerator` `PerformanceStatistics`.
+- Telemetry path: `smu_v14_0_power.cpp` (`smu_read_metrics`) -> `garnet_telemetry.cpp` -> `GarnetMetalOps` ABI 6/7/8 (`get_telemetry_v2`, `get_telemetry_v3`, `describeDriverAllocations`, `triage`) -> `GarnetAccelerator` `PerformanceStatistics`.
 - Checks: `Garnet,GfxOff`, `Garnet,DalDmub`, `Garnet,SubVP`, `Core Clock(MHz)`, `Memory Clock(MHz)`, and `Total Power(W)`.
 
 ### Compute, Metal 3/4, MES UMQ, VM faults, and shaders

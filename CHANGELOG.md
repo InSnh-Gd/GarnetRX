@@ -4,6 +4,17 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
 
+## [0.3.5b1] - Unreleased
+
+### Added
+- **Kernel recovery and Metal quarantine gating**: evolved `RecoveryBudget` into a 3-entry sliding-window timestamp ring (`kRecoveryRefillNs = 10 min`, fail-closed on clock regression, `garnet-recovery-refill=0` kill-switch preserved), added tiered zero-progress hang thresholds (`kGfxHangNs = 8 s`, `kKcqHangNs = 20 s`) over existing `2 s` wait slices, added lock-safe `n1c_set_gpu_restart_callback()` / `n1c_notify_gpu_restart()` notifications fired outside ring/VMID/hang locks, and added a 3-attempt, 5-minute sliding-window `VkDevice` quarantine recovery gate (`gm_vk_try_clear_quarantine`) in `GarnetMetal`.
+- **Purgeable memory, selective S3 discard, and allocation accounting**: added singular UMQ-safe `ioaccel_res_set_purgeable()` (failing closed with `kIOReturnBusy` while UMQ-mapped, scanout-pinned, prepared, or under unlocked I/O, and reclaiming detached `Empty` VRAM outside `gResRegLock` and Ranks 0..4), quiesced S3 selective discard of non-scanout-pinned `Volatile`/`Empty` shared VRAM BOs (preserving all `NonVolatile` live and orphaned `gLiveSharedBos` ranges with DCC deduplication and reporting `kPurgeEmpty` post-wake), and `ioaccel_res_describe_allocations()` for per-PID and driver-private VRAM/GTT totals without double-counting aliased `sharedVramBo` handles.
+- **Primary framebuffer PM overrides, additive attributes, and triage helpers**: overrode `maxCapabilityForDomainState`, `initialPowerStateForDomainState`, `powerStateForDomainState`, and `didTerminate` on `AMDGarnetPrimaryFramebuffer` without adding virtual slots; aligned `'pwrs'`/`'spwr'` while preserving `IOFramebuffer::setAttribute('powr')` base forwarding and wired `IOHibernate*`, `DarkWake`, `"startup-timing"`, and `"AAPL,gray-value"` handoff; added strictly additive `'dsdp'` (bounded `4..36 B` allowlisted SDP validator with privileged `"Garnet,SdpPacket"` ingestion, fail-closed non-zero scalar rejection), `'vrrs'`, `'fsrt'`, `'txni'`, `'hdcs'`, and `'tgst'` attributes; added direct-color `setCLUTWithEntries()` and DisplayPipe-armed HDR10 `setGammaTable()` no-ops; and exposed non-virtual `getTriageData()` / `getVrrStampInfo()` helpers.
+
+### Changed
+- Enforced the 5 s WSAA Defer watchdog (`kWsaaDeferMaxHoldNs`) under `fFbLock` and auto-cleared Defer on `'powr'`/`'pwrs'=0` and `'spwr'` sleep/shutdown/teardown while preserving `'vrsv'`, `"AAPL,boot-display"`, non-native HDR10 mode flags, `'vrr?'`, `'sHDC'`, `Garnet,HdrMetaV1`, fail-closed `'hdrm'` scalar rejection, and `depth 0/1` HDR10 signaling.
+- Defined `GarnetMetalOps` ABI 8 (`reportGPURestart`, `describeDriverAllocations`, singular `setPurgeable`, `validateTransaction`, `triage`, `reportVRRStampInfo`, `systemWillSleep`, `systemDidWake`, `displayModeWillChange`, `displayModeDidChange`, `submitSwapCopy`) with documented sleep/wake and `IOGraphicsWorkLoop` lock rules.
+
 ## [0.3.2] - 2026-12-29
 
 Stable release for `main`. Consolidates `0.3.2b2` and `0.3.2b3` along with display, audio, kernel recovery, Metal, VideoToolbox, OpenCL, MetalFX, installer, and security fixes.
