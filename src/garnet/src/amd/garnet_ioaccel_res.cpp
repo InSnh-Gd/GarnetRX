@@ -2986,6 +2986,33 @@ void extract_res_ptrs_locked(void *resSelf, void **outSm, void **outMd, void **o
     }
 }
 
+// Collects purged BOs replaced under gResRegLock and drops their table references at scope exit.
+// Declare it outside every lock scope.
+struct ReplacedBoRelease {
+    ReplacedBoRefs<GarnetSharedVramBo> set {};
+    ~ReplacedBoRelease() {
+        for (uint32_t i = 0u; i < ReplacedBoRefs<GarnetSharedVramBo>::kCap; ++i) {
+            for (uint32_t n = 0u; n < set.refs[i]; ++n) release_bo_internal(set.bo[i], n1c_hung());
+        }
+    }
+};
+
+// Find vmSelf's entry, first dropping one whose BO was purged. Caller holds gResRegLock.
+GarnetVmEntry *find_backed_vm_locked(void *vmSelf, ReplacedBoRelease &replaced) {
+    GarnetVmEntry *ve = find_vm_locked(vmSelf);
+    if (ve && ve->bo && !shared_bo_backed(ve->bo)) {
+        replaced.set.add(ve->bo);
+        *ve = GarnetVmEntry {};
+        ve = nullptr;
+    }
+    return ve;
+}
+
+void bind_backing_locked(GarnetResEntry &e, GarnetSharedVramBo *bo, ReplacedBoRelease &replaced) {
+    bind_backing_bo(gResTable, kResTableCap, e, bo, replaced.set,
+                    [](GarnetSharedVramBo *b) { retain_bo(b); });
+}
+
 // Allocate (or race-dedup) a refcounted GarnetSharedVramBo for vmSelf and bind it to
 // gVmTable[vmSelf] plus storageRes/clientRes in gResTable. Called strictly OUTSIDE
 // gResRegLock and Session::lock (e.g. from handle_vidmem_alloc or handle_import).
@@ -3043,29 +3070,21 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                                      re ? re->vm_self : nullptr);
     };
 
+    ReplacedBoRelease replaced {};
+
     // Fast path: check if another thread / earlier allocPhysical already created a BO for vmSelf.
     {
         ScopedLock lk(gResRegLock);
         if (resourceGone()) return kIOReturnNotFound;
-        if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
+        if (GarnetVmEntry *ve = find_backed_vm_locked(vmSelf, replaced)) {
             if (ve->bo != nullptr) {
                 GarnetSharedVramBo *existing = ve->bo;
-                if (existing->vram.size == 0ull) {
-                    return kIOReturnNotFound;
-                }
                 if (!same_proc_uid(existing->owner_uid, callerUid)) {
                     existing->was_shared = true;
                 }
                 if (storageRes) {
                     if (GarnetResEntry *se = alloc_or_find_res_locked(storageRes)) {
-                        if (se->bo != existing) {
-                            // Caller has no prior BO on storageRes when fast-aliasing.
-                            if (!se->bo) {
-                                retain_bo(existing);
-                                se->bo = existing;
-                                existing->prepare_depth += se->prepare_depth;
-                            }
-                        }
+                        bind_backing_locked(*se, existing, replaced);
                         if (!se->vm_self) se->vm_self = vmSelf;
                         if (se->surf_ptr) {
                             const uint32_t di = gPrimarySurfaces.display_index(
@@ -3079,11 +3098,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 }
                 if (clientRes && clientRes != storageRes) {
                     if (GarnetResEntry *ce = find_res_locked(clientRes)) {
-                        if (!ce->bo) {
-                            retain_bo(existing);
-                            ce->bo = existing;
-                            existing->prepare_depth += ce->prepare_depth;
-                        }
+                        bind_backing_locked(*ce, existing, replaced);
                         if (ce->surf_ptr) {
                             const uint32_t di = gPrimarySurfaces.display_index(
                                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ce->surf_ptr)));
@@ -3354,18 +3369,13 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
         gone = resourceGone();
         tablesReady = !gone && ensure_tables_locked();
         if (tablesReady) {
-            if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
+            if (GarnetVmEntry *ve = find_backed_vm_locked(vmSelf, replaced)) {
                 if (ve->bo != nullptr) {
-                    if (ve->bo->vram.size == 0ull) {
-                        dropDup = bo;
-                        gone = true;
-                    } else {
-                        winner = ve->bo;
-                        dropDup = bo;
-                    }
+                    winner = ve->bo;
+                    dropDup = bo;
                 }
             }
-            if (!winner && !gone) {
+            if (!winner) {
                 for (uint32_t i = 0u; i < kVmTableCap; ++i) {
                     if (!gVmTable[i].inUse) {
                         gVmTable[i].inUse   = true;
@@ -3391,11 +3401,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                             winner->vram_pitch = se->vram_pitch;
                         }
                         if (!se->vm_self) se->vm_self = vmSelf;
-                        if (!se->bo) {
-                            retain_bo(winner);
-                            se->bo = winner;
-                            winner->prepare_depth += se->prepare_depth;
-                        }
+                        bind_backing_locked(*se, winner, replaced);
                         if (se->surf_ptr) {
                             const uint32_t di = gPrimarySurfaces.display_index(
                                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(se->surf_ptr)));
@@ -3410,11 +3416,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 }
                 if (clientRes && clientRes != storageRes) {
                     if (GarnetResEntry *ce = find_res_locked(clientRes)) {
-                        if (!ce->bo) {
-                            retain_bo(winner);
-                            ce->bo = winner;
-                            winner->prepare_depth += ce->prepare_depth;
-                        }
+                        bind_backing_locked(*ce, winner, replaced);
                         if (ce->surf_ptr) {
                             const uint32_t di = gPrimarySurfaces.display_index(
                                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ce->surf_ptr)));
@@ -3697,8 +3699,9 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     {
         ScopedLock lk(gResRegLock);
         if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
-            if (ve->bo != nullptr) {
-                *ret = (ve->bo->vram.size != 0ull && !ve->bo->purged) ? 1ull : 0ull;
+            // A purged BO has no VRAM left: fall through and back the memory again.
+            if (shared_bo_backed(ve->bo)) {
+                *ret = ve->bo->purged ? 0ull : 1ull;
                 return 1;
             }
         }
@@ -3963,7 +3966,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
 
         GarnetSharedVramBo *bo = nullptr;
         if (GarnetVmEntry *ve = find_vm_locked(vmPtr)) {
-            bo = ve->bo;
+            if (shared_bo_backed(ve->bo)) bo = ve->bo;
         }
         // Cross-process IOSurface reuse: if another GarnetResource already bound the same
         // IOSurface* to a GarnetSharedVramBo, alias that BO cleanly.
@@ -4922,22 +4925,24 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         }
 
         uint32_t negBpe = 0u;
+        // A purged BO imposes no layout and gets replaced below.
+        const GarnetSharedVramBo *liveBo = shared_bo_backed(e->bo) ? e->bo : nullptr;
         uint8_t negSw = kSwizzleLinear;
         bool negDcc = false;
         uint8_t negDccMaxBlk = kDccMaxBlock256B;
         ImportSwizzleReject negReject = ImportSwizzleReject::kNone;
         if (!resolve_import_swizzle_dcc(kernelTiledOn, kernelDccOn,
                                         clientAllowsTiled, clientAllowsDcc, clientPrefers128B,
-                                        e->bo != nullptr, e->bo ? e->bo->swizzle_mode : kSwizzleLinear,
-                                        e->bo ? e->bo->dcc : false,
-                                        e->bo ? e->bo->dcc_max_block : kDccMaxBlock256B,
+                                        liveBo != nullptr, liveBo ? liveBo->swizzle_mode : kSwizzleLinear,
+                                        liveBo ? liveBo->dcc : false,
+                                        liveBo ? liveBo->dcc_max_block : kDccMaxBlock256B,
                                         in->width, in->height, in->bpr,
                                         &negBpe, &negSw, &negDcc, &negDccMaxBlk, &negReject)) {
             if (import_swizzle_reject_is_unsupported(negReject)) {
                 mismatchReject = true;
                 mismatchReason = negReject;
-                mismatchBoSw = e->bo ? e->bo->swizzle_mode : kSwizzleLinear;
-                mismatchBoDcc = e->bo ? e->bo->dcc : false;
+                mismatchBoSw = liveBo ? liveBo->swizzle_mode : kSwizzleLinear;
+                mismatchBoDcc = liveBo ? liveBo->dcc : false;
             } else {
                 out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
                 return kIOReturnBadArgument;
@@ -4955,7 +4960,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                 wantAlign = tlay.baseAlign;
                 wantPitch = tlay.vramPitch;
             } else {
-                if (e->bo != nullptr) {
+                if (liveBo != nullptr) {
                     out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
                     return kIOReturnBadArgument;
                 }
@@ -4967,7 +4972,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         // Align Inline DCC BOs to 256 KiB (matching DCN4 DML2.1 / VMID 15 FRAG=6
         // 256 KiB leaf PTEs) and cap at 128 MiB so every DCC BO fits in both a
         // VMID 15 display slot (kDisplayVaSlotStride) and the VMID 0 SDMA7 DCC GART window.
-        if (negDcc && !e->bo) {
+        if (negDcc && !liveBo) {
             const uint64_t rawAlloc = (e->vm_len > wantAllocBytes) ? e->vm_len : wantAllocBytes;
             uint64_t dccBytes = 0ull, dccAlign = 0ull;
             if (compute_dcc_alloc_geometry(rawAlloc, wantAlign, true, &dccBytes, &dccAlign)) {
@@ -4978,7 +4983,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             }
         }
 
-        if (!e->bo) {
+        if (!liveBo) {
             lazyVmSelf     = e->vm_self;
             lazyStorageRes = e->storage_res ? e->storage_res : e->res_self;
             lazyClientRes  = e->res_self;

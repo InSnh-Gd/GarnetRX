@@ -1810,6 +1810,39 @@ void test_live_shared_bo_list_and_s3_range_dedup() {
     assert(list.count == 0u && list.head == nullptr);
 }
 
+// setPurgeable(Empty) strips the BO of its VRAM but leaves it in the tables. Backing the resource
+// again must replace it everywhere, with the prepare counts, or every later import fails.
+void test_purged_bo_is_replaced_when_backed_again() {
+    struct Vram { uint64_t size { 0ull }; };
+    struct Bo { Vram vram {}; uint32_t refcnt { 1u }; uint32_t prepare_depth { 0u }; };
+    struct Entry { bool inUse { false }; uint32_t prepare_depth { 0u }; Bo *bo { nullptr }; };
+    const auto retain = [](Bo *b) { ++b->refcnt; };
+
+    Bo dead {}, next {}, other {};
+    next.vram.size = 4096ull;
+    other.vram.size = 4096ull;
+    dead.refcnt = 3u;
+    dead.prepare_depth = 3u;
+    assert(!shared_bo_backed<Bo>(nullptr) && !shared_bo_backed(&dead) && shared_bo_backed(&next));
+
+    // Storage, its client wrapper and an unrelated live entry; the last slot is stale.
+    Entry t[4] = { { true, 1u, &dead }, { true, 2u, &dead }, { true, 1u, &other }, { false, 5u, &dead } };
+    ReplacedBoRefs<Bo> replaced {};
+    bind_backing_bo(t, 4u, t[0], &next, replaced, retain);
+    assert(t[0].bo == &next && t[1].bo == &next);
+    assert(t[2].bo == &other && t[3].bo == &dead);
+    assert(next.refcnt == 3u && next.prepare_depth == 3u && dead.prepare_depth == 0u);
+    assert(replaced.bo[0] == &dead && replaced.refs[0] == 2u && replaced.bo[1] == nullptr);
+
+    // Entries with live backing keep it; an entry without a BO just takes the new one.
+    bind_backing_bo(t, 4u, t[2], &next, replaced, retain);
+    assert(t[2].bo == &other && next.refcnt == 3u);
+    Entry fresh { true, 4u, nullptr };
+    bind_backing_bo(&fresh, 1u, fresh, &next, replaced, retain);
+    assert(fresh.bo == &next && next.refcnt == 4u && next.prepare_depth == 7u);
+    assert(replaced.refs[0] == 2u);
+}
+
 void test_umq_safe_purgeable_and_selective_s3() {
     // 1. State validation & KeepCurrent query behavior.
     assert(is_valid_purge_state(kPurgeNonVolatile));
@@ -2088,6 +2121,7 @@ int main() {
     test_dcc_zero_path_seed_publish_and_pageon_status();
     test_accel_lock_pair_verifier_and_token_match();
     test_live_shared_bo_list_and_s3_range_dedup();
+    test_purged_bo_is_replaced_when_backed_again();
     test_umq_safe_purgeable_and_selective_s3();
     test_driver_allocation_accounting();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");

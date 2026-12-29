@@ -1715,6 +1715,57 @@ constexpr PurgeTransitionResult transition_purgeable_state(const PurgeableState 
     };
 }
 
+// setPurgeable(Empty) keeps the shared BO object so state queries still report Empty, but takes its
+// VRAM away for good. Such a BO is never backed again: binding code must replace it.
+template <class Bo>
+constexpr bool shared_bo_backed(const Bo *bo) {
+    return bo != nullptr && bo->vram.size != 0ull;
+}
+
+// References taken out of the resource tables under the registry lock, to release after it drops.
+template <class Bo>
+struct ReplacedBoRefs {
+    static constexpr uint32_t kCap = 3u; // gVmTable slot, storage resource, client wrapper.
+    Bo      *bo[kCap]   {};
+    uint32_t refs[kCap] {};
+
+    void add(Bo *dead) {
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (bo[i] == nullptr || bo[i] == dead) {
+                bo[i] = dead;
+                ++refs[i];
+                return;
+            }
+        }
+    }
+};
+
+// Bind `next` to `e` when `e` has no backing VRAM. If `e` still points at a purged BO, every table
+// entry that shares it moves to `next`, so resources aliasing one IOSurface keep aliasing one BO.
+// An entry with live backing is left alone.
+template <class Entry, class Bo, class RetainFn>
+void bind_backing_bo(Entry *table, uint32_t cap, Entry &e, Bo *next,
+                     ReplacedBoRefs<Bo> &replaced, RetainFn retain) {
+    if (next == nullptr || shared_bo_backed(e.bo)) return;
+    Bo *const dead = e.bo;
+    if (dead == nullptr) {
+        retain(next);
+        e.bo = next;
+        next->prepare_depth += e.prepare_depth;
+        return;
+    }
+    for (uint32_t i = 0u; i < cap; ++i) {
+        Entry &t = table[i];
+        if (!t.inUse || t.bo != dead) continue;
+        retain(next);
+        t.bo = next;
+        next->prepare_depth += t.prepare_depth;
+        dead->prepare_depth -= (dead->prepare_depth >= t.prepare_depth) ? t.prepare_depth
+                                                                       : dead->prepare_depth;
+        replaced.add(dead);
+    }
+}
+
 struct S3SharedBoSelectResult {
     bool pushRange  { false };
     bool markPurged { false };
