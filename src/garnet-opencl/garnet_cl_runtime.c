@@ -344,7 +344,7 @@ cl_int clGetDeviceInfo(cl_device_id device, cl_device_info param_name, size_t pa
         case CL_DEVICE_IMAGE_BASE_ADDRESS_ALIGNMENT:
             RET_VAL(cl_uint, 256u);
         case CL_DEVICE_MAX_PARAMETER_SIZE:
-            RET_VAL(size_t, vk->max_push_constant_size >= 1024u ? vk->max_push_constant_size : 1024u);
+            RET_VAL(size_t, GARNET_SPV_MAX_POD_BYTES);
         case CL_DEVICE_MAX_SAMPLERS:
             RET_VAL(cl_uint, 16u);
         case CL_DEVICE_MEM_BASE_ADDR_ALIGN:

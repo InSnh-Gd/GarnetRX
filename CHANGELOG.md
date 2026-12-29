@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Unloading the accelerator while the driver reports a GPU restart no longer uses freed memory.
 - A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
 - A secondary HDMI 2.1 display goes back to TMDS on shutdown and restart, so firmware can show a picture on it.
+- OpenCL kernels that take a struct larger than 128 bytes by value now build. Garnet reported a limit of 1024 bytes but refused them.
 
 ### Changed
 - Enforced the 5 s WSAA Defer watchdog (`kWsaaDeferMaxHoldNs`) under `fFbLock` and auto-cleared Defer on `'powr'`/`'pwrs'=0` and `'spwr'` sleep/shutdown/teardown while preserving `'vrsv'`, `"AAPL,boot-display"`, non-native HDR10 mode flags, `'vrr?'`, `'sHDC'`, `Garnet,HdrMetaV1`, fail-closed `'hdrm'` scalar rejection, and `depth 0/1` HDR10 signaling.
