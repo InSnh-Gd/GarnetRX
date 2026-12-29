@@ -920,7 +920,7 @@ static int test_private_texture_dcc_policy() {
     d = v; d.prefer_linear = true; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
     d = v; d.storage_mode = MtlStorageMode::Shared; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
     d = v; d.usage |= static_cast<uint64_t>(MtlTextureUsage::PixelFormatView);
-    CHECK(!native_private_texture_dcc_allowed(d, nullptr));
+    CHECK(native_private_texture_dcc_allowed(d, nullptr));
     d = v; d.mipmap_levels = 4u; d.array_length = 2u; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
     d = v; d.mipmap_levels = 4u; d.array_length = 1u; CHECK(native_private_texture_dcc_allowed(d, nullptr));
     return 0;
@@ -950,12 +950,12 @@ static int test_host_texture_prefer_tiled_and_dcc_policy() {
     m.storage_mode = MtlStorageMode::Managed;
     CHECK(native_host_texture_prefer_tiled(m, false, false, false, false, nullptr));
 
-    /* Wide/tall >= 64 with >= 8 on the other axis stays tiled; tiny < 64 or < 8 stays linear. */
-    ValidatedTexDesc wide = v; wide.width = 64u; wide.height = 8u;
+    /* Wide/tall >= 16 with >= 8 on the other axis stays tiled; tiny < 16 or < 8 stays linear. */
+    ValidatedTexDesc wide = v; wide.width = 16u; wide.height = 8u;
     CHECK(native_host_texture_prefer_tiled(wide, false, false, false, false, nullptr));
-    ValidatedTexDesc tall = v; tall.width = 8u; tall.height = 64u;
+    ValidatedTexDesc tall = v; tall.width = 8u; tall.height = 16u;
     CHECK(native_host_texture_prefer_tiled(tall, false, false, false, false, nullptr));
-    ValidatedTexDesc tiny = v; tiny.width = 32u; tiny.height = 32u;
+    ValidatedTexDesc tiny = v; tiny.width = 12u; tiny.height = 12u;
     CHECK(!native_host_texture_prefer_tiled(tiny, false, false, false, false, nullptr));
     ValidatedTexDesc thin = v; thin.width = 256u; thin.height = 4u;
     CHECK(!native_host_texture_prefer_tiled(thin, false, false, false, false, nullptr));
@@ -1002,7 +1002,7 @@ static int test_host_texture_prefer_tiled_and_dcc_policy() {
     dcc = v; dcc.prefer_linear = true;
     CHECK(!native_tiled_texture_dcc_allowed(dcc, nullptr));
     dcc = v; dcc.prefer_linear = false; dcc.usage |= static_cast<uint64_t>(MtlTextureUsage::PixelFormatView);
-    CHECK(!native_tiled_texture_dcc_allowed(dcc, nullptr));
+    CHECK(native_tiled_texture_dcc_allowed(dcc, nullptr));
     dcc = v; dcc.prefer_linear = false; dcc.mipmap_levels = 4u; dcc.effective_slices = 6u;
     CHECK(!native_tiled_texture_dcc_allowed(dcc, nullptr));
     dcc = v; dcc.prefer_linear = false; dcc.mipmap_levels = 4u; dcc.effective_slices = 1u;

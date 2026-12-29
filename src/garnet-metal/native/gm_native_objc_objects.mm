@@ -906,6 +906,10 @@ static bool probe_host_range_readonly(const void *ptr,
             return nil;
         }
         core->runner->count_client_resource(_bo);
+        {
+            auto &rc = gm::native::mtl::NativeResProfileCounters::instance();
+            (_bo.is_vram ? rc.buf_vram : rc.buf_gtt).fetch_add(1ull, std::memory_order_relaxed);
+        }
         if (dualCopyOn) {
             _managedState.init(static_cast<uint64_t>(length), _bo.gpu_va, isFullBar, true);
             if (_managedState.wants_eager_vram_promotion(true)) {
@@ -1489,7 +1493,11 @@ static bool probe_host_range_readonly(const void *ptr,
             return NO;
         }
         sr = _core->runner->run_sdma_copies(copies);
-        if (sr.ok && _core) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+        if (sr.ok && _core) {
+            _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+            gm::native::mtl::NativeResProfileCounters::instance().managed_sync_uploads.fetch_add(
+                1ull, std::memory_order_relaxed);
+        }
     }
     if (!sr.ok && shadowCpu && vramCpu) {
         for (uint32_t i = 0u; i < rangeCount; ++i) {
@@ -1560,7 +1568,11 @@ static bool probe_host_range_readonly(const void *ptr,
             return NO;
         }
         sr = _core->runner->run_sdma_copies({cp});
-        if (sr.ok && _core) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+        if (sr.ok && _core) {
+            _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+            gm::native::mtl::NativeResProfileCounters::instance().managed_sync_readbacks.fetch_add(
+                1ull, std::memory_order_relaxed);
+        }
     }
     if (!sr.ok && _bo.cpu && _vramBo.cpu) {
         std::memcpy(_bo.cpu, _vramBo.cpu, static_cast<size_t>(len));

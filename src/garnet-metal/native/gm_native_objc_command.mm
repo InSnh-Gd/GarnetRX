@@ -1907,7 +1907,8 @@ static const void *gm_resource_root(id obj) {
         if (consumeGl2Inv) retainListSyncedCount = retainList.size();
         for (const auto &d : b.dispatches) {
             for (GarnetNativeBuffer *mbuf : d.retainedBuffers) {
-                if (NSError *e = sync_managed_dual_copy_buf(mbuf, true, consumeGl2Inv, outNeedsGl2Inv)) return e;
+                const bool mayW = gm::native::mtl::compute_dispatch_buffer_may_write(d, mbuf);
+                if (NSError *e = sync_managed_dual_copy_buf(mbuf, mayW, consumeGl2Inv, outNeedsGl2Inv)) return e;
             }
             for (size_t ti = 0u; ti < d.textures.size(); ++ti) {
                 GarnetNativeTexture *tex = d.textures[ti];

@@ -420,14 +420,18 @@ inline void maybe_trace_compute_gl2_detail(
     }
 }
 
-/* Zero-overhead-when-unset GARNET_NATIVE_PROFILE=1 compute/commit profiler. */
-inline bool native_profile_enabled() {
-    static const bool kEnabled = []() {
+/* Zero-overhead-when-unset GARNET_NATIVE_PROFILE={1,2} compute/commit/resource profiler. */
+inline int native_profile_level() {
+    static const int kLevel = []() -> int {
         const char *v = std::getenv("GARNET_NATIVE_PROFILE");
-        return v && v[0] == '1' && v[1] == '\0';
+        if (!v || v[1] != '\0') return 0;
+        if (v[0] == '2') return 2;
+        return (v[0] == '1') ? 1 : 0;
     }();
-    return kEnabled;
+    return kLevel;
 }
+
+inline bool native_profile_enabled() { return native_profile_level() > 0; }
 
 struct NativeProfileState {
     struct KernelStats {
@@ -435,8 +439,11 @@ struct NativeProfileState {
         uint64_t total_groups = 0ull;
         uint32_t wave_size = 0u;
         uint32_t vgprs = 0u;
+        uint32_t sgprs = 0u;
         uint32_t lds_bytes = 0u;
         uint32_t scratch_bytes = 0u;
+        uint32_t code_dw = 0u;
+        uint32_t max_tex = 0u;
         uint64_t partial_count = 0ull;
         uint64_t wmma_count = 0ull;
     };
@@ -461,6 +468,7 @@ struct NativeProfileState {
 
     static void dump_atexit() {
         auto &s = instance();
+        const int lvl = native_profile_level();
         std::fprintf(stderr,
                      "[garnet-prof] compute_cbs=%llu compute_dispatches=%llu hazard_override_zero_cbs=%llu "
                      "l0_barriers=%llu host_barriers=%llu barriers_elided=%llu set_sh_elisions=%llu "
@@ -475,30 +483,63 @@ struct NativeProfileState {
                      static_cast<unsigned long long>(s.inline_commits.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(s.async_commits.load(std::memory_order_relaxed)),
                      static_cast<unsigned long long>(s.inline_retires.load(std::memory_order_relaxed)));
+        if (lvl >= 2) {
+            const auto &rc = NativeResProfileCounters::instance();
+            std::fprintf(stderr,
+                         "[garnet-prof-res] tex_vram_tiled=%llu tex_vram_linear=%llu tex_gtt=%llu tex_dcc=%llu "
+                         "buf_vram=%llu buf_gtt=%llu managed_up=%llu managed_rb=%llu tex_rep_comp=%llu\n",
+                         static_cast<unsigned long long>(rc.tex_vram_tiled.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.tex_vram_linear.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.tex_gtt.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.tex_dcc.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.buf_vram.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.buf_gtt.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.managed_sync_uploads.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.managed_sync_readbacks.load(std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(rc.tex_replace_sync_compute.load(std::memory_order_relaxed)));
+        }
         std::vector<std::pair<std::string, KernelStats>> rows;
         {
             std::lock_guard<std::mutex> lock(s.mu);
             rows.reserve(s.kernels.size());
             for (const auto &kv : s.kernels) rows.push_back(kv);
         }
-        std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+        std::sort(rows.begin(), rows.end(), [lvl](const auto &a, const auto &b) {
+            if (lvl >= 2) {
+                if (a.second.total_groups != b.second.total_groups)
+                    return a.second.total_groups > b.second.total_groups;
+                return a.second.dispatches > b.second.dispatches;
+            }
             if (a.second.dispatches != b.second.dispatches)
                 return a.second.dispatches > b.second.dispatches;
             return a.second.total_groups > b.second.total_groups;
         });
-        const size_t limit = std::min<size_t>(rows.size(), 25u);
+        const size_t limit = (lvl >= 2) ? rows.size() : std::min<size_t>(rows.size(), 25u);
         for (size_t i = 0u; i < limit; ++i) {
             const auto &ks = rows[i].second;
-            std::fprintf(stderr,
-                         "[garnet-prof] #%02zu disp=%llu groups=%llu wave=%u vgpr=%u lds=%u "
-                         "scratch=%u partial=%llu wmma=%llu fn=%s\n",
-                         i + 1u,
-                         static_cast<unsigned long long>(ks.dispatches),
-                         static_cast<unsigned long long>(ks.total_groups),
-                         ks.wave_size, ks.vgprs, ks.lds_bytes, ks.scratch_bytes,
-                         static_cast<unsigned long long>(ks.partial_count),
-                         static_cast<unsigned long long>(ks.wmma_count),
-                         rows[i].first.c_str());
+            if (lvl >= 2) {
+                std::fprintf(stderr,
+                             "[garnet-prof] #%03zu disp=%llu groups=%llu wave=%u vgpr=%u sgpr=%u lds=%u "
+                             "scratch=%u code_dw=%u tex=%u partial=%llu fn=%s\n",
+                             i + 1u,
+                             static_cast<unsigned long long>(ks.dispatches),
+                             static_cast<unsigned long long>(ks.total_groups),
+                             ks.wave_size, ks.vgprs, ks.sgprs, ks.lds_bytes, ks.scratch_bytes,
+                             ks.code_dw, ks.max_tex,
+                             static_cast<unsigned long long>(ks.partial_count),
+                             rows[i].first.c_str());
+            } else {
+                std::fprintf(stderr,
+                             "[garnet-prof] #%02zu disp=%llu groups=%llu wave=%u vgpr=%u lds=%u "
+                             "scratch=%u partial=%llu wmma=%llu fn=%s\n",
+                             i + 1u,
+                             static_cast<unsigned long long>(ks.dispatches),
+                             static_cast<unsigned long long>(ks.total_groups),
+                             ks.wave_size, ks.vgprs, ks.lds_bytes, ks.scratch_bytes,
+                             static_cast<unsigned long long>(ks.partial_count),
+                             static_cast<unsigned long long>(ks.wmma_count),
+                             rows[i].first.c_str());
+            }
         }
     }
 
@@ -536,8 +577,12 @@ inline void profile_record_compute_batch(
         st.total_groups += g;
         st.wave_size = k.wave_size;
         st.vgprs = k.num_vgprs;
+        st.sgprs = k.num_sgprs;
         st.lds_bytes = k.lds_bytes;
         st.scratch_bytes = k.scratch_bytes_per_wave;
+        st.code_dw = static_cast<uint32_t>(k.code_size / 4u);
+        const uint32_t nt = static_cast<uint32_t>(item.textures.size());
+        if (nt > st.max_tex) st.max_tex = nt;
         if (i < hasPartial.size() && hasPartial[i]) st.partial_count += 1ull;
         if (key.find("wmma") != std::string::npos || key.find("WMMA") != std::string::npos)
             st.wmma_count += 1ull;
@@ -557,6 +602,16 @@ inline void profile_note_inline_retire() {
     auto &s = NativeProfileState::instance();
     s.ensure_atexit();
     s.inline_retires.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+inline bool compute_dispatch_buffer_may_write(const ComputeDispatchItem &d,
+                                              GarnetNativeBuffer * _Nullable mbuf) {
+    if (!mbuf) return true;
+    return native_compute_buffer_may_write(
+        [mbuf gmBaseGpuVA], static_cast<uint64_t>(mbuf.length),
+        d.bufferVAs.empty() ? nullptr : d.bufferVAs.data(), d.bufferVAs.size(),
+        d.bufferAccessFlags.empty() ? nullptr : d.bufferAccessFlags.data(), d.bufferAccessFlags.size(),
+        d.bufferRanges.empty() ? nullptr : d.bufferRanges.data(), d.bufferRanges.size());
 }
 
 /* Shared Compute UMQ fast-path submitter for >= 64 KiB BlitCopy and BlitFill runs. */

@@ -1122,6 +1122,14 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             return nil;
         }
         core->runner->count_client_resource(_bo);
+        {
+            auto &rc = gm::native::mtl::NativeResProfileCounters::instance();
+            if (!_bo.is_vram) rc.tex_gtt.fetch_add(1ull, std::memory_order_relaxed);
+            else if (_desc.prefer_linear) rc.tex_vram_linear.fetch_add(1ull, std::memory_order_relaxed);
+            else rc.tex_vram_tiled.fetch_add(1ull, std::memory_order_relaxed);
+            if (_surfaceLayout.valid && _surfaceLayout.gfx12_dcc_enabled)
+                rc.tex_dcc.fetch_add(1ull, std::memory_order_relaxed);
+        }
     }
     _ownsBO = YES;
     _hizNeedsInit = YES;
@@ -2621,6 +2629,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                               {gm::native::copy::blocks(rq.width, _desc.blk_w),
                                gm::native::copy::blocks(rq.height, _desc.blk_h), rq.depth},
                               _desc.bpe) == nil);
+                if (copied)
+                    gm::native::mtl::NativeResProfileCounters::instance().tex_replace_sync_compute.fetch_add(
+                        1ull, std::memory_order_relaxed);
             }
             if (copied && _core) {
                 _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);

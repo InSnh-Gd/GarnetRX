@@ -235,6 +235,9 @@ void test_buffer_alloc_validation() {
     assert(shared_vram_env_enabled(nullptr, nullptr));
     assert(!shared_vram_env_enabled("0", nullptr));
     assert(!shared_vram_env_enabled(nullptr, "0"));
+    assert(shared_vram_min_bytes_from_env(nullptr) == kSharedVramMinBytes);
+    assert(shared_vram_min_bytes_from_env("1536") == 1536ull * 1024ull);
+    assert(shared_vram_min_bytes_from_env("bad") == kSharedVramMinBytes);
 
     assert(validate_buffer_alloc(4096, 0x1ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
     assert(dec.storage_mode == MtlStorageMode::Shared);
@@ -243,8 +246,11 @@ void test_buffer_alloc_validation() {
     assert(validate_buffer_alloc(4096, 0x1ull, kMaxBytes, false, dec, err) == MtlStatus::Ok);
     assert(!dec.prefer_vram);
 
+    /* < 64 KiB Managed(DefaultCache) stays in cached GTT; >= 64 KiB prefers VRAM on Full-BAR. */
     assert(validate_buffer_alloc(4096, 0x10ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
     assert(dec.storage_mode == MtlStorageMode::Managed);
+    assert(!dec.prefer_vram);
+    assert(validate_buffer_alloc(kSharedVramMinBytes, 0x10ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
     assert(dec.prefer_vram);
     assert(validate_buffer_alloc(4096, 0x10ull, kMaxBytes, false, dec, err) == MtlStatus::Ok);
     assert(!dec.prefer_vram);
