@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetUserClientABI.h: Root-only diagnostic IOUserClient ABI definitions
-// for GarnetDriver (selectors 0..25, transfer limits, telemetry, fan, and OD structs).
+// GarnetUserClientABI.h: diagnostic IOUserClient ABI definitions for GarnetDriver
+// (selectors 0..29, transfer limits, telemetry, fan, OD V1/V2 and HDR structs).
+// Type 0 is the root-only client. Type RDNA4_UC_TYPE_TELEMETRY opens without
+// privileges and accepts only the read-only selectors listed below.
 
 #pragma once
 
 #include <stdint.h>
 
 #define RDNA4_UC_ABI_VERSION         8u
+// Minor revision 1 adds selectors 28..29 (OD V2) and the telemetry client type.
+// Requests keep using RDNA4_UC_ABI_VERSION (8) so older clients stay valid.
+#define RDNA4_UC_ABI_MINOR           1u
+#define RDNA4_UC_TYPE_TELEMETRY      0x4752544Du // 'GRTM'
 #define RDNA4_UC_MAX_XFER            4096u
 #define RDNA4_LOG_BYTES              (2u << 20)
 #define RDNA4_LOG_CHUNK_MAX          4096u
@@ -42,6 +48,36 @@
 #define RDNA4_OD_FLAG_HAS_PPT         (1u << 5)
 #define RDNA4_OD_FLAG_PPT_RESET_STOCK (1u << 6)
 #define RDNA4_OD_FLAG_VALID_MASK      0x7Fu
+
+// OD V2: GFX VF undervolt, GFXCLK offset, soft GFXCLK range and busy boost.
+// RDNA4OdRequestV2 and RDNA4OdStateV2 start with the V1 structs unchanged.
+#define RDNA4_OD_V2_ABI_VERSION       2u
+#define RDNA4_OD_VF_ZONES             6u
+#define RDNA4_OD_VF_FLOOR_MV          (-120) // never lower than this, even if the board allows it
+#define RDNA4_OD_CAP_GFX_UNDERVOLT    (1u << 3)
+#define RDNA4_OD_CAP_GFXCLK_OFFSET    (1u << 4)
+#define RDNA4_OD_CAP_SOFT_GFXCLK      (1u << 5)
+#define RDNA4_OD_CAP_BUSY_BOOST       (1u << 6)
+
+#define RDNA4_OD_OP_SET_V2            5u // apply base.flags and v2_flags fields together
+
+#define RDNA4_OD_V2_FLAG_HAS_VF_OFFSET     (1u << 0)
+#define RDNA4_OD_V2_FLAG_HAS_GFXCLK_OFFSET (1u << 1)
+#define RDNA4_OD_V2_FLAG_HAS_SOFT_GFXCLK   (1u << 2)
+#define RDNA4_OD_V2_FLAG_HAS_BUSY_BOOST    (1u << 3)
+#define RDNA4_OD_V2_FLAG_PERSISTED         (1u << 4) // replayed by the boot-time profile service
+#define RDNA4_OD_V2_FLAG_ACK_ROLLBACK      (1u << 5) // user saw the rollback; allow persisted sets again
+#define RDNA4_OD_V2_FLAG_VALID_MASK        0x3Fu
+
+#define RDNA4_OD_ROLLBACK_NONE        0u // stock or user settings applied normally
+#define RDNA4_OD_ROLLBACK_ARMED       1u // non-stock V2 settings active, run marker set
+#define RDNA4_OD_ROLLBACK_TRIPPED     2u // reverted to stock; persisted sets refused until ack
+#define RDNA4_OD_ROLLBACK_DISABLED    3u // garnet-od=0: V2 writes refused, stock kept
+
+#define RDNA4_OD_ROLLBACK_REASON_NONE          0u
+#define RDNA4_OD_ROLLBACK_REASON_GPU_RESET     1u
+#define RDNA4_OD_ROLLBACK_REASON_UNCLEAN_BOOTS 2u
+#define RDNA4_OD_ROLLBACK_REASON_KILL_SWITCH   3u
 
 #define RDNA4_HDR_REFWHITE_ABI_VERSION          1u
 #define RDNA4_HDR_REFWHITE_MAX_HEADS            4u
@@ -89,7 +125,9 @@ enum GarnetUserClientSelector : uint32_t {
     kGarnetUcOdSet               = 25u,
     kGarnetUcHdrRefWhiteGet      = 26u,
     kGarnetUcHdrRefWhiteSet      = 27u,
-    kGarnetUcSelectorCount       = 28u,
+    kGarnetUcOdV2Get             = 28u,
+    kGarnetUcOdV2Set             = 29u,
+    kGarnetUcSelectorCount       = 30u,
 };
 
 // Back-compatible selector aliases used by diagnostic clients.
@@ -123,6 +161,8 @@ enum RDNA4Selector : uint32_t {
     kRDNA4SelOdSet               = kGarnetUcOdSet,
     kRDNA4SelHdrRefWhiteGet      = kGarnetUcHdrRefWhiteGet,
     kRDNA4SelHdrRefWhiteSet      = kGarnetUcHdrRefWhiteSet,
+    kRDNA4SelOdV2Get             = kGarnetUcOdV2Get,
+    kRDNA4SelOdV2Set             = kGarnetUcOdV2Set,
     kRDNA4SelCount               = kGarnetUcSelectorCount,
 };
 
@@ -232,6 +272,41 @@ struct RDNA4OdState {
     uint32_t reserved[6];
 };
 
+struct RDNA4OdRequestV2 {
+    struct RDNA4OdRequest base;     // base.version = RDNA4_OD_V2_ABI_VERSION; V1 rules apply to base fields
+    uint32_t v2_flags;              // RDNA4_OD_V2_FLAG_*
+    int16_t  vf_offset_mv[RDNA4_OD_VF_ZONES]; // each in [max(board min, -120), 0]; never positive
+    int16_t  gfxclk_foffset_mhz;    // within live board GfxclkFoffset limits
+    uint16_t soft_min_mhz;          // 0 = stock floor
+    uint16_t soft_max_mhz;          // 0 = stock ceiling
+    uint8_t  busy_boost;            // 0 or 1
+    uint8_t  reserved0;             // must be 0
+    uint32_t reserved[6];           // must be 0
+};
+
+struct RDNA4OdStateV2 {
+    struct RDNA4OdState base;       // base.version = RDNA4_OD_V2_ABI_VERSION
+    uint32_t v2_caps;               // RDNA4_OD_CAP_* bits 3..6
+    uint32_t v2_flags_active;       // RDNA4_OD_V2_FLAG_HAS_* currently applied
+    int16_t  vf_offset_mv[RDNA4_OD_VF_ZONES];
+    int16_t  vf_offset_min_mv;      // max(board min, -120)
+    int16_t  vf_offset_max_mv;      // always 0
+    int16_t  gfxclk_foffset_mhz;
+    int16_t  gfxclk_foffset_min_mhz;
+    int16_t  gfxclk_foffset_max_mhz;
+    uint16_t soft_min_mhz;          // 0 = stock
+    uint16_t soft_max_mhz;          // 0 = stock
+    uint16_t dpm_min_mhz;           // live GFXCLK DPM table floor (0 = unknown)
+    uint16_t dpm_max_mhz;           // live GFXCLK DPM table ceiling (0 = unknown)
+    uint8_t  busy_boost_enabled;
+    uint8_t  busy_boost_active;
+    uint32_t rollback_state;        // RDNA4_OD_ROLLBACK_*
+    uint32_t rollback_reason;       // RDNA4_OD_ROLLBACK_REASON_*
+    uint32_t unclean_boot_count;    // consecutive boots that found the run marker set
+    uint32_t kill_switch;           // 1 when garnet-od=0
+    uint32_t reserved[18];
+};
+
 struct RDNA4HdrRefWhiteRequest {
     uint32_t version;        // RDNA4_HDR_REFWHITE_ABI_VERSION (1) or RDNA4_UC_ABI_VERSION (8)
     uint32_t display_index;  // 0..3 or RDNA4_HDR_REFWHITE_DISP_ALL (0xFF)
@@ -267,6 +342,8 @@ static_assert(sizeof(RDNA4FanState) == 64u, "RDNA4FanState ABI size mismatch");
 static_assert(sizeof(RDNA4FanRequest) == 16u, "RDNA4FanRequest ABI size mismatch");
 static_assert(sizeof(RDNA4OdRequest) == 48u, "RDNA4OdRequest ABI size mismatch");
 static_assert(sizeof(RDNA4OdState) == 128u, "RDNA4OdState ABI size mismatch");
+static_assert(sizeof(RDNA4OdRequestV2) == 96u, "RDNA4OdRequestV2 ABI size mismatch");
+static_assert(sizeof(RDNA4OdStateV2) == 256u, "RDNA4OdStateV2 ABI size mismatch");
 static_assert(sizeof(RDNA4HdrRefWhiteRequest) == 16u, "RDNA4HdrRefWhiteRequest ABI size mismatch");
 static_assert(sizeof(RDNA4HdrRefWhiteHeadState) == 40u, "RDNA4HdrRefWhiteHeadState ABI size mismatch");
 static_assert(sizeof(RDNA4HdrRefWhiteState) == 176u, "RDNA4HdrRefWhiteState ABI size mismatch");

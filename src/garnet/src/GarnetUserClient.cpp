@@ -598,6 +598,44 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         return kr;
     }
 
+    case kRDNA4SelOdV2Get: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4OdStateV2)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4OdStateV2 st {};
+        const IOReturn kr = amdgpu::od_v2_get_state(&st);
+        if (kr != kIOReturnSuccess) return kr;
+        memcpy(args->structureOutput, &st, sizeof(st));
+        args->structureOutputSize = sizeof(st);
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelOdV2Set: {
+        const bool isAdmin = (fTask != nullptr &&
+                              IOUserClient::clientHasPrivilege(fTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+        if (!isAdmin) {
+            return kIOReturnNotPrivileged;
+        }
+        if (!args->structureInput || args->structureInputSize < sizeof(RDNA4OdRequestV2)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4OdRequestV2 req {};
+        memcpy(&req, args->structureInput, sizeof(req));
+        const uint32_t src = ((req.base.flags & RDNA4_OD_FLAG_SOURCE_APP) != 0u)
+            ? GARNET_FAN_SRC_APP
+            : GARNET_FAN_SRC_CLI;
+        const IOReturn kr = amdgpu::od_v2_set_request(
+            req, src, isAdmin, reinterpret_cast<uint64_t>(this));
+        if (args->structureOutput && args->structureOutputSize >= sizeof(RDNA4OdStateV2)) {
+            RDNA4OdStateV2 st {};
+            if (amdgpu::od_v2_get_state(&st) == kIOReturnSuccess) {
+                memcpy(args->structureOutput, &st, sizeof(st));
+                args->structureOutputSize = sizeof(st);
+            }
+        }
+        return kr;
+    }
+
     case kRDNA4SelHdrRefWhiteGet: {
         if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4HdrRefWhiteState)) {
             return kIOReturnBadArgument;
