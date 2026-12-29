@@ -2486,27 +2486,20 @@ static const void *gm_resource_root(id obj) {
             gm::native::NativeSubmitResult res;
             uint64_t seq = 0ull;
             {
-                static const bool kStrictGl2 =
-                    gm::native::mtl::native_strict_gl2_env_enabled(std::getenv("GARNET_NATIVE_STRICT_GL2"));
-                static const bool kIsWsGl2 = gm::native::mtl::is_current_process_window_server();
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                 const uint64_t curExtGen = _core->gl2ExternalDirtyGen.load(std::memory_order_acquire);
                 const uint64_t curCpuEpoch = _core->gl2CpuWaitEpoch.load(std::memory_order_acquire);
                 gm::native::mtl::ComputeGl2BarrierInput gl2In{};
-                gl2In.strict_gl2 = kStrictGl2;
-                gl2In.is_window_server = kIsWsGl2;
-                gl2In.managed_needs_gl2_inv = batchManagedNeedsGl2Inv;
-                gl2In.iosurface_needs_gl2_inv = batchIoSurfaceNeedsGl2Inv;
-                gl2In.has_cpu_accessible_read = batchHasCpuAccessibleRead;
-                gl2In.has_cpu_accessible_write = batchHasCpuAccessibleWrite;
-                gl2In.external_dirty_gen = curExtGen;
-                gl2In.synced_external_gen = _core->gl2SyncedExternalGen;
-                gl2In.cpu_wait_epoch = curCpuEpoch;
-                gl2In.synced_cpu_wait_epoch = _core->gl2SyncedCpuWaitEpoch;
-                const auto gl2Dec = gm::native::mtl::plan_compute_gl2_barriers(gl2In);
+                const auto gl2Dec = gm::native::mtl::evaluate_compute_gl2_barriers_locked(
+                    *_core, batchManagedNeedsGl2Inv, batchIoSurfaceNeedsGl2Inv,
+                    batchHasCpuAccessibleRead, batchHasCpuAccessibleWrite,
+                    curExtGen, curCpuEpoch, gl2In);
                 opts.skip_start_barrier = gl2Dec.skip_start_barrier;
                 opts.skip_end_host_barrier = gl2Dec.skip_end_host_barrier;
                 res = _core->runner->run_dispatches_async(specs, opts, seq);
+                gm::native::mtl::maybe_trace_compute_gl2_submit(
+                    seq, gl2In, gl2Dec, specs.size(),
+                    (!kernels.empty() && !kernels[0].name.empty()) ? kernels[0].name.c_str() : nullptr);
                 if (res.ok && !opts.skip_start_barrier) {
                     _core->gl2SyncedExternalGen = curExtGen;
                     _core->gl2SyncedCpuWaitEpoch = curCpuEpoch;

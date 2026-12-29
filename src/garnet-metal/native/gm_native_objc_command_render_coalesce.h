@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -303,6 +304,67 @@ inline NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineSt
     return nil;
 }
 
+/* Shared GL2 barrier decision + optional GARNET_NATIVE_GL2_TRACE=1 seqno-window trace. */
+inline ComputeGl2BarrierDecision evaluate_compute_gl2_barriers_locked(
+    const GarnetDeviceCore &core,
+    bool managedNeedsGl2Inv,
+    bool iosurfaceNeedsGl2Inv,
+    bool hasCpuRead,
+    bool hasCpuWrite,
+    uint64_t curExtGen,
+    uint64_t curCpuEpoch,
+    ComputeGl2BarrierInput &outIn) {
+    static const bool kStrictGl2 =
+        native_strict_gl2_env_enabled(std::getenv("GARNET_NATIVE_STRICT_GL2"));
+    static const bool kNoSkipStart =
+        native_gl2_no_skip_start_env(std::getenv("GARNET_NATIVE_GL2_NO_SKIP_START"));
+    static const bool kNoSkipEnd =
+        native_gl2_no_skip_end_env(std::getenv("GARNET_NATIVE_GL2_NO_SKIP_END"));
+    static const bool kIsWsGl2 = is_current_process_window_server();
+    outIn = {};
+    outIn.strict_gl2 = kStrictGl2;
+    outIn.is_window_server = kIsWsGl2;
+    outIn.no_skip_start = kNoSkipStart;
+    outIn.no_skip_end = kNoSkipEnd;
+    outIn.managed_needs_gl2_inv = managedNeedsGl2Inv;
+    outIn.iosurface_needs_gl2_inv = iosurfaceNeedsGl2Inv;
+    outIn.has_cpu_accessible_read = hasCpuRead;
+    outIn.has_cpu_accessible_write = hasCpuWrite;
+    outIn.external_dirty_gen = curExtGen;
+    outIn.synced_external_gen = core.gl2SyncedExternalGen;
+    outIn.cpu_wait_epoch = curCpuEpoch;
+    outIn.synced_cpu_wait_epoch = core.gl2SyncedCpuWaitEpoch;
+    return plan_compute_gl2_barriers(outIn);
+}
+
+inline void maybe_trace_compute_gl2_submit(
+    uint64_t seq,
+    const ComputeGl2BarrierInput &in,
+    const ComputeGl2BarrierDecision &dec,
+    size_t nDisp,
+    const char * _Nullable firstFn) {
+    static const bool kTrace = []() {
+        const char *v = std::getenv("GARNET_NATIVE_GL2_TRACE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!kTrace) return;
+    const uint32_t seqLo = static_cast<uint32_t>(seq & 0xFFFFFFFFull);
+    if (seqLo < 0x188u || seqLo > 0x1a8u) return;
+    const int extDirty = (in.synced_external_gen < in.external_dirty_gen) ? 1 : 0;
+    std::fprintf(stderr,
+                 "[garnet-gl2] seq=0x%llx skip_start=%d skip_end=%d has_cpu_r=%d has_cpu_w=%d "
+                 "ext_dirty=%d managed_inv=%d n_disp=%zu first_fn=%s\n",
+                 static_cast<unsigned long long>(seq),
+                 dec.skip_start_barrier ? 1 : 0,
+                 dec.skip_end_host_barrier ? 1 : 0,
+                 in.has_cpu_accessible_read ? 1 : 0,
+                 in.has_cpu_accessible_write ? 1 : 0,
+                 extDirty,
+                 in.managed_needs_gl2_inv ? 1 : 0,
+                 nDisp,
+                 (firstFn && firstFn[0]) ? firstFn : "<unknown>");
+}
+
 /* Shared Compute UMQ fast-path submitter for >= 64 KiB BlitCopy and BlitFill runs. */
 struct ComputeBlitRunEnv {
     GarnetDeviceCore *core = nullptr;
@@ -429,9 +491,6 @@ inline NSError * _Nullable submit_compute_blit_run(
         uint64_t cseq = 0ull;
         NativeSubmitResult cres;
         {
-            static const bool kStrictGl2 =
-                native_strict_gl2_env_enabled(std::getenv("GARNET_NATIVE_STRICT_GL2"));
-            static const bool kIsWsGl2 = is_current_process_window_server();
             std::lock_guard<std::mutex> runLock(core->runnerMutex);
             const auto *k = ensure_meta_buffer_blit_kernel_locked(*core, isFill, kerr);
             if (!k) {
@@ -462,20 +521,14 @@ inline NSError * _Nullable submit_compute_blit_run(
             const uint64_t curExtGen = core->gl2ExternalDirtyGen.load(std::memory_order_acquire);
             const uint64_t curCpuEpoch = core->gl2CpuWaitEpoch.load(std::memory_order_acquire);
             ComputeGl2BarrierInput gl2In{};
-            gl2In.strict_gl2 = kStrictGl2;
-            gl2In.is_window_server = kIsWsGl2;
-            gl2In.managed_needs_gl2_inv = env.managedNeedsGl2Inv;
-            gl2In.iosurface_needs_gl2_inv = false;
-            gl2In.has_cpu_accessible_read = hasCpuRead;
-            gl2In.has_cpu_accessible_write = hasCpuWrite;
-            gl2In.external_dirty_gen = curExtGen;
-            gl2In.synced_external_gen = core->gl2SyncedExternalGen;
-            gl2In.cpu_wait_epoch = curCpuEpoch;
-            gl2In.synced_cpu_wait_epoch = core->gl2SyncedCpuWaitEpoch;
-            const auto gl2Dec = plan_compute_gl2_barriers(gl2In);
+            const auto gl2Dec = evaluate_compute_gl2_barriers_locked(
+                *core, env.managedNeedsGl2Inv, false, hasCpuRead, hasCpuWrite,
+                curExtGen, curCpuEpoch, gl2In);
             copts.skip_start_barrier = gl2Dec.skip_start_barrier;
             copts.skip_end_host_barrier = gl2Dec.skip_end_host_barrier;
             cres = core->runner->run_dispatches_async(specs, copts, cseq);
+            maybe_trace_compute_gl2_submit(cseq, gl2In, gl2Dec, specs.size(),
+                                           isFill ? "gm_meta_buffer_fill" : "gm_meta_buffer_copy");
             if (cres.ok && !copts.skip_start_barrier) {
                 core->gl2SyncedExternalGen = curExtGen;
                 core->gl2SyncedCpuWaitEpoch = curCpuEpoch;

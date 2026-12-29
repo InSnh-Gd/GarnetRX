@@ -319,6 +319,8 @@ inline bool native_strict_gl2_env_enabled(const char *env_val) {
 struct ComputeGl2BarrierInput {
     bool     strict_gl2              = false;
     bool     is_window_server        = false;
+    bool     no_skip_start           = false;
+    bool     no_skip_end             = false;
     bool     managed_needs_gl2_inv   = false;
     bool     iosurface_needs_gl2_inv = false;
     bool     has_cpu_accessible_read = true;
@@ -328,6 +330,14 @@ struct ComputeGl2BarrierInput {
     uint64_t cpu_wait_epoch          = 1ull;
     uint64_t synced_cpu_wait_epoch   = 0ull;
 };
+
+inline bool native_gl2_no_skip_start_env(const char *env_val) {
+    return env_val && env_val[0] == '1' && env_val[1] == '\0';
+}
+
+inline bool native_gl2_no_skip_end_env(const char *env_val) {
+    return env_val && env_val[0] == '1' && env_val[1] == '\0';
+}
 
 struct ComputeGl2BarrierDecision {
     bool skip_start_barrier    = false;
@@ -351,8 +361,8 @@ inline ComputeGl2BarrierDecision plan_compute_gl2_barriers(const ComputeGl2Barri
         in.managed_needs_gl2_inv || in.iosurface_needs_gl2_inv ||
         (in.synced_external_gen < in.external_dirty_gen);
     const bool need_cpu_inv = in.has_cpu_accessible_read;
-    d.skip_start_barrier = !need_external && !need_cpu_inv;
-    d.skip_end_host_barrier = !in.has_cpu_accessible_write;
+    d.skip_start_barrier = !in.no_skip_start && !need_external && !need_cpu_inv;
+    d.skip_end_host_barrier = !in.no_skip_end && !in.has_cpu_accessible_write;
     return d;
 }
 

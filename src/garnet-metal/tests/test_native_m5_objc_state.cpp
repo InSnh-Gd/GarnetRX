@@ -610,6 +610,24 @@ void test_compute_gl2_barrier_policy() {
     d = plan_compute_gl2_barriers(in);
     assert(!d.skip_start_barrier);
     assert(d.skip_end_host_barrier);
+
+    /* Split-bisect overrides: GARNET_NATIVE_GL2_NO_SKIP_START=1 / NO_SKIP_END=1. */
+    assert(!native_gl2_no_skip_start_env(nullptr) && !native_gl2_no_skip_start_env("0"));
+    assert(native_gl2_no_skip_start_env("1"));
+    assert(!native_gl2_no_skip_end_env(nullptr) && !native_gl2_no_skip_end_env("0"));
+    assert(native_gl2_no_skip_end_env("1"));
+
+    in.has_cpu_accessible_read = false;
+    in.has_cpu_accessible_write = false;
+    in.no_skip_start = true;
+    in.no_skip_end = false;
+    d = plan_compute_gl2_barriers(in);
+    assert(!d.skip_start_barrier && d.skip_end_host_barrier);
+
+    in.no_skip_start = false;
+    in.no_skip_end = true;
+    d = plan_compute_gl2_barriers(in);
+    assert(d.skip_start_barrier && !d.skip_end_host_barrier);
 }
 
 static void test_inline_commit_and_shared_write_detection() {
