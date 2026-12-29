@@ -77,7 +77,10 @@ test(
 # ---------------------------------------------------------------------------
 opencl_probe_test = executable(
   'garnet-opencl-probe-test',
-  files('../../src/garnet-opencl/tests/test-opencl-probe.c'),
+  files(
+    '../../src/garnet-opencl/tests/test-opencl-probe.c',
+    '../../src/garnet-opencl/garnet_cl_compiler.c',
+  ),
   include_directories: inc_opencl,
   c_args: garnet_host_test_c_args,
   link_args: garnet_host_test_link_args,
@@ -99,7 +102,7 @@ if has_vulkan_headers and prog_spirv_as.found()
     ),
     include_directories: inc_opencl,
     override_options: ['b_lundef=false'],
-    c_args: garnet_host_test_c_args + garnet_vk_c_args + ['-fvisibility=hidden'] + opencl_darwin_defs,
+    c_args: garnet_host_test_c_args + garnet_vk_c_args + ['-DGARNET_OPENCL_TEST_CLSPV_LOOKUP', '-fvisibility=hidden'] + opencl_darwin_defs,
     link_args: garnet_host_test_link_args,
     dependencies: [dep_dl, dep_threads],
   )
@@ -118,6 +121,20 @@ if has_vulkan_headers and prog_spirv_as.found()
     output: 'vec_add_scale.spv',
     command: [prog_spirv_as, '--target-env', 'vulkan1.2', '@INPUT@', '-o', '@OUTPUT@'],
   )
+  opencl_spv_fixtures = []
+  foreach fixture_name : [
+    'wg_spec', 'wg_fixed', 'local_args',
+    'ndrange', 'offset_spec', 'num_groups',
+    'region_only', 'reflect', 'reflect_refused', 'reflect_reqd',
+    'caps', 'caps_missing', 'reflect_sampler', 'reflect_sampler_mask',
+  ]
+    opencl_spv_fixtures += custom_target(
+      'opencl-' + fixture_name.replace('_', '-') + '-spv',
+      input: files('../../src/garnet-opencl/tests/' + fixture_name + '.spvasm'),
+      output: fixture_name + '.spv',
+      command: [prog_spirv_as, '--target-env', 'vulkan1.2', '@INPUT@', '-o', '@OUTPUT@'],
+    )
+  endforeach
   opencl_icd_test = executable(
     'garnet-opencl-icd-test',
     files('../../src/garnet-opencl/tests/test-opencl-icd.c'),
@@ -142,9 +159,20 @@ lines = [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
     "dst=",
+    "offsets=0",
+    "regions=0",
+    "wide=0",
     "while [ $# -gt 0 ]; do",
-    f"  if [ {q}$1{q} = -o ]; then dst=$2; shift 2; else shift; fi",
+    f"  if [ {q}$1{q} = -o ]; then dst=$2; shift 2; else",
+    f"    if [ {q}$1{q} = -global-offset ]; then offsets=1; fi",
+    f"    if [ {q}$1{q} = -cl-arm-non-uniform-work-group-size ]; then regions=1; fi",
+    f"    if [ {q}$1{q} = -long-vector ]; then wide=1; fi",
+    "    shift",
+    "  fi",
     "done",
+    f"[ {q}$offsets{q} = 1 ] || {{ echo 'mock clspv: global offsets not enabled'; exit 1; }}",
+    f"[ {q}$regions{q} = 1 ] || {{ echo 'mock clspv: region offsets not enabled'; exit 1; }}",
+    f"[ {q}$wide{q} = 1 ] || {{ echo 'mock clspv: 8 and 16-component vectors not enabled'; exit 1; }}",
     f"cp {q}{spv}{q} {q}$dst{q}",
 ]
 out.write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
@@ -157,8 +185,8 @@ out.chmod(0o755)
   test(
     'opencl-icd',
     opencl_icd_test,
-    args: [opencl_spv.full_path(), opencl_mock_clspv.full_path()],
-    depends: [opencl_mock_vk, opencl_spv, opencl_mock_clspv],
+    args: [opencl_spv.full_path(), opencl_mock_clspv.full_path(), meson.current_build_dir()],
+    depends: [opencl_mock_vk, opencl_spv, opencl_mock_clspv] + opencl_spv_fixtures,
     env: {
       'GARNET_OPENCL_VK_ICD': opencl_mock_vk.full_path(),
       'GARNET_MOCK_VK_NAME': 'Garnet Simulated Compute GPU',
