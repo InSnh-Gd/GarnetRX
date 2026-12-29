@@ -1662,6 +1662,29 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               !vcache.is_admitted(11u, 3840u, 2160u, 30720u) &&
               vcache.is_admitted(11u, 2560u, 1440u, 10240u),
           "ZeroCopyCache: recycled iosurface_id with changed geometry replaces stale entry");
+    {
+        NativeIoAccelVramCache live(4u * bo64m);
+        std::vector<std::shared_ptr<NativeIoAccelVramEntry>> held;
+        for (uint32_t id = 1u; id <= 7u; ++id) {
+            NativeIoAccelVramCacheKey key{};
+            key.iosurface_id = id;
+            key.width = 3840u;
+            key.height = 2160u;
+            key.stride_bytes = 30720u;
+            key.alloc_size = bo64m;
+            key.pixel_format = 115u;
+            auto e = std::make_shared<NativeIoAccelVramEntry>();
+            e->byte_size = bo64m;
+            held.push_back(live.insert(key, e, id));
+        }
+        CHECK(std::all_of(held.begin(), held.end(), [](const auto &e) { return e != nullptr; }) &&
+                  live.active_count() == 7u,
+              "ZeroCopyCache: surfaces in use stay zero-copy beyond the cap");
+        held.clear();
+        live.set_cap_bytes(4u * bo64m);
+        CHECK(live.active_count() == 4u && live.used_bytes() == 4u * bo64m,
+              "ZeroCopyCache: the cap applies once the surfaces are idle");
+    }
     vcache.set_cap_bytes(kIoAccelVramCacheCapWsBytes);
     CHECK(vcache.cap_bytes() == 512ull * 1024ull * 1024ull, "ZeroCopyCache: 512 MiB WS cap");
     /* Failed import must return admitted budget via invalidate(). */

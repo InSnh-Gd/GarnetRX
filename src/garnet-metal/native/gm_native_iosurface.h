@@ -689,15 +689,15 @@ public:
                     ++it;
                 }
             }
+            /* The cap limits idle entries only. Refusing a surface that is in use saves nothing, since the
+             * surface already owns the memory, and costs a CPU copy of it on every use. */
             detach_idle_until_locked(cap_bytes_ - byte_size, dead);
-            if (used_bytes_ + byte_size <= cap_bytes_) {
-                entry->key = key;
-                entry->byte_size = byte_size;
-                entry->lru_epoch = lru_epoch;
-                entries_.push_back(entry);
-                used_bytes_ += byte_size;
-                result = entry;
-            }
+            entry->key = key;
+            entry->byte_size = byte_size;
+            entry->lru_epoch = lru_epoch;
+            entries_.push_back(entry);
+            used_bytes_ += byte_size;
+            result = entry;
         }
         dead.clear();
         return result;
