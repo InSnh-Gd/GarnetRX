@@ -26,6 +26,8 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Command buffers with many dispatches on the same Managed buffers are submitted faster: each buffer is checked once per batch instead of once per dispatch.
 - Fixed compute work staying at 600 MHz after the GPU had been idle for 4 seconds, up to 5x slower: the driver did not notice work sent through direct GPU queues.
 - Shaders with many dependent integer operations run faster, up to 1.5x in a multiply-only test: the compiler placed one of its timing hints on the wrong instruction.
+- Added OverDrive V2 undervolt-only GFX VF tuning (clamped to `-120 mV..0 mV` within board limits), GFXCLK offset, soft GFXCLK bounds preserved across idle transitions, Smart Busy Boost gating, and dual anti-brick rollback (two unclean boots or GPU reset reverts to stock; `garnet-od=0` kill-switch).
+- Added an unprivileged read-only telemetry user client (`'GRTM'`), versioned `libgarnetctl` C ABI + `SMAppService` privileged XPC helper daemon, a hideable menu bar HUD with foreground-app SMU profile switching, `garnet://` URL routing, `garnetctl telemetry --json`, and a per-app `GARNET_MPS_FP32_MODE=exact` toggle.
 
 ## [0.3.2] - 2026-12-29
 
