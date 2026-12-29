@@ -615,4 +615,349 @@ bool native_ai_wmma_plan_mps_gemm_dispatch(const NativeWmmaKernelMatch &match,
     return true;
 }
 
+namespace {
+
+uint32_t read_u32_le(const uint8_t *p, size_t off) {
+    uint32_t v = 0u;
+    std::memcpy(&v, p + off, sizeof(v));
+    return v;
+}
+
+int32_t read_i32_le(const uint8_t *p, size_t off) {
+    int32_t v = 0;
+    std::memcpy(&v, p + off, sizeof(v));
+    return v;
+}
+
+bool mps_strides_injective(uint32_t d0, uint32_t s0,
+                           uint32_t d1, uint32_t s1,
+                           uint32_t d2, uint32_t s2) {
+    uint32_t dims[3] = {}, strides[3] = {};
+    uint32_t n = 0u;
+    const uint32_t in_d[3] = {d0, d1, d2};
+    const uint32_t in_s[3] = {s0, s1, s2};
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (in_d[i] <= 1u) continue;
+        if (in_s[i] == 0u) return false;
+        dims[n] = in_d[i];
+        strides[n] = in_s[i];
+        ++n;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        for (uint32_t j = i + 1u; j < n; ++j) {
+            if (strides[j] < strides[i]) {
+                const uint32_t td = dims[i]; dims[i] = dims[j]; dims[j] = td;
+                const uint32_t ts = strides[i]; strides[i] = strides[j]; strides[j] = ts;
+            }
+        }
+    }
+    uint64_t max_prev = 0ull;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (static_cast<uint64_t>(strides[i]) <= max_prev) return false;
+        uint64_t span = 0ull;
+        if (!mul_u64_checked(static_cast<uint64_t>(dims[i] - 1u), strides[i], span) ||
+            !add_u64_checked(max_prev, span, max_prev)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_f32_span(uint64_t va,
+                       uint64_t off,
+                       uint64_t len,
+                       uint64_t req_elems,
+                       uint64_t &out_eff_va,
+                       uint64_t &out_last_va,
+                       uint32_t &out_base_el) {
+    return validate_matrix_span(va, off, len, 4u, 1ull, 0ull, req_elems,
+                                out_eff_va, out_last_va, out_base_el);
+}
+
+} // namespace
+
+bool native_ai_wmma_is_mps_conv2d_name(const std::string &func_name) {
+    if (func_name == "AMDConvolution::ndArrayConvolution2DAMD_NHWC" ||
+        func_name == "ndArrayConvolution2DAMD_NHWC") {
+        return true;
+    }
+    if (func_name.size() >= 4u && func_name[0] == '_' && func_name[1] == 'Z') {
+        return func_name.find("28ndArrayConvolution2DAMD_NHWC") != std::string::npos;
+    }
+    return false;
+}
+
+NativeMpsConv2dMode native_ai_wmma_mps_conv2d_mode(bool is_windowserver,
+                                                   const char *mps_wmma_env,
+                                                   const char *fp32_mode_env) {
+    if (is_windowserver)
+        return NativeMpsConv2dMode::Off;
+    if (fp32_mode_env &&
+        (std::strcmp(fp32_mode_env, "exact") == 0 ||
+         std::strcmp(fp32_mode_env, "ieee") == 0 ||
+         std::strcmp(fp32_mode_env, "strict") == 0)) {
+        return NativeMpsConv2dMode::Off;
+    }
+    if (!mps_wmma_env || !mps_wmma_env[0])
+        return NativeMpsConv2dMode::Fp32Split; /* Default ON outside WindowServer */
+    if (std::strcmp(mps_wmma_env, "0") == 0 ||
+        std::strcmp(mps_wmma_env, "off") == 0 ||
+        std::strcmp(mps_wmma_env, "false") == 0 ||
+        std::strcmp(mps_wmma_env, "no") == 0) {
+        return NativeMpsConv2dMode::Off;
+    }
+    if (std::strcmp(mps_wmma_env, "2") == 0 ||
+        std::strcmp(mps_wmma_env, "fast") == 0 ||
+        std::strcmp(mps_wmma_env, "bf16") == 0) {
+        return NativeMpsConv2dMode::Bf16Fast;
+    }
+    if (std::strcmp(mps_wmma_env, "1") == 0 ||
+        std::strcmp(mps_wmma_env, "split") == 0 ||
+        std::strcmp(mps_wmma_env, "fp32") == 0 ||
+        std::strcmp(mps_wmma_env, "on") == 0 ||
+        std::strcmp(mps_wmma_env, "true") == 0) {
+        return NativeMpsConv2dMode::Fp32Split;
+    }
+    return NativeMpsConv2dMode::Off;
+}
+
+bool native_ai_wmma_plan_mps_conv2d_dispatch(const NativeMpsConv2dProof &proof,
+                                             NativeMpsConv2dMode mode,
+                                             const gm_native_gpu_profile_t &profile,
+                                             const NativeMpsConv2dDispatchInput &in,
+                                             NativeMpsConv2dDispatchPlan &out_plan) {
+    out_plan = {};
+    if (!proof.eligible || mode == NativeMpsConv2dMode::Off ||
+        !native_ai_wmma_profile_supported(profile, NativeWmmaDtype::Bf16)) {
+        return false;
+    }
+    if (proof.conv_kind < 1u || proof.conv_kind > 3u || proof.epilogue > 6u)
+        return false;
+    if (in.out_read_only || !in.buf26 || in.buf26_len < 176u)
+        return false;
+    if (proof.has_buf23 && (!in.buf23 || in.buf23_len < proof.buf23_min_bytes))
+        return false;
+    if (in.orig_grid_y == 0u || in.orig_grid_z == 0u)
+        return false;
+    if (proof.src_slot != 29 || proof.wt_slot != 28 || proof.out_slot < 0)
+        return false;
+
+    const uint32_t ic           = read_u32_le(in.buf26, 0u);
+    const uint32_t oc           = read_u32_le(in.buf26, 4u);
+    const uint32_t src_stride_x = read_u32_le(in.buf26, 8u);
+    const uint32_t dst_stride_x = read_u32_le(in.buf26, 12u);
+    const uint32_t wt_stride_ic = read_u32_le(in.buf26, 16u);
+    const uint32_t out_w        = read_u32_le(in.buf26, 32u);
+    const uint32_t out_h        = read_u32_le(in.buf26, 36u);
+
+    if (ic == 0u || ic > 16384u || oc == 0u || oc > 16384u) return false;
+    if (out_w == 0u || out_w > 16384u || out_h == 0u || out_h > 16384u) return false;
+    if (src_stride_x < ic || wt_stride_ic < oc) return false;
+
+    if (proof.tile_n_shift >= 2u && proof.tile_n_shift <= 7u) {
+        const uint32_t tile_n = 1u << proof.tile_n_shift;
+        if (((oc + tile_n - 1u) / tile_n) != in.orig_grid_y) return false;
+    }
+
+    /* Enforce batch size N == 1 via buf26 fastdiv_tiles (+144 / +160). */
+    const uint32_t tiles_0 = read_u32_le(in.buf26, 144u);
+    if (tiles_0 == 0u) return false;
+    if (proof.uses_2d_tiles) {
+        const uint32_t tiles_1 = read_u32_le(in.buf26, 160u);
+        if (tiles_1 != 1u || in.orig_grid_z > tiles_0) return false;
+    } else {
+        if (in.orig_grid_z > tiles_0) return false;
+    }
+
+    const uint64_t m_total64 = static_cast<uint64_t>(out_w) * static_cast<uint64_t>(out_h);
+    if (m_total64 == 0ull || m_total64 > 16777216ull) return false;
+    const uint32_t m_total = static_cast<uint32_t>(m_total64);
+
+    uint32_t in_w = out_w, in_h = out_h, kw = 1u, kh = 1u, wt_stride_k = 0u;
+    uint32_t stride_x = 1u, stride_y = 1u;
+    int32_t  pad_off_x = 0, pad_off_y = 0;
+
+    if (proof.conv_kind == static_cast<uint8_t>(NativeMpsConv2dKind::Conv1x1)) {
+        if (proof.reads_fastdiv_hw && read_u32_le(in.buf26, 96u) != m_total) return false;
+        if (proof.reads_in_dims) {
+            if (read_u32_le(in.buf26, 24u) != out_w || read_u32_le(in.buf26, 28u) != out_h)
+                return false;
+        }
+    } else {
+        in_w        = read_u32_le(in.buf26, 24u);
+        in_h        = read_u32_le(in.buf26, 28u);
+        kw          = read_u32_le(in.buf26, 40u);
+        kh          = read_u32_le(in.buf26, 44u);
+        wt_stride_k = read_u32_le(in.buf26, 48u);
+        pad_off_x   = read_i32_le(in.buf26, 64u);
+        pad_off_y   = read_i32_le(in.buf26, 68u);
+        if (in_w == 0u || in_w > 16384u || in_h == 0u || in_h > 16384u) return false;
+        if (kw == 0u || kw > 15u || kh == 0u || kh > 15u) return false;
+        if (pad_off_x < -64 || pad_off_x > 64 || pad_off_y < -64 || pad_off_y > 64) return false;
+        if (proof.conv_kind == static_cast<uint8_t>(NativeMpsConv2dKind::KxKStrided)) {
+            stride_x = read_u32_le(in.buf26, 52u);
+            stride_y = stride_x;
+            if (stride_x == 0u || stride_x > 8u) return false;
+        }
+        if (static_cast<uint64_t>(kw) * static_cast<uint64_t>(kh) > 1ull &&
+            static_cast<uint64_t>(wt_stride_k) < static_cast<uint64_t>(ic) * static_cast<uint64_t>(wt_stride_ic)) {
+            return false;
+        }
+    }
+
+    const uint64_t k_total64 = static_cast<uint64_t>(kh) * static_cast<uint64_t>(kw) * static_cast<uint64_t>(ic);
+    if (k_total64 == 0ull || k_total64 > 65536ull) return false;
+    const uint32_t k_total = static_cast<uint32_t>(k_total64);
+
+    /* Production profitability floor: skip tiny layers where 64x64 WMMA tiles waste lanes. */
+    if (!in.allow_small && (m_total < 16u || oc < 16u || k_total < 16u)) return false;
+
+    uint32_t bias_stride_c = 0u;
+    uint32_t out_stride_c = 1u, out_stride_x = 0u, out_stride_y = 0u;
+    uint32_t res_stride_c = 0u, res_stride_x = 0u, res_stride_y = 0u;
+
+    if (!proof.has_buf23) {
+        if (dst_stride_x < oc) return false;
+        out_stride_c = 1u;
+        out_stride_x = dst_stride_x;
+        const uint64_t sy64 = static_cast<uint64_t>(out_w) * static_cast<uint64_t>(dst_stride_x);
+        if (sy64 > std::numeric_limits<uint32_t>::max()) return false;
+        out_stride_y = static_cast<uint32_t>(sy64);
+    } else if (proof.epilogue == static_cast<uint8_t>(NativeMpsConv2dEpilogue::BiasResidual)) {
+        bias_stride_c = read_u32_le(in.buf23, 192u);
+        res_stride_c  = read_u32_le(in.buf23, 272u);
+        res_stride_x  = read_u32_le(in.buf23, 276u);
+        res_stride_y  = read_u32_le(in.buf23, 280u);
+        out_stride_c  = read_u32_le(in.buf23, 352u);
+        out_stride_x  = read_u32_le(in.buf23, 356u);
+        out_stride_y  = read_u32_le(in.buf23, 360u);
+    } else if (proof.epilogue == static_cast<uint8_t>(NativeMpsConv2dEpilogue::BiasReluRes)) {
+        res_stride_c  = read_u32_le(in.buf23, 32u);
+        res_stride_x  = read_u32_le(in.buf23, 36u);
+        res_stride_y  = read_u32_le(in.buf23, 40u);
+        bias_stride_c = read_u32_le(in.buf23, 192u);
+        out_stride_c  = read_u32_le(in.buf23, 272u);
+        out_stride_x  = read_u32_le(in.buf23, 276u);
+        out_stride_y  = read_u32_le(in.buf23, 280u);
+    } else {
+        bias_stride_c = read_u32_le(in.buf23, 192u);
+        out_stride_c  = read_u32_le(in.buf23, 272u);
+        out_stride_x  = read_u32_le(in.buf23, 276u);
+        out_stride_y  = read_u32_le(in.buf23, 280u);
+    }
+
+    if (!mps_strides_injective(oc, out_stride_c, out_w, out_stride_x, out_h, out_stride_y))
+        return false;
+
+    uint64_t src_elems = 0ull, wt_elems = 0ull, out_elems = 0ull;
+    {
+        uint64_t t1 = 0ull, t2 = 0ull;
+        if (!mul_u64_checked(static_cast<uint64_t>(in_h) * static_cast<uint64_t>(in_w) - 1ull, src_stride_x, t1) ||
+            !add_u64_checked(t1, ic, src_elems)) return false;
+        if (!mul_u64_checked(static_cast<uint64_t>(kh) * static_cast<uint64_t>(kw) - 1ull, wt_stride_k, t1) ||
+            !mul_u64_checked(static_cast<uint64_t>(ic - 1u), wt_stride_ic, t2) ||
+            !add_u64_checked(t1, t2, t1) || !add_u64_checked(t1, oc, wt_elems)) return false;
+        uint64_t o1 = 0ull, o2 = 0ull, o3 = 0ull;
+        if (!mul_u64_checked(static_cast<uint64_t>(oc - 1u), out_stride_c, o1) ||
+            !mul_u64_checked(static_cast<uint64_t>(out_w - 1u), out_stride_x, o2) ||
+            !mul_u64_checked(static_cast<uint64_t>(out_h - 1u), out_stride_y, o3) ||
+            !add_u64_checked(o1, o2, o1) || !add_u64_checked(o1, o3, o1) ||
+            !add_u64_checked(o1, 1ull, out_elems)) return false;
+    }
+
+    uint64_t src_last = 0ull, wt_last = 0ull, out_last = 0ull;
+    if (!validate_f32_span(in.src_va, in.src_off, in.src_len, src_elems,
+                           out_plan.src_effective_va, src_last, out_plan.push.src_base_el)) return false;
+    if (!validate_f32_span(in.wt_va, in.wt_off, in.wt_len, wt_elems,
+                           out_plan.wt_effective_va, wt_last, out_plan.push.wt_base_el)) return false;
+    if (!validate_f32_span(in.out_va, in.out_off, in.out_len, out_elems,
+                           out_plan.out_effective_va, out_last, out_plan.push.out_base_el)) return false;
+
+    if (byte_ranges_overlap(out_plan.out_effective_va, out_last, out_plan.src_effective_va, src_last) ||
+        byte_ranges_overlap(out_plan.out_effective_va, out_last, out_plan.wt_effective_va, wt_last)) {
+        return false;
+    }
+
+    if (proof.bias_slot >= 0) {
+        uint64_t bias_elems = 0ull;
+        if (!mul_u64_checked(static_cast<uint64_t>(oc - 1u), bias_stride_c, bias_elems) ||
+            !add_u64_checked(bias_elems, 1ull, bias_elems)) return false;
+        uint64_t bias_last = 0ull;
+        if (!validate_f32_span(in.bias_va, in.bias_off, in.bias_len, bias_elems,
+                               out_plan.bias_effective_va, bias_last, out_plan.push.bias_base_el)) return false;
+        if (byte_ranges_overlap(out_plan.out_effective_va, out_last, out_plan.bias_effective_va, bias_last))
+            return false;
+    }
+    if (proof.res_slot >= 0) {
+        uint64_t r1 = 0ull, r2 = 0ull, r3 = 0ull, res_elems = 0ull;
+        if (!mul_u64_checked(static_cast<uint64_t>(oc - 1u), res_stride_c, r1) ||
+            !mul_u64_checked(static_cast<uint64_t>(out_w - 1u), res_stride_x, r2) ||
+            !mul_u64_checked(static_cast<uint64_t>(out_h - 1u), res_stride_y, r3) ||
+            !add_u64_checked(r1, r2, r1) || !add_u64_checked(r1, r3, r1) ||
+            !add_u64_checked(r1, 1ull, res_elems)) return false;
+        uint64_t res_last = 0ull;
+        if (!validate_f32_span(in.res_va, in.res_off, in.res_len, res_elems,
+                               out_plan.res_effective_va, res_last, out_plan.push.res_base_el)) return false;
+        if (byte_ranges_overlap(out_plan.out_effective_va, out_last, out_plan.res_effective_va, res_last)) {
+            if (out_plan.out_effective_va != out_plan.res_effective_va ||
+                out_stride_c != res_stride_c ||
+                out_stride_x != res_stride_x ||
+                out_stride_y != res_stride_y) {
+                return false;
+            }
+        }
+    }
+
+    uint32_t conv_path = static_cast<uint32_t>(NativeMpsConv2dPath::PathKxKGen);
+    if (proof.conv_kind == static_cast<uint8_t>(NativeMpsConv2dKind::Conv1x1)) {
+        conv_path = static_cast<uint32_t>(NativeMpsConv2dPath::Path1x1);
+    } else if ((ic & 15u) == 0u) {
+        conv_path = static_cast<uint32_t>(NativeMpsConv2dPath::PathKxKIc16);
+    }
+    const bool split_bf16 = (mode == NativeMpsConv2dMode::Fp32Split);
+
+    out_plan.push.ic            = ic;
+    out_plan.push.oc            = oc;
+    out_plan.push.src_stride_x  = src_stride_x;
+    out_plan.push.wt_stride_ic  = wt_stride_ic;
+    out_plan.push.in_w          = in_w;
+    out_plan.push.in_h          = in_h;
+    out_plan.push.out_w         = out_w;
+    out_plan.push.out_h         = out_h;
+    out_plan.push.kw            = kw;
+    out_plan.push.kh            = kh;
+    out_plan.push.wt_stride_k   = wt_stride_k;
+    out_plan.push.stride_x      = stride_x;
+    out_plan.push.stride_y      = stride_y;
+    out_plan.push.pad_off_x     = pad_off_x;
+    out_plan.push.pad_off_y     = pad_off_y;
+    out_plan.push.flags         = (proof.conv_kind == 1u ? 1u : 0u) |
+                                  (split_bf16 ? 2u : 0u) |
+                                  (static_cast<uint32_t>(proof.epilogue) << 4u);
+    out_plan.push.bias_stride_c = bias_stride_c;
+    out_plan.push.out_stride_c  = out_stride_c;
+    out_plan.push.out_stride_x  = out_stride_x;
+    out_plan.push.out_stride_y  = out_stride_y;
+    out_plan.push.res_stride_c  = res_stride_c;
+    out_plan.push.res_stride_x  = res_stride_x;
+    out_plan.push.res_stride_y  = res_stride_y;
+    out_plan.push.k_total       = k_total;
+    out_plan.push.m_total       = m_total;
+
+    out_plan.groups[0]    = (m_total + 63u) / 64u;
+    out_plan.groups[1]    = (oc + 63u) / 64u;
+    out_plan.groups[2]    = 1u;
+    out_plan.threads[0]   = 128u;
+    out_plan.threads[1]   = 1u;
+    out_plan.threads[2]   = 1u;
+    out_plan.split_bf16   = split_bf16;
+    out_plan.conv_path    = conv_path;
+    out_plan.epilogue     = proof.epilogue;
+    out_plan.variant_name = std::string("mps_nhwc_conv2d_") +
+                            (split_bf16 ? "split_p" : "bf16_p") +
+                            std::to_string(conv_path) + "_e" +
+                            std::to_string(static_cast<unsigned>(proof.epilogue));
+    return true;
+}
+
 } // namespace gm::native

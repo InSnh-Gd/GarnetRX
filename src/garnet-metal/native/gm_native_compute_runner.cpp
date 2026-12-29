@@ -1462,6 +1462,10 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     out_kernel.is_partial_variant = partial_threadgroups;
     out_kernel.folded_indirect_grid = compiled.folded_indirect_grid;
     out_kernel.bindings = kernel_bindings(nir_out.meta, compiled);
+    if (nir_out.meta.mps_conv2d.eligible) {
+        const auto &p = nir_out.meta.mps_conv2d;
+        out_kernel.mps_conv2d = {p.eligible, p.conv_kind, p.epilogue, p.has_buf23, p.uses_2d_tiles, p.reads_fastdiv_hw, p.reads_in_dims, p.tile_n_shift, p.src_slot, p.wt_slot, p.out_slot, p.bias_slot, p.res_slot, p.buf23_min_bytes};
+    }
     out_kernel.disasm = std::move(compiled.disasm);
     if (build_partial_variant && local_size && !partial_threadgroups && !fold_indirect_grid &&
         !gm_native_partial_tg_env_enabled(nullptr)) {
@@ -1542,31 +1546,22 @@ bool NativeComputeRunner::compile_mlx_gemm_wmma_kernel(const NativeMlxWmmaCompil
         out_error = "NativeComputeRunner not initialized";
         return false;
     }
-    if (desc.dtype_tag > static_cast<uint8_t>(GM_WMMA_DTYPE_FP32)) {
-        out_error = "invalid MLX WMMA dtype tag";
-        return false;
+    nir_shader *nir = nullptr;
+    bool need_wave32 = true;
+    if (desc.is_mps_conv2d) {
+        gm_mps_nhwc_conv2d_wmma_key ckey{desc.mps_split_bf16, desc.mps_conv_path, desc.mps_epilogue};
+        nir = gm_meta_build_mps_nhwc_conv2d_wmma_nir(&impl_->nir_opts, ckey);
+    } else {
+        if (desc.dtype_tag > static_cast<uint8_t>(GM_WMMA_DTYPE_FP32)) { out_error = "invalid MLX WMMA dtype tag"; return false; }
+        gm_mlx_wmma_nir_key key{static_cast<gm_wmma_gemm_dtype>(desc.dtype_tag), desc.trans_a, desc.trans_b, desc.aligned_64x64x32, desc.tile_128x128, desc.output_fp32, desc.has_bias, desc.apply_relu, desc.accum_fp16};
+        need_wave32 = (key.dtype != GM_WMMA_DTYPE_FP32);
+        nir = gm_meta_build_mlx_gemm_wmma_nir(&impl_->nir_opts, key);
     }
-
-    gm_mlx_wmma_nir_key key{};
-    key.dtype = static_cast<gm_wmma_gemm_dtype>(desc.dtype_tag);
-    key.trans_a = desc.trans_a;
-    key.trans_b = desc.trans_b;
-    key.aligned_64x64x32 = desc.aligned_64x64x32;
-    key.tile_128x128 = desc.tile_128x128;
-    key.output_fp32 = desc.output_fp32;
-    key.has_bias = desc.has_bias;
-    key.apply_relu = desc.apply_relu;
-    key.accum_fp16 = desc.accum_fp16;
-
-    nir_shader *nir = gm_meta_build_mlx_gemm_wmma_nir(&impl_->nir_opts, key);
-    if (!nir) {
-        out_error = "gm_meta_build_mlx_gemm_wmma_nir returned null";
-        return false;
-    }
+    if (!nir) { out_error = "WMMA NIR meta builder returned null"; return false; }
 
     gm_aco_compute_compile_options aco_opts;
     aco_opts.family = impl_->rad_info.family;
-    aco_opts.requires_simdgroup_32 = (key.dtype != GM_WMMA_DTYPE_FP32);
+    aco_opts.requires_simdgroup_32 = need_wave32;
     aco_opts.gfx12_cs_divergent_wave32 = false;
     aco_opts.gfx12_cs_private_stack_opt = true;
     aco_opts.partial_threadgroups = false;
@@ -1601,7 +1596,7 @@ bool NativeComputeRunner::compile_mlx_gemm_wmma_kernel(const NativeMlxWmmaCompil
     up.num_user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
     up.inline_buffer_mask = compiled.inline_buffer_mask;
     up.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
-    up.uses_simdgroup_32 = (key.dtype != GM_WMMA_DTYPE_FP32);
+    up.uses_simdgroup_32 = need_wave32;
     up.uses_grid_tiles = compiled.uses_grid_tiles;
     up.disasm = std::move(compiled.disasm);
     return upload_compiled_shader(up, out_kernel, out_error);

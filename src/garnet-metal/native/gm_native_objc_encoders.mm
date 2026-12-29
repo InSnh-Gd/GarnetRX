@@ -827,6 +827,133 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     if ([_pipeline gmFunction].gmComputeResources.tensors.mask)
         return NO;
     const bool isWs = gm::native::mtl::is_current_process_window_server();
+
+    /* Pure-NIR MPSGraph NHWC FP32 Conv2D WMMA fast-path (default ON 3-term BF16 split
+     * outside WindowServer; GARNET_MPS_WMMA=0 disables; GARNET_MPS_WMMA=2/fast/bf16
+     * selects 1-pass BF16; GARNET_MPS_FP32_MODE=exact falls back to exact FP32 shader). */
+    gm::native::NativeMpsConv2dProof convProof{};
+    if ([_pipeline gmGetMpsConv2dProof:convProof]) {
+        const auto mode = gm::native::native_ai_wmma_mps_conv2d_mode(
+            isWs, std::getenv("GARNET_MPS_WMMA"), std::getenv("GARNET_MPS_FP32_MODE"));
+        if (mode == gm::native::NativeMpsConv2dMode::Off)
+            return NO;
+        auto slotBound = [&](int slot) -> bool {
+            return slot >= 0 && slot < 31 && static_cast<uint32_t>(slot) < _maxBoundSlotPlusOne &&
+                   _slots[slot].effectiveVA != 0ull;
+        };
+        const int sSrc = convProof.src_slot;
+        const int sWt = convProof.wt_slot;
+        const int sOut = convProof.out_slot;
+        const int sBias = convProof.bias_slot;
+        const int sRes = convProof.res_slot;
+        if (!slotBound(26) || !slotBound(sSrc) || !slotBound(sWt) || !slotBound(sOut))
+            return NO;
+        if (convProof.has_buf23 && !slotBound(23))
+            return NO;
+        if (sBias >= 0 && !slotBound(sBias))
+            return NO;
+        if (sRes >= 0 && !slotBound(sRes))
+            return NO;
+        if (!_slots[26].cpuPtr || (convProof.has_buf23 && !_slots[23].cpuPtr))
+            return NO;
+
+        auto core = [_cmdBuf gmCore];
+        gm_native_gpu_profile_t prof{};
+        uint64_t zeroVA = 0ull;
+        if (core) {
+            std::lock_guard<std::mutex> rl(core->runnerMutex);
+            if (core->runner && core->runner->is_initialized()) {
+                prof = core->runner->gpu_profile();
+                zeroVA = core->runner->zero_page_va();
+            }
+        }
+        if (zeroVA == 0ull)
+            return NO;
+
+        gm::native::NativeMpsConv2dDispatchInput cin{};
+        cin.buf26 = _slots[26].cpuPtr;
+        cin.buf26_len = (_slots[26].length > _slots[26].offset)
+                            ? static_cast<size_t>(_slots[26].length - _slots[26].offset)
+                            : 0u;
+        if (convProof.has_buf23) {
+            cin.buf23 = _slots[23].cpuPtr;
+            cin.buf23_len = (_slots[23].length > _slots[23].offset)
+                                ? static_cast<size_t>(_slots[23].length - _slots[23].offset)
+                                : 0u;
+        }
+        cin.orig_grid_y = static_cast<uint32_t>(grid.height);
+        cin.orig_grid_z = static_cast<uint32_t>(grid.depth);
+        cin.src_va = _slots[sSrc].baseVA; cin.src_off = _slots[sSrc].offset; cin.src_len = _slots[sSrc].length;
+        cin.wt_va  = _slots[sWt].baseVA;  cin.wt_off  = _slots[sWt].offset;  cin.wt_len  = _slots[sWt].length;
+        cin.out_va = _slots[sOut].baseVA; cin.out_off = _slots[sOut].offset; cin.out_len = _slots[sOut].length;
+        cin.out_read_only = [_slots[sOut].buffer gmIsReadOnly] ? true : false;
+        if (sBias >= 0) {
+            cin.bias_va = _slots[sBias].baseVA;
+            cin.bias_off = _slots[sBias].offset;
+            cin.bias_len = _slots[sBias].length;
+        }
+        if (sRes >= 0) {
+            cin.res_va = _slots[sRes].baseVA;
+            cin.res_off = _slots[sRes].offset;
+            cin.res_len = _slots[sRes].length;
+        }
+
+        gm::native::NativeMpsConv2dDispatchPlan plan{};
+        if (!gm::native::native_ai_wmma_plan_mps_conv2d_dispatch(convProof, mode, prof, cin, plan))
+            return NO;
+
+        gm::native::NativeMlxWmmaCompileDesc desc{};
+        desc.is_mps_conv2d = true;
+        desc.mps_split_bf16 = plan.split_bf16;
+        desc.mps_conv_path = static_cast<uint8_t>(plan.conv_path);
+        desc.mps_epilogue = static_cast<uint8_t>(plan.epilogue);
+        desc.name = plan.variant_name;
+
+        gm::native::NativeCompiledKernel wmmaKernel;
+        NSError *wErr = nil;
+        uint64_t pushVA = 0ull;
+        if (![_pipeline gmGetMlxWmmaKernelWithDesc:desc outKernel:wmmaKernel error:&wErr] ||
+            ![_cmdBuf gmAllocateTransientBytes:&plan.push
+                                        length:sizeof(plan.push)
+                                      outGpuVA:pushVA
+                                         error:&wErr]) {
+            return NO;
+        }
+
+        std::vector<uint64_t> vas = {
+            plan.src_effective_va,
+            plan.wt_effective_va,
+            plan.out_effective_va,
+            (sBias >= 0) ? plan.bias_effective_va : zeroVA,
+            (sRes >= 0) ? plan.res_effective_va : zeroVA,
+            pushVA,
+        };
+        std::vector<gm::native::mtl::BindingRef> refs = {
+            {_slots[sSrc].backingBaseVA, _slots[sSrc].backingOffset, _slots[sSrc].backingSpan},
+            {_slots[sWt].backingBaseVA,  _slots[sWt].backingOffset,  _slots[sWt].backingSpan},
+            {_slots[sOut].backingBaseVA, _slots[sOut].backingOffset, _slots[sOut].backingSpan},
+            (sBias >= 0) ? gm::native::mtl::BindingRef{_slots[sBias].backingBaseVA, _slots[sBias].backingOffset, _slots[sBias].backingSpan}
+                         : gm::native::mtl::BindingRef{zeroVA, 0ull, 0ull},
+            (sRes >= 0)  ? gm::native::mtl::BindingRef{_slots[sRes].backingBaseVA, _slots[sRes].backingOffset, _slots[sRes].backingSpan}
+                         : gm::native::mtl::BindingRef{zeroVA, 0ull, 0ull},
+            {pushVA, 0ull, sizeof(plan.push)},
+        };
+        std::vector<GarnetNativeBuffer *> ret;
+        if (_slots[sSrc].buffer) ret.push_back(_slots[sSrc].buffer);
+        if (_slots[sWt].buffer)  ret.push_back(_slots[sWt].buffer);
+        if (_slots[sOut].buffer) ret.push_back(_slots[sOut].buffer);
+        if (sBias >= 0 && _slots[sBias].buffer) ret.push_back(_slots[sBias].buffer);
+        if (sRes >= 0  && _slots[sRes].buffer)  ret.push_back(_slots[sRes].buffer);
+        [_cmdBuf gmAppendPrebuiltKernelDispatch:wmmaKernel
+                                          local:plan.threads
+                                         groups:plan.groups
+                                      bufferVAs:vas
+                                    bindingRefs:refs
+                                retainedBuffers:ret
+                                       usedWmma:YES];
+        return YES;
+    }
+
     gm::native::NativeWmmaKernelMatch match;
     if (![_pipeline gmMatchesMlxWmma:match])
         return NO;

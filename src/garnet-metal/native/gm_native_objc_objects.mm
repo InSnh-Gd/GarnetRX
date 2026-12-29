@@ -2768,6 +2768,8 @@ supportIndirectCommandBuffers:supportIcb
 
         /* Lookup order: (0) in-memory bounded PSO LRU cache, (1) read-only NMAIRPK1 pack,
          * (2) writable GRBA v3 disk cache, (3) live AIR->NIR->ACO compile. */
+        const bool isMpsConv2d =
+            gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(entry.UTF8String ?: ""));
         std::vector<uint8_t> memBlob;
         if (_core->inMemComputePsoCache.get(cacheKey, memBlob) && !memBlob.empty()) {
             cacheHit = tryUploadPayload(memBlob.data(), memBlob.size());
@@ -2794,6 +2796,15 @@ supportIndirectCommandBuffers:supportIcb
                 cacheHit = tryUploadPayload(cachedEntry.reflection_bytes.data(),
                                             cachedEntry.reflection_bytes.size());
                 if (cacheHit) _core->inMemComputePsoCache.put(cacheKey, cachedEntry.reflection_bytes);
+            }
+        }
+        if (cacheHit && isMpsConv2d) {
+            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+            auto pit = _core->mpsConv2dProofCache.find(cacheKey);
+            if (pit != _core->mpsConv2dProofCache.end()) {
+                compiled.mps_conv2d = pit->second;
+            } else {
+                cacheHit = false; /* Prove once via AIR->NIR on first hit in this process. */
             }
         }
     }
@@ -2834,6 +2845,10 @@ supportIndirectCommandBuffers:supportIcb
                         3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);
                 }
                 return NO;
+            }
+            if (haveCacheKey &&
+                gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(entry.UTF8String ?: ""))) {
+                _core->mpsConv2dProofCache[cacheKey] = compiled.mps_conv2d;
             }
         }
         if (haveCacheKey && !codeDwords.empty()) {
@@ -2891,10 +2906,14 @@ supportIndirectCommandBuffers:supportIcb
 - (BOOL)gmGetMlxWmmaKernelWithDesc:(const gm::native::NativeMlxWmmaCompileDesc &)desc
                          outKernel:(gm::native::NativeCompiledKernel &)outKernel
                              error:(NSError * _Nullable * _Nullable)error {
-    std::string key = desc.name + "|" + std::to_string(desc.dtype_tag) +
-                      (desc.trans_a ? "T" : "N") + (desc.trans_b ? "T" : "N") +
-                      (desc.aligned_64x64x32 ? "A" : "G") + (desc.tile_128x128 ? "W" : "S") +
-                      (desc.output_fp32 ? "F32" : "F16");
+    std::string key = desc.is_mps_conv2d
+                          ? (desc.name + "|conv2d|" + (desc.mps_split_bf16 ? "S" : "B") +
+                             "|p" + std::to_string(desc.mps_conv_path) +
+                             "|e" + std::to_string(desc.mps_epilogue))
+                          : (desc.name + "|" + std::to_string(desc.dtype_tag) +
+                             (desc.trans_a ? "T" : "N") + (desc.trans_b ? "T" : "N") +
+                             (desc.aligned_64x64x32 ? "A" : "G") + (desc.tile_128x128 ? "W" : "S") +
+                             (desc.output_fp32 ? "F32" : "F16"));
     std::lock_guard<std::mutex> cacheLock(_cacheMutex);
     auto it = _wmmaVariants.find(key);
     if (it != _wmmaVariants.end()) {
@@ -3035,6 +3054,11 @@ supportIndirectCommandBuffers:supportIcb
         return YES;
     slots.buffer_slot_mask = 0x1fu;
     return gm::native::native_ai_wmma_match_mps_gemm(fnName, slots, outMatch) ? YES : NO;
+}
+
+- (BOOL)gmGetMpsConv2dProof:(gm::native::NativeMpsConv2dProof &)outProof {
+    outProof = _defaultKernel.mps_conv2d;
+    return outProof.eligible ? YES : NO;
 }
 
 - (NSUInteger)maxTotalThreadsPerThreadgroup {

@@ -180,6 +180,8 @@ struct GarnetDeviceCore {
     /* Bounded in-memory compiled PSO payload LRU caches (active in all processes including WS). */
     gm::native::InMemPsoBlobCache inMemRenderPsoCache{512u};
     gm::native::InMemPsoBlobCache inMemComputePsoCache{256u};
+    /* Cached Zero-SPIR-V MPS Conv2D proofs keyed by compute cache digest (guarded by runnerMutex). */
+    std::map<gm::native::Sha256Digest, gm::native::NativeMpsConv2dProof> mpsConv2dProofCache;
 
     /* GRBA v3 persistent disk ISA cache (GARNET_NATIVE_DISK_CACHE=0 disables; WS always OFF). */
     std::mutex diskCacheMutex;
@@ -473,6 +475,7 @@ __attribute__((visibility("hidden")))
 - (GarnetNativeFunction *)gmFunction;
 - (const std::shared_ptr<const gm::native::NativeKernelBindings> &)gmBindings;
 - (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch;
+- (BOOL)gmGetMpsConv2dProof:(gm::native::NativeMpsConv2dProof &)outProof;
 /* Dispatches of these pipelines have all their addresses checked before submission. */
 - (BOOL)gmChecksAddresses;
 

@@ -10,6 +10,7 @@
 #define GARNET_METAL_NATIVE_GM_NATIVE_COMPUTE_RUNNER_H
 
 #include "gm_native_address_check.h"
+#include "gm_native_ai_wmma.h"
 #include "gm_native_kernel_bindings.h"
 #include "gm_native_large_buffer.h"
 #include "gm_native_blit_pure.h"
@@ -128,7 +129,7 @@ struct NativeFuncConstBinding {
 };
 
 struct NativeMlxWmmaCompileDesc {
-    uint8_t     dtype_tag       = 0u; /* 0=f16, 1=bf16, 2=i8, 3=u8, 4=fp8_e4m3, 5=fp8_e5m2 */
+    uint8_t     dtype_tag       = 0u; /* 0=f16, 1=bf16, 2=i8, 3=u8, 4=fp8_e4m3, 5=fp8_e5m2, 6=fp32 */
     bool        trans_a         = false;
     bool        trans_b         = false;
     bool        aligned_64x64x32 = false;
@@ -137,6 +138,10 @@ struct NativeMlxWmmaCompileDesc {
     bool        has_bias        = false;
     bool        apply_relu      = false;
     bool        accum_fp16      = false;
+    bool        is_mps_conv2d   = false;
+    bool        mps_split_bf16  = true;
+    uint8_t     mps_conv_path   = 0u;
+    uint8_t     mps_epilogue    = 0u;
     std::string name;
 };
 
@@ -162,6 +167,7 @@ struct NativeCompiledKernel {
     bool        folded_indirect_grid = false;
     std::shared_ptr<const NativeCompiledKernel> software_partial_variant;
     std::shared_ptr<const NativeKernelBindings> bindings; /* null for driver-internal kernels */
+    NativeMpsConv2dProof mps_conv2d = {};
     std::string disasm;
 };
 

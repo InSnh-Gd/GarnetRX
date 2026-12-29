@@ -945,6 +945,269 @@ void test_mps_gemm_native_matching_and_planning() {
     std::printf("[PASS] test_mps_gemm_native_matching_and_planning\n");
 }
 
+void write_u32_le(uint8_t *buf, size_t off, uint32_t v) {
+    std::memcpy(buf + off, &v, sizeof(v));
+}
+
+void write_i32_le(uint8_t *buf, size_t off, int32_t v) {
+    std::memcpy(buf + off, &v, sizeof(v));
+}
+
+void test_mps_nhwc_conv2d_policy_and_planning() {
+    using namespace gm::native;
+
+    /* 1. Name matching (raw + Itanium-mangled) */
+    EXPECT(native_ai_wmma_is_mps_conv2d_name("AMDConvolution::ndArrayConvolution2DAMD_NHWC"),
+           "match raw MPS Conv2D NHWC name");
+    EXPECT(native_ai_wmma_is_mps_conv2d_name("ndArrayConvolution2DAMD_NHWC"),
+           "match base MPS Conv2D NHWC name");
+    EXPECT(native_ai_wmma_is_mps_conv2d_name("_ZN14AMDConvolution28ndArrayConvolution2DAMD_NHWCEv"),
+           "match Itanium-mangled MPS Conv2D NHWC name");
+    EXPECT(!native_ai_wmma_is_mps_conv2d_name("AMDConvolution::ndArrayConvolution2DAMD_NCHW"),
+           "reject NCHW name");
+    EXPECT(!native_ai_wmma_is_mps_conv2d_name("other_conv2d"), "reject unrelated kernel");
+
+    /* 2. Policy & env kill-switches */
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, nullptr, nullptr) == NativeMpsConv2dMode::Fp32Split,
+           "default ON 3-term BF16 split outside WS");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "", nullptr) == NativeMpsConv2dMode::Fp32Split,
+           "empty env defaults to split");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "1", nullptr) == NativeMpsConv2dMode::Fp32Split,
+           "GARNET_MPS_WMMA=1 selects split");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "split", nullptr) == NativeMpsConv2dMode::Fp32Split,
+           "GARNET_MPS_WMMA=split selects split");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "2", nullptr) == NativeMpsConv2dMode::Bf16Fast,
+           "GARNET_MPS_WMMA=2 selects 1-pass BF16");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "fast", nullptr) == NativeMpsConv2dMode::Bf16Fast,
+           "GARNET_MPS_WMMA=fast selects 1-pass BF16");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "bf16", nullptr) == NativeMpsConv2dMode::Bf16Fast,
+           "GARNET_MPS_WMMA=bf16 selects 1-pass BF16");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "0", nullptr) == NativeMpsConv2dMode::Off,
+           "GARNET_MPS_WMMA=0 disables");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "off", nullptr) == NativeMpsConv2dMode::Off,
+           "GARNET_MPS_WMMA=off disables");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(true, "1", nullptr) == NativeMpsConv2dMode::Off,
+           "WindowServer always OFF");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(true, "2", nullptr) == NativeMpsConv2dMode::Off,
+           "WindowServer always OFF even with bf16");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, nullptr, "exact") == NativeMpsConv2dMode::Off,
+           "GARNET_MPS_FP32_MODE=exact disables split FP32 Conv2D");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "1", "exact") == NativeMpsConv2dMode::Off,
+           "GARNET_MPS_FP32_MODE=exact overrides GARNET_MPS_WMMA=1");
+    EXPECT(native_ai_wmma_mps_conv2d_mode(false, "bogus", nullptr) == NativeMpsConv2dMode::Off,
+           "unknown env fails closed");
+
+    /* 3. Valid dispatch planning: 3x3 IC=32 (path 1), 1x1 (path 0), 3x3 IC=3 (path 2), all epilogues */
+    gm_native_gpu_profile_t prof = make_sku_profile(1200u, 32u);
+    auto make_buf26 = [](uint32_t ic, uint32_t oc, uint32_t iw, uint32_t ih,
+                         uint32_t ow, uint32_t oh, uint32_t kw, uint32_t kh,
+                         uint32_t stride, int32_t pad, uint32_t tiles0, uint32_t tiles1) {
+        std::vector<uint8_t> b(192u, 0u);
+        write_u32_le(b.data(), 0u, ic);
+        write_u32_le(b.data(), 4u, oc);
+        write_u32_le(b.data(), 8u, ic);              /* src_stride_x */
+        write_u32_le(b.data(), 12u, oc);             /* dst_stride_x */
+        write_u32_le(b.data(), 16u, oc);             /* wt_stride_ic */
+        write_u32_le(b.data(), 24u, iw);
+        write_u32_le(b.data(), 28u, ih);
+        write_u32_le(b.data(), 32u, ow);
+        write_u32_le(b.data(), 36u, oh);
+        write_u32_le(b.data(), 40u, kw);
+        write_u32_le(b.data(), 44u, kh);
+        write_u32_le(b.data(), 48u, ic * oc);        /* wt_stride_k */
+        write_u32_le(b.data(), 52u, stride);
+        write_i32_le(b.data(), 64u, pad);
+        write_i32_le(b.data(), 68u, pad);
+        write_u32_le(b.data(), 96u, ow * oh);        /* fastdiv_hw */
+        write_u32_le(b.data(), 144u, tiles0);
+        write_u32_le(b.data(), 160u, tiles1);
+        return b;
+    };
+    auto make_buf23 = [](uint32_t oc, uint32_t ow, uint8_t epilogue) {
+        std::vector<uint8_t> b(384u, 0u);
+        write_u32_le(b.data(), 192u, 1u);            /* bias_stride_c */
+        if (epilogue == 4u) {
+            write_u32_le(b.data(), 272u, 1u);        /* res_stride_c */
+            write_u32_le(b.data(), 276u, oc);        /* res_stride_x */
+            write_u32_le(b.data(), 280u, ow * oc);   /* res_stride_y */
+            write_u32_le(b.data(), 352u, 1u);        /* out_stride_c */
+            write_u32_le(b.data(), 356u, oc);        /* out_stride_x */
+            write_u32_le(b.data(), 360u, ow * oc);   /* out_stride_y */
+        } else if (epilogue == 5u) {
+            write_u32_le(b.data(), 32u, 1u);         /* res_stride_c */
+            write_u32_le(b.data(), 36u, oc);         /* res_stride_x */
+            write_u32_le(b.data(), 40u, ow * oc);    /* res_stride_y */
+            write_u32_le(b.data(), 272u, 1u);        /* out_stride_c */
+            write_u32_le(b.data(), 276u, oc);        /* out_stride_x */
+            write_u32_le(b.data(), 280u, ow * oc);   /* out_stride_y */
+        } else {
+            write_u32_le(b.data(), 272u, 1u);
+            write_u32_le(b.data(), 276u, oc);
+            write_u32_le(b.data(), 280u, ow * oc);
+        }
+        return b;
+    };
+
+    /* 3a: 3x3 IC=32 OC=64 28x28 stride 1 pad -1 (path 1 = KxK IC%16==0) across all 7 epilogues */
+    auto b26_kxk = make_buf26(32u, 64u, 28u, 28u, 28u, 28u, 3u, 3u, 1u, -1, 16u, 1u);
+    for (uint8_t epi = 0u; epi <= 6u; ++epi) {
+        NativeMpsConv2dProof proof{};
+        proof.eligible = 1u;
+        proof.conv_kind = static_cast<uint8_t>(NativeMpsConv2dKind::KxKStride1);
+        proof.epilogue = epi;
+        proof.has_buf23 = (epi != 0u) ? 1u : 0u;
+        proof.uses_2d_tiles = 1u;
+        proof.tile_n_shift = 5u; /* tileN=32 -> orig_grid_y = 64/32 = 2 */
+        proof.src_slot = 29;
+        proof.wt_slot = 28;
+        proof.out_slot = (epi == 0u) ? 27 : ((epi == 4u) ? 4 : 3);
+        proof.bias_slot = (epi == 0u) ? -1 : 2;
+        proof.res_slot = (epi == 4u) ? 3 : ((epi == 5u) ? 0 : -1);
+        proof.buf23_min_bytes = (epi == 0u) ? 0u : ((epi == 4u) ? 364u : 284u);
+
+        auto b23 = make_buf23(64u, 28u, epi);
+        NativeMpsConv2dDispatchInput cin{};
+        cin.buf26 = b26_kxk.data(); cin.buf26_len = b26_kxk.size();
+        cin.buf23 = (epi != 0u) ? b23.data() : nullptr;
+        cin.buf23_len = (epi != 0u) ? b23.size() : 0u;
+        cin.orig_grid_y = 2u; cin.orig_grid_z = 16u;
+        cin.src_va = 0x10000000ull; cin.src_len = 28ull * 28ull * 32ull * 4ull;
+        cin.wt_va  = 0x20000000ull; cin.wt_len  = 9ull * 32ull * 64ull * 4ull;
+        cin.out_va = 0x30000000ull; cin.out_len = 28ull * 28ull * 64ull * 4ull;
+        cin.bias_va = 0x40000000ull; cin.bias_len = 64ull * 4ull;
+        cin.res_va  = 0x50000000ull; cin.res_len  = 28ull * 28ull * 64ull * 4ull;
+
+        NativeMpsConv2dDispatchPlan plan{};
+        EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, cin, plan),
+               "plan KxK IC16 split epilogue");
+        EXPECT(plan.split_bf16 && plan.conv_path == 1u && plan.epilogue == epi, "path1 split fields");
+        EXPECT(plan.groups[0] == (28u * 28u + 63u) / 64u && plan.groups[1] == 1u && plan.groups[2] == 1u,
+               "Conv2D grid dims");
+        EXPECT(plan.threads[0] == 128u && plan.push.k_total == 9u * 32u && plan.push.m_total == 28u * 28u,
+               "Conv2D PC k_total/m_total");
+        EXPECT(plan.push.pad_off_x == -1 && plan.push.pad_off_y == -1, "signed pad offsets");
+        EXPECT((plan.push.flags & 2u) != 0u && ((plan.push.flags >> 4u) & 0xFu) == epi, "PC flags");
+
+        /* 1-pass BF16 mode */
+        NativeMpsConv2dDispatchPlan fast_plan{};
+        EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Bf16Fast, prof, cin, fast_plan),
+               "plan KxK IC16 bf16 fast");
+        EXPECT(!fast_plan.split_bf16 && (fast_plan.push.flags & 2u) == 0u, "bf16 fast flags");
+
+        /* In-place 1:1 residual allowed for epilogues 4 & 5; offset aliasing rejected */
+        if (epi == 4u || epi == 5u) {
+            NativeMpsConv2dDispatchInput inp = cin;
+            inp.res_va = cin.out_va; inp.res_off = cin.out_off; inp.res_len = cin.out_len;
+            EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, inp, plan),
+                   "allow exact 1:1 in-place residual");
+            inp.res_off = 4u; inp.res_len = cin.out_len + 4u;
+            EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, inp, plan),
+                   "reject shifted residual overlap");
+        }
+    }
+
+    /* 3b: 1x1 path (conv_path == 0) & general KxK IC=3 (conv_path == 2) */
+    {
+        auto b26_1x1 = make_buf26(64u, 128u, 14u, 14u, 14u, 14u, 1u, 1u, 1u, 0, 8u, 1u);
+        NativeMpsConv2dProof p1{};
+        p1.eligible = 1u; p1.conv_kind = 1u; p1.epilogue = 0u;
+        p1.reads_fastdiv_hw = 1u; p1.reads_in_dims = 1u;
+        p1.src_slot = 29; p1.wt_slot = 28; p1.out_slot = 27;
+        NativeMpsConv2dDispatchInput cin{};
+        cin.buf26 = b26_1x1.data(); cin.buf26_len = b26_1x1.size();
+        cin.orig_grid_y = 4u; cin.orig_grid_z = 8u;
+        cin.src_va = 0x10000000ull; cin.src_len = 14ull * 14ull * 64ull * 4ull;
+        cin.wt_va  = 0x20000000ull; cin.wt_len  = 64ull * 128ull * 4ull;
+        cin.out_va = 0x30000000ull; cin.out_len = 14ull * 14ull * 128ull * 4ull;
+        NativeMpsConv2dDispatchPlan plan{};
+        EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(p1, NativeMpsConv2dMode::Fp32Split, prof, cin, plan),
+               "plan 1x1 path 0");
+        EXPECT(plan.conv_path == 0u && plan.variant_name == "mps_nhwc_conv2d_split_p0_e0", "path 0 variant");
+
+        auto b26_ic3 = make_buf26(3u, 32u, 224u, 224u, 112u, 112u, 3u, 3u, 2u, -1, 64u, 1u);
+        NativeMpsConv2dProof p2{};
+        p2.eligible = 1u; p2.conv_kind = 3u; p2.epilogue = 0u;
+        p2.src_slot = 29; p2.wt_slot = 28; p2.out_slot = 27;
+        NativeMpsConv2dDispatchInput cin2{};
+        cin2.buf26 = b26_ic3.data(); cin2.buf26_len = b26_ic3.size();
+        cin2.orig_grid_y = 1u; cin2.orig_grid_z = 64u;
+        cin2.src_va = 0x10000000ull; cin2.src_len = 224ull * 224ull * 3ull * 4ull;
+        cin2.wt_va  = 0x20000000ull; cin2.wt_len  = 9ull * 3ull * 32ull * 4ull;
+        cin2.out_va = 0x30000000ull; cin2.out_len = 112ull * 112ull * 32ull * 4ull;
+        EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(p2, NativeMpsConv2dMode::Fp32Split, prof, cin2, plan),
+               "plan strided KxK IC=3 path 2");
+        EXPECT(plan.conv_path == 2u && plan.push.stride_x == 2u && plan.push.stride_y == 2u &&
+                   plan.push.k_total == 27u && plan.variant_name == "mps_nhwc_conv2d_split_p2_e0",
+               "path 2 strided fields");
+    }
+
+    /* 4. Fail-closed rejections */
+    {
+        NativeMpsConv2dProof proof{};
+        proof.eligible = 1u; proof.conv_kind = 2u; proof.epilogue = 1u;
+        proof.has_buf23 = 1u; proof.uses_2d_tiles = 1u; proof.tile_n_shift = 5u;
+        proof.src_slot = 29; proof.wt_slot = 28; proof.out_slot = 3; proof.bias_slot = 2;
+        proof.buf23_min_bytes = 284u;
+        auto b23 = make_buf23(64u, 28u, 1u);
+        NativeMpsConv2dDispatchInput cin{};
+        cin.buf26 = b26_kxk.data(); cin.buf26_len = b26_kxk.size();
+        cin.buf23 = b23.data(); cin.buf23_len = b23.size();
+        cin.orig_grid_y = 2u; cin.orig_grid_z = 16u;
+        cin.src_va = 0x10000000ull; cin.src_len = 28ull * 28ull * 32ull * 4ull;
+        cin.wt_va  = 0x20000000ull; cin.wt_len  = 9ull * 32ull * 64ull * 4ull;
+        cin.out_va = 0x30000000ull; cin.out_len = 28ull * 28ull * 64ull * 4ull;
+        cin.bias_va = 0x40000000ull; cin.bias_len = 64ull * 4ull;
+
+        NativeMpsConv2dDispatchPlan plan{};
+        /* Read-only output */
+        auto bad = cin; bad.out_read_only = true;
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject read-only output");
+        /* tile_n_shift mismatch */
+        bad = cin; bad.orig_grid_y = 3u;
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject tile_n_shift grid_y mismatch");
+        /* Batch N > 1 via orig_grid_z > tiles_0 */
+        bad = cin; bad.orig_grid_z = 17u;
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject batch N > 1 via orig_grid_z");
+        /* Batch N > 1 via tiles_1 != 1 */
+        auto b26_b2 = make_buf26(32u, 64u, 28u, 28u, 28u, 28u, 3u, 3u, 1u, -1, 16u, 2u);
+        bad = cin; bad.buf26 = b26_b2.data();
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject batch N > 1 via tiles_1");
+        /* Output aliasing src */
+        bad = cin; bad.out_va = cin.src_va;
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject output aliasing src");
+        /* Non-injective broadcast output stride */
+        auto b23_bad = b23;
+        write_u32_le(b23_bad.data(), 272u, 0u);
+        bad = cin; bad.buf23 = b23_bad.data();
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject non-injective output stride");
+        /* Short buf23 */
+        bad = cin; bad.buf23_len = 280u;
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(proof, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject short buf23");
+        /* Tiny layer profitability floor */
+        auto b26_tiny = make_buf26(4u, 8u, 2u, 2u, 2u, 2u, 1u, 1u, 1u, 0, 1u, 1u);
+        NativeMpsConv2dProof p_tiny{};
+        p_tiny.eligible = 1u; p_tiny.conv_kind = 1u; p_tiny.epilogue = 0u;
+        p_tiny.src_slot = 29; p_tiny.wt_slot = 28; p_tiny.out_slot = 27;
+        bad = cin; bad.buf26 = b26_tiny.data(); bad.buf23 = nullptr; bad.buf23_len = 0u;
+        bad.orig_grid_y = 1u; bad.orig_grid_z = 1u;
+        EXPECT(!native_ai_wmma_plan_mps_conv2d_dispatch(p_tiny, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "reject tiny layer when !allow_small");
+        bad.allow_small = true;
+        EXPECT(native_ai_wmma_plan_mps_conv2d_dispatch(p_tiny, NativeMpsConv2dMode::Fp32Split, prof, bad, plan),
+               "allow tiny layer when allow_small=true");
+    }
+
+    ++g_pass;
+    std::printf("[PASS] test_mps_nhwc_conv2d_policy_and_planning\n");
+}
+
 } // namespace
 
 int main() {
@@ -962,6 +1225,7 @@ int main() {
     test_fsr3_zero_spirv_layout_and_planner();
     test_fx_temporal_reset_and_param_bounds();
     test_mps_gemm_native_matching_and_planning();
+    test_mps_nhwc_conv2d_policy_and_planning();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

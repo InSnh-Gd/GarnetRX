@@ -418,6 +418,12 @@ inline constexpr uint32_t kGmTexSlotBase = 32u, kGmSamplerSlotBase = 160u, kGmIn
 enum : uint32_t { GM_AIR_BIND_TEXTURE = 3, GM_AIR_BIND_SAMPLER = 4 };
 struct GmAirBinding { uint32_t kind = 0, desc_set = 0, desc_slot = 0, access = 0, tex_dim = 0; };
 struct GmAirInlineSamplerInfo { uint32_t desc_slot = 0; uint64_t raw_state[2] = {}; };
+struct GmAirMpsConv2dProof {
+    uint8_t eligible = 0u, conv_kind = 0u, epilogue = 0u, has_buf23 = 0u;
+    uint8_t uses_2d_tiles = 0u, reads_fastdiv_hw = 0u, reads_in_dims = 0u, tile_n_shift = 0u;
+    int8_t src_slot = -1, wt_slot = -1, out_slot = -1, bias_slot = -1, res_slot = -1;
+    uint32_t buf23_min_bytes = 0u;
+};
 struct GmAirReflectionMeta {
     bool dynamic_threadgroup_table = false;
     bool uses_stage_input = false;
@@ -429,6 +435,7 @@ struct GmAirReflectionMeta {
     uint32_t rt_mlas_levels = 1u;
     std::vector<GmAirBinding> bindings;
     std::vector<GmAirInlineSamplerInfo> inline_samplers;
+    GmAirMpsConv2dProof mps_conv2d = {};
 };
 struct GmAirNirOutput {
     GmAirStatus status = GM_AIR_OK;
@@ -477,6 +484,15 @@ struct gm_mlx_wmma_nir_key {
 };
 inline nir_shader *gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *,
                                                    const gm_mlx_wmma_nir_key &) {
+    return nullptr;
+}
+struct gm_mps_nhwc_conv2d_wmma_key {
+    bool split_bf16 = true;
+    uint32_t conv_path = 0u;
+    uint32_t epilogue = 0u;
+};
+inline nir_shader *gm_meta_build_mps_nhwc_conv2d_wmma_nir(const nir_shader_compiler_options *,
+                                                          const gm_mps_nhwc_conv2d_wmma_key &) {
     return nullptr;
 }
 struct gm_fsr3_stage_table_map {
