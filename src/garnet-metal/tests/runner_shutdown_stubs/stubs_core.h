@@ -312,6 +312,7 @@ struct gm_aco_compute_compile_options {
     bool dynamic_workgroup_size = false;
     bool fold_indirect_grid = false;
     bool enable_inline_buffer_sgprs = true;
+    uint32_t max_workgroup_size = 0u;
     gm_gfx12_rt_lower_options rt_opts = {};
     bool record_asm = true;
     bool record_ir = false;
@@ -422,6 +423,7 @@ struct GmAirReflectionMeta {
     bool uses_stage_input = false;
     bool uses_log = false;
     uint32_t imageblock_stride = 0u;
+    uint32_t max_total_threads_per_threadgroup = 0u;
     bool requires_simdgroup_32 = false;
     bool rt_uses_multi_level = false;
     uint32_t rt_mlas_levels = 1u;

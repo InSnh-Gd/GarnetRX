@@ -539,6 +539,58 @@ static void test_cross_queue_resource_writer_tracking() {
     assert(pending[1].seqno == 17ull);
 }
 
+void test_compute_gl2_barrier_policy() {
+    assert(!native_strict_gl2_env_enabled(nullptr));
+    assert(!native_strict_gl2_env_enabled("0"));
+    assert(native_strict_gl2_env_enabled("1"));
+
+    /* Initial cold sync: external_dirty_gen(1) > synced(0) forces GL2_INV even for Private-only. */
+    ComputeGl2BarrierInput in{};
+    in.has_cpu_accessible_read = false;
+    in.has_cpu_accessible_write = false;
+    auto d = plan_compute_gl2_barriers(in);
+    assert(!d.skip_start_barrier);
+    assert(d.skip_end_host_barrier);
+
+    /* Steady-state consecutive Private compute CBs keep GL2 hot and skip redundant IB-end WB. */
+    in.synced_external_gen = in.external_dirty_gen;
+    in.synced_cpu_wait_epoch = in.cpu_wait_epoch;
+    d = plan_compute_gl2_barriers(in);
+    assert(d.skip_start_barrier);
+    assert(d.skip_end_host_barrier);
+
+    /* CPU wait epoch bump does NOT force GL2_INV for Private-only batches, DOES force for Shared reads. */
+    in.cpu_wait_epoch = 2ull;
+    d = plan_compute_gl2_barriers(in);
+    assert(d.skip_start_barrier);
+    in.has_cpu_accessible_read = true;
+    d = plan_compute_gl2_barriers(in);
+    assert(!d.skip_start_barrier);
+
+    /* Pipelined Shared CBs without an intervening CPU wait keep GL2 hot, but keep end WB on CPU writes. */
+    in.synced_cpu_wait_epoch = 2ull;
+    in.has_cpu_accessible_write = true;
+    d = plan_compute_gl2_barriers(in);
+    assert(d.skip_start_barrier);
+    assert(!d.skip_end_host_barrier);
+
+    /* External SDMA/GFX/Managed/IOSurface dirty gen or strict/WindowServer fail closed. */
+    in.external_dirty_gen = 2ull;
+    assert(!plan_compute_gl2_barriers(in).skip_start_barrier);
+    in.synced_external_gen = 2ull;
+    in.managed_needs_gl2_inv = true;
+    assert(!plan_compute_gl2_barriers(in).skip_start_barrier);
+    in.managed_needs_gl2_inv = false;
+    in.strict_gl2 = true;
+    d = plan_compute_gl2_barriers(in);
+    assert(!d.skip_start_barrier && !d.skip_end_host_barrier);
+    in.strict_gl2 = false;
+    in.is_window_server = true;
+    in.has_cpu_accessible_write = false;
+    d = plan_compute_gl2_barriers(in);
+    assert(!d.skip_start_barrier && !d.skip_end_host_barrier);
+}
+
 } // namespace
 
 int main() {
@@ -552,6 +604,7 @@ int main() {
     test_blit_copy_and_fill_planning();
     test_batch_aliasing_and_variant_keys();
     test_cross_queue_resource_writer_tracking();
-    std::printf("test_native_m5_objc_state: PASS (all 10 pure-state/bounds suites)\n");
+    test_compute_gl2_barrier_policy();
+    std::printf("test_native_m5_objc_state: PASS (all 11 pure-state/bounds suites)\n");
     return 0;
 }

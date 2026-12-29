@@ -561,12 +561,12 @@ public:
      * alive until all mappings and in-flight references have been retired. */
     std::shared_ptr<const NativeSparseVa> reserve_sparse_va(uint64_t size, std::string &out_error);
 
-    /* Allocate a CPU-accessible GPU buffer (VRAM visible or GTT) with normal cached MTYPE_NC. */
+    /* Allocate a CPU-accessible GPU buffer (VRAM visible or GTT); mtype_uc bypasses GL2 for staging rings. */
     bool alloc_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error,
-                      uint64_t owner_id = 1ull);
+                      uint64_t owner_id = 1ull, bool mtype_uc = false);
     bool alloc_buffer_aligned(uint64_t size_bytes, bool prefer_vram, uint64_t alignment,
                               NativeBuffer &out_buf, std::string &out_error,
-                              uint64_t owner_id = 1ull);
+                              uint64_t owner_id = 1ull, bool mtype_uc = false);
     /* Allocate a CPU-accessible EXECUTABLE GPU buffer (MTYPE_UC) for GPU-written PM4 IBs (e.g. ICB). */
     bool alloc_exec_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error);
     /* Allocate a GPU-private VRAM buffer (no CPU mapping) matching MTLResourceStorageModePrivate. */

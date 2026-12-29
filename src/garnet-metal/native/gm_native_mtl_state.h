@@ -311,6 +311,49 @@ inline bool shared_default_prefers_vram(uint64_t size_bytes,
     return is_full_bar && !is_ws && allow_shared_vram && size_bytes >= kSharedVramMinBytes;
 }
 
+/* Kill-switch forcing conservative per-CB GL2_INV / GL2_WB barriers on compute IBs. */
+inline bool native_strict_gl2_env_enabled(const char *env_val) {
+    return env_val != nullptr && env_val[0] == '1' && env_val[1] == '\0';
+}
+
+struct ComputeGl2BarrierInput {
+    bool     strict_gl2              = false;
+    bool     is_window_server        = false;
+    bool     managed_needs_gl2_inv   = false;
+    bool     iosurface_needs_gl2_inv = false;
+    bool     has_cpu_accessible_read = true;
+    bool     has_cpu_accessible_write = true;
+    uint64_t external_dirty_gen      = 1ull;
+    uint64_t synced_external_gen     = 0ull;
+    uint64_t cpu_wait_epoch          = 1ull;
+    uint64_t synced_cpu_wait_epoch   = 0ull;
+};
+
+struct ComputeGl2BarrierDecision {
+    bool skip_start_barrier    = false;
+    bool skip_end_host_barrier = false;
+};
+
+/* Decide whether a compute IB can keep the 4 MiB GL2 hot across consecutive command buffers:
+ * - Any cross-engine (GFX/SDMA), Managed upload, IOSurface acquire, or host replaceRegion
+ *   bumps external_dirty_gen and forces one GL2_INV.
+ * - Any CPU completion boundary (gmFinishWithError / non-Private alloc) bumps cpu_wait_epoch
+ *   and forces one GL2_INV only when the batch reads CPU-accessible resources.
+ * - Private-only write batches skip redundant IB-end GL2_WB (UMQ RELEASE_MEM already WBs). */
+inline ComputeGl2BarrierDecision plan_compute_gl2_barriers(const ComputeGl2BarrierInput &in) {
+    ComputeGl2BarrierDecision d{};
+    if (in.strict_gl2 || in.is_window_server)
+        return d;
+    const bool need_external =
+        in.managed_needs_gl2_inv || in.iosurface_needs_gl2_inv ||
+        (in.synced_external_gen < in.external_dirty_gen);
+    const bool need_cpu_wait =
+        in.has_cpu_accessible_read && (in.synced_cpu_wait_epoch < in.cpu_wait_epoch);
+    d.skip_start_barrier = !need_external && !need_cpu_wait;
+    d.skip_end_host_barrier = !in.has_cpu_accessible_write;
+    return d;
+}
+
 /* Decode MTLResourceOptions and validate buffer allocation parameters. */
 MtlStatus validate_buffer_alloc(uint64_t length,
                                 uint64_t resource_options,

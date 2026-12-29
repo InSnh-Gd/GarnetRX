@@ -894,9 +894,42 @@ static int test_hw_linear_mip_layout() {
     return 0;
 }
 
+static int test_private_texture_dcc_policy() {
+    ++g_tests_run;
+    ValidatedTexDesc v{};
+    v.storage_mode = MtlStorageMode::Private;
+    v.prefer_linear = false;
+    v.mipmap_levels = 1u;
+    v.array_length = 1u;
+    v.sample_count = 1u;
+    v.usage = static_cast<uint64_t>(MtlTextureUsage::ShaderRead) |
+              static_cast<uint64_t>(MtlTextureUsage::ShaderWrite) |
+              static_cast<uint64_t>(MtlTextureUsage::RenderTarget);
+    /* Standalone Private color/storage/MSAA textures allow Inline DCC by default. */
+    CHECK(native_private_texture_dcc_allowed(v, nullptr));
+    CHECK(native_private_texture_dcc_allowed(v, "0"));
+    CHECK(!native_private_texture_dcc_allowed(v, "1")); /* GARNET_NATIVE_NO_DCC=1 kill-switch */
+    v.sample_count = 4u;
+    CHECK(native_private_texture_dcc_allowed(v, nullptr));
+    v.sample_count = 1u;
+
+    /* Depth/stencil, compressed, linear, Shared/Managed, PixelFormatView, mipmapped arrays fail closed. */
+    ValidatedTexDesc d = v; d.is_depth = true; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
+    d = v; d.is_stencil = true; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
+    d = v; d.is_compressed = true; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
+    d = v; d.prefer_linear = true; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
+    d = v; d.storage_mode = MtlStorageMode::Shared; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
+    d = v; d.usage |= static_cast<uint64_t>(MtlTextureUsage::PixelFormatView);
+    CHECK(!native_private_texture_dcc_allowed(d, nullptr));
+    d = v; d.mipmap_levels = 4u; d.array_length = 2u; CHECK(!native_private_texture_dcc_allowed(d, nullptr));
+    d = v; d.mipmap_levels = 4u; d.array_length = 1u; CHECK(native_private_texture_dcc_allowed(d, nullptr));
+    return 0;
+}
+
 int main() {
     int rc = 0;
     rc |= test_hw_linear_mip_layout();
+    rc |= test_private_texture_dcc_policy();
     rc |= test_format_traits_and_mappings();
     rc |= test_texture_desc_validation_all_types();
     rc |= test_linear_layout_region_cpu_roundtrip();

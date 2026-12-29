@@ -203,6 +203,11 @@ struct GarnetDeviceCore {
     std::atomic<uint64_t> lastSubmittedGfxSeq{0ull};
     std::atomic<uint64_t> lastSubmittedGfxCompSeq{0ull};
     std::atomic<uint32_t> submitInFlight{0u};
+    /* Inter-CB compute GL2 coherency epochs (synced generations guarded by runnerMutex). */
+    std::atomic<uint64_t> gl2ExternalDirtyGen{1ull};
+    std::atomic<uint64_t> gl2CpuWaitEpoch{1ull};
+    uint64_t gl2SyncedExternalGen{0ull};
+    uint64_t gl2SyncedCpuWaitEpoch{0ull};
     gm::native::MultiRingDeferredBoQueue<gm::native::NativeBuffer> deferredBoQueue;
 
     GarnetDeviceCore();

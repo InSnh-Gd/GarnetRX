@@ -93,7 +93,7 @@ static bool ensure_staging_chunk(GarnetDeviceCore &core, uint64_t min_bytes = kS
         if (!core.runner || !core.runner->is_initialized()) {
             return false;
         }
-        if (!core.runner->alloc_buffer(cap, false, bo, err)) {
+        if (!core.runner->alloc_buffer(cap, false, bo, err, 1ull, true)) {
             return false;
         }
         if (!bo.cpu) {
@@ -123,7 +123,7 @@ static bool grow_staging_chunk(GarnetDeviceCore &core, uint64_t min_bytes = kSta
         if (!core.runner || !core.runner->is_initialized()) {
             return false;
         }
-        if (!core.runner->alloc_buffer(cap, false, bo, err)) {
+        if (!core.runner->alloc_buffer(cap, false, bo, err, 1ull, true)) {
             return false;
         }
         if (!bo.cpu) {
@@ -1241,7 +1241,7 @@ static const void *gm_resource_root(id obj) {
             }
             return NO;
         }
-        if (!_core->runner->alloc_buffer(length, false, bo, err)) {
+        if (!_core->runner->alloc_buffer(length, false, bo, err, 1ull, true)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"setBytes staging alloc failed: %s", err.c_str()]);
@@ -1443,6 +1443,9 @@ static const void *gm_resource_root(id obj) {
     /* Post-retire hooks (IOSurface write-back, async arena lease recycle/quarantine) run after
      * gmWaitTickets: and before any scheduled handler still pending, presentation or release. */
     [self gmRunPostRetireCallbacks:(!_retirementUnconfirmed)];
+    if (_core) {
+        _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+    }
 
     /* Written IOSurfaces hold the frame now: waitUntilScheduled returns here, without waiting for
      * the client's completion queue.  A failed command buffer never runs scheduled handlers;
@@ -2282,14 +2285,43 @@ static const void *gm_resource_root(id obj) {
 
             gm::native::NativeSubmitOptions opts;
             opts.partial_tg_override = anyPartial ? 1 : -1;
-            if (batchManagedNeedsGl2Inv) opts.skip_start_barrier = false;
             /* Fail closed to conservative per-dispatch barriers only when tier-2 heap
              * or untracked/overflowing image bindings are present. */
             if (heapImages || untrackedImages)
                 opts.hazard_track_override = 0;
 
+            bool batchHasCpuAccessibleRead = (heapImages || untrackedImages);
+            bool batchHasCpuAccessibleWrite = (heapImages || untrackedImages);
+            for (const auto &item : batch.dispatches) {
+                if (item.indirectVA != 0ull) batchHasCpuAccessibleRead = true;
+                for (GarnetNativeBuffer *rb : item.retainedBuffers) {
+                    if (!rb) continue;
+                    if (rb.storageMode != MTLStorageModePrivate && ![rb gmIsManagedDualCopy]) {
+                        batchHasCpuAccessibleRead = true;
+                        batchHasCpuAccessibleWrite = true;
+                    }
+                }
+                for (size_t ti = 0; ti < item.textures.size(); ++ti) {
+                    GarnetNativeTexture *tex = item.textures[ti];
+                    if (!tex) continue;
+                    const bool cpuVis =
+                        (tex.storageMode != MTLStorageModePrivate) ||
+                        [tex gmHasIoSurface] || [tex gmIsRepitchedShadow];
+                    if (cpuVis) {
+                        batchHasCpuAccessibleRead = true;
+                        const bool isWrite =
+                            (ti < item.textureWritten.size())
+                                ? (item.textureWritten[ti] != 0u)
+                                : (std::find(item.writtenTextures.begin(), item.writtenTextures.end(), tex) !=
+                                   item.writtenTextures.end());
+                        if (isWrite) batchHasCpuAccessibleWrite = true;
+                    }
+                }
+            }
+
             opts.waits.swap(computeKernelWaits);
             std::vector<GarnetNativeTexture *> batchWrittenIoAccel;
+            bool batchIoSurfaceNeedsGl2Inv = false;
 
             /* Prepare IOSurface textures bound to compute dispatches (outside runnerMutex). */
             for (const auto &item : batch.dispatches) {
@@ -2312,7 +2344,11 @@ static const void *gm_resource_root(id obj) {
                         }
                     }
                     if (!tex || ![tex gmHasIoSurface]) continue;
+                    const bool prevSkip = opts.skip_start_barrier;
+                    opts.skip_start_barrier = true;
                     prepareIoSurface(tex, isWrite, opts, true, &batchWrittenIoAccel);
+                    if (!opts.skip_start_barrier) batchIoSurfaceNeedsGl2Inv = true;
+                    opts.skip_start_barrier = prevSkip;
                 }
             }
 
@@ -2411,8 +2447,31 @@ static const void *gm_resource_root(id obj) {
             gm::native::NativeSubmitResult res;
             uint64_t seq = 0ull;
             {
+                static const bool kStrictGl2 =
+                    gm::native::mtl::native_strict_gl2_env_enabled(std::getenv("GARNET_NATIVE_STRICT_GL2"));
+                static const bool kIsWsGl2 = gm::native::mtl::is_current_process_window_server();
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                const uint64_t curExtGen = _core->gl2ExternalDirtyGen.load(std::memory_order_acquire);
+                const uint64_t curCpuEpoch = _core->gl2CpuWaitEpoch.load(std::memory_order_acquire);
+                gm::native::mtl::ComputeGl2BarrierInput gl2In{};
+                gl2In.strict_gl2 = kStrictGl2;
+                gl2In.is_window_server = kIsWsGl2;
+                gl2In.managed_needs_gl2_inv = batchManagedNeedsGl2Inv;
+                gl2In.iosurface_needs_gl2_inv = batchIoSurfaceNeedsGl2Inv;
+                gl2In.has_cpu_accessible_read = batchHasCpuAccessibleRead;
+                gl2In.has_cpu_accessible_write = batchHasCpuAccessibleWrite;
+                gl2In.external_dirty_gen = curExtGen;
+                gl2In.synced_external_gen = _core->gl2SyncedExternalGen;
+                gl2In.cpu_wait_epoch = curCpuEpoch;
+                gl2In.synced_cpu_wait_epoch = _core->gl2SyncedCpuWaitEpoch;
+                const auto gl2Dec = gm::native::mtl::plan_compute_gl2_barriers(gl2In);
+                opts.skip_start_barrier = gl2Dec.skip_start_barrier;
+                opts.skip_end_host_barrier = gl2Dec.skip_end_host_barrier;
                 res = _core->runner->run_dispatches_async(specs, opts, seq);
+                if (res.ok && !opts.skip_start_barrier) {
+                    _core->gl2SyncedExternalGen = curExtGen;
+                    _core->gl2SyncedCpuWaitEpoch = curCpuEpoch;
+                }
             }
             if (res.ok && needSyncWait && seq != 0ull) {
                 std::string werr;
@@ -2456,6 +2515,7 @@ static const void *gm_resource_root(id obj) {
                     res = _core->runner->run_sdma_copies_async(ops, outPending.timeoutNS, seq, sdmaWaits, sdmaSignals);
                 }
                 if (res.ok) {
+                    if (res.is_sdma) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
                     const auto eng = res.is_sdma ? gm::native::PendingGpuEngine::Sdma
                                                  : gm::native::PendingGpuEngine::Compute;
                     recordTicket(eng, seq, 0ull, res);
@@ -2559,6 +2619,7 @@ static const void *gm_resource_root(id obj) {
                 }
                 if (res.ok) {
                     fillOps.clear();
+                    if (res.is_sdma) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
                     const auto eng = res.is_sdma ? gm::native::PendingGpuEngine::Sdma
                                                  : gm::native::PendingGpuEngine::Compute;
                     recordTicket(eng, seq, 0ull, res);
@@ -2706,6 +2767,7 @@ static const void *gm_resource_root(id obj) {
                         poisonAllRemaining(batchIdx, ret);
                         return ret;
                     }
+                    if (res.is_sdma) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
                     if (queue) {
                         if (res.is_sdma) [queue gmSetLastSdmaSeq:seq tlVal:edgeTlSig];
                         else [queue gmSetLastComputeSeq:seq tlVal:edgeTlSig];
@@ -2762,6 +2824,7 @@ static const void *gm_resource_root(id obj) {
                 return rerr ?: gm::native::mtl::make_native_objc_error(
                                    4, @"render pass submission failed");
             }
+            _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
             if (consumed > 1u) batchIdx += consumed - 1u;
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::AsyncWork) {
             if (NSError *he = flushPendingHostWaits()) {

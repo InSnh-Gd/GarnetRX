@@ -57,8 +57,8 @@ static gm::native::NativeTextureDesc make_native_tex_desc(
     d.array_length = v.array_length;
     d.sample_count = v.sample_count;
     d.linear = v.prefer_linear;
-    d.allow_dcc = (v.storage_mode == gm::native::mtl::MtlStorageMode::Private) && !v.prefer_linear &&
-                  (v.mipmap_levels <= 1u || v.array_length <= 1u);
+    static const char *const kNoDccEnv = std::getenv("GARNET_NATIVE_NO_DCC");
+    d.allow_dcc = gm::native::mtl::native_private_texture_dcc_allowed(v, kNoDccEnv);
     d.storage_write = (v.usage & static_cast<uint64_t>(gm::native::mtl::MtlTextureUsage::ShaderWrite)) != 0ull;
     return d;
 }
@@ -1044,8 +1044,6 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             }
         }
         gm_sync_hw_linear_layout(_linearLayout, _desc, _surfaceLayout);
-        _surfaceLayout.gfx12_dcc_enabled = false;
-        _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
 
     uint64_t allocBytes = _linearLayout.total_bytes;
@@ -1132,10 +1130,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             }
         }
         gm_sync_hw_linear_layout(_linearLayout, _desc, _surfaceLayout);
-        _surfaceLayout.gfx12_dcc_enabled = false;
-        _surfaceLayout.dcc_max_compressed_block_size = 0u;
     }
     _core = std::move(core);
+    if (!isPrivate && _core) {
+        _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+    }
     _device = device;
     _framebufferOnly = NO;
     _label = nil;
@@ -2611,6 +2610,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                                gm::native::copy::blocks(rq.height, _desc.blk_h), rq.depth},
                               _desc.bpe) == nil);
             }
+            if (copied && _core) {
+                _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+            }
             if (copied && tplan.invalidates_hiz) {
                 [self gmInvalidateHiZ];
             }
@@ -2642,6 +2644,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         [self gmCpuPointer], _linearLayout, _desc, vr, const_cast<void *>(pixelBytes), true, err);
     [self gmInvalidateHiZ];
     cpu_barrier_release();
+    if (_core) {
+        _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+    }
     if (_hasIoSurface) {
         [self gmSyncToIoSurfaceWithError:nil];
     }

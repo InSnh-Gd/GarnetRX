@@ -932,6 +932,9 @@ static bool probe_host_range_readonly(const void *ptr,
     }
 
     _core = std::move(core);
+    if (!dec.is_private && _core) {
+        _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+    }
     if (_core && _managedState.dual_copy_enabled) {
         _core->managedDualCopyCount.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -968,6 +971,9 @@ static bool probe_host_range_readonly(const void *ptr,
         return nil;
     }
     _core = std::move(core);
+    if (_core && heap.storageMode != MTLStorageModePrivate) {
+        _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+    }
     if (_core && _managedState.dual_copy_enabled) {
         _core->managedDualCopyCount.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -1084,6 +1090,9 @@ static bool probe_host_range_readonly(const void *ptr,
 #endif
         }
         _core = std::move(core);
+        if (_core) {
+            _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+        }
         _device = device;
         _bo = impBo;
         _logicalLength = length;
@@ -1297,6 +1306,8 @@ static bool probe_host_range_readonly(const void *ptr,
         if (_managedState.dual_copy_enabled) {
             _managedState.record_cpu_dirty_range(
                 static_cast<uint64_t>(range.location), static_cast<uint64_t>(range.length));
+        } else if (_core) {
+            _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
         }
     }
 }

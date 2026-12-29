@@ -585,8 +585,9 @@ bool NativeComputeRunner::alloc_buffer(uint64_t size_bytes,
                                        bool prefer_vram,
                                        NativeBuffer &out_buf,
                                        std::string &out_error,
-                                       uint64_t owner_id) {
-    return alloc_buffer_aligned(size_bytes, prefer_vram, kPageBytes, out_buf, out_error, owner_id);
+                                       uint64_t owner_id,
+                                       bool mtype_uc) {
+    return alloc_buffer_aligned(size_bytes, prefer_vram, kPageBytes, out_buf, out_error, owner_id, mtype_uc);
 }
 
 bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
@@ -594,7 +595,8 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
                                                uint64_t alignment,
                                                NativeBuffer &out_buf,
                                                std::string &out_error,
-                                               uint64_t owner_id) {
+                                               uint64_t owner_id,
+                                               bool mtype_uc) {
     out_buf = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -606,8 +608,9 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
         return false;
     }
     const uint64_t vm_flags =
-        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
-    if (impl_ && impl_->recycle_pool && size_bytes > 0ull && size_bytes <= kMaxRecycleBlockBytes) {
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE |
+        (mtype_uc ? AMDGPU_VM_MTYPE_UC : AMDGPU_VM_MTYPE_NC);
+    if (!mtype_uc && impl_ && impl_->recycle_pool && size_bytes > 0ull && size_bytes <= kMaxRecycleBlockBytes) {
         NativeBo bo{};
         const MemDomain primary = prefer_vram ? MemDomain::Vram : MemDomain::Gtt;
         bool ok = impl_->recycle_pool->acquire(
@@ -1380,8 +1383,9 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     gm_aco_compute_compile_options aco_opts;
     aco_opts.family = impl_->rad_info.family;
     aco_opts.requires_simdgroup_32 = nir_out.meta.requires_simdgroup_32;
-    aco_opts.gfx12_cs_divergent_wave32 = false;
+    aco_opts.gfx12_cs_divergent_wave32 = true;
     aco_opts.gfx12_cs_private_stack_opt = true;
+    aco_opts.max_workgroup_size = nir_out.meta.max_total_threads_per_threadgroup;
     aco_opts.partial_threadgroups = partial_threadgroups;
     aco_opts.dynamic_workgroup_size = dynamic_workgroup_size;
     aco_opts.fold_indirect_grid = fold_indirect_grid;

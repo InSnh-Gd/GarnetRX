@@ -207,6 +207,22 @@ struct ValidatedTexDesc {
     bool            prefer_linear   = false; /* Shared/Managed CPU-visible textures */
 };
 
+/* Standalone Private non-linear color/MSAA/storage textures enable GFX12 Inline DCC
+ * by default (GARNET_NATIVE_NO_DCC=1 disables). Depth/stencil, PixelFormatView
+ * reinterpretation textures, and mipmapped arrays stay non-DCC so PTE.D agrees with T#/CB. */
+inline bool native_private_texture_dcc_allowed(const ValidatedTexDesc &v,
+                                               const char *no_dcc_env = nullptr) {
+    if (no_dcc_env && no_dcc_env[0] == '1' && no_dcc_env[1] == '\0')
+        return false;
+    if (v.storage_mode != MtlStorageMode::Private || v.prefer_linear)
+        return false;
+    if (v.is_depth || v.is_stencil || v.is_compressed)
+        return false;
+    if ((v.usage & static_cast<uint64_t>(MtlTextureUsage::PixelFormatView)) != 0ull)
+        return false;
+    return (v.mipmap_levels <= 1u || v.array_length <= 1u);
+}
+
 struct LinearMipLevelLayout {
     uint64_t byte_offset   = 0ull;
     uint32_t width         = 1u;
