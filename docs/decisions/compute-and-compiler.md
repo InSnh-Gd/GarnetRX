@@ -385,6 +385,43 @@ Live macOS 26.x probing established the exact `MPSMatrixMultiplication` buffer A
 ### Consequences
 - Measured on RX 9060 XT (`20× 2048³`): FP32 `MPSMatrixMultiplication` rose from `4.57` to **`9.51 TFLOP/s`** (`max_err=0.000000`), FP16 from `7.58` to **`54.62 TFLOP/s`** (`max_err=0.000028`), and FP32 CNN reached **`12.94 TFLOP/s`** (`max_err=0.000043`), with 13/13 multi-layout exactness cases and `GARNET_MPS_WMMA=0` fallback passing cleanly.
 
+---
+
+## 17. Pure-Native Compute Barrier Policy, Post-NIR Hazard Narrowing, Interleave, and NHWC Conv2D WMMA Defaults
+
+- **Status**: Accepted (measured on RX 9060 XT)
+- **Date**: 2026-12-29
+- **Repos**: `Garnet` (`src/garnet-metal/native/{gm_native_compute_pure.h,gm_native_kernel_bindings.h,gm_native_mtl_state.h,gm_native_compute_runner.{h,cpp},gm_native_objc_encoders.mm,gm_native_objc_command.mm,gm_native_objc_command_render_coalesce.h,gm_native_objc_objects.mm}`), `NativeMetal-AMD` (`amd/compiler/{gm_mesa_aco_bridge.h,aco_bridge/gm_mesa_aco_{compile,descriptors}.cpp,meta_compute/gm_nir_meta_ai_fx.cpp}`)
+
+### Context
+Live RX 9060 XT compute profiling identified four runtime synchronization and dispatch levers on the pure-native `AIR -> NIR -> ACO -> GFX12 PM4` path: redundant IB-end `GL2_WB` barriers on zero-dependency UMQ compute submits, false `hazard_track_override = 0` fallbacks on non-image stage-table dispatches, `COMPUTE_DISPATCH_INTERLEAVE` tuning, and lazy IB-start `GL2_INV` elision (`GARNET_NATIVE_LAZY_START_GL2=1`), alongside accuracy/throughput trade-offs for pure-native NHWC Conv2D WMMA.
+
+### Decision
+1. **Elide Redundant UMQ IB-End `GL2_WB` on Zero-Dependency Compute Submits**:
+   - Mesa's compute UMQ ring (`ac_darwin_umq.h`, `ACD_PM4_RM_DW1`) already emits `RELEASE_MEM(CS_DONE | GL2_WB | SEQ_FORWARD | CACHE_POLICY_BYPASS)` immediately after every UMQ compute IB.
+   - Pad compute IBs to 8-dword alignment (`gm_native_ib_pad_only`) without an extra IB-end `CS_PARTIAL_FLUSH + ACQUIRE_MEM(GL2_WB)` when `gm_native_umq_skip_ib_end_barrier(last_compute_used_umq, has_tl_deps, env)` is true, automatically restoring IB-end `GL2_WB` whenever a kernel-ring fallback occurs (`last_compute_used_umq == false`), timeline waits/signals are present, or `GARNET_NATIVE_IB_END_BARRIER=1` is set.
+2. **Keep `allow_lazy_start = false` Default for IB-Start `GL2_INV`**:
+   - Retain IB-start `GL2_INV` by default (`GARNET_NATIVE_LAZY_START_GL2=1` opt-in for triage only) and keep centralized SDMA write tracking (`NativeComputeRunner::sdma_write_gen_` folded into `curExtGen` alongside `gl2ExternalDirtyGen` on `mdual` SDMA uploads and VRAM promotions) plus `L0_COHERENT` drain in `gm_native_ib_start_barrier_kind` when `skip_start_barrier` is requested.
+3. **Keep `COMPUTE_DISPATCH_INTERLEAVE = 64` Default**:
+   - Retain `64` as the default (`GARNET_COMPUTE_INTERLEAVE={64,128,256,512}` override available for measurement).
+4. **Narrow Compute Hazards Exclusively via Post-NIR, Post-DCE `NativeKernelBindings` Masks**:
+   - Keep `item.retainedBuffers` and `item.bindingRefs` unconditional for every bound slot (`0.._maxBoundSlotPlusOne`). Never filter `retainedBuffers`, `bindingRefs`, or `bufferRanges` using pre-specialization `ComputeResources` metadata.
+   - Use post-NIR, post-DCE fail-closed `NativeKernelBindings::{live_buffer_mask,written_buffer_mask}` (default `0x7FFFFFFFu`) strictly to narrow `item.bufferRanges` and classify non-written slots as `GM_NATIVE_HAZARD_ACCESS_READ`.
+   - Gate `untrackedImages = true` (`hazard_track_override = 0`) on `!kernels[i].bindings || !kernels[i].bindings->images.empty()` so non-image `imageTableVA` kernels (`uses_buffer_lengths`, `threadgroup_offsets`, `stage_input`, `imageblock_stride`, `uses_logging`) keep full L0 hazard elision, and avoid re-injecting dead `buffer_vas` in `gm_native_append_texture_hazards` when `item.bindingRefs` already populated `bufferRanges`.
+5. **NHWC Conv2D WMMA Defaults (`oc >= 16` Floor & 3-Term Split vs Opt-In 1-Pass BF16)**:
+   - Keep the `oc >= 16` channel floor (`oc = 8` utilizes only `12.5%` of the 64-column N-tile and is slower than scalar FP32 fallback) and default `GARNET_MPS_WMMA=1` to the 3-term zero-mean RNA+trunc BF16 split (`max_err <= 4.3e-5`), with `GARNET_MPS_WMMA=2` available as an opt-in 1-pass BF16 mode for higher throughput when pure BF16 precision is acceptable.
+
+### Rejected / Disproven Hypotheses (Do Not Re-Test)
+- **Enabling `GARNET_NATIVE_LAZY_START_GL2=1` (`allow_lazy_start = true`) by default**:
+  - Disproven on live RX 9060 XT: skipping IB-start `GL2_INV` reproducibly hangs MEC (`r=0 busy=1`) on managed dual-copy (`mdual=1`) compute batches even with `L0_COHERENT` (`CS_PARTIAL_FLUSH + L0_INV`) drain and centralized `sdma_write_gen_` + `gl2ExternalDirtyGen` tracking.
+- **Increasing `COMPUTE_DISPATCH_INTERLEAVE` from `64` to `256`**:
+  - Disproven on live RX 9060 XT: `256` measured measurably slower than `64` in full compute suite A/B runs.
+- **Filtering bound compute slots using pre-specialization `ComputeResources` masks**:
+  - Rejected: pre-specialization masks omit slots referenced only after specialization/pointer-chasing and caused silent buffer retention/hazard loss.
+
+### Consequences
+- Measured live on RX 9060 XT: UMQ IB-end barrier elision reduced `host_barriers` by **`-39.9%`** (`29,058 -> 17,470`), the `untrackedImages` fix eliminated **`100%`** of false `hazard_track_override = 0` command buffers (`244 -> 0`), and pure-native NHWC Conv2D WMMA sustained **`12.69–12.98 TFLOP/s`** CNN FP32 (`max_err = 4.3e-5`) with zero faults (`IRQFaults = 0`).
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
@@ -399,3 +436,4 @@ Live macOS 26.x probing established the exact `MPSMatrixMultiplication` buffer A
 - `2026-12-23`: Added Decision 14 on folding over-range compute ICB slots in the v4 expander.
 - `2026-12-23`: Added Decision 15 on direct and indirect dispatches above the 16-bit workgroup ID, and recorded the RX 9060 XT run of Decision 14.
 - `2026-12-29`: Added Decision 16 recording the pure-native `MPSMatrixMultiplication` FP32 SGEMM / GFX12 WMMA fast path (`9.51` FP32 / `54.62` FP16 / `12.94` CNN FP32 TFLOP/s on RX 9060 XT), pre-scratch private-array unrolling, and disproven Wave32 / Shared-VRAM / PM4 hypotheses.
+- `2026-12-29`: Added Decision 17 recording UMQ IB-end `GL2_WB` elision (`-39.9%` host barriers), `GARNET_NATIVE_LAZY_START_GL2=0` & `GARNET_COMPUTE_INTERLEAVE=64` hardware verdicts, post-NIR `NativeKernelBindings` hazard narrowing, non-image `imageTableVA` hazard fix (`244 -> 0` false overrides), and NHWC Conv2D WMMA defaults.
