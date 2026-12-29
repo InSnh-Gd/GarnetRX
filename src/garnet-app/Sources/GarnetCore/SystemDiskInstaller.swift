@@ -15,6 +15,12 @@ public struct InstallOptions: Sendable {
     public let installMode: OpenCoreInstallMode
     /// Free bytes on the system volume to assume; nil asks the volume.
     public let availableBytes: Int64?
+    /// Explicit non-default override allowing an ad-hoc / unpinned payload in a CA-pinned build.
+    public let allowUntrustedPayload: Bool
+    /// Expected Root CA anchor (defaults to build-time pin; injectable for unit tests).
+    public let expectedRootAnchor: GarnetPinnedRootAnchor?
+    /// Injectable signer-chain verifier hook for unit tests (defaults to Security.framework).
+    public let signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)?
 
     public init(
         installVulkanICD: Bool = true,
@@ -24,7 +30,10 @@ public struct InstallOptions: Sendable {
         selfContainedCLIURL: URL? = nil,
         allowExperimentalNavi48: Bool = false,
         installMode: OpenCoreInstallMode = .auxkc,
-        availableBytes: Int64? = nil
+        availableBytes: Int64? = nil,
+        allowUntrustedPayload: Bool = false,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
     ) {
         self.availableBytes = availableBytes
         self.installVulkanICD = installVulkanICD
@@ -34,6 +43,9 @@ public struct InstallOptions: Sendable {
         self.selfContainedCLIURL = selfContainedCLIURL
         self.allowExperimentalNavi48 = allowExperimentalNavi48
         self.installMode = installMode
+        self.allowUntrustedPayload = allowUntrustedPayload
+        self.expectedRootAnchor = expectedRootAnchor
+        self.signerChainVerifier = signerChainVerifier
     }
 
     public static func resolveInstallVulkanICD(withVulkan: Bool, withoutVulkan: Bool) -> Bool? {
@@ -752,13 +764,21 @@ public enum SystemDiskInstaller {
     public static func install(payloadURL: URL, options: InstallOptions, env: HostEnvironment) throws -> InstallPlanResult {
         let isSandbox = env.sysRoot.path != "/"
         let useSigVerify = options.verifyCodeSignatures
+        let effectiveAnchor: GarnetPinnedRootAnchor? = options.allowUntrustedPayload ? nil : options.expectedRootAnchor
+
+        let bridgedSignerVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = options.signerChainVerifier.map { fn in
+            { try fn($0, $1) }
+        }
 
         let verified: VerifiedPayloadInfo
         do {
             verified = try PayloadVerifier.verify(
                 payloadURL: payloadURL,
                 runner: env.runner,
-                verifyCodeSignatures: useSigVerify
+                verifyCodeSignatures: useSigVerify,
+                expectedRootAnchor: options.expectedRootAnchor,
+                allowUntrustedPayload: options.allowUntrustedPayload,
+                signerChainVerifier: bridgedSignerVerifier
             )
         } catch {
             throw SystemInstallError.payloadInvalid("\(error)")
@@ -1308,12 +1328,38 @@ public enum SystemDiskInstaller {
         guard fm.fileExists(atPath: stagedMetal.path) else {
             throw SystemInstallError.payloadInvalid("GarnetMetal.bundle missing after extracting tarball")
         }
+        try assertNotSymlink(url: stagedMetal)
+        if let metalEnum = fm.enumerator(atPath: stagedMetal.path) {
+            while let rel = metalEnum.nextObject() as? String {
+                try assertNotSymlink(url: stagedMetal.appendingPathComponent(rel))
+            }
+        }
         stripQuarantineXattr(at: stagedMetal)
         try requireReleaseMetalBundle(at: stagedMetal)
         if useSigVerify {
-            let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedMetal.path])
-            if cs.exitCode != 0 {
-                throw SystemInstallError.payloadInvalid("GarnetMetal.bundle code signature failed: \(cs.stderr)")
+            do {
+                try PayloadVerifier.verifySignedBundle(
+                    at: stagedMetal,
+                    runner: env.runner,
+                    expectedRootAnchor: effectiveAnchor,
+                    signerChainVerifier: bridgedSignerVerifier
+                )
+            } catch {
+                throw SystemInstallError.payloadInvalid("GarnetMetal.bundle code signature failed: \(error)")
+            }
+            if effectiveAnchor != nil {
+                for requiredInner in [
+                    "Contents/Resources/libvulkan_radeon.dylib",
+                    "Contents/Resources/libgarnet_m2vrt.dylib"
+                ] {
+                    let innerURL = stagedMetal.appendingPathComponent(requiredInner)
+                    var innerSt = stat()
+                    guard lstat(innerURL.path, &innerSt) == 0, (innerSt.st_mode & S_IFMT) == S_IFREG else {
+                        throw SystemInstallError.payloadInvalid(
+                            "Extracted GarnetMetal.bundle missing required signed inner library: \(requiredInner)"
+                        )
+                    }
+                }
             }
         }
 
@@ -2690,7 +2736,12 @@ public enum SystemDiskInstaller {
         return dst
     }
 
-    public static func exportAnchorInjector(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+    public static func exportAnchorInjector(
+        fromPayload payloadURL: URL,
+        toDestination destDir: URL,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        allowUntrustedPayload: Bool = false
+    ) throws -> URL {
         // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
         try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
         try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
@@ -2699,6 +2750,18 @@ public enum SystemDiskInstaller {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue else {
             throw SystemInstallError.payloadInvalid("optional/GarnetAnchorInjector.kext missing in payload (build with GARNET_SIGN_CA_DIR)")
+        }
+        if let anchor = allowUntrustedPayload ? nil : expectedRootAnchor {
+            do {
+                try PayloadVerifier.verifyAnchorInjectorPlist(
+                    at: src.appendingPathComponent("Contents/Info.plist"),
+                    expectedAnchorID: anchor.anchorID,
+                    expectedSKIDHex: anchor.rootSKIDHex,
+                    expectedRootAnchor: anchor
+                )
+            } catch {
+                throw SystemInstallError.payloadInvalid("\(error)")
+            }
         }
         try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
         let dst = destDir.appendingPathComponent("GarnetAnchorInjector.kext")

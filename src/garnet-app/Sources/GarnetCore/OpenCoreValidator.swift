@@ -2616,6 +2616,14 @@ public enum OpenCoreValidator {
 
         do {
             if mode == .full, let payloadURL {
+                if let pinned = GarnetBuildTrustAnchor.pinnedRoot {
+                    let pciCompatSrc = payloadURL.appendingPathComponent("optional/GarnetPCIBarCompat.kext")
+                    try PayloadVerifier.verifySignedBundle(
+                        at: pciCompatSrc,
+                        runner: ProcessCommandRunner(),
+                        expectedRootAnchor: pinned
+                    )
+                }
                 try recordEFIArtifact(kextsDir.appendingPathComponent("GarnetPCIBarCompat.kext"))
                 let dst = try SystemDiskInstaller.exportPCIBarCompat(fromPayload: payloadURL, toDestination: kextsDir)
                 kextInstalledPath = dst.path
@@ -2647,6 +2655,16 @@ public enum OpenCoreValidator {
             }
 
             if installMode == .bootkc, let gSrc = bootKCGarnetSrc, let hSrc = bootKCHdauSrc, let aSrc = bootKCAccelSrc {
+                if let pinned = GarnetBuildTrustAnchor.pinnedRoot {
+                    let csRunner = ProcessCommandRunner()
+                    for srcKext in [gSrc, hSrc, aSrc] {
+                        try PayloadVerifier.verifySignedBundle(
+                            at: srcKext,
+                            runner: csRunner,
+                            expectedRootAnchor: pinned
+                        )
+                    }
+                }
                 try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
                 let gDst = kextsDir.appendingPathComponent("Garnet.kext")
                 let hDst = kextsDir.appendingPathComponent("GarnetHDAU.kext")
@@ -2683,6 +2701,13 @@ public enum OpenCoreValidator {
             }
 
             if willStageSMCGarnet, let smcSrc = smcGarnetSrc {
+                if let pinned = GarnetBuildTrustAnchor.pinnedRoot {
+                    try PayloadVerifier.verifySignedBundle(
+                        at: smcSrc,
+                        runner: ProcessCommandRunner(),
+                        expectedRootAnchor: pinned
+                    )
+                }
                 try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
                 try recordEFIArtifact(smcInEFI)
                 if fm.fileExists(atPath: smcInEFI.path) { try fm.removeItem(at: smcInEFI) }

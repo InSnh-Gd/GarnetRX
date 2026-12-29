@@ -50,23 +50,7 @@ extension GarnetCLI {
             }
             return report.stateLoadError == nil ? 0 : 1
 
-        case .stage(let configPath, let payloadPath, let useAMFIAnchor, let includeHDAU, let dryRun, let sysRoot, let allowSandboxFlag, let json):
-            let env = buildEnv(sysRoot: sysRoot)
-            let allowSandbox = try resolveMigrateAllowNonRootSandbox(allowSandboxFlag, env: env)
-            let payloadURL = try resolveMigratePayloadURL(explicit: payloadPath)
-            let res = try BootKCMigrationRunner.stageBootKC(
-                configURL: URL(fileURLWithPath: configPath),
-                payloadURL: payloadURL,
-                useAMFIAnchor: useAMFIAnchor,
-                includeOptionalHDAUKext: includeHDAU,
-                dryRun: dryRun,
-                allowNonRootSandbox: allowSandbox,
-                env: env
-            )
-            try emitMigrateResult(res, json: json)
-            return 0
-
-        case .purgeLegacy(let payloadPath, let dryRun, let sysRoot, let noCodesignVerify, let allowSandboxFlag, let json):
+        case .stage(let configPath, let payloadPath, let useAMFIAnchor, let includeHDAU, let dryRun, let sysRoot, let noCodesignVerify, let allowUntrustedPayload, let allowSandboxFlag, let json):
             let env = buildEnv(sysRoot: sysRoot)
             let allowSandbox = try resolveMigrateAllowNonRootSandbox(allowSandboxFlag, env: env)
             let verifySig: Bool
@@ -78,12 +62,46 @@ extension GarnetCLI {
             } else {
                 verifySig = true
             }
+            if allowUntrustedPayload {
+                fputs("WARNING: --allow-untrusted-payload disables pinned Root CA payload trust verification\n", stderr)
+            }
+            let payloadURL = try resolveMigratePayloadURL(explicit: payloadPath)
+            let res = try BootKCMigrationRunner.stageBootKC(
+                configURL: URL(fileURLWithPath: configPath),
+                payloadURL: payloadURL,
+                useAMFIAnchor: useAMFIAnchor,
+                includeOptionalHDAUKext: includeHDAU,
+                dryRun: dryRun,
+                verifyCodeSignatures: verifySig,
+                allowNonRootSandbox: allowSandbox,
+                allowUntrustedPayload: allowUntrustedPayload,
+                env: env
+            )
+            try emitMigrateResult(res, json: json)
+            return 0
+
+        case .purgeLegacy(let payloadPath, let dryRun, let sysRoot, let noCodesignVerify, let allowUntrustedPayload, let allowSandboxFlag, let json):
+            let env = buildEnv(sysRoot: sysRoot)
+            let allowSandbox = try resolveMigrateAllowNonRootSandbox(allowSandboxFlag, env: env)
+            let verifySig: Bool
+            if noCodesignVerify {
+                guard env.sysRoot.path != "/" else {
+                    throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "--no-codesign-verify is forbidden against real / sysroot"])
+                }
+                verifySig = false
+            } else {
+                verifySig = true
+            }
+            if allowUntrustedPayload {
+                fputs("WARNING: --allow-untrusted-payload disables pinned Root CA payload trust verification\n", stderr)
+            }
             let payloadURL = payloadPath.map { URL(fileURLWithPath: $0).standardizedFileURL }
             let res = try BootKCMigrationRunner.verifyAndPurgeLegacy(
                 payloadURL: payloadURL,
                 dryRun: dryRun,
                 verifyCodeSignatures: verifySig,
                 allowNonRootSandbox: allowSandbox,
+                allowUntrustedPayload: allowUntrustedPayload,
                 env: env
             )
             try emitMigrateResult(res, json: json)
@@ -184,8 +202,8 @@ extension GarnetCLI {
     private static func printMigrateBootKCUsage() {
         print("Usage: garnetctl migrate-bootkc <subcommand> [options]")
         print("  status [--config <EFI-or-config.plist>] [--sysroot <dir>] [--json]")
-        print("  stage --config <EFI-or-config.plist> [--payload <dir>] [--no-amfi-anchor] [--with-hdau|--without-hdau] [--dry-run] [--sysroot <dir>] [--json]")
-        print("  purge-legacy [--payload <dir>] [--dry-run] [--sysroot <dir>] [--json]")
+        print("  stage --config <EFI-or-config.plist> [--payload <dir>] [--no-amfi-anchor] [--with-hdau|--without-hdau] [--allow-untrusted-payload] [--dry-run] [--sysroot <dir>] [--json]")
+        print("  purge-legacy [--payload <dir>] [--allow-untrusted-payload] [--dry-run] [--sysroot <dir>] [--json]")
         print("  tighten-sip --config <EFI-or-config.plist> [--dry-run] [--sysroot <dir>] [--json]")
         print("  reset-state [--sysroot <dir>] [--json]")
     }

@@ -951,6 +951,8 @@ EOF
     printf 'ca\n' > "$work/ca-ok.bundle/Contents/MacOS/libgarnetvt.dylib"
     printf 'ca\n' > "$work/ca-ok.bundle/Contents/Resources/libvulkan_radeon.dylib"
     printf 'ca\n' > "$work/ca-ok.bundle/Contents/Resources/libgarnetfx.dylib"
+    mkdir -p "$work/ca-ok.kext/Contents/MacOS"
+    printf 'ca\n' > "$work/ca-ok.kext/Contents/MacOS/Garnet"
     printf 'ca\n' > "$work/ca-tool"
     cat > "$work/mock-ca-codesign" <<'EOF'
 #!/bin/sh
@@ -977,6 +979,11 @@ EOF
     chmod 755 "$work/mock-ca-codesign" "$work/mock-ca-rcodesign"
     CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" verify_ca_signed "$work/ca-tool"
     CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" verify_ca_signed "$work/ca-ok.bundle"
+    CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" verify_ca_signed "$work/ca-ok.kext"
+    if (CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" MOCK_ADHOC_TARGET="ca-ok.kext" \
+        verify_ca_signed "$work/ca-ok.kext") >/dev/null 2>&1; then
+        fail 'verify_ca_signed accepted ad-hoc kext bundle'
+    fi
     if (CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" MOCK_ADHOC_TARGET="ca-tool" \
         verify_ca_signed "$work/ca-tool") >/dev/null 2>&1; then
         fail 'verify_ca_signed accepted ad-hoc standalone binary'
@@ -1724,28 +1731,37 @@ ensure_signed() {
     codesign --force --deep --sign - "$kext" || return 1
     codesign --verify --deep --strict "$kext"
 }
-ensure_signed "$payload/Garnet.kext" || fail 'Cannot sign payload kext: Garnet'
+ensure_kext_signed() {
+    local kext=$1
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$kext" >&2 || return 1
+        verify_ca_signed "$kext" || return 1
+    else
+        ensure_signed "$kext" || return 1
+    fi
+}
+ensure_kext_signed "$payload/Garnet.kext" || fail 'Cannot sign payload kext: Garnet'
 if [ "$GARNET_BUILD_HDAU" = 1 ]; then
-    ensure_signed "$payload/GarnetHDAU.kext" || fail 'Cannot sign payload kext: GarnetHDAU'
+    ensure_kext_signed "$payload/GarnetHDAU.kext" || fail 'Cannot sign payload kext: GarnetHDAU'
     record_input OUTPUT_GARNETHDAU_EXECUTABLE "$payload/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
     record_input OUTPUT_GARNETHDAU_INFO_PLIST "$payload/GarnetHDAU.kext/Contents/Info.plist"
 fi
-ensure_signed "$accel_kext" || fail 'Cannot sign payload kext: GarnetAccel'
+ensure_kext_signed "$accel_kext" || fail 'Cannot sign payload kext: GarnetAccel'
 if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
-    ensure_signed "$payload/optional/bootkc/Garnet.kext" || fail 'Cannot sign BootKC kext: Garnet'
+    ensure_kext_signed "$payload/optional/bootkc/Garnet.kext" || fail 'Cannot sign BootKC kext: Garnet'
     record_input OUTPUT_BOOTKC_GARNET_EXECUTABLE "$payload/optional/bootkc/Garnet.kext/Contents/MacOS/Garnet"
     record_input OUTPUT_BOOTKC_GARNET_INFO_PLIST "$payload/optional/bootkc/Garnet.kext/Contents/Info.plist"
     if [ "$GARNET_BUILD_HDAU" = 1 ]; then
-        ensure_signed "$payload/optional/bootkc/GarnetHDAU.kext" || fail 'Cannot sign BootKC kext: GarnetHDAU'
+        ensure_kext_signed "$payload/optional/bootkc/GarnetHDAU.kext" || fail 'Cannot sign BootKC kext: GarnetHDAU'
         record_input OUTPUT_BOOTKC_GARNETHDAU_EXECUTABLE "$payload/optional/bootkc/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
         record_input OUTPUT_BOOTKC_GARNETHDAU_INFO_PLIST "$payload/optional/bootkc/GarnetHDAU.kext/Contents/Info.plist"
     fi
-    ensure_signed "$payload/optional/bootkc/GarnetAccel.kext" || fail 'Cannot sign BootKC kext: GarnetAccel'
+    ensure_kext_signed "$payload/optional/bootkc/GarnetAccel.kext" || fail 'Cannot sign BootKC kext: GarnetAccel'
     record_input OUTPUT_BOOTKC_GARNETACCEL_EXECUTABLE "$payload/optional/bootkc/GarnetAccel.kext/Contents/MacOS/GarnetAccel"
     record_input OUTPUT_BOOTKC_GARNETACCEL_INFO_PLIST "$payload/optional/bootkc/GarnetAccel.kext/Contents/Info.plist"
 fi
 if [ "$GARNET_BUILD_SMC" = 1 ]; then
-    ensure_signed "$payload/optional/SMCGarnetGPU.kext" || fail 'Cannot sign payload kext: SMCGarnetGPU'
+    ensure_kext_signed "$payload/optional/SMCGarnetGPU.kext" || fail 'Cannot sign payload kext: SMCGarnetGPU'
     record_input OUTPUT_SMCGARNETGPU_EXECUTABLE "$payload/optional/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU"
     record_input OUTPUT_SMCGARNETGPU_INFO_PLIST "$payload/optional/SMCGarnetGPU.kext/Contents/Info.plist"
 fi
@@ -1758,13 +1774,13 @@ if [ "$RDNA4_RELEASE" = 1 ]; then
         [ -d "$variant_kext" ] || continue
         [ "$variant_kext" != "$accel_kext" ] || continue
         check_identity "$variant_kext" org.garnet.accel GarnetAccel
-        ensure_signed "$variant_kext" || fail "Cannot sign payload variant kext: $variant_kext"
+        ensure_kext_signed "$variant_kext" || fail "Cannot sign payload variant kext: $variant_kext"
         python3 "$helper" accel "$variant_kext" >/dev/null \
             || fail "payload variant GarnetAccel.kext has the wrong identity: $variant_kext"
     done
 fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
-    ensure_signed "$payload/optional/GarnetPCIBarCompat.kext" \
+    ensure_kext_signed "$payload/optional/GarnetPCIBarCompat.kext" \
         || fail 'Cannot sign payload kext: GarnetPCIBarCompat'
     python3 "$helper" pcibarcompat "$payload/optional/GarnetPCIBarCompat.kext" \
         > "$work/payload-pcibarcompat-identity.txt" \
@@ -2210,10 +2226,11 @@ fi
     printf 'BUILD_VULKAN_LOADER=%s\n' "$([ -n "$vulkan_loader_lib" ] && printf 1 || printf 0)"
     printf 'BUILD_METAL_SPVCACHE_SOURCE=%s spv=%s meta=%s\n' \
         "$metal_cache" "$metal_spv_count" "$metal_meta_count"
-    printf 'KEXT_SIGNING=strict-verified-after-ad-hoc-fallback\n'
     if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        printf 'KEXT_SIGNING=amfianchor-ca-rcodesign\n'
         printf 'USERSPACE_SIGNING=amfianchor-ca-rcodesign\n'
     else
+        printf 'KEXT_SIGNING=strict-verified-after-ad-hoc-fallback\n'
         printf 'USERSPACE_SIGNING=ad-hoc-amfi-0x80\n'
     fi
     printf 'RADV_INPUT=%s\nXLATE_INPUT=%s\n' "$GARNET_RADV_LIB" "$GARNET_XLATE_LIB"

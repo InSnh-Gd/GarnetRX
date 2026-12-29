@@ -8900,6 +8900,7 @@ struct GarnetCoreTestsRunner {
             try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFXPluginManagerTests(tempRoot: tempRoot)
             try runBootKCMigratorTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runPayloadRootPinTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runChannelReleaseManagerTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFanControlTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runTuningProfileStoreTests(tempRoot: tempRoot) { name, result in check(name, result) }

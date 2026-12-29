@@ -1633,6 +1633,10 @@ class BuildIdentityTests(unittest.TestCase):
             'verify_ca_signed "$payload/optional/opencl/libgarnetopencl.dylib"',
             'verify_ca_signed "$payload/optional/opencl/clspv"',
             'verify_ca_signed "$payload/optional/afmf/libgarnet_afmf_layer.dylib"',
+            'ensure_kext_signed "$payload/Garnet.kext"',
+            'ensure_kext_signed "$payload/optional/bootkc/Garnet.kext"',
+            'ensure_kext_signed "$payload/optional/GarnetPCIBarCompat.kext"',
+            'KEXT_SIGNING=amfianchor-ca-rcodesign',
         ):
             self.assertIn(snippet, build_all, f"build-all.sh missing CA coverage snippet: {snippet}")
 
@@ -1641,6 +1645,8 @@ class BuildIdentityTests(unittest.TestCase):
             'verify_ca_signed_target "$APP_BUILD/Garnet.app"',
             'verify_ca_signed_target "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"',
             'verify_ca_signed_target "$EMBEDDED_APPEX"',
+            '$EMBEDDED_PAYLOAD/Garnet.kext',
+            '$EMBEDDED_PAYLOAD/optional/bootkc/Garnet.kext',
             '$EMBEDDED_PAYLOAD/optional/GarnetDisplayAudio.driver',
             '$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle',
             '$EMBEDDED_PAYLOAD/optional/GarnetZinkGLDriver.bundle',
@@ -1650,6 +1656,7 @@ class BuildIdentityTests(unittest.TestCase):
             '$EMBEDDED_PAYLOAD/garnettest',
             '$EMBEDDED_PAYLOAD/optional/gl',
             'verify_ca_signed_target "$METAL_AUDIT/GarnetMetal.bundle"',
+            'gen_pinned_anchor.py',
         ):
             self.assertIn(snippet, build_dmg, f"build-release-dmg.sh missing CA audit snippet: {snippet}")
 

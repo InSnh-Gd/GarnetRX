@@ -119,6 +119,18 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     done
     command -v "${RCODESIGN:-rcodesign}" >/dev/null 2>&1 \
         || { echo "build-release-dmg.sh: GARNET_SIGN_CA_DIR requires ${RCODESIGN:-rcodesign}" >&2; exit 1; }
+    PINNED_ANCHOR_META=$(python3 -B "$REPO_ROOT/src/garnet-app/scripts/gen_pinned_anchor.py" \
+        --certificate "$GARNET_SIGN_CA_DIR/root.cert.pem" --print-only) \
+        || { echo "build-release-dmg.sh: failed to derive pinned Root CA anchor from $GARNET_SIGN_CA_DIR/root.cert.pem" >&2; exit 1; }
+    PINNED_CA_SKID=$(printf '%s\n' "$PINNED_ANCHOR_META" | awk -F= '$1=="pinned.skid"{print $2; exit}')
+    MANIFEST_ANCHOR_ENABLED=$(awk -F= '$1=="TRUST_ANCHOR_ENABLED"{print $2; exit}' "$MANIFEST")
+    MANIFEST_ANCHOR_SKID=$(awk -F= '$1=="TRUST_ANCHOR_SKID"{print $2; exit}' "$MANIFEST")
+    if [ "$MANIFEST_ANCHOR_ENABLED" = "1" ]; then
+        if [ -z "$PINNED_CA_SKID" ] || [ "$PINNED_CA_SKID" != "$MANIFEST_ANCHOR_SKID" ]; then
+            echo "build-release-dmg.sh: GARNET_SIGN_CA_DIR Root CA SKID ($PINNED_CA_SKID) does not match payload MANIFEST.txt TRUST_ANCHOR_SKID ($MANIFEST_ANCHOR_SKID)" >&2
+            exit 1
+        fi
+    fi
 elif [ "$(awk -F= '$1=="TRUST_ANCHOR_ENABLED"{print $2; exit}' "$MANIFEST")" = "1" ]; then
     echo "build-release-dmg: WARNING: payload has TRUST_ANCHOR_ENABLED=1 but GARNET_SIGN_CA_DIR is unset; Garnet.app and garnetctl will be ad-hoc signed." >&2
 fi
@@ -232,11 +244,22 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         done < <(LC_ALL=C find "$EMBEDDED_PAYLOAD/optional/gl" -maxdepth 1 -type f -name '*.dylib' -print0)
     fi
     for shipped_bundle in \
+        "$EMBEDDED_PAYLOAD/Garnet.kext" \
+        "$EMBEDDED_PAYLOAD/GarnetHDAU.kext" \
+        "$EMBEDDED_PAYLOAD/optional/GarnetPCIBarCompat.kext" \
+        "$EMBEDDED_PAYLOAD/optional/SMCGarnetGPU.kext" \
+        "$EMBEDDED_PAYLOAD/optional/bootkc/Garnet.kext" \
+        "$EMBEDDED_PAYLOAD/optional/bootkc/GarnetHDAU.kext" \
+        "$EMBEDDED_PAYLOAD/optional/bootkc/GarnetAccel.kext" \
         "$EMBEDDED_PAYLOAD/optional/GarnetDisplayAudio.driver" \
         "$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle" \
         "$EMBEDDED_PAYLOAD/optional/GarnetZinkGLDriver.bundle"; do
         [ -d "$shipped_bundle" ] && [ ! -L "$shipped_bundle" ] || continue
         verify_ca_signed_target "$shipped_bundle"
+    done
+    for variant_kext in "$EMBEDDED_PAYLOAD"/variants/*/GarnetAccel.kext; do
+        [ -d "$variant_kext" ] && [ ! -L "$variant_kext" ] || continue
+        verify_ca_signed_target "$variant_kext"
     done
     if [ -f "$EMBEDDED_PAYLOAD/GarnetMetal.bundle.tar" ]; then
         METAL_AUDIT="$STAGE/ca-audit-metal"
