@@ -62,26 +62,6 @@ struct ComputeResources {
     }
 };
 
-/* Return the exact buffer slot bitmask used by a compute kernel, or fail closed
- * (out_filter_active = false, mask = 0xFFFFFFFFu) when argument buffers, resource
- * heaps, raw pointers, stage-in, or missing bindings could alias arbitrary slots. */
-inline uint32_t compute_active_buffer_slot_mask(const ComputeResources &resources,
-                                                bool uses_heap,
-                                                bool reads_pointers,
-                                                bool writes_pointers,
-                                                bool stage_input,
-                                                bool has_bindings,
-                                                bool &out_filter_active) {
-    if (!has_bindings || resources.hasArgumentBuffer || resources.unsupported ||
-        uses_heap || reads_pointers || writes_pointers || stage_input) {
-        out_filter_active = false;
-        return 0xFFFFFFFFu;
-    }
-    out_filter_active = true;
-    return resources.bufferReadOnlyMask | resources.bufferWriteMask |
-           resources.tensors.mask | resources.dynamicStrideMask;
-}
-
 // The runner's compact slots only contain buffer VAs and dispatch dimensions.
 // Image kernels use a separate immutable table, including the inline sampler area.
 struct ComputeImageTable {

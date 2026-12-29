@@ -810,11 +810,6 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                   GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
     item.bindingRefs.reserve(_maxBoundSlotPlusOne);
     item.bufferRanges.reserve(_maxBoundSlotPlusOne);
-    bool filterSlots = false;
-    const uint32_t usedBufMask = gm::native::mtl::compute_active_buffer_slot_mask(
-        resources, bindings && bindings->uses_heap, bindings && bindings->reads_pointers,
-        bindings && bindings->writes_pointers, bindings && bindings->stage_input,
-        bindings != nullptr, filterSlots);
     uint32_t tensorMask = 0;
     for (uint32_t i = 0u; i < _maxBoundSlotPlusOne; ++i) {
         const uint64_t tensor = _slots[i].tensorVA;
@@ -824,8 +819,6 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                    ? GM_NATIVE_HAZARD_ACCESS_READ
                                    : (GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
         item.bufferAccessFlags[i] = flags;
-        const bool slotUsed = !filterSlots || (i < 32u && (usedBufMask & (1u << i)) != 0u);
-        if (!slotUsed) continue;
         if (_slots[i].backingBaseVA != 0ull) {
             item.bindingRefs.push_back(
                 {_slots[i].backingBaseVA, _slots[i].backingOffset, _slots[i].backingSpan});

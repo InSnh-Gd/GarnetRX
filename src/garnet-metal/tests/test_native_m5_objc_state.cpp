@@ -667,27 +667,6 @@ static void test_inline_commit_and_shared_write_detection() {
     assert(native_compute_buffer_may_write(kBase, kLen, vas, 2u, flags_rw, 2u, nullptr, 0u));
     assert(native_compute_buffer_may_write(kBase, kLen, vas, 2u, nullptr, 0u, nullptr, 0u));
 
-    /* Active buffer slot filter: stale unused slots are excluded; argbuf/heap/ptrs/stage_in fail closed. */
-    ComputeResources cr{};
-    cr.bufferReadOnlyMask = (1u << 0);
-    cr.bufferWriteMask = (1u << 2);
-    bool filterActive = false;
-    uint32_t mask = compute_active_buffer_slot_mask(cr, false, false, false, false, true, filterActive);
-    assert(filterActive && mask == ((1u << 0) | (1u << 2)));
-    assert((mask & (1u << 1)) == 0u); /* stale slot 1 excluded */
-    /* Pure texture kernel with 0 buffer slots filters out all stale buffer slots. */
-    ComputeResources texOnly{};
-    mask = compute_active_buffer_slot_mask(texOnly, false, false, false, false, true, filterActive);
-    assert(filterActive && mask == 0u);
-    /* Fail-closed cases: heap, pointers, argbuf, stage_in, missing bindings. */
-    assert(compute_active_buffer_slot_mask(cr, true, false, false, false, true, filterActive) == 0xFFFFFFFFu && !filterActive);
-    assert(compute_active_buffer_slot_mask(cr, false, true, false, false, true, filterActive) == 0xFFFFFFFFu && !filterActive);
-    assert(compute_active_buffer_slot_mask(cr, false, false, true, false, true, filterActive) == 0xFFFFFFFFu && !filterActive);
-    assert(compute_active_buffer_slot_mask(cr, false, false, false, true, true, filterActive) == 0xFFFFFFFFu && !filterActive);
-    assert(compute_active_buffer_slot_mask(cr, false, false, false, false, false, filterActive) == 0xFFFFFFFFu && !filterActive);
-    cr.hasArgumentBuffer = true;
-    assert(compute_active_buffer_slot_mask(cr, false, false, false, false, true, filterActive) == 0xFFFFFFFFu && !filterActive);
-
     /* Compact ComputeImageTable sizing: 2-tex no-sampler shrinks 5632B -> 1280B; samplers/full stays 5632B. */
     assert(ComputeImageTable::compactSizeBytes(1u, true, false, false, false) == 1280u);
     assert(ComputeImageTable::compactSizeBytes(0u, false, false, false, false) == 1024u);

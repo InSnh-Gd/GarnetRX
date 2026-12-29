@@ -354,7 +354,7 @@ inline void maybe_trace_compute_gl2_submit(
     }();
     if (!kTrace) return;
     const uint32_t seqLo = static_cast<uint32_t>(seq & 0xFFFFFFFFull);
-    if (seqLo < 0x188u || seqLo > 0x1a8u) return;
+    if (seqLo < 0x120u || seqLo > 0x1b0u) return;
     const int extDirty = (in.synced_external_gen < in.external_dirty_gen) ? 1 : 0;
     std::fprintf(stderr,
                  "[garnet-gl2] seq=0x%llx skip_start=%d skip_end=%d has_cpu_r=%d has_cpu_w=%d "
@@ -382,7 +382,7 @@ inline void maybe_trace_compute_gl2_detail(
     }();
     if (!kTrace) return;
     const uint32_t seqLo = static_cast<uint32_t>(seq & 0xFFFFFFFFull);
-    if (seqLo < 0x19au || seqLo > 0x1a5u) return;
+    if (seqLo < 0x120u || seqLo > 0x1b0u) return;
     for (size_t i = 0u; i < dispatches.size(); ++i) {
         const auto &item = dispatches[i];
         const char *fn = (i < kernels.size() && !kernels[i].name.empty())
