@@ -345,6 +345,10 @@ static void test_route_policy(void) {
            GARNET_AVD_ROUTE_REJECT);
     assert(garnet_avd_classify_route(GARNET_AVD_DOMAIN_DECODE, GARNET_AVD_DEC_JPEG, true) ==
            GARNET_AVD_ROUTE_REJECT);
+    assert(garnet_avd_classify_route_ex(GARNET_AVD_DOMAIN_DECODE, GARNET_AVD_DEC_JPEG, false, false) ==
+           GARNET_AVD_ROUTE_REJECT);
+    assert(garnet_avd_classify_route_ex(GARNET_AVD_DOMAIN_DECODE, GARNET_AVD_DEC_JPEG, false, true) ==
+           GARNET_AVD_ROUTE_JPEG_DECODE);
 
     /* Encode (domain=0x20, H.264=0x800, HEVC=0x1000) gated strictly behind allowEncode. */
     assert(garnet_avd_classify_route(GARNET_AVD_DOMAIN_ENCODE, GARNET_AVD_ENC_H264, false) ==

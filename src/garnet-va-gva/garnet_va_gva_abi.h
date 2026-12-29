@@ -235,6 +235,7 @@ enum garnet_avd_route {
     GARNET_AVD_ROUTE_HEVC_ENCODE,
     GARNET_AVD_ROUTE_NV12_POSTPROC,
     GARNET_AVD_ROUTE_CLEAR_CHAIN,
+    GARNET_AVD_ROUTE_JPEG_DECODE,
 };
 
 struct garnet_avd_accelerator;
@@ -614,13 +615,15 @@ static inline bool garnet_avd_surface_pool_type_valid(uint32_t poolType) {
  * command submission so AV1/VP9 remain on MediaExtension + libgarnetvt and
  * DRM paths fail closed.
  */
-static inline enum garnet_avd_route garnet_avd_classify_route(uint32_t domain,
-                                                              uint64_t funcBit,
-                                                              bool allowEncode) {
+static inline enum garnet_avd_route garnet_avd_classify_route_ex(uint32_t domain,
+                                                                 uint64_t funcBit,
+                                                                 bool allowEncode,
+                                                                 bool allowJpeg) {
     switch (domain) {
     case GARNET_AVD_DOMAIN_DECODE:
         if (funcBit == GARNET_AVD_DEC_H264) return GARNET_AVD_ROUTE_H264_DECODE;
         if (funcBit == GARNET_AVD_DEC_HEVC) return GARNET_AVD_ROUTE_HEVC_DECODE;
+        if (allowJpeg && funcBit == GARNET_AVD_DEC_JPEG) return GARNET_AVD_ROUTE_JPEG_DECODE;
         return GARNET_AVD_ROUTE_REJECT;
     case GARNET_AVD_DOMAIN_GFX_POSTPROC:
         if (funcBit == GARNET_AVD_GFX_PP_CONVERT) {
@@ -640,6 +643,12 @@ static inline enum garnet_avd_route garnet_avd_classify_route(uint32_t domain,
     default:
         return GARNET_AVD_ROUTE_REJECT;
     }
+}
+
+static inline enum garnet_avd_route garnet_avd_classify_route(uint32_t domain,
+                                                              uint64_t funcBit,
+                                                              bool allowEncode) {
+    return garnet_avd_classify_route_ex(domain, funcBit, allowEncode, false);
 }
 
 /*

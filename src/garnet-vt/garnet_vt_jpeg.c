@@ -102,3 +102,89 @@ enum garnet_vt_jpeg_status garnet_vt_jpeg_prepare_decode(
                                    GARNET_VT_JPEG_MAX_IB_DWORDS,
                                    &outSubmit->ibDwords);
 }
+
+void garnet_vt_jpeg_session_init(struct garnet_vt_jpeg_session *sess,
+                                 const struct garnet_vt_jpeg_hw_ops *ops,
+                                 uint64_t timeoutNs) {
+    if (!sess) return;
+    memset(sess, 0, sizeof(*sess));
+    if (ops) sess->ops = *ops;
+    sess->timeoutNs = (timeoutNs != 0ull) ? timeoutNs : 2000000000ull;
+}
+
+enum garnet_vt_jpeg_status garnet_vt_jpeg_session_decode(
+    struct garnet_vt_jpeg_session *sess,
+    const uint8_t *bitstream, size_t bitstreamBytes,
+    bool allowDefaultHuffman,
+    enum garnet_vt_jpeg_output_format outFmt,
+    uint32_t swizzleMode,
+    const struct garnet_vt_jpeg_roi *crop,
+    uint64_t outputVa,
+    uint8_t *scratchBuf, size_t scratchCap,
+    struct garnet_vt_jpeg_submit_plan *outPlan) {
+    if (!sess || !bitstream || bitstreamBytes == 0u || outputVa == 0ull || (outputVa & 255ull) != 0ull) {
+        if (sess) ++sess->rejectedFrames;
+        return GARNET_VT_JPEG_ERR_INVALID_ARG;
+    }
+    if (!sess->ops.is_available || !sess->ops.upload_bitstream ||
+        !sess->ops.submit_ib || !sess->ops.wait_seq ||
+        !sess->ops.is_available(sess->ops.ctx)) {
+        ++sess->rejectedFrames;
+        return GARNET_VT_JPEG_ERR_HW_UNAVAILABLE;
+    }
+
+    struct garnet_vt_jpeg_info parsed;
+    enum garnet_vt_jpeg_status st =
+        garnet_vt_jpeg_parse(bitstream, bitstreamBytes, allowDefaultHuffman, &parsed);
+    if (st != GARNET_VT_JPEG_OK) {
+        ++sess->rejectedFrames;
+        return st;
+    }
+
+    const uint8_t *uploadSrc = bitstream;
+    size_t uploadBytes = parsed.totalFrameBytes;
+    if (parsed.usesDefaultHuffman) {
+        if (!scratchBuf || scratchCap < parsed.totalFrameBytes + GARNET_VT_JPEG_ANNEX_K_DHT_BYTES) {
+            ++sess->rejectedFrames;
+            return GARNET_VT_JPEG_ERR_OVERFLOW;
+        }
+        st = garnet_vt_jpeg_inject_default_huffman(
+            bitstream, bitstreamBytes, scratchBuf, scratchCap, &uploadBytes);
+        if (st != GARNET_VT_JPEG_OK) {
+            ++sess->rejectedFrames;
+            return st;
+        }
+        uploadSrc = scratchBuf;
+        ++sess->huffmanInjectedFrames;
+    }
+
+    uint64_t bsVa = 0ull;
+    if (!sess->ops.upload_bitstream(sess->ops.ctx, uploadSrc, uploadBytes, &bsVa) ||
+        bsVa == 0ull || (bsVa & 3ull) != 0ull) {
+        ++sess->rejectedFrames;
+        return GARNET_VT_JPEG_ERR_INVALID_ARG;
+    }
+
+    struct garnet_vt_jpeg_submit_plan localPlan;
+    struct garnet_vt_jpeg_submit_plan *plan = outPlan ? outPlan : &localPlan;
+    st = garnet_vt_jpeg_prepare_decode(uploadSrc, uploadBytes, false, outFmt,
+                                       swizzleMode, crop, bsVa, outputVa, plan);
+    if (st != GARNET_VT_JPEG_OK) {
+        ++sess->rejectedFrames;
+        return st;
+    }
+
+    uint64_t seq = 0ull;
+    if (!sess->ops.submit_ib(sess->ops.ctx, GARNET_VT_JPEG_HW_IP,
+                             plan->ibWords, plan->ibDwords, &seq)) {
+        ++sess->rejectedFrames;
+        return GARNET_VT_JPEG_ERR_HW_UNAVAILABLE;
+    }
+    ++sess->submittedFrames;
+
+    if (!sess->ops.wait_seq(sess->ops.ctx, seq, sess->timeoutNs)) {
+        return GARNET_VT_JPEG_ERR_HW_UNAVAILABLE;
+    }
+    ++sess->completedFrames;
+    return GARNET_VT_JPEG_OK;
+}

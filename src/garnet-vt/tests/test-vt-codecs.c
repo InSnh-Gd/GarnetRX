@@ -2762,6 +2762,46 @@ static size_t build_synthetic_jpeg(uint8_t *buf, size_t cap,
     return p;
 }
 
+struct mock_jpeg_hw_ctx {
+    bool available;
+    bool submitOk;
+    bool waitOk;
+    uint32_t lastHwIp;
+    size_t lastIbDwords;
+    size_t lastUploadBytes;
+    uint64_t nextSeq;
+    uint64_t lastWaitedSeq;
+};
+
+static bool mock_jpeg_is_available(void *ctx) {
+    return ((struct mock_jpeg_hw_ctx *)ctx)->available;
+}
+
+static bool mock_jpeg_upload(void *ctx, const uint8_t *data, size_t bytes, uint64_t *outVa) {
+    struct mock_jpeg_hw_ctx *hw = (struct mock_jpeg_hw_ctx *)ctx;
+    if (!data || bytes == 0u || !outVa) return false;
+    hw->lastUploadBytes = bytes;
+    *outVa = 0x100000ull;
+    return true;
+}
+
+static bool mock_jpeg_submit(void *ctx, uint32_t hwIp, const uint32_t *ibWords,
+                             size_t ibDwords, uint64_t *outSeq) {
+    struct mock_jpeg_hw_ctx *hw = (struct mock_jpeg_hw_ctx *)ctx;
+    if (!ibWords || ibDwords == 0u || !outSeq || !hw->submitOk) return false;
+    hw->lastHwIp = hwIp;
+    hw->lastIbDwords = ibDwords;
+    *outSeq = ++hw->nextSeq;
+    return true;
+}
+
+static bool mock_jpeg_wait(void *ctx, uint64_t seq, uint64_t timeoutNs) {
+    struct mock_jpeg_hw_ctx *hw = (struct mock_jpeg_hw_ctx *)ctx;
+    (void)timeoutNs;
+    hw->lastWaitedSeq = seq;
+    return hw->waitOk;
+}
+
 static void test_vcn5_jpeg_parser_planner_and_fuzz(void) {
     uint8_t jpg[1024];
     struct garnet_vt_jpeg_submit_plan sub;
@@ -2890,6 +2930,50 @@ static void test_vcn5_jpeg_parser_planner_and_fuzz(void) {
             assert(fuzzInfo.totalFrameBytes <= len);
         }
     }
+
+    /* 5. End-to-end session decode dispatch targeting RDNA4N_HW_IP_VCN_JPEG */
+    struct mock_jpeg_hw_ctx hw = { true, true, true, 0u, 0u, 0u, 10ull, 0ull };
+    const struct garnet_vt_jpeg_hw_ops ops = {
+        .ctx = &hw,
+        .is_available = mock_jpeg_is_available,
+        .upload_bitstream = mock_jpeg_upload,
+        .submit_ib = mock_jpeg_submit,
+        .wait_seq = mock_jpeg_wait,
+    };
+    struct garnet_vt_jpeg_session sess;
+    garnet_vt_jpeg_session_init(&sess, &ops, 500000000ull);
+
+    /* Valid 4:2:0 frame dispatches to GARNET_VT_JPEG_HW_IP and waits on seq */
+    len = build_synthetic_jpeg(jpg, sizeof(jpg), 1920, 1080, 3, 2, 2, true, false, false);
+    assert(garnet_vt_jpeg_session_decode(&sess, jpg, len, false, GARNET_VT_JPEG_FMT_NATIVE_YUV,
+                                         GARNET_JPEG5_SWIZZLE_LINEAR, NULL, 0x400000ull,
+                                         NULL, 0u, &sub) == GARNET_VT_JPEG_OK);
+    assert(hw.lastHwIp == GARNET_VT_JPEG_HW_IP && hw.lastIbDwords == sub.ibDwords &&
+           hw.lastWaitedSeq == 11ull && sess.submittedFrames == 1ull && sess.completedFrames == 1ull);
+
+    /* MJPEG without DHT injects Annex K into scratch buffer before upload */
+    len = build_synthetic_jpeg(jpg, sizeof(jpg), 1280, 720, 3, 2, 2, false, false, false);
+    uint8_t scratch[2048];
+    assert(garnet_vt_jpeg_session_decode(&sess, jpg, len, true, GARNET_VT_JPEG_FMT_NATIVE_YUV,
+                                         GARNET_JPEG5_SWIZZLE_LINEAR, NULL, 0x400000ull,
+                                         scratch, sizeof(scratch), &sub) == GARNET_VT_JPEG_OK);
+    assert(hw.lastUploadBytes == len + GARNET_VT_JPEG_ANNEX_K_DHT_BYTES &&
+           sess.huffmanInjectedFrames == 1ull && sess.completedFrames == 2ull);
+
+    /* Fail closed on unaligned output VA, unavailable hardware, or submit error */
+    assert(garnet_vt_jpeg_session_decode(&sess, jpg, len, true, GARNET_VT_JPEG_FMT_NATIVE_YUV,
+                                         GARNET_JPEG5_SWIZZLE_LINEAR, NULL, 0x400004ull,
+                                         scratch, sizeof(scratch), &sub) == GARNET_VT_JPEG_ERR_INVALID_ARG);
+    hw.available = false;
+    assert(garnet_vt_jpeg_session_decode(&sess, jpg, len, true, GARNET_VT_JPEG_FMT_NATIVE_YUV,
+                                         GARNET_JPEG5_SWIZZLE_LINEAR, NULL, 0x400000ull,
+                                         scratch, sizeof(scratch), &sub) == GARNET_VT_JPEG_ERR_HW_UNAVAILABLE);
+    hw.available = true;
+    hw.submitOk = false;
+    assert(garnet_vt_jpeg_session_decode(&sess, jpg, len, true, GARNET_VT_JPEG_FMT_NATIVE_YUV,
+                                         GARNET_JPEG5_SWIZZLE_LINEAR, NULL, 0x400000ull,
+                                         scratch, sizeof(scratch), &sub) == GARNET_VT_JPEG_ERR_HW_UNAVAILABLE);
+    assert(sess.rejectedFrames == 3ull && sess.completedFrames == 2ull);
 }
 
 static size_t build_av1_frame_obu_hidden(uint8_t *out, size_t cap, bool keyFrame, bool showFrame,

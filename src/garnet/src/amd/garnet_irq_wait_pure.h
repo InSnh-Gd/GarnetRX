@@ -75,8 +75,13 @@ constexpr bool should_wake_on_iv(uint8_t srcId) {
     return srcId == 181u || srcId == 0u || (srcId >= 183u && srcId <= 185u);
 }
 
+constexpr bool should_wake_on_jpeg_iv(uint8_t clientId, uint8_t srcId) {
+    return srcId == 153u && (clientId == 0x10u || clientId == 0x0eu);
+}
+
 constexpr bool should_wake_on_vcn_iv(uint8_t clientId, uint8_t srcId) {
-    return srcId == 119u && (clientId == 0x10u || clientId == 0x0eu);
+    return (srcId == 119u && (clientId == 0x10u || clientId == 0x0eu)) ||
+           should_wake_on_jpeg_iv(clientId, srcId);
 }
 
 // SDMA fence trap of either engine: retires async copies and lets queued timeline jobs run.

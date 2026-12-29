@@ -27,6 +27,23 @@ bool JpegRingPackets::nop() {
     return true;
 }
 
+bool JpegRingPackets::indirectBuffer(uint32_t vmid, uint64_t ibVa, uint32_t ibDwords) {
+    if (vmid > 15u || ibVa == 0ull || (ibVa & 3ull) != 0ull ||
+        ibDwords == 0u || ibDwords > GARNET_JPEG5_MAX_IB_DWORDS ||
+        used_ + 8u > capacity_) {
+        return false;
+    }
+    const size_t saved = used_;
+    if (!regWrite(GARNET_JPEG5_MM_LMI_JRBC_IB_VMID, vmid) ||
+        !regWrite(GARNET_JPEG5_MM_LMI_JRBC_IB_BAR_LO, static_cast<uint32_t>(ibVa)) ||
+        !regWrite(GARNET_JPEG5_MM_LMI_JRBC_IB_BAR_HI, static_cast<uint32_t>(ibVa >> 32)) ||
+        !regWrite(GARNET_JPEG5_MM_JRBC_RB_SIZE, ibDwords)) {
+        used_ = saved;
+        return false;
+    }
+    return true;
+}
+
 bool JpegRingPackets::fence(uint32_t lmiExtRegLo, uint32_t lmiExtRegHi, uint32_t fenceReg,
                             uint32_t trapReg, uint64_t fenceVa, uint32_t seq) {
     if (fenceVa == 0 || (fenceVa & 3ull) != 0 || used_ + 8 > capacity_) return false;
@@ -37,6 +54,14 @@ bool JpegRingPackets::fence(uint32_t lmiExtRegLo, uint32_t lmiExtRegHi, uint32_t
         !regWrite(trapReg, 0u)) {
         used_ = saved;
         return false;
+    }
+    return true;
+}
+
+bool JpegRingPackets::padTo(size_t targetDwords) {
+    if (!buffer_ || targetDwords > capacity_ || used_ > targetDwords) return false;
+    while (used_ < targetDwords) {
+        if (!nop()) return false;
     }
     return true;
 }
@@ -391,6 +416,32 @@ size_t stage_jpeg5_ib(const amdgpu::vcn5::IbRange &range,
         return 0;
     }
     return dwords;
+}
+
+bool build_jpeg5_ring_submission(uint32_t vmid, uint64_t ibVa, uint32_t ibDwords,
+                                 uint64_t fenceVa, uint32_t seq,
+                                 uint32_t (&outBlock)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]) {
+    memset(outBlock, 0, sizeof(outBlock));
+    JpegRingPackets pkts(outBlock, GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
+    return pkts.indirectBuffer(vmid, ibVa, ibDwords) &&
+           pkts.fence(GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_LO,
+                      GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_HI,
+                      GARNET_JPEG5_MM_JRBC_RB_FENCE_DATA,
+                      GARNET_JPEG5_MM_JPEG_TRAP,
+                      fenceVa, seq) &&
+           pkts.padTo(GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
+}
+
+bool build_jpeg5_fence_probe(uint64_t fenceVa, uint32_t seq,
+                             uint32_t (&outBlock)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]) {
+    memset(outBlock, 0, sizeof(outBlock));
+    JpegRingPackets pkts(outBlock, GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
+    return pkts.fence(GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_LO,
+                      GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_HI,
+                      GARNET_JPEG5_MM_JRBC_RB_FENCE_DATA,
+                      GARNET_JPEG5_MM_JPEG_TRAP,
+                      fenceVa, seq) &&
+           pkts.padTo(GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
 }
 
 } // namespace amdgpu::jpeg5

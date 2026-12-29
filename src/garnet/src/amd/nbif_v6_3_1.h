@@ -183,6 +183,10 @@ constexpr uint32_t nbif_vcn_doorbell(uint32_t instance) {
     return 0x312u + 8u * instance;
 }
 
+constexpr uint32_t nbif_jpeg_doorbell(uint32_t instance) {
+    return 0x314u + 8u * instance;
+}
+
 kern_return_t nbif_v6_3_1_enable_doorbell_aperture(DeviceContext &dev, bool enable);
 kern_return_t nbif_v6_3_1_enable_doorbell_selfring_aperture(DeviceContext &dev,
                                                             bool enable,

@@ -2,6 +2,8 @@
 #include <cstring>
 
 #include "garnet_jpeg_v5.h"
+#include "garnet_irq_wait_pure.h"
+#include "garnet_submit_pure.h"
 #include "garnet_vt_jpeg_pure.h"
 
 namespace {
@@ -230,11 +232,107 @@ bool testKernelIbValidation() {
     return ok;
 }
 
+bool testJrbcBringupPowerGatingAndAbi() {
+    bool ok = true;
+
+    // 1. VRAM layout & doorbell control
+    garnet_jpeg5_vram_layout_t lay {};
+    ok &= check(garnet_jpeg5_make_vram_layout(0x100000ull, GARNET_JPEG5_VRAM_BYTES, &lay) == 1 &&
+                lay.ring == 0x100000ull &&
+                lay.fence == 0x100000ull + GARNET_JPEG5_RING_BYTES &&
+                lay.scratch == lay.fence + GARNET_JPEG5_FENCE_BYTES,
+                "JPEG 5.0 VRAM layout packs ring/fence/scratch cleanly");
+    ok &= check(garnet_jpeg5_make_vram_layout(0x100004ull, GARNET_JPEG5_VRAM_BYTES, &lay) == 0,
+                "JPEG 5.0 VRAM layout rejects unaligned base");
+    ok &= check(garnet_jpeg5_doorbell_ctrl(0x314u) == ((0x314u << 2) | GARNET_JPEG5_DOORBELL_ENABLE),
+                "JPEG 5.0 doorbell control encodes index and enable bit");
+
+    // 2. JRBC ring submission block & fence probe
+    uint32_t block[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS] {};
+    ok &= check(amdgpu::jpeg5::build_jpeg5_ring_submission(8u, 0x200000ull, 64u, lay.fence, 1u, block) &&
+                block[0] == GARNET_JPEG5_PKTJ_ENCODE(GARNET_JPEG5_MM_LMI_JRBC_IB_VMID,
+                                                     GARNET_JPEG5_PKTJ_COND0,
+                                                     GARNET_JPEG5_PKTJ_TYPE0) &&
+                block[1] == 8u &&
+                block[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS - 1] ==
+                    GARNET_JPEG5_PKTJ_ENCODE(0u, 0u, GARNET_JPEG5_PKTJ_TYPE2),
+                "build_jpeg5_ring_submission encodes VMID, IB, fence, trap, and NOP padding");
+    ok &= check(!amdgpu::jpeg5::build_jpeg5_ring_submission(16u, 0x200000ull, 64u, lay.fence, 1u, block),
+                "build_jpeg5_ring_submission rejects out-of-range VMID");
+    ok &= check(amdgpu::jpeg5::build_jpeg5_fence_probe(lay.fence, 1u, block),
+                "build_jpeg5_fence_probe packs boot fence probe cleanly");
+
+    // 3. Refcounted SMU PowerUpJpeg (0x2C) / PowerDownJpeg (0x2D) state machine
+    garnet_jpeg_pg_state_t pg {};
+    garnet_jpeg_pg_init(&pg);
+    int needUp = 0;
+    ok &= check(garnet_jpeg_pg_acquire(&pg, &needUp) == 1 && needUp == 1 && pg.refcount == 0u,
+                "first JPEG acquire requests SMU PowerUpJpeg");
+    garnet_jpeg_pg_commit_powerup(&pg, 1);
+    ok &= check(pg.powered == 1u && pg.refcount == 1u && pg.power_up_count == 1u,
+                "PowerUpJpeg commit sets powered=1 and refcount=1");
+    ok &= check(garnet_jpeg_pg_acquire(&pg, &needUp) == 1 && needUp == 0 && pg.refcount == 2u,
+                "second concurrent JPEG acquire reuses power without duplicate SMU msg");
+    garnet_jpeg_pg_release(&pg, 1000ull, 500ull);
+    ok &= check(pg.refcount == 1u && pg.idle_deadline == 0ull,
+                "releasing 1 of 2 refs does not arm idle power-down");
+    garnet_jpeg_pg_release(&pg, 1000ull, 500ull);
+    ok &= check(pg.refcount == 0u && pg.idle_deadline == 1500ull,
+                "releasing last ref arms idle power-down deadline");
+    ok &= check(garnet_jpeg_pg_idle_ready(&pg, 1499ull, 5u, 5u) == 0 &&
+                garnet_jpeg_pg_idle_ready(&pg, 1500ull, 4u, 5u) == 0 &&
+                garnet_jpeg_pg_idle_ready(&pg, 1500ull, 5u, 5u) == 1,
+                "idle power-down fires only after deadline and fence retirement");
+    garnet_jpeg_pg_commit_powerdown(&pg, 1);
+    ok &= check(pg.powered == 0u && pg.power_down_count == 1u,
+                "PowerDownJpeg commit clears powered and increments counter");
+    garnet_jpeg_pg_suspend(&pg);
+    ok &= check(garnet_jpeg_pg_acquire(&pg, &needUp) == 0,
+                "JPEG acquire fails closed while suspended");
+    garnet_jpeg_pg_resume(&pg, 1);
+    ok &= check(garnet_jpeg_pg_acquire(&pg, &needUp) == 1 && needUp == 1,
+                "JPEG acquire after S3 hwReset re-requests PowerUpJpeg");
+
+    // 4. RDNA4N_HW_IP_VCN_JPEG submit/wait ABI & IH wakeup
+    const uint64_t jseq = rdna4native::s1c::seq_with_jpeg(17ull);
+    ok &= check(rdna4native::s1c::seq_is_jpeg(jseq) &&
+                !rdna4native::s1c::seq_is_vcn(jseq) &&
+                !rdna4native::s1c::seq_is_compute(jseq) &&
+                rdna4native::s1c::seq_tags_valid(jseq) &&
+                rdna4native::s1c::seq_raw(jseq) == 17ull &&
+                rdna4native::s1c::seq_ring_index(jseq) == 3u,
+                "RDNA4N_SEQ_RING_JPEG tagging is disjoint from GFX/Compute/VCN");
+    ok &= check(!rdna4native::s1c::seq_tags_valid(RDNA4N_SEQ_RING_JPEG | RDNA4N_SEQ_RING_VCN),
+                "combined JPEG+VCN seq tag rejected");
+    ok &= check(rdna4native::irqwait::should_wake_on_jpeg_iv(0x10u, GARNET_JPEG5_IH_SRCID_DECODE) &&
+                rdna4native::irqwait::should_wake_on_vcn_iv(0x0eu, GARNET_JPEG5_IH_SRCID_DECODE) &&
+                !rdna4native::irqwait::should_wake_on_jpeg_iv(0x14u, GARNET_JPEG5_IH_SRCID_DECODE),
+                "IH VCN0/VCN1 JPEG decode trap (src 153) wakes waiters");
+
+    struct {
+        rdna4n_cs_in hdr;
+        rdna4n_cs_ib ib;
+    } cs {};
+    cs.hdr.abi = RDNA4N_ABI_VERSION;
+    cs.hdr.ctx_id = 1u;
+    cs.hdr.num_ibs = 1u;
+    cs.ib.va_start = 0x100000ull;
+    cs.ib.ib_bytes = 256u;
+    cs.ib.ip_type = RDNA4N_HW_IP_VCN_JPEG;
+    rdna4native::s1c::CsView view {};
+    ok &= check(rdna4native::s1c::cs_parse(&cs, sizeof(cs), &view, false, true, false) != rdna4native::s1c::kOk &&
+                rdna4native::s1c::cs_parse(&cs, sizeof(cs), &view, false, false, true) == rdna4native::s1c::kOk &&
+                view.ipType == RDNA4N_HW_IP_VCN_JPEG,
+                "cs_parse gates RDNA4N_HW_IP_VCN_JPEG on allowJpeg");
+    return ok;
+}
+
 } // namespace
 
 int main() {
     bool ok = true;
     ok &= testBootGateAndRingPackets();
     ok &= testKernelIbValidation();
+    ok &= testJrbcBringupPowerGatingAndAbi();
     return ok ? 0 : 1;
 }
