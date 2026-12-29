@@ -328,6 +328,10 @@ kern_return_t GarnetDmaMapping::mapScatterGather(IOMemoryDescriptor *md,
     }
 
     const uint64_t subPageOff = offsetBytes & (garnet_dma::kGpuPageSize - 1ull);
+    if (bytes > UINT64_MAX - subPageOff ||
+        subPageOff + bytes > UINT64_MAX - (garnet_dma::kGpuPageSize - 1ull)) {
+        return kIOReturnBadArgument;
+    }
     const uint64_t spanBytes  = (subPageOff + bytes + garnet_dma::kGpuPageSize - 1ull) &
                                 ~(garnet_dma::kGpuPageSize - 1ull);
     const uint64_t nPages64   = spanBytes >> garnet_dma::kGpuPageShift;

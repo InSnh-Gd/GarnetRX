@@ -453,15 +453,15 @@ static void test_webkit_prologue_bridge() {
 }
 
 static void test_hardening_gtt_iobsd_and_timeline_ro() {
-    // 1. Dynamic RAM/3 global GTT ceiling (16/32/64/128/256 GiB) + 256 MiB host-import reserve.
+    // 1. Unified RAM/2 global wired cap (16/32/64/128/256 GiB) + 256 MiB host-import reserve.
     using namespace rdna4native::s1c;
-    check("16 GiB GTT scales to 6 GiB", gtt_limits(16ull << 30, false).cap == (6ull << 30));
-    check("32 GiB GTT scales to 11 GiB", gtt_limits(32ull << 30, false).cap == (11ull << 30));
-    check("64 GiB GTT scales to 22 GiB", gtt_limits(64ull << 30, false).cap == (22ull << 30));
-    check("128 GiB GTT scales to 43 GiB", gtt_limits(128ull << 30, false).cap == (43ull << 30));
-    check("256 GiB GTT clamps to 64 GiB", gtt_limits(256ull << 30, false).cap == kGttCapMax);
+    check("16 GiB wired cap scales to 8 GiB", gtt_limits(16ull << 30, false).cap == (8ull << 30));
+    check("32 GiB wired cap scales to 16 GiB", gtt_limits(32ull << 30, false).cap == (16ull << 30));
+    check("64 GiB wired cap scales to 32 GiB", gtt_limits(64ull << 30, false).cap == (32ull << 30));
+    check("128 GiB wired cap scales to 64 GiB", gtt_limits(128ull << 30, false).cap == kGttCapMax);
+    check("256 GiB wired cap clamps to 64 GiB", gtt_limits(256ull << 30, false).cap == kGttCapMax);
     check("bulk GTT preserves 256 MiB host-import reserve",
-          gtt_bo_global_cap(22ull << 30) == (22ull << 30) - kGttHostImportReserve);
+          gtt_bo_global_cap(32ull << 30) == (32ull << 30) - kGttHostImportReserve);
 
     // 2. BootKC IOBSD deferred-VFS state machine.
     garnet_vfs::DeferredVfsState vfs {};

@@ -87,8 +87,8 @@ static void s2_import_limits() {
     expect_u("... and reports the 64 MiB page count", sys.pages, (64 * MiB) / kPage);
     expect_u("... and the stripped GPU VA", sys.gpuStripped, GPU_VA);
 
-    expect_u("the system path admits 256 MiB", import_check_sys(HV, 256 * MiB, rw, GPU_VA, 0, 14 * GiB).rc, kOk);
-    expect_u("the system path refuses 256 MiB + one page", import_check_sys(HV, 256 * MiB + kPage, rw, GPU_VA, 0, 14 * GiB).rc, kBadArg);
+    expect_u("the system path admits 4 GiB", import_check_sys(HV, 4 * GiB, rw, GPU_VA, 0, 14 * GiB).rc, kOk);
+    expect_u("the system path refuses 4 GiB + one page", import_check_sys(HV, 4 * GiB + kPage, rw, GPU_VA, 0, 14 * GiB).rc, kBadArg);
     expect_u("an unaligned host VA is still refused", import_check_sys(HV + 1, kPage, rw, GPU_VA, 0, 14 * GiB).rc, kBadArg);
     expect_u("a VA range crossing out of the user half is still refused", import_check_sys(kImportUserMax - kPage, 2 * kPage, rw, GPU_VA, 0, 14 * GiB).rc, kBadArg);
     expect_u("flags without a GPU VA are still refused", import_check_sys(HV, kPage, RDNA4N_VM_PAGE_READABLE, 0, 0, 14 * GiB).rc, kBadArg);
@@ -96,9 +96,9 @@ static void s2_import_limits() {
     expect_u("a read-only import is accepted", import_check_sys(HV, kPage, RDNA4N_VM_PAGE_READABLE, GPU_VA, 0, 14 * GiB).rc, kOk);
     { const ImportChk h = import_check_sys(HV, 2*kPage, RDNA4N_VM_PAGE_READABLE, 0xFFFF800000200000ull, 0, 14 * GiB);
       expect(h.rc == kOk && h.gpuStripped == 0x800000200000ull, "a canonical high-half GPU VA is still stripped"); }
-    expect(import_args_check(HV, 256 * MiB, rw, GPU_VA).rc == kOk &&
-           import_args_check(HV, 256 * MiB + kPage, rw, GPU_VA).rc == kBadArg,
-           "the legacy and system paths share the same argument validator");
+    expect(import_args_check(HV, 4 * GiB, rw, GPU_VA).rc == kOk &&
+           import_args_check(HV, 4 * GiB + kPage, rw, GPU_VA).rc == kBadArg,
+           "the legacy and system paths share the same 4 GiB argument validator");
     expect_u("exactly the system cap is admitted", import_check_sys(HV, 64 * MiB, rw, GPU_VA, 14 * GiB - 64 * MiB, 14 * GiB).rc, kOk);
     expect_u("one page over the system cap is refused", import_check_sys(HV, 64 * MiB, rw, GPU_VA, 14 * GiB - 64 * MiB + kPage, 14 * GiB).rc, kNoMemory);
     expect_u("a zero-byte import is still refused", import_check_sys(HV, 0, 0, 0, 0, 14 * GiB).rc, kBadArg);
@@ -313,7 +313,7 @@ static void s5_source_pins(const std::string &root) {
     RDNA4N_STATIC_ASSERT(offsetof(rdna4n_info, reserved) == 160, "QueryInfo reserved offset unchanged");
     RDNA4N_STATIC_ASSERT(RDNA4N_SEL_BO_IMPORT_HOST == 21, "old import selector unchanged");
     RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_1_9 == 22, "old selector count unchanged");
-    RDNA4N_STATIC_ASSERT(RDNA4N_IMPORT_MAX_BO == 256ull * MiB, "per-import cap raised to 256 MiB");
+    RDNA4N_STATIC_ASSERT(RDNA4N_IMPORT_MAX_BO == 4096ull * MiB, "per-import cap raised to 4 GiB");
     RDNA4N_STATIC_ASSERT(RDNA4N_IMPORT_CAP == 4096ull * MiB, "legacy old-client constant remains available");
     expect_u("ABI major is 2", RDNA4N_ABI_VERSION, 2u);
     expect(RDNA4N_ABI_VERSION >= 2u, "the wire version is upgraded to ABI 2.0");

@@ -695,7 +695,7 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
         } else {
             s->hostBytes = import_after_free(s->hostBytes, b.size);
         }
-        if (b.sysCounted) {
+        if (b.sysCounted && !leak) {
             ScopedLock vp(gVramPoolLock);
             gSysHeldBytes = gSysHeldBytes >= b.size ? (gSysHeldBytes - b.size) : 0ull;
             b.sysCounted = 0u;

@@ -445,7 +445,7 @@ uint64_t host_physmem_bytes() {
 }
 
 uint64_t host_cap_now() {
-    return gtt_limits(host_physmem_bytes(), false).cap;
+    return sys_wired_cap(host_physmem_bytes());
 }
 
 // ---- Session lookup & O(1) BO / MRU IB helpers -----------------------------

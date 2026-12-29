@@ -615,7 +615,7 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_video_info) == 64, "rdna4n_video_info 
 #define RDNA4N_PLACED_ZEROED       (1u << 1)
 #define RDNA4N_PLACED_HI_POOL      (1u << 2)
 #define RDNA4N_PLACED_HOST_IMPORT  (1u << 3)
-#define RDNA4N_IMPORT_MAX_BO       (256ull << 20)
+#define RDNA4N_IMPORT_MAX_BO       (4096ull << 20)
 #define RDNA4N_IMPORT_CAP          (4096ull << 20)
 
 /* ---- Display clock step ABI ---- */

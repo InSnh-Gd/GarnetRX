@@ -906,7 +906,7 @@ static void test_surface_layout(void) {
     shifted.bytes += 4096;
     assert(!garnet_vt_whole_surface_copies(&shifted, 4096, &importBytes, copies, &copyCount));
 
-    /* 8K P010 (~101.25 MiB) now fits inside RDNA4N_IMPORT_MAX_BO (256 MiB) for whole-surface import. */
+    /* 8K and 16K P010 fit inside the 4 GiB RDNA4N_IMPORT_MAX_BO for whole-surface import. */
     layout.width = 7680;
     layout.height = 4320;
     layout.pitch[0] = layout.pitch[1] = 16384;
@@ -915,10 +915,18 @@ static void test_surface_layout(void) {
     assert(garnet_vt_whole_surface_copies(&layout, 4096, &importBytes, copies, &copyCount) &&
            copyCount == 2 && importBytes == layout.bytes && importBytes <= RDNA4N_IMPORT_MAX_BO);
 
-    /* 16K P010 (~405 MiB) exceeds RDNA4N_IMPORT_MAX_BO (256 MiB): whole-surface rejects, staging/chunking succeeds! */
     layout.width = 15360;
     layout.height = 8640;
     layout.pitch[0] = layout.pitch[1] = 32768;
+    layout.offset[1] = (uint64_t)layout.pitch[0] * layout.height;
+    layout.bytes = layout.offset[1] + (uint64_t)layout.pitch[1] * (layout.height / 2);
+    assert(garnet_vt_whole_surface_copies(&layout, 4096, &importBytes, copies, &copyCount) &&
+           copyCount == 2 && importBytes == layout.bytes && importBytes <= RDNA4N_IMPORT_MAX_BO);
+
+    /* A synthetic >4 GiB surface exceeds RDNA4N_IMPORT_MAX_BO: whole-surface rejects, chunking succeeds. */
+    layout.width = 65536;
+    layout.height = 33280;
+    layout.pitch[0] = layout.pitch[1] = 131072;
     layout.offset[1] = (uint64_t)layout.pitch[0] * layout.height;
     layout.bytes = layout.offset[1] + (uint64_t)layout.pitch[1] * (layout.height / 2);
     assert(!garnet_vt_whole_surface_copies(&layout, 4096, &importBytes, copies, &copyCount));
@@ -928,10 +936,10 @@ static void test_surface_layout(void) {
            copyCount == 2 && stagingBytes > RDNA4N_IMPORT_MAX_BO && stagingOffsets[0] == 0 && stagingOffsets[1] > 0);
     assert(garnet_vt_transfer_rows(&layout, 4096, 0, 0, &transfer));
     const uint32_t firstRows = transfer.copy.imageExtent.height;
-    assert(firstRows == 8192 && transfer.importSize == (256ull << 20));
+    assert(firstRows == 32768 && transfer.importSize == RDNA4N_IMPORT_MAX_BO);
     assert(garnet_vt_transfer_rows(&layout, 4096, 0, firstRows, &transfer));
-    assert(transfer.copy.imageOffset.y == (int32_t)firstRows && transfer.copy.imageExtent.height == 448 &&
-           transfer.importOffset == (256ull << 20));
+    assert(transfer.copy.imageOffset.y == (int32_t)firstRows && transfer.copy.imageExtent.height == 512 &&
+           transfer.importOffset == RDNA4N_IMPORT_MAX_BO);
     layout.offset[1] -= layout.pitch[0];
     assert(!garnet_vt_transfer_rows(&layout, 4096, 1, 0, &transfer));
 }
