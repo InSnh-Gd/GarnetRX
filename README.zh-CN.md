@@ -35,7 +35,7 @@ Garnet（仓库地址 `InSnh-Gd/GarnetRX`）是面向裸机 x86_64 OpenCore macO
 | 显示与音频 | 最高 4 屏 DisplayPort（含 DP 2.0/2.1 UHBR）与默认开启的 HDMI 2.1 FRL + DSC 输出，最高支持 4K@160Hz、10 位 SDR 与原生 HDR10、可调 HDR10 SDR 参考白（`80–1000` nit）与锁定 HDR 亮度滑块桥接、多流 DML 2.1 FAMS2 v2.1、5 档 HiDPI、主副屏硬件光标、旋转、FreeSync VRR、DDC/CI 亮度调节，以及独立 `GarnetHDAU.kext` 音频。 |
 | 图形与游戏 | 基于 `libgarnet_m2vrt.dylib` ABI v2 的原生 Metal 2、3、4（含硬件光追、GFX12 Inline DCC 显存压缩、零拷贝平铺显存扫描输出，以及可选的原生 GFX12 PM4 直发路径 `GARNET_NATIVE_PM4=1`）；基于 Metal 的 OpenGL 4.1 与已实机验证的 Zink OpenGL 4.6（`GarnetZinkGLDriver.bundle`）；RADV 原生 Vulkan 1.4；OpenCL 3.0 ICD；内置 FSR 3.1.6 MetalFX 超分与帧生成。 |
 | AI 与计算 | Apple MLX Metal 3 GFX12 WMMA（RX 9060 XT 实测 FP16 `53.7 TFLOP/s`、BF16 `70.5 TFLOP/s`）、Metal 4 `matmul2d` WMMA（`FP16`/`BF16`/`INT8`/`UINT8`）、已实机验证的 GFX12 原生 FP8 WMMA（`ShaderFloat8CooperativeMatrix`）、MPS、Core ML、每会话 MES 12.1 用户态队列，以及 Full-BAR 显存直接驻留。 |
-| 硬件视频 | 基于 VCN 5.0 与 JPEG 5.0 的统一 Vulkan Video 后端，覆盖 VideoToolbox、MediaExtension 与 AppleGVA 的硬解（H.264、10 位 HEVC/HEIC、AV1、VP9、JPEG）及硬编（H.264、含 B 帧 HEVC、AV1）。 |
+| 硬件视频 | 基于 VCN 5.0 的统一 Vulkan Video 后端，覆盖 VideoToolbox、MediaExtension 与 AppleGVA 的硬解（H.264、10 位 HEVC/HEIC、AV1、VP9）及硬编（H.264、含 B 帧 HEVC、AV1）。 |
 | 电源、传感器与风扇 | 多流 DML 2.1 FAMS2 v2.1 动态调频与节能、默认开启的运行时 GFXOFF 与 ACPI S3 休眠/唤醒、活动监视器 GPU 统计、可选 `SMCGarnetGPU.kext` VirtualSMC 传感器（Stats、iStat Menus）、5 点持久化风扇曲线、Zero-RPM 控制与 GPU 功耗墙（PPT）调节。 |
 | 安全、安装与恢复 | Full SIP（`0x00000000`）BootKC 与 `AMFIAnchor`、支持中英双语的 `Garnet.app` 与 `garnetctl`（内置 BootKC 迁移器与双渠道发布管理）、Host-RAM GPUVM 页表影子副本、PCIe 链路断开保护、1 GiB `VMID 0` GART `IODMACommand::kMapped` DMA（物理地址直通已在 AMD AM5 验证，Intel `AppleVTD` 尚未实机验证）、自动脱敏诊断导出、两次失败看门狗（含无持久化 NVRAM 主机的磁盘回退），以及 `GarnetRecover.efi` OpenCore 菜单恢复。 |
 
@@ -64,7 +64,7 @@ Garnet 直接驱动 DCN 4.01 显示引擎，支持最多 4 路 DisplayPort 与 H
 
 ### 硬件视频
 
-VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder.appex`）与 AppleGVA（`GarnetVADriver.bundle`）统一走 VCN 5.0 与 JPEG 5.0 的 Vulkan Video 后端，并直接由 GPU 回写视频帧：
+VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder.appex`）与 AppleGVA（`GarnetVADriver.bundle`）统一走 VCN 5.0 的 Vulkan Video 后端，并直接由 GPU 回写视频帧：
 
 * 硬解：H.264、8/10 位 HEVC（含 HEIC 图像）、8/10/12 位 AV1（含胶片颗粒）以及 8/10 位 VP9。
 * 硬编：H.264、HEVC（含 B 帧与 VBR）以及 AV1。
@@ -89,9 +89,9 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（`0.3.1` Full SIP `0x00000000` + AMFI 开启 + SSV 封存纯 BootKC，含 `0.3.0 -> 0.3.1` DMG 原位升级、单 HDMI 4K@120Hz FRL 与音频、双屏 DP 5K@160Hz + HDMI 4K@120Hz、ACPI S3 D3cold 唤醒及 `mpv` Vulkan SDR/HDR10/杜比视界） |
 | Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持（`0.3.0+` 修复 VBIOS 保留显存余量） |
-| Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（早期版本社区已验证；`0.3.1` 实机验收待完成） |
-| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（早期版本社区已验证；`0.3.1` 实机验收待完成） |
-| Radeon RX 9070 GRE（12 GB，rev `0xC2`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（`0.3.0+` 修复 Issue #22；`0.3.1` 实机验收待完成） |
+| Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持 |
+| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持 |
+| Radeon RX 9070 GRE（12 GB，rev `0xC2`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（`0.3.0+` 修复 Issue #22） |
 | Radeon RX 9060（8 GB，rev `0xC7`） | `1002:7590` | Navi 44（`gfx1200`） | 实验性（未实机测试） |
 | Radeon AI PRO R9700 / R9700S（32 GB，rev `0xC0`/`0xC1`） | `1002:7551` | Navi 48（`gfx1201`） | 实验性（未实机测试） |
 | Radeon AI PRO R9600D kicker（rev `0xC8`） | `1002:7551` | Navi 48 kicker | 不支持 |
@@ -117,7 +117,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 ## 已知限制（`v0.3.1`）
 
-* Navi 48（`RX 9070 XT`、`RX 9070`、`RX 9070 GRE`）的 `v0.3.1` 实机验收尚未完成（`RX 9070 XT` 与 `RX 9070` 在早期版本有社区验证报告）；`RX 9060`（`rev 0xC7`）与 `Radeon AI PRO R9700 / R9700S`（`1002:7551`）尚未实机测试；`R9600D`（`rev 0xC8`）已被拦截。
+* `RX 9060`（`rev 0xC7`）与 `Radeon AI PRO R9700 / R9700S`（`1002:7551`）仍为实验性；`R9600D`（`rev 0xC8`）已被拦截。
 * 硬件 IOMMU（`AppleVTD`）：macOS 仅驱动 Intel VT-d（`DMAR`），没有原生 AMD-Vi（`IVRS`）驱动。AMD 平台（含 AM5）下 GPU DMA 运行在 1 GiB `VMID 0` GART 的物理地址直通模式（`Garnet,IommuStatus = "off-no-iommu"`，已在 AMD AM5 实机验证）；Intel VT-d（`DisableIoMapper = false`）硬件 IOVA 兼容路径尚未在 Intel 实机验证。
 * 被动 DP++ 转接、HDMI TMDS YCbCr 4:2:0 输出与物理显示器实机 HDCP 1.4/2.3 加密尚未验证。
 * 运行时电源管理（`garnet-runpm=1`）目前默认关闭；运行时 GFXOFF（`garnet-gfxoff=0` 可关闭）与 ACPI S3 深度休眠（`garnet-s3=0` 可关闭）默认开启。

@@ -15,7 +15,7 @@
 
 | Mode | SIP requirement | Installed locations | Notes |
 | --- | --- | --- | --- |
-| BootKC (recommended) | Runs under Full SIP (`0x00000000`) as well as unlocked SIP (`0x0002` or `0x0003`). Writing or removing `/Library/GPUBundles` requires filesystem SIP unlocked (`0x0002` or `0x0003`) during install, upgrade, or uninstall. | Late-binding `Garnet.kext` and `GarnetAccel.kext` in `EFI/OC/Kexts/`, bundles in `/Library/GPUBundles`, SHA-256 verified firmware in `/Library/Application Support/Garnet/firmware/`. | Recommended for daily use. Leaves `/Library/Extensions` and the Auxiliary Kernel Collection untouched. Requires `AMFIAnchor.kext` and `Lilu.kext` in `EFI/OC/Kexts/`. |
+| BootKC (recommended) | Runs under Full SIP (`0x00000000`) as well as unlocked SIP (`0x0002` or `0x0003`). Writing or removing `/Library/GPUBundles` requires filesystem SIP unlocked (`0x0002` or `0x0003`) during install, upgrade, or uninstall. | Late-binding `Garnet.kext`, `GarnetHDAU.kext`, and `GarnetAccel.kext` (with embedded SHA-256 verified firmware) in `EFI/OC/Kexts/`, bundles in `/Library/GPUBundles`. | Recommended for daily use. Leaves `/Library/Extensions` and the Auxiliary Kernel Collection untouched. Requires `AMFIAnchor.kext` and `Lilu.kext` in `EFI/OC/Kexts/`. |
 | AuxKC (compatibility mode) | `0x0003` (SSV stays sealed) | `Garnet.kext`, `GarnetHDAU.kext`, and `GarnetAccel.kext` in `/Library/Extensions` and the Auxiliary Kernel Collection, bundles in `/Library/GPUBundles`. | Kept for fallback (`garnetctl rebuild-aux`). Supports `AMFIAnchor` or `amfi=0x80` without `Lilu.kext`. `garnetctl` without `--mode` keeps `auxkc` as its default for older scripts. |
 
 ## 1. Prepare BIOS and Garnet.app

@@ -15,7 +15,7 @@
 
 | 模式 | SIP 要求 | 文件位置 | 说明 |
 | --- | --- | --- | --- |
-| BootKC（推荐） | Full SIP（`0x00000000`）或解锁 SIP（`0x0002`、`0x0003`）下均可运行。写入或删除 `/Library/GPUBundles` 时需临时解锁文件系统保护（`0x0002` 或 `0x0003`）。 | 延迟绑定的 `Garnet.kext` 与 `GarnetAccel.kext` 位于 `EFI/OC/Kexts/`，用户态包位于 `/Library/GPUBundles`，SHA-256 校验固件位于 `/Library/Application Support/Garnet/firmware/`。 | 日常推荐使用，不修改 `/Library/Extensions` 和辅助内核集合。需要 `EFI/OC/Kexts/` 中有 `AMFIAnchor.kext` 与 `Lilu.kext`。 |
+| BootKC（推荐） | Full SIP（`0x00000000`）或解锁 SIP（`0x0002`、`0x0003`）下均可运行。写入或删除 `/Library/GPUBundles` 时需临时解锁文件系统保护（`0x0002` 或 `0x0003`）。 | 延迟绑定的 `Garnet.kext`、`GarnetHDAU.kext` 与 `GarnetAccel.kext`（内嵌经 SHA-256 校验的固件）位于 `EFI/OC/Kexts/`，用户态包位于 `/Library/GPUBundles`。 | 日常推荐使用，不修改 `/Library/Extensions` 和辅助内核集合。需要 `EFI/OC/Kexts/` 中有 `AMFIAnchor.kext` 与 `Lilu.kext`。 |
 | AuxKC（兼容模式） | `0x0003`（SSV 保持密封） | `Garnet.kext`、`GarnetHDAU.kext` 与 `GarnetAccel.kext` 安装在 `/Library/Extensions` 和辅助内核集合，用户态包位于 `/Library/GPUBundles`。 | 作为兼容回退模式保留（支持 `garnetctl rebuild-aux`）。可选 `AMFIAnchor` 或不依赖 `Lilu.kext` 的 `amfi=0x80`。为兼容旧脚本，`garnetctl` 未传 `--mode` 时仍默认 `auxkc`。 |
 
 ## 1. 准备 BIOS 与 Garnet.app

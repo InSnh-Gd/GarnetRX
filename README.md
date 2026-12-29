@@ -35,7 +35,7 @@ Garnet loads through BootKC under Full SIP (`0x00000000`) or unlocked SIP withou
 | Display and audio | Up to 4 displays over DisplayPort (including DP 2.0/2.1 UHBR) and HDMI (default-on HDMI 2.1 FRL with DSC), up to 4K@160Hz, 10-bit SDR and native HDR10 with configurable SDR reference white (`80` to `1000` nits) and locked-HDR brightness slider bridging, multi-stream DML 2.1 FAMS2 v2.1, 5-tile HiDPI, primary and secondary hardware cursors, rotation, FreeSync VRR, DDC/CI brightness, and standalone `GarnetHDAU.kext` audio. |
 | Graphics and gaming | Native Metal 2, 3, and 4 on `libgarnet_m2vrt.dylib` ABI v2 with hardware ray tracing, GFX12 Inline DCC VRAM compression, zero-copy tiled VRAM scanout, and opt-in direct GFX12 PM4 compute/blit/draw (`GARNET_NATIVE_PM4=1`); hardware OpenGL 4.1 on Metal plus live-verified Zink OpenGL 4.6 (`GarnetZinkGLDriver.bundle`); native Vulkan 1.4 via RADV; OpenCL 3.0 ICD; built-in FSR 3.1.6 MetalFX upscaling and frame generation. |
 | AI and compute | Apple MLX Metal 3 GFX12 WMMA (`53.7 TFLOP/s` FP16 and `70.5 TFLOP/s` BF16 on RX 9060 XT), Metal 4 `matmul2d` WMMA (`FP16`/`BF16`/`INT8`/`UINT8`), live-verified GFX12 native FP8 WMMA (`ShaderFloat8CooperativeMatrix`), MPS, Core ML, per-session MES 12.1 user-mode queues, and Full-BAR VRAM residency. |
-| Hardware video | Unified Vulkan Video backend on VCN 5.0 and JPEG 5.0 for decode (H.264, 10-bit HEVC/HEIC, AV1, VP9, JPEG) and encode (H.264, HEVC with B-frames, AV1) across VideoToolbox, MediaExtension, and AppleGVA. |
+| Hardware video | Unified Vulkan Video backend on VCN 5.0 for decode (H.264, 10-bit HEVC/HEIC, AV1, VP9) and encode (H.264, HEVC with B-frames, AV1) across VideoToolbox, MediaExtension, and AppleGVA. |
 | Power, sensors, and fans | Multi-stream DML 2.1 FAMS2 v2.1 dynamic clocks, default-on runtime GFXOFF and ACPI S3 sleep/wake, Activity Monitor GPU stats, optional `SMCGarnetGPU.kext` VirtualSMC telemetry (Stats, iStat Menus), 5-point custom fan curve, Zero-RPM control, and GPU power limit offset. |
 | Security, install, and recovery | Full SIP (`0x00000000`) BootKC with `AMFIAnchor`, English and Simplified Chinese `Garnet.app` with BootKC migrator and dual-channel release manager (`garnetctl` CLI parity), Host-RAM GPUVM page-table shadow, PCIe link-loss guard, 1 GiB `VMID 0` GART `IODMACommand::kMapped` DMA (physical passthrough verified on AMD AM5; Intel `AppleVTD` untested), privacy-scrubbed diagnostics, 2-failure boot watchdog (with disk-backed fallback on NVRAM-less hosts), and `GarnetRecover.efi` OpenCore Picker recovery. |
 
@@ -64,7 +64,7 @@ Garnet programs the DCN 4.01 display engine directly for up to four displays acr
 
 ### Hardware video
 
-VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.appex`), and AppleGVA (`GarnetVADriver.bundle`) share one Vulkan Video backend on VCN 5.0 and JPEG 5.0 with direct GPU frame writeback:
+VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.appex`), and AppleGVA (`GarnetVADriver.bundle`) share one Vulkan Video backend on VCN 5.0 with direct GPU frame writeback:
 
 * Decode: H.264, 8/10-bit HEVC (including HEIC images), 8/10/12-bit AV1 (with film grain), and 8/10-bit VP9.
 * Encode: H.264, HEVC (with B-frames and VBR), and AV1.
