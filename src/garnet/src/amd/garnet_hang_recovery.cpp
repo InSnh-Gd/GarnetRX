@@ -255,10 +255,11 @@ IOReturn hang_poll() {
 
     const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
     const uint64_t kcqR = kcq_seq_read();
+    const uint64_t kcqThreshNs = kcq_hang_threshold_ns(kcqR);
     bool kcqTimedOut = false;
     {
         ScopedLock hl(gHangLock);
-        kcqTimedOut = hang_detect(gKcqHang, kcqR, kcqE, nowNs);
+        kcqTimedOut = hang_detect(gKcqHang, kcqR, kcqE, nowNs, kcqThreshNs);
     }
     if (kcqTimedOut) {
         return hang_from_wait(1u, kMaxSessions, 0u, "kcq-poll-expired");
@@ -534,8 +535,9 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
             const uint64_t kcqR = kcq_seq_read();
             const rdna4native::g2::Guilty gKcq = rdna4native::g2::guilty_of(gKcqOwners, kcqR, kcqE);
             if (gKcq.known && gKcq.vmid == pkt.vmid) {
+                const uint64_t kcqThreshNs = kcq_hang_threshold_ns(kcqR);
                 ScopedLock hl(gHangLock);
-                kcqStalled = hang_detect(gKcqHang, kcqR, kcqE, nowNs);
+                kcqStalled = hang_detect(gKcqHang, kcqR, kcqE, nowNs, kcqThreshNs);
             }
         }
 

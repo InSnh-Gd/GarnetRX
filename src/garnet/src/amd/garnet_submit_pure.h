@@ -104,8 +104,12 @@ constexpr uint64_t kGttHostImportReserve = 256ull << 20;
 constexpr uint64_t kPtCap             = 32ull << 20;
 constexpr uint64_t kPtGlobalCapMax    = 64ull << 20;
 constexpr uint32_t kMaxMaps           = 16384u;
-constexpr uint64_t kHangNs            = 2000000000ull;
-constexpr uint64_t kWaitCapNs         = RDNA4N_WAIT_CAP_NS;
+constexpr uint64_t kHangNs               = 2000000000ull;
+constexpr uint64_t kComputeHangDefaultMs = 30000ull;
+constexpr uint64_t kComputeHangMinMs     = 2000ull;
+constexpr uint64_t kComputeHangMaxMs     = 300000ull;
+constexpr uint64_t kComputeHangNs        = kComputeHangDefaultMs * 1000000ull;
+constexpr uint64_t kWaitCapNs            = RDNA4N_WAIT_CAP_NS;
 constexpr uint32_t kRingSlackDwords   = 16u;
 constexpr uint32_t kWbOffsetNativeSeq  = 0x0C0u;
 constexpr uint32_t kWbOffsetComputeSeq = 0x0C8u;
@@ -1552,12 +1556,31 @@ inline void hang_note(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowN
     }
 }
 
-constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
-    if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
-    return nowNs >= h.tProgress && (nowNs - h.tProgress) >= kHangNs;
+constexpr uint64_t compute_hang_ns(bool present, uint32_t msArg) {
+    if (!present) return kComputeHangNs;
+    uint64_t ms = static_cast<uint64_t>(msArg);
+    if (ms < kComputeHangMinMs) ms = kComputeHangMinMs;
+    if (ms > kComputeHangMaxMs) ms = kComputeHangMaxMs;
+    return ms * 1000000ull;
 }
 
-inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
+// KGQ and any KCQ backlog involving WindowServer keep the 2 s hang threshold so
+// desktop compositing is never blocked; non-WS KCQ single-op compute uses the
+// longer compute threshold (default 30 s, tunable via garnet-compute-hang-ms).
+constexpr uint64_t ring_hang_threshold_ns(bool isCompute, bool wsPending,
+                                          uint64_t computeHangNs = kComputeHangNs) {
+    if (!isCompute || wsPending) return kHangNs;
+    return computeHangNs >= kHangNs ? computeHangNs : kHangNs;
+}
+
+constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted,
+                            uint64_t nowNs, uint64_t threshNs = kHangNs) {
+    if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
+    return nowNs >= h.tProgress && (nowNs - h.tProgress) >= threshNs;
+}
+
+inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted,
+                        uint64_t nowNs, uint64_t threshNs = kHangNs) {
     if (h.hung) return false;
     if (retired >= emitted) {
         h.lastRetired = retired;

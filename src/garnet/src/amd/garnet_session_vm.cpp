@@ -124,6 +124,7 @@ uint64_t                 gS3EvictBytes { 0ull };
 
 Hang             gHang         {};
 Hang             gKcqHang      {};
+uint64_t         gKcqLastWsSeq { 0ull };
 G2ResetCounters  gG2Stat       {};
 KcqResetCounters gKcqResetStat {};
 rdna4native::g2::ResetImpact gResetImpact {};

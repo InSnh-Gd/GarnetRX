@@ -350,6 +350,46 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
     hang.hung = true;
     s.check(wait_cap_stalled(hang, 0u, 1u, coldUptimeNs), "a stall found by the poller counts");
 
+    // Split hang thresholds: KGQ and WS-pending KCQ stay 2 s; non-WS KCQ defaults to 30 s
+    // (tunable via garnet-compute-hang-ms) while preserving 2 s interruptible wait slices.
+    s.check(kComputeHangNs == 30000000000ull && kWaitCapNs == kHangNs,
+            "default non-WS KCQ hang threshold is 30 s with 2 s wait slice cap");
+    s.check(compute_hang_ns(false, 0u) == kComputeHangNs &&
+            compute_hang_ns(true, 15000u) == 15000000000ull &&
+            compute_hang_ns(true, 0u) == kHangNs &&
+            compute_hang_ns(true, 500u) == kHangNs &&
+            compute_hang_ns(true, 999999u) == kComputeHangMaxMs * 1000000ull,
+            "garnet-compute-hang-ms boot-arg clamps cleanly to [2 s, 300 s]");
+    s.check(ring_hang_threshold_ns(false, false, kComputeHangNs) == kHangNs &&
+            ring_hang_threshold_ns(false, true, kComputeHangNs) == kHangNs &&
+            ring_hang_threshold_ns(true, true, kComputeHangNs) == kHangNs &&
+            ring_hang_threshold_ns(true, false, kComputeHangNs) == kComputeHangNs &&
+            ring_hang_threshold_ns(true, false, 1000000000ull) == kHangNs,
+            "KGQ and WS-pending KCQ stay 2 s while non-WS KCQ uses compute threshold");
+
+    Hang kcqHang{};
+    const uint64_t kcqStart = 5000ull;
+    hang_kick(kcqHang, 10u, 10u, kcqStart);
+    bool kcqStalledEarly = false;
+    for (uint64_t slice = 1u; slice <= 14u; ++slice) {
+        kcqStalledEarly |= wait_cap_stalled(kcqHang, 10u, 11u, kcqStart + slice * kWaitCapNs,
+                                            ring_hang_threshold_ns(true, false, kComputeHangNs));
+    }
+    s.check(!kcqStalledEarly && !kcqHang.hung,
+            "14 consecutive 2 s wait slices (28 s) on non-WS KCQ do not trigger hang");
+    s.check(!hang_detect(kcqHang, 10u, 11u, kcqStart + kComputeHangNs - 1ull, kComputeHangNs),
+            "non-WS KCQ does not hang 1 ns before 30 s");
+    s.check(wait_cap_stalled(kcqHang, 10u, 11u, kcqStart + 15u * kWaitCapNs, kComputeHangNs),
+            "15th 2 s wait slice (30 s without progress) flags non-WS KCQ stall");
+    s.check(hang_detect(kcqHang, 10u, 11u, kcqStart + kComputeHangNs, kComputeHangNs) && kcqHang.hung,
+            "non-WS KCQ hang_detect latches at 30 s");
+    // Same KCQ tracker with WS work pending trips at 2 s.
+    kcqHang = Hang{};
+    hang_kick(kcqHang, 10u, 10u, kcqStart);
+    s.check(wait_cap_stalled(kcqHang, 10u, 11u, kcqStart + kWaitCapNs,
+                             ring_hang_threshold_ns(true, true, kComputeHangNs)),
+            "WS-pending KCQ still trips at 2 s slice cap");
+
     s.check(busy_drain_deadline(true, 5ull) == 5ull + kBusyDrainCapNs &&
             busy_drain_deadline(false, 5ull) == 0ull, "garnet-busy-drain=0 turns the longer wait off");
     s.check(busy_drain_continues(1u, 2u, true, 5ull, 6ull) && !busy_drain_continues(2u, 2u, true, 5ull, 6ull) &&
