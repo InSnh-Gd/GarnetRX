@@ -36,6 +36,7 @@ Stable release for `main`. Consolidates `0.3.2b2` and `0.3.2b3` along with displ
   - Halved the HDMI TMDS audio clock and N/CTS for live YCbCr 4:2:0 modes, retargeted the shared DCCG wall-clock DTO onto a remaining active display (HDMI first) on unplug/teardown, and waited longer for consistent `GarnetDisplayAudio` clock snapshots.
   - A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
   - A secondary HDMI 2.1 display goes back to TMDS on shutdown and restart, so firmware can show a picture on it.
+  - When a secondary display cannot start VRR, the primary display gets its low-power memory clock switching back instead of losing it until the next mode change.
 - **Kernel, S3, and recovery**
   - Evicted and restored orphaned live shared VRAM BOs across S3 sleep/wake while deduplicating ranges by GPU MC address and preserving DCC metadata.
   - Recorded `ResIdentity` before dropping `gResRegLock` during IOSurface import and rechecked it before publishing the VRAM allocation, preventing bindings to freed and recycled resources.

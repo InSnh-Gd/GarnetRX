@@ -3808,6 +3808,7 @@ void GarnetDisplayNub::syncSecondaryVrr() {
 	rdna4vrr::VrrCaps liveCaps {};
 
 	IOLockLock(fVrrLock);
+	const bool vrrWasActive = fVrr.active;
 	fVrr.gateEnabled = gateEnabled;
 	fVrr.forceArm = forceArm;
 	fVrr.osEnabled = osEnabled;
@@ -3862,8 +3863,9 @@ void GarnetDisplayNub::syncSecondaryVrr() {
 			rdna4dcn::vrrTeardown(this, fVrr, noHw, noOut, nomVTotal, "vrr-standby",
 			                      /*publishAgdc=*/false);
 		}
-		notifyVrrInactive = !rdna4dcn::vrrAnyPipeActive();
 	}
+	notifyVrrInactive = rdna4vrr::secondaryVrrNeedsFams2Rearm(vrrWasActive, /*disarmTried=*/wantArm, fVrr.active,
+	                                                        rdna4dcn::vrrActivePipeMask());
 	if (fb) {
 		rdna4dcn::vrrPublishProperties(fb, fVrr, /*publishAgdc=*/false);
 	}

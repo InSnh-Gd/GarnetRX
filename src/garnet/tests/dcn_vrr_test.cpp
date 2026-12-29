@@ -1001,6 +1001,13 @@ void testFams2VrrMutualExclusionAndOsToggle() {
 		assert(st.fams2Armed && rdna4vrr::arbiterInvariantHolds(st));
 	}
 
+	// A secondary head that turned FAMS2 off but did not get VRR gives FAMS2 back.
+	assert(rdna4vrr::secondaryVrrNeedsFams2Rearm(false, true, false, 0u));
+	assert(rdna4vrr::secondaryVrrNeedsFams2Rearm(true, false, false, 0u));
+	assert(!rdna4vrr::secondaryVrrNeedsFams2Rearm(false, false, false, 0u));
+	assert(!rdna4vrr::secondaryVrrNeedsFams2Rearm(true, true, true, 1u << 2u));
+	assert(!rdna4vrr::secondaryVrrNeedsFams2Rearm(true, true, false, 1u << 0u));
+
 	// Invalid pipe index (>= 4) fails closed everywhere.
 	{
 		assert(rdna4vrr::planVrrArmForPipe(st, 4u).action == rdna4vrr::Fams2VrrAction::InvalidPipe);
