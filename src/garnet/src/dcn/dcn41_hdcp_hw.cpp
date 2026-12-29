@@ -1165,12 +1165,56 @@ void DisplayHdcpController::scheduleAuthWorkerLocked(uint32_t head) {
 #endif
 }
 
+bool DisplayHdcpController::anyHeadAuthenticatedLocked() const {
+    if (!fBootPolicyEnabled || fSuspended || fShuttingDown) return false;
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        const HeadSlot &slot = fHeads[h];
+        if (slot.bound && slot.connected && !slot.dpmsBlanked && !slot.modesetActive &&
+            slot.session.is_authenticated()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DisplayHdcpController::scheduleLinkPollLocked() {
+    if (!authWorkerGateOpen() || !anyHeadAuthenticatedLocked()) {
+        __atomic_store_n(&fLinkPollArmed, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&fLinkPollArmed, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+    if (!fLinkPollCall) {
+        fLinkPollCall = thread_call_allocate(&DisplayHdcpController::linkPollTrampoline, this);
+    }
+    if (fLinkPollCall) {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&fLinkPollActive, &expected, 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            uint64_t deadline = 0ull;
+            clock_interval_to_deadline(kLinkIntegrityPollIntervalMs, kMillisecondScale, &deadline);
+            (void)thread_call_enter_delayed(fLinkPollCall, deadline);
+        }
+    }
+#endif
+}
+
+bool DisplayHdcpController::isLinkPollArmed() const {
+    return __atomic_load_n(&fLinkPollArmed, __ATOMIC_ACQUIRE) != 0u;
+}
+
 void DisplayHdcpController::stopAuthWorkersOutsideLock(bool freeCalls, bool drain) {
     __atomic_store_n(&fAuthStopping, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&fLinkPollArmed, 0u, __ATOMIC_RELEASE);
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         __atomic_store_n(&fAuthPending[h], 0u, __ATOMIC_RELEASE);
     }
 #ifdef KERNEL
+    if (fLinkPollCall) {
+        if (thread_call_cancel(fLinkPollCall)) {
+            __atomic_store_n(&fLinkPollActive, 0u, __ATOMIC_RELEASE);
+        }
+    }
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         if (fAuthCall[h]) {
             if (thread_call_cancel(fAuthCall[h])) {
@@ -1180,12 +1224,11 @@ void DisplayHdcpController::stopAuthWorkersOutsideLock(bool freeCalls, bool drai
     }
     if (drain) {
         for (uint32_t iter = 0u; iter < kAuthDrainMaxIters; ++iter) {
-            bool busy = false;
-            for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+            bool busy = (__atomic_load_n(&fLinkPollActive, __ATOMIC_ACQUIRE) != 0u);
+            for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads && !busy; ++h) {
                 if (__atomic_load_n(&fAuthWorkerActive[h], __ATOMIC_ACQUIRE) != 0u ||
                     __atomic_load_n(&fAuthInFlight[h], __ATOMIC_ACQUIRE) != 0u) {
                     busy = true;
-                    break;
                 }
             }
             if (!busy) break;
@@ -1193,6 +1236,10 @@ void DisplayHdcpController::stopAuthWorkersOutsideLock(bool freeCalls, bool drai
         }
     }
     if (freeCalls) {
+        if (fLinkPollCall && __atomic_load_n(&fLinkPollActive, __ATOMIC_ACQUIRE) == 0u) {
+            thread_call_free(fLinkPollCall);
+            fLinkPollCall = nullptr;
+        }
         for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
             if (fAuthCall[h] &&
                 __atomic_load_n(&fAuthWorkerActive[h], __ATOMIC_ACQUIRE) == 0u &&
@@ -1205,12 +1252,31 @@ void DisplayHdcpController::stopAuthWorkersOutsideLock(bool freeCalls, bool drai
 #else
     (void)freeCalls;
     (void)drain;
+    __atomic_store_n(&fLinkPollActive, 0u, __ATOMIC_RELEASE);
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         __atomic_store_n(&fAuthWorkerActive[h], 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&fAuthInFlight[h], 0u, __ATOMIC_RELEASE);
     }
 #endif
 }
+
+#ifdef KERNEL
+void DisplayHdcpController::linkPollTrampoline(thread_call_param_t p0, thread_call_param_t) {
+    auto *self = static_cast<DisplayHdcpController *>(p0);
+    if (!self) return;
+    if (self->authWorkerGateOpen()) {
+        (void)self->pollAllAuthenticatedHeads();
+    }
+    __atomic_store_n(&self->fLinkPollActive, 0u, __ATOMIC_RELEASE);
+    self->lock();
+    if (self->authWorkerGateOpen() && self->anyHeadAuthenticatedLocked()) {
+        self->scheduleLinkPollLocked();
+    } else {
+        __atomic_store_n(&self->fLinkPollArmed, 0u, __ATOMIC_RELEASE);
+    }
+    self->unlock();
+}
+#endif
 
 #ifdef KERNEL
 void DisplayHdcpController::authWorkerTrampoline(thread_call_param_t p0, thread_call_param_t p1) {
@@ -1512,6 +1578,7 @@ bool DisplayHdcpController::runAuthLoopLocked(uint32_t head, uint32_t maxSteps, 
         const uint64_t nowMs = nowMsLocked();
         const bool progressed = rdna4hdcp::step(slot.session, io, psp, nowMs);
         if (slot.session.is_authenticated()) {
+            scheduleLinkPollLocked();
             return true;
         }
         if (!progressed || !state_is_in_progress(slot.session.state)) {
@@ -1576,11 +1643,41 @@ bool DisplayHdcpController::pollLinkIntegrity(uint32_t head) {
     if (!ok || !slot.session.is_authenticated()) {
         scrubHeadSessionLocked(slot);
         zeroAllShmemLocked();
+        if (slot.authDesired && slot.connected && !slot.dpmsBlanked && !slot.modesetActive) {
+            scheduleAuthWorkerLocked(head);
+        }
+        if (!anyHeadAuthenticatedLocked()) {
+            __atomic_store_n(&fLinkPollArmed, 0u, __ATOMIC_RELEASE);
+        }
         unlock();
         return false;
     }
+    scheduleLinkPollLocked();
     unlock();
     return true;
+}
+
+uint32_t DisplayHdcpController::pollAllAuthenticatedHeads() {
+    uint32_t healthy = 0u;
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        bool shouldPoll = false;
+        lock();
+        const HeadSlot &slot = fHeads[h];
+        shouldPoll = fBootPolicyEnabled && !fSuspended && !fShuttingDown &&
+                     slot.bound && slot.connected && !slot.dpmsBlanked && !slot.modesetActive &&
+                     (slot.session.state == rdna4hdcp::HdcpState::Authenticated ||
+                      slot.session.state == rdna4hdcp::HdcpState::LinkIntegrityPoll);
+        unlock();
+        if (shouldPoll && pollLinkIntegrity(h)) {
+            ++healthy;
+        }
+    }
+    lock();
+    if (!anyHeadAuthenticatedLocked()) {
+        __atomic_store_n(&fLinkPollArmed, 0u, __ATOMIC_RELEASE);
+    }
+    unlock();
+    return healthy;
 }
 
 bool DisplayHdcpController::onCpIrq(uint32_t head) {
@@ -1611,9 +1708,49 @@ bool DisplayHdcpController::onCpIrq(uint32_t head) {
     if (!ok && !slot.session.is_authenticated()) {
         scrubHeadSessionLocked(slot);
         zeroAllShmemLocked();
+        if (slot.authDesired && slot.connected && !slot.dpmsBlanked && !slot.modesetActive) {
+            scheduleAuthWorkerLocked(head);
+        }
+        if (!anyHeadAuthenticatedLocked()) {
+            __atomic_store_n(&fLinkPollArmed, 0u, __ATOMIC_RELEASE);
+        }
     }
     unlock();
     return ok;
+}
+
+bool DisplayHdcpController::forwardDpCpIrqByAux(uint32_t auxInst) {
+    uint32_t matchedHead = hdcp_hw::kMaxHeads;
+    lock();
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        const HeadSlot &slot = fHeads[h];
+        if (slot.bound && slot.connected &&
+            slot.binding.transport == rdna4hdcp::LinkTransport::DisplayPortAux &&
+            slot.binding.aux_or_ddc == auxInst) {
+            matchedHead = h;
+            break;
+        }
+    }
+    unlock();
+    if (matchedHead >= hdcp_hw::kMaxHeads) return false;
+    return onCpIrq(matchedHead);
+}
+
+bool DisplayHdcpController::forwardDpCpIrqByOtg(uint32_t otgInst) {
+    uint32_t matchedHead = hdcp_hw::kMaxHeads;
+    lock();
+    for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
+        const HeadSlot &slot = fHeads[h];
+        if (slot.bound && slot.connected &&
+            slot.binding.transport == rdna4hdcp::LinkTransport::DisplayPortAux &&
+            slot.binding.otg == otgInst) {
+            matchedHead = h;
+            break;
+        }
+    }
+    unlock();
+    if (matchedHead >= hdcp_hw::kMaxHeads) return false;
+    return onCpIrq(matchedHead);
 }
 
 HdcpAttrResult DisplayHdcpController::getHdcpLimitAttr(uint32_t head) {
