@@ -2497,6 +2497,7 @@ static const void *gm_resource_root(id obj) {
                     curExtGen, curCpuEpoch, gl2In);
                 opts.skip_start_barrier = gl2Dec.skip_start_barrier;
                 opts.skip_end_host_barrier = gl2Dec.skip_end_host_barrier;
+                gm::native::mtl::profile_add_gpu_times(*_core->runner, kernels, specs.size(), opts);
                 res = _core->runner->run_dispatches_async(specs, opts, seq);
                 gm::native::mtl::maybe_trace_compute_gl2_submit(
                     seq, gl2In, gl2Dec, specs.size(),

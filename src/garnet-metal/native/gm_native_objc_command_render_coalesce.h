@@ -431,13 +431,12 @@ inline void maybe_trace_compute_gl2_detail(
     }
 }
 
-/* Zero-overhead-when-unset GARNET_NATIVE_PROFILE={1,2} compute/commit/resource profiler. */
+/* GARNET_NATIVE_PROFILE={1,2,3} compute/commit/resource profiler. 3 adds the GPU time of each kernel. */
 inline int native_profile_level() {
     static const int kLevel = []() -> int {
         const char *v = std::getenv("GARNET_NATIVE_PROFILE");
         if (!v || v[1] != '\0') return 0;
-        if (v[0] == '2') return 2;
-        return (v[0] == '1') ? 1 : 0;
+        return (v[0] >= '1' && v[0] <= '3') ? v[0] - '0' : 0;
     }();
     return kLevel;
 }
@@ -471,6 +470,48 @@ struct NativeProfileState {
     std::atomic<uint64_t> async_commits{0ull};
     std::atomic<uint64_t> inline_retires{0ull};
     std::once_flag atexit_once;
+    /* Level 3: GPU timestamps before the first and after each dispatch of a compute IB. */
+    static constexpr uint32_t kTimeSlots = 4u << 20;
+    struct TimedBatch { uint32_t firstSlot; std::vector<std::string> names; };
+    NativeBuffer times = {};
+    double timePeriodNs = 0.0;
+    uint32_t timeSlots = 0u;
+    std::vector<TimedBatch> timed;
+
+    void print_gpu_times() {
+        struct Row { double busy = 0.0, wait = 0.0, first = 0.0, last = 0.0, longest = 0.0; uint64_t n = 0u; };
+        std::unordered_map<std::string, Row> rows;
+        const auto *t = static_cast<const volatile uint64_t *>(times.cpu);
+        if (!t) return;
+        std::sort(timed.begin(), timed.end(),
+                  [t](const TimedBatch &a, const TimedBatch &b) { return t[a.firstSlot] < t[b.firstSlot]; });
+        uint64_t origin = 0ull, prev = 0ull;
+        for (const auto &b : timed) {
+            if (!origin) origin = prev = t[b.firstSlot];
+            for (size_t i = 0u; i < b.names.size(); ++i) {
+                const uint64_t from = t[b.firstSlot + i], to = t[b.firstSlot + i + 1u];
+                if (!from || to < from) continue;
+                /* Work of another queue can overlap; count each moment once. */
+                const uint64_t start = std::max(from, prev);
+                Row &r = rows[b.names[i]];
+                const double ms = to > start ? static_cast<double>(to - start) * timePeriodNs / 1e6 : 0.0;
+                if (!r.n++) r.first = static_cast<double>(from - origin) * timePeriodNs / 1e6;
+                r.last = static_cast<double>(to - origin) * timePeriodNs / 1e6;
+                r.busy += ms;
+                r.longest = std::max(r.longest, ms);
+                if (from > prev) r.wait += static_cast<double>(from - prev) * timePeriodNs / 1e6;
+                prev = std::max(prev, to);
+            }
+        }
+        std::vector<std::pair<std::string, Row>> sorted(rows.begin(), rows.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto &a, const auto &b) { return a.second.busy > b.second.busy; });
+        for (const auto &[name, r] : sorted)
+            std::fprintf(stderr, "[garnet-prof-gpu] busy_ms=%.2f idle_before_ms=%.2f n=%llu avg_us=%.2f max_us=%.1f "
+                         "first_ms=%.0f last_ms=%.0f fn=%s\n", r.busy, r.wait,
+                         static_cast<unsigned long long>(r.n), r.busy * 1e3 / static_cast<double>(r.n),
+                         r.longest * 1e3, r.first, r.last, name.c_str());
+    }
 
     static NativeProfileState &instance() {
         static NativeProfileState *s = new NativeProfileState();
@@ -513,6 +554,10 @@ struct NativeProfileState {
                          static_cast<unsigned long long>(rc.managed_gpu_readbacks.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.managed_queue_gpu_waits.load(std::memory_order_relaxed)),
                          static_cast<unsigned long long>(rc.managed_queue_cpu_waits.load(std::memory_order_relaxed)));
+        }
+        if (lvl >= 3) {
+            std::lock_guard<std::mutex> lock(s.mu);
+            s.print_gpu_times();
         }
         std::vector<std::pair<std::string, KernelStats>> rows;
         {
@@ -603,6 +648,31 @@ inline void profile_record_compute_batch(
         if (key.find("wmma") != std::string::npos || key.find("WMMA") != std::string::npos)
             st.wmma_count += 1ull;
     }
+}
+
+/* Caller holds runnerMutex. */
+inline void profile_add_gpu_times(NativeComputeRunner &runner, const std::vector<NativeCompiledKernel> &kernels,
+                                  size_t dispatchCount, NativeSubmitOptions &opts) {
+    if (native_profile_level() < 3 || !dispatchCount) return;
+    auto &s = NativeProfileState::instance();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.times.cpu) {
+        uint32_t bits = 0u;
+        std::string err;
+        if (!runner.query_timestamp_caps(bits, s.timePeriodNs) ||
+            !runner.alloc_buffer(NativeProfileState::kTimeSlots * 8ull, false, s.times, err) || !s.times.cpu)
+            return;
+        std::memset(s.times.cpu, 0, NativeProfileState::kTimeSlots * 8ull);
+    }
+    if (s.timeSlots + dispatchCount + 1u > NativeProfileState::kTimeSlots) return;
+    NativeProfileState::TimedBatch batch{s.timeSlots, {}};
+    for (size_t i = 0u; i <= dispatchCount; ++i) {
+        opts.timestamp_writes.push_back(
+            {static_cast<uint32_t>(i), s.times.gpu_va + (s.timeSlots + i) * 8ull, false, false});
+        if (i < dispatchCount) batch.names.push_back(i < kernels.size() ? kernels[i].name : "<split>");
+    }
+    s.timeSlots += static_cast<uint32_t>(dispatchCount + 1u);
+    s.timed.push_back(std::move(batch));
 }
 
 inline void profile_note_commit(bool isInline) {

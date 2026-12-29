@@ -300,7 +300,7 @@ void test_pm4_release_mem_timestamp_encoding_and_guards() {
     EXPECT(gm_native_ib_init(&ib, buf, 64u), "ib init");
 
     const uint64_t dst_va = 0x0000000100203040ull;
-    EXPECT(gm_native_ib_emit_release_mem_timestamp(&ib, dst_va, false), "emit release_mem ts");
+    EXPECT(gm_native_ib_emit_release_mem_timestamp(&ib, dst_va, false, true), "emit release_mem ts");
     EXPECT(ib.len_dw == 8u, "RELEASE_MEM must be 8 dwords");
 
     const uint32_t hdr = buf[0];
@@ -330,16 +330,16 @@ void test_pm4_release_mem_timestamp_encoding_and_guards() {
     EXPECT(buf[5] == 0u && buf[6] == 0u && buf[7] == 0u, "data/ctxid zeroed");
 
     /* inv_l2=true sets GL2_INV. */
-    EXPECT(gm_native_ib_emit_release_mem_timestamp(&ib, dst_va + 8ull, true), "emit with inv_l2");
+    EXPECT(gm_native_ib_emit_release_mem_timestamp(&ib, dst_va + 8ull, true, true), "emit with inv_l2");
     EXPECT((buf[9] & GM_NATIVE_RM_GL2_INV) != 0u, "GL2_INV set when inv_l2=true");
 
     /* Guard failures must reject without emitting partial dwords. */
     const uint32_t saved_len = ib.len_dw;
-    EXPECT(!gm_native_ib_emit_release_mem_timestamp(&ib, 0ull, false), "null VA rejected");
-    EXPECT(!gm_native_ib_emit_release_mem_timestamp(&ib, dst_va + 4ull, false), "unaligned VA rejected");
-    EXPECT(!gm_native_ib_emit_release_mem_timestamp(&ib, 0x00FF000100203040ull, false),
+    EXPECT(!gm_native_ib_emit_release_mem_timestamp(&ib, 0ull, false, true), "null VA rejected");
+    EXPECT(!gm_native_ib_emit_release_mem_timestamp(&ib, dst_va + 4ull, false, true), "unaligned VA rejected");
+    EXPECT(!gm_native_ib_emit_release_mem_timestamp(&ib, 0x00FF000100203040ull, false, true),
            "non-canonical 48-bit VA rejected");
-    EXPECT(!gm_native_ib_emit_release_mem_timestamp(nullptr, dst_va, false), "null ib rejected");
+    EXPECT(!gm_native_ib_emit_release_mem_timestamp(nullptr, dst_va, false, true), "null ib rejected");
     EXPECT(ib.len_dw == saved_len, "failed emits must not advance len_dw");
 
     /* Tight capacity overflow guard. */
@@ -347,7 +347,7 @@ void test_pm4_release_mem_timestamp_encoding_and_guards() {
     gm_native_compute_ib_t small_ib = {};
     EXPECT(gm_native_ib_init(&small_ib, small, 32u), "small ib init");
     small_ib.len_dw = 28u; /* only 4 dwords free */
-    EXPECT(!gm_native_ib_emit_release_mem_timestamp(&small_ib, dst_va, false),
+    EXPECT(!gm_native_ib_emit_release_mem_timestamp(&small_ib, dst_va, false, true),
            "insufficient space rejected");
     EXPECT(small_ib.overflowed && small_ib.len_dw == 28u, "overflow marked with no partial write");
 

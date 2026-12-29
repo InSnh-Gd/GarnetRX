@@ -2197,7 +2197,7 @@ NativeSubmitResult NativeComputeRunner::submit_timestamp_write_async(uint64_t ds
     gm_native_compute_ib_t ib;
     if (!gm_native_ib_init(&ib, ib_slot_cpu,
                            static_cast<uint32_t>(kIbSlotBytes / sizeof(uint32_t))) ||
-        !gm_native_ib_emit_release_mem_timestamp(&ib, dst_gpu_va, inv_l2) ||
+        !gm_native_ib_emit_release_mem_timestamp(&ib, dst_gpu_va, inv_l2, true) ||
         !gm_native_ib_finalize(&ib)) {
         res.error = "failed to build timestamp RELEASE_MEM IB";
         return res;
@@ -2396,7 +2396,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         enc.suppress_auto_hazards = concurrent;
         for (const auto &tw : opts.timestamp_writes) {
             if (tw.dispatch_index == idx) {
-                if (!gm_native_ib_emit_release_mem_timestamp(&ib, tw.dst_gpu_va, tw.inv_l2)) {
+                if (!gm_native_ib_emit_release_mem_timestamp(&ib, tw.dst_gpu_va, tw.inv_l2, tw.wb_l2)) {
                     res.error = "gm_native_ib_emit_release_mem_timestamp failed";
                     return res;
                 }
@@ -2658,7 +2658,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
 
     for (const auto &tw : opts.timestamp_writes) {
         if (tw.dispatch_index == dispatches.size()) {
-            if (!gm_native_ib_emit_release_mem_timestamp(&ib, tw.dst_gpu_va, tw.inv_l2)) {
+            if (!gm_native_ib_emit_release_mem_timestamp(&ib, tw.dst_gpu_va, tw.inv_l2, tw.wb_l2)) {
                 res.error = "gm_native_ib_emit_release_mem_timestamp (end) failed";
                 return res;
             }

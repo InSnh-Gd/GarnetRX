@@ -345,6 +345,7 @@ struct NativeTimestampWrite {
     uint32_t dispatch_index = 0u; /* 0 = before dispatch 0; k = after dispatch k-1; N = end of IB */
     uint64_t dst_gpu_va = 0ull;   /* 8-byte aligned canonical 48-bit GPU VA */
     bool     inv_l2 = false;      /* Optional GL2_INV in RELEASE_MEM */
+    bool     wb_l2 = true;        /* GL2_WB; the profiler leaves it out so that it does not add work */
 };
 
 struct NativeSubmitOptions {

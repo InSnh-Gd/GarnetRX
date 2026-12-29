@@ -1323,7 +1323,7 @@ static inline bool gm_native_ib_emit_external_prologue(gm_native_compute_ib_t *i
  * insufficient IB space without writing partial dwords. */
 static inline bool gm_native_ib_emit_release_mem_timestamp(gm_native_compute_ib_t *ib,
                                                            uint64_t dst_gpu_va,
-                                                           bool inv_l2) {
+                                                           bool inv_l2, bool wb_l2) {
     if (!ib || dst_gpu_va == 0ull || (dst_gpu_va & 7ull) != 0ull ||
         !gm_native_va_is_canonical_48(dst_gpu_va)) {
         return false;
@@ -1335,7 +1335,7 @@ static inline bool gm_native_ib_emit_release_mem_timestamp(gm_native_compute_ib_
         (GM_NATIVE_PM4_EVENT_BOTTOM_OF_PIPE_TS & 0x3Fu) |
         (GM_NATIVE_PM4_EVENT_INDEX_TS_FENCE << 8) |
         (inv_l2 ? GM_NATIVE_RM_GL2_INV : 0u) |
-        GM_NATIVE_RM_GL2_WB |
+        (wb_l2 ? GM_NATIVE_RM_GL2_WB : 0u) |
         GM_NATIVE_RM_SEQ_FORWARD |
         GM_NATIVE_RM_CACHE_POLICY_BYPASS;
     const uint32_t dw2 =
