@@ -1018,6 +1018,22 @@ if cpp.has_header('amd/common/ac_binary.h')
   test('native-m3-cache-isolation', native_m3_cache_isolation_test, suite: ['host', 'metal', 'native'])
 endif
 
+native_m3_shader_prewarm_test = executable(
+  'garnet-native-m3-shader-prewarm-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m3_shader_prewarm.cpp',
+    '../../src/garnet-metal/native/gm_native_cache.cpp',
+  ),
+  include_directories: [
+    inc_garnet_metal,
+    include_directories('../../tools/rdna4/native'),
+  ],
+  cpp_args: garnet_host_test_cpp_args + ['-DGARNET_CACHE_NO_MESA_HEADERS'],
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_threads],
+)
+test('native-m3-shader-prewarm', native_m3_shader_prewarm_test, suite: ['host', 'metal', 'native'])
+
 native_m3_rt_accel_test = executable(
   'garnet-native-m3-rt-accel-test',
   files(

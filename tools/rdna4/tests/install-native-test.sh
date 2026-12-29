@@ -2746,6 +2746,46 @@ case_esp_free_space_preflight() {
     ! grep -Fq 'Installation failed' "$base/output"
 }
 
+case_post_install_shader_prewarm() {
+    fresh post-install-shader-prewarm
+    local prewarm_log="$base/prewarm.log"
+    local mock_ok="$base/mock-prewarm-ok"
+    local mock_fail="$base/mock-prewarm-fail"
+    cat > "$mock_ok" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$MOCK_PREWARM_LOG"
+printf 'garnet-shader-prewarm status=ok planned=23 compiled=23 failed=0\n'
+exit 0
+SH
+    cat > "$mock_fail" <<'SH'
+#!/bin/sh
+printf 'FAIL %s\n' "$*" >> "$MOCK_PREWARM_LOG"
+printf 'driver not ready\n' >&2
+exit 1
+SH
+    chmod 755 "$mock_ok" "$mock_fail"
+
+    # 1. Normal install invokes the post-install prewarm hook and creates the cache dir.
+    MOCK_PREWARM_LOG="$prewarm_log" GARNET_SHADER_PREWARM_BIN="$mock_ok" deploy install
+    [ -d "$base/root/Library/Application Support/Garnet/cache/pso-prewarm" ]
+    grep -Fq -- '--cache-dir ' "$prewarm_log"
+    grep -Fq '/Library/Application Support/Garnet/cache/pso-prewarm' "$prewarm_log"
+    grep -Fq 'prewarm: garnet-shader-prewarm status=ok' "$base/output"
+
+    # 2. GARNET_SKIP_SHADER_PREWARM=1 skips the hook cleanly.
+    : > "$prewarm_log"
+    MOCK_PREWARM_LOG="$prewarm_log" GARNET_SKIP_SHADER_PREWARM=1 GARNET_SHADER_PREWARM_BIN="$mock_ok" deploy install
+    [ ! -s "$prewarm_log" ]
+    grep -Fq 'prewarm: skipped (GARNET_SKIP_SHADER_PREWARM=1)' "$base/output"
+
+    # 3. Non-zero exit from prewarm tool is non-fatal and never fails install.
+    : > "$prewarm_log"
+    MOCK_PREWARM_LOG="$prewarm_log" GARNET_SHADER_PREWARM_BIN="$mock_fail" deploy install
+    grep -Fq '^' "$prewarm_log" || [ -s "$prewarm_log" ]
+    grep -Fq 'WARN: shader precompilation did not complete' "$base/output"
+    grep -Fq 'INSTALLED profile=native' "$base/output"
+}
+
 base=
 failures=0
 run_case() {
@@ -2818,6 +2858,7 @@ run_case z14-bootkc-sip-gpubundles-gate case_bootkc_sip_gpubundles_gate
 run_case z15-hdau-smc-auxkc-install-and-uninstall case_hdau_smc_auxkc_install_and_uninstall
 run_case z16-hdau-smc-bootkc-install-and-uninstall case_hdau_smc_bootkc_install_and_uninstall
 run_case z17-hdau-smc-security-and-version-gates case_hdau_smc_security_and_version_gates
+run_case z18-post-install-shader-prewarm case_post_install_shader_prewarm
 run_case z18-esp-free-space-preflight case_esp_free_space_preflight
 run_case z19-dev-metal-bundle-refused case_dev_metal_bundle_refused
 run_case z20-vaulted-opencore-refused case_vaulted_opencore_refused
