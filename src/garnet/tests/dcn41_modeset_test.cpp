@@ -2854,8 +2854,43 @@ void testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf() {
 
 	// (a) Single-head linear DML (comp=1, det0=20) clamps det0 to 6, keeping DET2=7 & DET3=7.
 	runCase(1u, 20u, 1u, 6u);
-	// (b) High compbuf request (comp=6, det0=15) trims compbuf down to 4 and det0 to kDisp2DetSegs (3).
+	// (b) High compbuf request (comp=6, det0=15) trims compbuf down to 4 and det0 to 3.
 	runCase(6u, 15u, 4u, 3u);
+	// (c) 1080p Inline DCC DML2.1 minimum (comp=19, det0=2) trims compbuf to 5 while preserving det0=2.
+	runCase(19u, 2u, 5u, 2u);
+
+	// (d) Single-head 1080p@300Hz DML2.1 minimum (comp=19, det0=2) commits cleanly without single-crb-plan rejection.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const auto hw = mock.makeHw();
+		const auto out = makeOut();
+		auto dpcd = makeMiMonitorDpcd(0x14u);
+		mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl] = 0x00040101u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 0u] = 0x00001414u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 1u] = 0u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] = 0u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 3u] = 0u;
+		const auto t1080p300 = rdna4edidmodes::makeCvtRb2Timing(1920u, 1080u, 300u);
+		ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = false;
+		geom.pitchPixels = 1920u;
+		geom.compbufSegs = 19u;
+		geom.detSegsPrimary = 2u;
+		const auto res = applyMode(hw, out, dpcd, t1080p300, 1900000u, 1800000u,
+		                           /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false,
+		                           8u, 8u, 1, &geom);
+		if (res.status != kOk) {
+			fprintf(stderr, "1080p300 det=2 fail: status=%u stage=%s crb=%u\n",
+			        static_cast<unsigned>(res.status), res.failedStage ? res.failedStage : "?",
+			        static_cast<unsigned>(res.crbStatus));
+		}
+		assert(res.status == kOk && !res.odmCombined);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 0u] & rdna4det::kDetSizeMask) == 2u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl] & rdna4det::kDetSizeMask) == 19u);
+		assert(mock.deniedWrites == 0u && mock.maxLiveCrbSum <= rdna4det::kHardwareCrbBudgetSegs);
+	}
 }
 
 __attribute__((noinline)) void testOddHorizontalTimingManualDivModeAndRollback() {

@@ -4716,6 +4716,15 @@ void test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width() {
 		       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0SclMode] == 0u &&
 		       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize] == ((1080u << 16) | 1920u),
 		       "single-pipe TMDS resize from UEFI 4K+DSCL to 1080p updates OPTC_WIDTH_CONTROL, clears OTG_H_TIMING_DIV_MODE, and resets DSCL bypass");
+
+		// 3b. Single-pipe HDMI 1080p resize with DML2.1 minimum DET=2 and COMPBUF=19 commits cleanly.
+		geom.compbufSegs = 19u;
+		geom.detSegsPrimary = 2u;
+		const auto rMinDet = switch_hdmi_mode(hw.iface(), route, t1080p60, p1080, prior, avi);
+		expect(rMinDet.status == HdmiSwitchStatus::Ok && rMinDet.resized && !rMinDet.odmCombined &&
+		       (hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + 0u] & rdna4det::kDetSizeMask) == 2u &&
+		       (hw.regs[seg2 + rdna4det::kSeg2CompbufCtrl] & rdna4det::kDetSizeMask) == 19u,
+		       "single-pipe HDMI resize accepts legal DML2.1 2-segment DET floor with COMPBUF=19");
 	}
 
 	// 4. hydrate_boot_hdmi_prior() detects live UEFI YCbCr 4:2:0 from OPTC_DATA_FORMAT_CONTROL

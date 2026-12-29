@@ -30,8 +30,8 @@ constexpr uint32_t kDefaultMaxFailures        = 3u;
 constexpr uint32_t kShortPulseWakeCooldownMs  = 2000u;
 constexpr uint32_t kMaxSecondaryFallbackModes = 6u;
 constexpr uint32_t kSecondaryFallbackBudgetMs = 3000u;
-constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs; // 3 segments (192 KiB)
-constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kDisp2DetSegs; // Never starve primary below 3 segs
+constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs;  // 3 segments (192 KiB)
+constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kMinDmlDetSegs; // 2 segments (128 KiB, DCN 4.01 DML2.1 minimum)
 
 // Compute a fair total CRB DET segment reserve for `secondaryHeadCount` secondary
 // pipes so high-bandwidth secondary displays (e.g. 4K60 HDMI) are not starved at 3
@@ -1349,14 +1349,14 @@ inline rdna4det::CrbPlan plan_primary_cold_crb_preserving_siblings(const rdna4de
 			activeMask |= (1u << p);
 		}
 	}
-	if (siblingDetSum + rdna4det::kDisp2DetSegs + 1u > rdna4det::kHardwareCrbBudgetSegs) {
+	if (siblingDetSum + kMinPrimaryDetSegs + 1u > rdna4det::kHardwareCrbBudgetSegs) {
 		return rdna4det::CrbPlan {};
 	}
-	if (siblingDetSum + compSegs + rdna4det::kDisp2DetSegs > rdna4det::kHardwareCrbBudgetSegs) {
+	if (siblingDetSum + compSegs + kMinPrimaryDetSegs > rdna4det::kHardwareCrbBudgetSegs) {
 		compSegs = 1u;
 	}
 	const uint32_t availPrimary = rdna4det::kHardwareCrbBudgetSegs - compSegs - siblingDetSum;
-	if (availPrimary < rdna4det::kDisp2DetSegs) {
+	if (availPrimary < kMinPrimaryDetSegs) {
 		return rdna4det::CrbPlan {};
 	}
 	dets[primaryPipe] = availPrimary;

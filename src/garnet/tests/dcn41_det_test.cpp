@@ -422,6 +422,29 @@ int main() {
 		}
 		expect(plan_single_pipe_crb(0u, 5u, 17u).status == kSkippedBudget,
 		       "plan_single_pipe_crb rejects target > 21 - compbuf");
+		const auto dml2MinSingle = plan_single_pipe_crb(0u, 19u, 2u);
+		expect(dml2MinSingle.status == kOk && dml2MinSingle.compbufSegs == 19u &&
+		       dml2MinSingle.detSegs[0] == 2u,
+		       "plan_single_pipe_crb accepts legal DML2.1 2-segment (128 KiB) DET floor with COMPBUF=19");
+		expect(plan_single_pipe_crb(0u, 20u, 1u).status == kSkippedBudget,
+		       "plan_single_pipe_crb rejects 1-segment DET below kMinDmlDetSegs");
+		const auto dml2MinOdm = plan_odm_split_crb(0u, 1u, 17u, 2u, 2u);
+		expect(dml2MinOdm.status == kOk && dml2MinOdm.compbufSegs == 17u &&
+		       dml2MinOdm.detSegs[0] == 2u && dml2MinOdm.detSegs[1] == 2u,
+		       "plan_odm_split_crb accepts legal DML2.1 2+2 segment ODM DET floor with COMPBUF=17");
+		expect(plan_odm_split_crb(0u, 1u, 18u, 1u, 2u).status == kSkippedBudget,
+		       "plan_odm_split_crb rejects 1-segment ODM DET below kMinDmlDetSegs");
+		{
+			MockDet m2;
+			m2.initLiveRx9060Xt();
+			m2.regs[kSeg2 + kSeg2CompbufCtrl] = 0x00041010u; // COMPBUF=16
+			m2.regs[kSeg2 + kSeg2Det0Ctrl + 0u] = 0x00000202u; // DET0=2
+			expect(can_coexist_with_secondary(m2.makeHw(), 0u, 1u),
+			       "can_coexist_with_secondary accepts live primary DET=2 when 16 + 2 + 3 <= 21");
+			m2.regs[kSeg2 + kSeg2Det0Ctrl + 0u] = 0x00000101u; // DET0=1
+			expect(!can_coexist_with_secondary(m2.makeHw(), 0u, 1u),
+			       "can_coexist_with_secondary rejects live primary DET=1 below kMinDmlDetSegs");
+		}
 		expect(plan_odm_split_crb(1u, 1u, 5u).status == kSkippedBudget,
 		       "plan_odm_split_crb rejects identical primary/partner pipes");
 		expect(plan_odm_split_crb(0u, 1u, 5u, 9u, 8u).status == kSkippedBudget,
