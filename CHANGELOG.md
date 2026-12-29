@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
 - A secondary HDMI 2.1 display goes back to TMDS on shutdown and restart, so firmware can show a picture on it.
+- OpenCL kernels that take a struct larger than 128 bytes by value now build. Garnet reported a limit of 1024 bytes but refused them.
 
 ## [0.3.2] - 2026-12-29
 

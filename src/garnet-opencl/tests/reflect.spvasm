@@ -16,6 +16,7 @@
      %s_scale = OpString "scale"
       %s_bias = OpString "bias"
    %s_scratch = OpString "scratch"
+    %s_params = OpString "params"
        %s_src = OpString "src"
       %s_samp = OpString "samp"
        %s_dst = OpString "dst"
@@ -55,6 +56,7 @@
          %c6 = OpConstant %u32 6
          %c8 = OpConstant %u32 8
         %c12 = OpConstant %u32 12
+       %c200 = OpConstant %u32 200
         %len = OpSpecConstant %u32 1
          %rt = OpTypeRuntimeArray %u32
      %buf_st = OpTypeStruct %rt
@@ -87,16 +89,18 @@
          %l2 = OpLabel
                OpReturn
                OpFunctionEnd
-         %k1 = OpExtInst %void %refl Kernel %first %s_first %c5 %c0
+         %k1 = OpExtInst %void %refl Kernel %first %s_first %c6 %c0
       %i_out = OpExtInst %void %refl ArgumentInfo %s_out
    %i_unused = OpExtInst %void %refl ArgumentInfo %s_unused
     %i_scale = OpExtInst %void %refl ArgumentInfo %s_scale
      %i_bias = OpExtInst %void %refl ArgumentInfo %s_bias
   %i_scratch = OpExtInst %void %refl ArgumentInfo %s_scratch
+   %i_params = OpExtInst %void %refl ArgumentInfo %s_params
          %a0 = OpExtInst %void %refl ArgumentStorageBuffer %k1 %c0 %c0 %c0 %i_out
          %a2 = OpExtInst %void %refl ArgumentPodStorageBuffer %k1 %c2 %c0 %c1 %c4 %c4 %i_scale
          %a3 = OpExtInst %void %refl ArgumentPodStorageBuffer %k1 %c3 %c0 %c1 %c0 %c4 %i_bias
          %a4 = OpExtInst %void %refl ArgumentWorkgroup %k1 %c4 %c3 %c4 %i_scratch
+         %a5 = OpExtInst %void %refl ArgumentPodStorageBuffer %k1 %c5 %c0 %c1 %c8 %c200 %i_params
          %k2 = OpExtInst %void %refl Kernel %second %s_second %c6 %c0
       %i_src = OpExtInst %void %refl ArgumentInfo %s_src
      %i_samp = OpExtInst %void %refl ArgumentInfo %s_samp

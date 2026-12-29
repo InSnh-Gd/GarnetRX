@@ -1196,7 +1196,7 @@ static void test_reflected_arguments(cl_device_id dev) {
     nd_fixture f = nd_open_kernel(dev, "reflect", "first");
     cl_uint nargs = 0u;
     assert(clGetKernelInfo(f.kern, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, NULL) == CL_SUCCESS);
-    assert(nargs == 5u);
+    assert(nargs == 6u);
     expect_arg_name(f.kern, 0u, "out");
     expect_arg_name(f.kern, 2u, "scale");
     expect_arg_name(f.kern, 3u, "bias");
@@ -1210,6 +1210,9 @@ static void test_reflected_arguments(cl_device_id dev) {
     assert(clSetKernelArg(f.kern, 2u, sizeof(scale), &scale) == CL_SUCCESS);
     assert(clSetKernelArg(f.kern, 3u, sizeof(bias), &bias) == CL_SUCCESS);
     assert(clSetKernelArg(f.kern, 4u, 64u, NULL) == CL_SUCCESS);
+    cl_uint params[50]; /* a struct passed by value */
+    for (cl_uint i = 0u; i < 50u; ++i) params[i] = 100u + i;
+    assert(clSetKernelArg(f.kern, 5u, sizeof(params), params) == CL_SUCCESS);
     /* the compiler dropped argument 1; it still has to be set, as any argument does */
     assert(nd_run(&f, 1u, NULL, &one, NULL) == CL_INVALID_KERNEL_ARGS);
     assert(clSetKernelArg(f.kern, 1u, sizeof(ignored), &ignored) == CL_SUCCESS);
@@ -1221,6 +1224,8 @@ static void test_reflected_arguments(cl_device_id dev) {
     assert(find_descriptor(d, 0u, 0u)->range == 256u);
     const uint8_t *pod = find_descriptor(d, 0u, 1u)->head;
     assert(memcmp(pod, &bias, 4u) == 0 && memcmp(pod + 4u, &scale, 4u) == 0);
+    assert(memcmp(pod + 8u, params, sizeof(find_descriptor(d, 0u, 1u)->head) - 8u) == 0);
+    assert(find_descriptor(d, 0u, 1u)->range == 208u);
     assert(spec_of(d, 3u) == 16u);
 
     cl_int err = 0;

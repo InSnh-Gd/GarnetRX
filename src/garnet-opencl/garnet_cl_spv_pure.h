@@ -19,7 +19,7 @@
 #define GARNET_SPV_MAX_CAPABILITIES 64u
 #define GARNET_SPV_MAX_LITERAL_SAMPLERS 16u /* every Vulkan device binds at least this many */
 #define GARNET_SPV_MAX_SETS 4u /* every Vulkan device binds at least this many */
-#define GARNET_SPV_MAX_POD_BYTES 128u /* the largest built-in OpenCL type, double16 */
+#define GARNET_SPV_MAX_POD_BYTES 1024u /* CL_DEVICE_MAX_PARAMETER_SIZE: a struct can be passed by value */
 
 /* SPIR-V opcodes used for compute reflection */
 #define GARNET_SPV_OP_ENTRY_POINT 15u
