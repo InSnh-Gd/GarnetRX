@@ -706,6 +706,11 @@ static void test_inline_commit_and_shared_write_detection() {
     assert(!gm_native_umq_skip_ib_end_barrier(true, true, nullptr));
     assert(!gm_native_umq_skip_ib_end_barrier(false, false, nullptr));
 
+    assert(gm_native_ib_start_barrier_kind(true, false) == GM_NATIVE_BARRIER_HOST_VISIBLE);
+    assert(gm_native_ib_start_barrier_kind(true, true) == GM_NATIVE_BARRIER_HOST_VISIBLE);
+    assert(gm_native_ib_start_barrier_kind(false, false) == GM_NATIVE_BARRIER_GL2_INV);
+    assert(gm_native_ib_start_barrier_kind(false, true) == GM_NATIVE_BARRIER_L0_COHERENT);
+
     uint32_t ibBuf[64] = {};
     gm_native_compute_ib_t ib{};
     assert(gm_native_ib_init(&ib, ibBuf, 64u));

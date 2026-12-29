@@ -2357,16 +2357,13 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_async(
         return res;
     }
 
-    if (code_icache_dirty_ || !opts.skip_start_barrier) {
-        const gm_native_barrier_kind_t start_kind =
-            code_icache_dirty_ ? GM_NATIVE_BARRIER_HOST_VISIBLE : GM_NATIVE_BARRIER_GL2_INV;
-        if (!gm_native_ib_emit_barrier(&ib, start_kind)) {
-            impl_->ib_ring.abort(ring_slot);
-            res.error = "IB start visibility barrier failed";
-            return res;
-        }
-        code_icache_dirty_ = false;
+    if (!gm_native_ib_emit_barrier(
+            &ib, gm_native_ib_start_barrier_kind(code_icache_dirty_, opts.skip_start_barrier))) {
+        impl_->ib_ring.abort(ring_slot);
+        res.error = "IB start visibility barrier failed";
+        return res;
     }
+    code_icache_dirty_ = false;
 
     const uint64_t active_scratch_va = (max_scratch > 0u) ? scratch_bo_.gpu_va : 0ull;
     const uint32_t active_tmpring = (max_scratch > 0u) ? scratch_tmpring_size_ : 0u;
@@ -2950,6 +2947,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_copies(
     res.ok = true;
     res.used_umq = false;
     res.is_sdma = true;
+    sdma_write_gen_.fetch_add(1ull, std::memory_order_release);
     res.seqno = seqno;
     res.ib_ring_slot = ring_slot;
     res.ib_dwords = len_dw;
@@ -3089,6 +3087,7 @@ NativeSubmitResult NativeComputeRunner::submit_sdma_const_fills(
     res.ok = true;
     res.used_umq = false;
     res.is_sdma = true;
+    sdma_write_gen_.fetch_add(1ull, std::memory_order_release);
     res.seqno = seqno;
     res.ib_ring_slot = ring_slot;
     res.ib_dwords = len_dw;
@@ -3368,15 +3367,12 @@ NativeSubmitResult NativeComputeRunner::submit_meta_copies(
         res.error = "gm_native_ib_init failed";
         return res;
     }
-    if (code_icache_dirty_ || !opts.skip_start_barrier) {
-        const gm_native_barrier_kind_t start_kind =
-            code_icache_dirty_ ? GM_NATIVE_BARRIER_HOST_VISIBLE : GM_NATIVE_BARRIER_GL2_INV;
-        if (!gm_native_ib_emit_barrier(&ib, start_kind)) {
-            res.error = "IB start barrier failed";
-            return res;
-        }
-        code_icache_dirty_ = false;
+    if (!gm_native_ib_emit_barrier(
+            &ib, gm_native_ib_start_barrier_kind(code_icache_dirty_, opts.skip_start_barrier))) {
+        res.error = "IB start barrier failed";
+        return res;
     }
+    code_icache_dirty_ = false;
     if (!gm_native_ib_emit_preamble(&ib, 0ull, 0u) ||
         !gm_native_ib_emit_border_colors(&ib, border_color_bo_.gpu_va)) {
         res.error = "IB preamble failed";

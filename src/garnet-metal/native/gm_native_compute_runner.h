@@ -860,10 +860,12 @@ private:
                            std::string &out_error);
     uint64_t client_resource_bytes_ = 0ull;
     bool     code_icache_dirty_ = false;
+    std::atomic<uint64_t> sdma_write_gen_{0ull};
 
 public:
     /* What the application created. Rings, uploads and scratch are the driver's own business. */
     uint64_t client_resource_bytes() const { return client_resource_bytes_; }
+    uint64_t sdma_write_gen() const { return sdma_write_gen_.load(std::memory_order_acquire); }
     void count_client_resource(NativeBuffer &buf) {
         if (!buf.is_client_resource) client_resource_bytes_ += buf.size;
         buf.is_client_resource = true;

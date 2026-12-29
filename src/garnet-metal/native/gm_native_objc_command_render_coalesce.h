@@ -712,7 +712,8 @@ inline NSError * _Nullable submit_compute_blit_run(
                 }
                 specs.push_back(std::move(sp));
             }
-            const uint64_t curExtGen = core->gl2ExternalDirtyGen.load(std::memory_order_acquire);
+            const uint64_t curExtGen =
+                core->gl2ExternalDirtyGen.load(std::memory_order_acquire) + core->runner->sdma_write_gen();
             const uint64_t curCpuEpoch = core->gl2CpuWaitEpoch.load(std::memory_order_acquire);
             ComputeGl2BarrierInput gl2In{};
             const auto gl2Dec = evaluate_compute_gl2_barriers_locked(

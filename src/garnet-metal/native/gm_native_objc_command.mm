@@ -2299,12 +2299,19 @@ static const void *gm_resource_root(id obj) {
                                    item.writtenTextures.end());
                         texBoWrites.push_back({tva, isWrite});
                     }
+                    static const std::vector<uint64_t> kEmptyVas;
+                    static const std::vector<uint32_t> kEmptyFlags;
+                    const bool prePopulated = !item.bindingRefs.empty();
                     if (!gm::native::gm_native_append_texture_hazards(
-                            spec.buffer_ranges, spec.buffer_vas, spec.buffer_access_flags, texBoWrites)) {
+                            spec.buffer_ranges,
+                            prePopulated ? kEmptyVas : spec.buffer_vas,
+                            prePopulated ? kEmptyFlags : spec.buffer_access_flags,
+                            texBoWrites)) {
                         untrackedImages = true;
                     }
-                } else if (item.imageTableVA != 0ull) {
-                    /* Custom stage table without tracked texture list: fail closed. */
+                } else if (item.imageTableVA != 0ull &&
+                           (!kernels[i].bindings || !kernels[i].bindings->images.empty())) {
+                    /* Custom stage table with declared images but no tracked texture list: fail closed. */
                     untrackedImages = true;
                 }
                 specs.push_back(std::move(spec));
@@ -2489,7 +2496,8 @@ static const void *gm_resource_root(id obj) {
             uint64_t seq = 0ull;
             {
                 std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-                const uint64_t curExtGen = _core->gl2ExternalDirtyGen.load(std::memory_order_acquire);
+                const uint64_t curExtGen =
+                    _core->gl2ExternalDirtyGen.load(std::memory_order_acquire) + _core->runner->sdma_write_gen();
                 const uint64_t curCpuEpoch = _core->gl2CpuWaitEpoch.load(std::memory_order_acquire);
                 gm::native::mtl::ComputeGl2BarrierInput gl2In{};
                 const auto gl2Dec = gm::native::mtl::evaluate_compute_gl2_barriers_locked(

@@ -1380,6 +1380,7 @@ static bool probe_host_range_readonly(const void *ptr,
                 std::lock_guard<std::mutex> lock(_managedMu);
                 if (_managedState.attach_vram(candidate.gpu_va)) {
                     _vramBo = candidate;
+                    _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
                     std::lock_guard<std::mutex> mapLock(_core->bufferMutex);
                     _core->buffers[_vramBo.gpu_va].buffer = self;
                     candidate = {};
@@ -1488,6 +1489,7 @@ static bool probe_host_range_readonly(const void *ptr,
             return NO;
         }
         sr = _core->runner->run_sdma_copies(copies);
+        if (sr.ok && _core) _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
     }
     if (!sr.ok && shadowCpu && vramCpu) {
         for (uint32_t i = 0u; i < rangeCount; ++i) {

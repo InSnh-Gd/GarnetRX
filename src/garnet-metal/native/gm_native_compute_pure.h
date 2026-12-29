@@ -1123,6 +1123,13 @@ static inline bool gm_native_umq_skip_ib_end_barrier(bool umq_active,
     return true;
 }
 
+static inline gm_native_barrier_kind_t gm_native_ib_start_barrier_kind(bool code_icache_dirty,
+                                                                       bool skip_start_barrier) {
+    if (code_icache_dirty)
+        return GM_NATIVE_BARRIER_HOST_VISIBLE;
+    return skip_start_barrier ? GM_NATIVE_BARRIER_L0_COHERENT : GM_NATIVE_BARRIER_GL2_INV;
+}
+
 static inline bool gm_native_ib_emit_preamble(gm_native_compute_ib_t *ib,
                                               uint64_t scratch_gpu_va,
                                               uint32_t scratch_tmpring_size) {
