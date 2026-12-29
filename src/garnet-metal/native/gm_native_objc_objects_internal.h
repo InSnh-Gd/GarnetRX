@@ -146,6 +146,18 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
                               gm::native::Nmairpk1Stage wantStage,
                               gm::native::Nmairpk1FunctionRecord &outRecord);
 
+/* Read-only system GRBA v4 prewarm PSO cache fallback (consulted only after
+ * per-app/user cache misses; disabled via GARNET_SKIP_SHADER_PREWARM=1). */
+__attribute__((visibility("hidden")))
+bool lookup_prewarm_pso_entry(const std::shared_ptr<GarnetDeviceCore> &core,
+                              const gm::native::Sha256Digest &key,
+                              gm::native::IsaCacheEntry &outEntry);
+
+/* No-op unless GARNET_PSO_PREWARM_WRITE=1 (used by garnet-shader-prewarm). */
+__attribute__((visibility("hidden")))
+void store_prewarm_pso_entry(const std::shared_ptr<GarnetDeviceCore> &core,
+                             const gm::native::IsaCacheEntry &entry);
+
 } // namespace gm::native::mtl
 
 /* -------------------------------------------------------------------------

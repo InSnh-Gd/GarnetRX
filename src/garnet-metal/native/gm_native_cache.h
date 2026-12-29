@@ -31,11 +31,15 @@ struct ac_shader_config;
 namespace gm::native {
 
 inline constexpr char     kGrbaMagic[4]          = {'G', 'R', 'B', 'A'};
-inline constexpr uint32_t kGrbaVersionV2         = 2u;
-inline constexpr uint32_t kGrbaVersionV3         = 3u;
-inline constexpr uint32_t kGrbaV3HeaderBytes     = 128u;
-inline constexpr uint32_t kGrbaV3ShaderCfgBytes  = 64u;
-inline constexpr uint64_t kGrbaV3MaxArchiveBytes = 64ull * 1024ull * 1024ull;
+inline constexpr uint32_t kGrbaVersionV2             = 2u;
+inline constexpr uint32_t kGrbaVersionV3             = 3u;
+inline constexpr uint32_t kPrewarmGrbaVersionV4      = 4u;
+inline constexpr uint32_t kGrbaV3HeaderBytes         = 128u;
+inline constexpr uint32_t kPrewarmGrbaV4HeaderBytes  = 160u;
+inline constexpr uint32_t kGrbaV3ShaderCfgBytes      = 64u;
+inline constexpr uint64_t kGrbaV3MaxArchiveBytes     = 64ull * 1024ull * 1024ull;
+inline constexpr const char *kDefaultPsoPrewarmDir =
+    "/Library/Application Support/Garnet/cache/pso-prewarm";
 
 using Sha256Digest = std::array<uint8_t, 32>;
 
@@ -200,6 +204,34 @@ std::string resolve_native_disk_cache_root(const char *env_override_dir,
 std::string resolve_nmairpk1_pack_path(const char *env_override_path,
                                        const char *bundle_default_path);
 
+/* Policy & path resolution for the read-only system PSO prewarm cache tier:
+ * - Enabled by default; disabled when GARNET_SKIP_SHADER_PREWARM == "1".
+ * - Directory defaults to /Library/Application Support/Garnet/cache/pso-prewarm,
+ *   overridable via GARNET_PSO_PREWARM_DIR (must be absolute; relative overrides fail closed). */
+bool pso_prewarm_cache_enabled(const char *skip_env_override = nullptr);
+bool pso_prewarm_write_enabled(const char *write_env_override = nullptr);
+std::string resolve_pso_prewarm_dir(const char *env_override_dir = nullptr,
+                                    const char *default_dir = kDefaultPsoPrewarmDir);
+
+/* GPU + compiler + ABI identity bound into every "GRBA" v4 prewarm cache entry
+ * so Navi 44 / Navi 48 or version-mismatched entries always fail closed. */
+struct PrewarmCacheIdentity {
+    uint32_t     family               = 0u;
+    uint32_t     chip_rev             = 0u;
+    uint32_t     gfx_level            = 0u;
+    uint32_t     garnet_abi_version   = 0u;
+    Sha256Digest compiler_info_digest = {};
+
+    bool operator==(const PrewarmCacheIdentity &o) const {
+        return family == o.family &&
+               chip_rev == o.chip_rev &&
+               gfx_level == o.gfx_level &&
+               garnet_abi_version == o.garnet_abi_version &&
+               compiler_info_digest == o.compiler_info_digest;
+    }
+    bool operator!=(const PrewarmCacheIdentity &o) const { return !(*this == o); }
+};
+
 /* Additional render pipeline state affecting ISA/register selection beyond base RenderKeyInput. */
 struct RenderVariantFlags {
     uint32_t input_primitive_topology = 0u;
@@ -352,6 +384,63 @@ CacheStatus deserialize_grba_v3(const uint8_t *data,
                                 const Sha256Digest *expected_key,
                                 IsaCacheEntry &out_entry);
 
+/* Serialize / deserialize "GRBA" v4 prewarm archive buffers binding family, chip_rev,
+ * gfx_level, garnet_abi_version, compiler_info_digest, key, and full SHA-256 digest. */
+CacheStatus serialize_grba_v4(const IsaCacheEntry &entry,
+                              const PrewarmCacheIdentity &identity,
+                              std::vector<uint8_t> &out_bytes);
+CacheStatus deserialize_grba_v4(const uint8_t *data,
+                                size_t size,
+                                const Sha256Digest *expected_key,
+                                const PrewarmCacheIdentity *expected_identity,
+                                IsaCacheEntry &out_entry,
+                                PrewarmCacheIdentity *out_identity = nullptr);
+
+/*
+ * System-wide read-only PSO prewarm disk cache ("GRBA" v4):
+ * - Partitioned by (family, chip_rev, gfx_level, garnet_abi_version, compiler_info_digest,
+ *   build_identity) under <root_dir>/grba-v4/<part_hex>/.
+ * - Runtime apps open via init_readonly() and never mkdir/write/unlink/futimes.
+ * - Prewarm tool populates via init_writable() using atomic O_CREAT|O_EXCL|O_NOFOLLOW + rename.
+ * - Refuses symlinks and rejects cross-GPU, version-mismatched, or corrupt entries fail-closed.
+ */
+class PrewarmPsoDiskCache {
+public:
+    PrewarmPsoDiskCache() = default;
+    ~PrewarmPsoDiskCache() = default;
+
+    bool init_readonly(const std::string &root_dir,
+                       const PrewarmCacheIdentity &identity,
+                       const std::string &build_identity,
+                       std::string &out_error);
+
+    bool init_writable(const std::string &root_dir,
+                       const PrewarmCacheIdentity &identity,
+                       const std::string &build_identity,
+                       std::string &out_error);
+
+    bool is_initialized() const { return initialized_; }
+    bool is_writable() const { return writable_; }
+    const std::string &partition_dir() const { return partition_dir_; }
+    const PrewarmCacheIdentity &identity() const { return identity_; }
+    std::string entry_path(const Sha256Digest &key) const;
+
+    CacheStatus get(const Sha256Digest &key, IsaCacheEntry &out_entry) const;
+    CacheStatus put(const IsaCacheEntry &entry, std::string *out_error = nullptr);
+
+    void set_fsync_hook(int (*fn)(int fd)) { fsync_fn_ = fn; }
+
+private:
+    bool initialized_ = false;
+    bool writable_ = false;
+    std::string root_dir_;
+    std::string part_hex_;
+    std::string partition_dir_;
+    PrewarmCacheIdentity identity_ = {};
+    std::atomic<uint64_t> tmp_nonce_{0};
+    int (*fsync_fn_)(int fd) = nullptr;
+};
+
 /*
  * Hardened atomic disk ISA cache ("GRBA" v3):
  * - Partitions cache files by bundle_id + codesign_identity SHA-256 subdirectory.
@@ -387,6 +476,13 @@ public:
                     IsaCacheEntry &out_entry,
                     bool invalidate_legacy = true);
 
+    /* Attach an optional read-only system prewarm cache fallback tier consulted
+     * only when the writable user cache misses (user cache always wins on hit). */
+    void attach_readonly_prewarm(const PrewarmPsoDiskCache *prewarm) {
+        readonly_prewarm_ = prewarm;
+    }
+    const PrewarmPsoDiskCache *readonly_prewarm() const { return readonly_prewarm_; }
+
     /* Optional fsync hook for testing Seatbelt EPERM/ENOTSUP non-fatal handling. */
     void set_fsync_hook(int (*fn)(int fd)) { fsync_fn_ = fn; }
 
@@ -401,6 +497,7 @@ private:
     std::string partition_dir_;
     std::atomic<uint64_t> tmp_nonce_{0};
     int (*fsync_fn_)(int fd) = nullptr;
+    const PrewarmPsoDiskCache *readonly_prewarm_ = nullptr;
     uint64_t max_bytes_ = kDiskCacheMaxBytes;
     uint64_t written_since_trim_ = 0;
     bool trimmed_ = false;

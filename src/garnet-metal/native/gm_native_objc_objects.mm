@@ -440,6 +440,78 @@ bool lookup_shader_pack_entry(const std::shared_ptr<GarnetDeviceCore> &core,
     return true;
 }
 
+static gm::native::PrewarmPsoDiskCache *ensure_prewarm_cache_locked(
+    const std::shared_ptr<GarnetDeviceCore> &core,
+    bool forWrite) {
+    if (!core)
+        return nullptr;
+    if (!forWrite && !gm::native::pso_prewarm_cache_enabled())
+        return nullptr;
+    if (forWrite && !gm::native::pso_prewarm_write_enabled())
+        return nullptr;
+    if (core->prewarmCacheInitDone) {
+        if (!core->prewarmCache || !core->prewarmCache->is_initialized())
+            return nullptr;
+        return (!forWrite || core->prewarmCache->is_writable()) ? core->prewarmCache.get() : nullptr;
+    }
+    core->prewarmCacheInitDone = true;
+
+    const std::string rootDir = gm::native::resolve_pso_prewarm_dir();
+    const std::string build = gm::native::native_disk_cache_build_identity();
+    if (rootDir.empty() || build.empty())
+        return nullptr;
+
+    gm::native::ba::ArchiveEnv env{};
+    if (![GarnetNativeBinaryArchive gmArchiveEnvForCore:core outEnv:env error:nil])
+        return nullptr;
+
+    const struct radeon_info *radInfo = nullptr;
+    {
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        if (core->runner && core->runner->is_initialized())
+            radInfo = core->runner->radeon_info();
+    }
+    if (!radInfo)
+        return nullptr;
+
+    gm::native::PrewarmCacheIdentity id{};
+    id.family = static_cast<uint32_t>(radInfo->family);
+    id.chip_rev = radInfo->chip_rev;
+    id.gfx_level = env.gfx_level;
+    id.garnet_abi_version = env.garnet_abi_version;
+    id.compiler_info_digest = env.compiler_info_digest;
+
+    auto cache = std::make_unique<gm::native::PrewarmPsoDiskCache>();
+    std::string err;
+    const bool ok = forWrite ? cache->init_writable(rootDir, id, build, err)
+                             : cache->init_readonly(rootDir, id, build, err);
+    if (!ok)
+        return nullptr;
+    core->prewarmCache = std::move(cache);
+    return core->prewarmCache.get();
+}
+
+bool lookup_prewarm_pso_entry(const std::shared_ptr<GarnetDeviceCore> &core,
+                              const gm::native::Sha256Digest &key,
+                              gm::native::IsaCacheEntry &outEntry) {
+    outEntry = {};
+    if (!core || !gm::native::pso_prewarm_cache_enabled())
+        return false;
+    std::lock_guard<std::mutex> dcLock(core->diskCacheMutex);
+    auto *pc = ensure_prewarm_cache_locked(core, /*forWrite=*/false);
+    return pc && pc->get(key, outEntry) == gm::native::CacheStatus::Ok;
+}
+
+void store_prewarm_pso_entry(const std::shared_ptr<GarnetDeviceCore> &core,
+                             const gm::native::IsaCacheEntry &entry) {
+    if (!core || !gm::native::pso_prewarm_write_enabled())
+        return;
+    std::lock_guard<std::mutex> dcLock(core->diskCacheMutex);
+    if (auto *pc = ensure_prewarm_cache_locked(core, /*forWrite=*/true)) {
+        (void)pc->put(entry, nullptr);
+    }
+}
+
 static bool build_compute_disk_cache_key(
     const std::shared_ptr<GarnetDeviceCore> &core,
     GarnetNativeFunction *function,
@@ -3026,6 +3098,14 @@ supportIndirectCommandBuffers:supportIcb
                 if (cacheHit) _core->inMemComputePsoCache.put(cacheKey, cachedEntry.reflection_bytes);
             }
         }
+        if (!cacheHit) {
+            gm::native::IsaCacheEntry prewarmEntry{};
+            if (gm::native::mtl::lookup_prewarm_pso_entry(_core, cacheKey, prewarmEntry)) {
+                cacheHit = tryUploadPayload(prewarmEntry.reflection_bytes.data(),
+                                            prewarmEntry.reflection_bytes.size());
+                if (cacheHit) _core->inMemComputePsoCache.put(cacheKey, prewarmEntry.reflection_bytes);
+            }
+        }
         if (cacheHit && isMpsConv2d) {
             std::lock_guard<std::mutex> runLock(_core->runnerMutex);
             auto pit = _core->mpsConv2dProofCache.find(cacheKey);
@@ -3124,6 +3204,7 @@ supportIndirectCommandBuffers:supportIcb
                     (void)dc->put(newEntry, nullptr);
                 }
             }
+            gm::native::mtl::store_prewarm_pso_entry(_core, newEntry);
         }
     }
 

@@ -926,6 +926,13 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                 return self;
             }
         }
+        {
+            gm::native::IsaCacheEntry prewarmEntry{};
+            if (gm::native::mtl::lookup_prewarm_pso_entry(_core, meshCacheKey, prewarmEntry) &&
+                restore(prewarmEntry.reflection_bytes.data(), prewarmEntry.reflection_bytes.size())) {
+                return self;
+            }
+        }
     }
     if (archive && !haveMeshCacheKey && (archive->failOnMiss || archive->capture)) {
         if (error) *error = gm::native::mtl::make_native_objc_error(
@@ -1359,6 +1366,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                 (void)dc->put(newEntry, nullptr);
             }
         }
+        gm::native::mtl::store_prewarm_pso_entry(_core, newEntry);
     }
     return self;
 #endif
