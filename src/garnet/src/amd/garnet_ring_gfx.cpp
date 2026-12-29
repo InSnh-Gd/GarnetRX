@@ -259,6 +259,11 @@ bool n1c_kcq_busy() {
            gMesUmq.anyComputeQueueBusy();
 }
 
+rdna4pwr::UmqActivity n1c_umq_activity() {
+    if (gMesUmq.anyComputeQueueBusy()) return rdna4pwr::UmqActivity::Compute;
+    return gMesUmq.anyGfxQueueBusy() ? rdna4pwr::UmqActivity::Gfx : rdna4pwr::UmqActivity::None;
+}
+
 // ---- Low-level GFX ring write & submit -------------------------------------
 // Caller holds ScopedGfxOffGuard OUTSIDE gRingLock.
 IOReturn ring_put_locked(const uint32_t *dw, uint32_t n) {

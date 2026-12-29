@@ -271,6 +271,7 @@ enum class GfxOffPowerEvent : uint8_t {
 };
 
 using IdleDpmBusyFn = bool (*)(void *ctx);
+using IdleDpmUmqFn  = rdna4pwr::UmqActivity (*)(); // user-queue work since the last call; no MMIO
 
 struct ComputePowerSnapshot {
     uint32_t workloadApplied = 0;
@@ -419,7 +420,8 @@ private:
 void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         bool dpmEnabled, bool idleClamp,
                         IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
-                        IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
+                        IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr,
+                        IdleDpmUmqFn umqFn = nullptr);
 void smu_idle_dpm_stop(bool unclampGfxclk = true);
 void smu_idle_dpm_note_activity(bool canBlock, bool heavy = false);
 void smu_idle_dpm_note_activity(bool canBlock, bool heavy, bool wsSession);

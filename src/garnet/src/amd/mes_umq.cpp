@@ -315,7 +315,7 @@ bool MesUmqManager::findSessionByPasid(uint16_t pasid,
     return false;
 }
 
-bool MesUmqManager::anyQueueBusy(bool consumeProgress) {
+bool MesUmqManager::anyBusy(uint32_t typeMask, uint64_t UmqQueueBacking::*mark, bool consumeProgress) {
     if (!inited_ || !lock_ || activeCount() == 0u) return false;
     IOLockLock(lock_);
     if (table_.quarantined || table_.s3_quiesced || table_.active_count == 0u) {
@@ -326,77 +326,37 @@ bool MesUmqManager::anyQueueBusy(bool consumeProgress) {
     bool busy = false;
     for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         const GarnetUmqEntry &e = table_.slots[i];
-        if (!e.active || !e.hw_mapped) continue;
+        if (!e.active || !e.hw_mapped || (typeMask & (1u << e.queue_type)) == 0u) continue;
         UmqQueueBacking &b = queueBacking_[i];
         if (!b.rptrCpu || !b.wptrCpu) continue;
         const uint32_t rptr = *b.rptrCpu;
         const uint64_t wptr = *b.wptrCpu;
         bool moved = false;
-        if (garnet_umq_ring_busy(rptr, wptr, e.ring_size_bytes, b.lastObservedWptr, &moved)) {
+        if (garnet_umq_ring_busy(rptr, wptr, e.ring_size_bytes, b.*mark, &moved)) {
             busy = true;
         }
         if (moved && consumeProgress) {
-            b.lastObservedWptr = wptr;
+            b.*mark = wptr;
         }
     }
     IOLockUnlock(lock_);
     return busy;
+}
+
+bool MesUmqManager::anyQueueBusy(bool consumeProgress) {
+    return anyBusy(kGfxMask | kComputeMask, &UmqQueueBacking::lastObservedWptr, consumeProgress);
+}
+
+bool MesUmqManager::anyGfxQueueBusy(bool consumeProgress) {
+    return anyBusy(kGfxMask, &UmqQueueBacking::lastObservedWptr, consumeProgress);
 }
 
 bool MesUmqManager::anyComputeQueueBusy(bool consumeProgress) {
-    if (!inited_ || !lock_ || activeCount() == 0u) return false;
-    IOLockLock(lock_);
-    if (table_.quarantined || table_.s3_quiesced || table_.active_count == 0u) {
-        IOLockUnlock(lock_);
-        return false;
-    }
-    sysmem_rmb();
-    bool busy = false;
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
-        const GarnetUmqEntry &e = table_.slots[i];
-        if (!e.active || !e.hw_mapped || e.queue_type != RDNA4N_UMQ_TYPE_COMPUTE) continue;
-        UmqQueueBacking &b = queueBacking_[i];
-        if (!b.rptrCpu || !b.wptrCpu) continue;
-        const uint32_t rptr = *b.rptrCpu;
-        const uint64_t wptr = *b.wptrCpu;
-        bool moved = false;
-        if (garnet_umq_ring_busy(rptr, wptr, e.ring_size_bytes, b.lastObservedComputeWptr, &moved)) {
-            busy = true;
-        }
-        if (moved && consumeProgress) {
-            b.lastObservedComputeWptr = wptr;
-        }
-    }
-    IOLockUnlock(lock_);
-    return busy;
+    return anyBusy(kComputeMask, &UmqQueueBacking::lastObservedComputeWptr, consumeProgress);
 }
 
 bool MesUmqManager::anyQueueBusyForGfxOff(bool consumeProgress) {
-    if (!inited_ || !lock_ || activeCount() == 0u) return false;
-    IOLockLock(lock_);
-    if (table_.quarantined || table_.s3_quiesced || table_.active_count == 0u) {
-        IOLockUnlock(lock_);
-        return false;
-    }
-    sysmem_rmb();
-    bool busy = false;
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
-        const GarnetUmqEntry &e = table_.slots[i];
-        if (!e.active || !e.hw_mapped) continue;
-        UmqQueueBacking &b = queueBacking_[i];
-        if (!b.rptrCpu || !b.wptrCpu) continue;
-        const uint32_t rptr = *b.rptrCpu;
-        const uint64_t wptr = *b.wptrCpu;
-        bool moved = false;
-        if (garnet_umq_ring_busy(rptr, wptr, e.ring_size_bytes, b.lastObservedGfxOffWptr, &moved)) {
-            busy = true;
-        }
-        if (moved && consumeProgress) {
-            b.lastObservedGfxOffWptr = wptr;
-        }
-    }
-    IOLockUnlock(lock_);
-    return busy;
+    return anyBusy(kGfxMask | kComputeMask, &UmqQueueBacking::lastObservedGfxOffWptr, consumeProgress);
 }
 
 void MesUmqManager::syncActiveCountLocked() {

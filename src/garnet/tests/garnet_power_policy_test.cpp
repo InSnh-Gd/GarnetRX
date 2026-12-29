@@ -1070,6 +1070,29 @@ int main() {
 		expect(satGov.graceUntilNs == UINT64_MAX, "graceUntilNs saturates on uint64_t overflow");
 	}
 
+	// A user queue is kicked by a doorbell write, so only the check that runs while Low can lift the limit.
+	{
+		constexpr uint64_t kMs = 1000ULL * 1000ULL;
+		constexpr UmqWatchHint quiet = idle_dpm_umq_watch(UmqActivity::None, true, 90u);
+		expect(!quiet.note && !quiet.heavy && !quiet.compute, "quiet user queues leave Low alone");
+		constexpr UmqWatchHint comp = idle_dpm_umq_watch(UmqActivity::Compute, true, 0u);
+		expect(comp.note && comp.heavy && comp.compute, "user-queue compute wakes like a kernel compute submit");
+		constexpr UmqWatchHint blip = idle_dpm_umq_watch(UmqActivity::Compute, false, 0u);
+		expect(!blip.note && !blip.heavy && !blip.compute, "user-queue work seen only once leaves Low alone");
+		constexpr UmqWatchHint gfxLight = idle_dpm_umq_watch(UmqActivity::Gfx, true, 2u);
+		expect(gfxLight.note && !gfxLight.heavy && !gfxLight.compute, "light user-queue GFX goes through the probe");
+		expect(idle_dpm_umq_watch(UmqActivity::Gfx, true, kIdleDpmUnknownActivityPct).heavy,
+		       "user-queue GFX with unknown activity wakes at once");
+
+		IdleDpmGovernor gov {};
+		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs, kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
+		gov.commit(gov.on_tick(5000ULL * kMs, false), true);
+		expect(gov.is_low(), "idle governor is Low before the user-queue kick");
+		if (comp.heavy) gov.commit(gov.on_activity((5000ULL + kIdleDpmUmqWatchMs + kIdleDpmUmqConfirmMs) * kMs), true);
+		expect(!gov.is_low(), "the second check after a user-queue kick lifts the clock limit");
+		expect(kIdleDpmUmqWatchMs + kIdleDpmUmqConfirmMs <= 25u, "sustained user-queue work waits at most 25 ms for the full clock");
+	}
+
 	// CP_STAT idle check under active vs halted MES (bit 31 stays set while MES runs).
 	{
 		static_assert(kCpStatMesBusyBit == 0x80000000u, "CP_STAT MES busy bit is bit 31");

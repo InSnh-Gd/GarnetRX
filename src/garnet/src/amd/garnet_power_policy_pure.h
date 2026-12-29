@@ -104,6 +104,8 @@ constexpr uint32_t kIdleDpmKeepAutoSubmits    = 3u;   // >= 3 submits / 250 ms f
 constexpr uint32_t kIdleDpmWsAnimSubmits      = 24u;  // >= 24 WindowServer submits / 250 ms (~>=50 Hz UI anim; above 30 FPS idle)
 constexpr uint32_t kIdleDpmBusyProbeMs        = 50u;  // quick probe after a light submit while Low
 constexpr uint32_t kIdleDpmWindowRemainMs     = 200u; // remaining 250 ms rate window after 50 ms probe
+constexpr uint32_t kIdleDpmUmqWatchMs         = 16u;  // user-queue check while Low; a doorbell write never enters the kernel
+constexpr uint32_t kIdleDpmUmqConfirmMs       = 8u;   // second check after the first one found work
 constexpr uint32_t kIdleDpmLowActivityMaxPct  = 15u;  // SMU AverageGfxActivity <= 15% allows Low despite 30 FPS submits
 constexpr uint32_t kIdleDpmUnknownActivityPct = 0xFFFFu; // no fresh/verified SMU metrics sample available
 constexpr uint64_t kIdleDpmProbeActRefreshNs  = 40ULL * 1000ULL * 1000ULL;   // < 50 ms probe window so bursts never hit stale idle cache
@@ -136,6 +138,22 @@ constexpr bool idle_dpm_submit_heavy(uint32_t ipType, bool wsSession,
 		return false;
 	}
 	return true;
+}
+
+enum class UmqActivity : uint8_t { None = 0, Gfx = 1, Compute = 2 };
+
+struct UmqWatchHint {
+	bool note;    // report a submit to the governor
+	bool heavy;   // same weight as the matching kernel submit
+	bool compute; // also report it to the compute workload profile
+};
+
+// What the user-queue check reports while Low: the same hints a kernel submit of that type gives.
+// Work that is gone at the second check was too short to need the full clock, so it reports nothing.
+constexpr UmqWatchHint idle_dpm_umq_watch(UmqActivity activity, bool busyBefore, uint32_t gfxActivityPct) {
+	if (activity == UmqActivity::None || !busyBefore) return { false, false, false };
+	const bool compute = (activity == UmqActivity::Compute);
+	return { true, idle_dpm_submit_heavy(compute ? 1u : 0u, /*wsSession=*/false, gfxActivityPct), compute };
 }
 
 enum class IdleDpmAction : uint8_t {

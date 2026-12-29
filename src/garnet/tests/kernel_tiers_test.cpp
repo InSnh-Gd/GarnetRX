@@ -1599,6 +1599,18 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     check(!mgr.anyComputeQueueBusy(),
           "anyComputeQueueBusy settles to false once Compute UMQ stops advancing");
 
+    // anyGfxQueueBusy() sees GFX queues only, so compute progress is never reported as GFX.
+    wptr0b = 128ull;
+    rptr0b = 128u;
+    check(!mgr.anyGfxQueueBusy(), "anyGfxQueueBusy ignores Compute UMQ progress");
+    wptr0a += 8ull;
+    rptr0a += 8u;
+    check(mgr.anyGfxQueueBusy(), "anyGfxQueueBusy observes a completed GFX UMQ burst");
+    check(!mgr.anyGfxQueueBusy(), "anyGfxQueueBusy settles once the burst was seen");
+    check(mgr.anyComputeQueueBusy() && !mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy still sees the Compute UMQ progress once");
+    check(mgr.anyQueueBusy() && !mgr.anyQueueBusy(), "anyQueueBusy settles after both queues moved");
+
     // Verify anyQueueBusyForGfxOff() tracks UMQ wptr independently of anyQueueBusy() and anyComputeQueueBusy()
     // so 250 ms IdleDPM polls never steal wptr movement from the 1000 ms GFXOFF idle check!
     check(mgr.anyQueueBusyForGfxOff(/*consumeProgress=*/false),

@@ -33,6 +33,7 @@ namespace amdgpu {
 bool n1c_rings_busy();
 bool n1c_rings_busy_for_gfxoff();
 bool n1c_kcq_busy();
+rdna4pwr::UmqActivity n1c_umq_activity();
 
 static bool idle_dpm_hw_busy(void *) {
     return n1c_rings_busy();
@@ -539,7 +540,8 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
                 }
             } else if (plan.startIdleDpm) {
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
-                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
+                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr,
+                                   &n1c_umq_activity);
             } else {
                 // Always run compute_power_init() even when idle DPM governor is disabled.
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/false,
@@ -1082,7 +1084,8 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
                                    &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
             } else if (plan.startIdleDpm) {
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/true, /*idleClamp=*/false,
-                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
+                                   &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr,
+                                   &n1c_umq_activity);
             } else {
                 // Always run compute_power_init() even when idle DPM governor is disabled.
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/false,

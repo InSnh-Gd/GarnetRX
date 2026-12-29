@@ -135,6 +135,8 @@ public:
     // Pass consumeProgress=false to peek without consuming wptr advancement.
     bool anyQueueBusy(bool consumeProgress = true);
     bool anyComputeQueueBusy(bool consumeProgress = true);
+    // GFX queues only; shares anyQueueBusy()'s watermark, so poll it only while that poll is stopped.
+    bool anyGfxQueueBusy(bool consumeProgress = true);
     bool anyQueueBusyForGfxOff(bool consumeProgress = true);
 
     kern_return_t createQueue(const DeviceContext &dev,
@@ -202,6 +204,9 @@ private:
                                     uint64_t *outWptrPageMc, uint64_t *outRptrPageMc);
     void unmapQueueGartPages(uint64_t wptrPageMc, uint64_t rptrPageMc, bool retain);
     void syncActiveCountLocked();
+    static constexpr uint32_t kGfxMask     = 1u << RDNA4N_UMQ_TYPE_GFX;
+    static constexpr uint32_t kComputeMask = 1u << RDNA4N_UMQ_TYPE_COMPUTE;
+    bool anyBusy(uint32_t typeMask, uint64_t UmqQueueBacking::*mark, bool consumeProgress);
     bool allocVramZeroed(const DeviceContext &dev, GMCContext &gmc, uint64_t bytes,
                          VRAMAllocation *outAlloc);
     void zeroVramRange(const DeviceContext &dev, const GMCContext &gmc,

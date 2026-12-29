@@ -24,6 +24,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Video memory at a GPU address that was used for system memory before gets 2 MiB pages again. It stayed on 4 KiB pages until the process ended, which made random access up to 73 % slower.
 - `GPUStartTime` now covers the whole command buffer. With a readback at the end it reported only the time of the readback.
 - Command buffers with many dispatches on the same Managed buffers are submitted faster: each buffer is checked once per batch instead of once per dispatch.
+- Fixed compute work staying at 600 MHz after the GPU had been idle for 4 seconds, up to 5x slower: the driver did not notice work sent through direct GPU queues.
 - Shaders with many dependent integer operations run faster, up to 1.5x in a multiply-only test: the compiler placed one of its timing hints on the wrong instruction.
 
 ## [0.3.2] - 2026-12-29

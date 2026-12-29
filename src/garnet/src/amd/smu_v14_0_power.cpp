@@ -371,6 +371,8 @@ SMUContext    *gIdleDpmSmu       = nullptr;
 [[maybe_unused]] void          *gIdleDpmBusyCtx   = nullptr;
 [[maybe_unused]] IdleDpmBusyFn  gIdleDpmKcqBusyFn = nullptr;
 [[maybe_unused]] void          *gIdleDpmKcqBusyCtx = nullptr;
+[[maybe_unused]] IdleDpmUmqFn   gIdleDpmUmqFn     = nullptr;
+[[maybe_unused]] bool           gIdleDpmUmqBusy   = false; // last user-queue check found work; workloop only
 
 volatile uint32_t gIdleDpmInLow         = 0u;
 volatile uint32_t gIdleDpmWantBoost     = 0u;
@@ -425,6 +427,7 @@ uint32_t smu_sample_gfx_activity_locked(const DeviceContext &dev, uint64_t nowNs
 IOLock *volatile    gIdleDpmCtlLock  = nullptr;
 IOWorkLoop         *gIdleDpmWorkLoop = nullptr;
 IOTimerEventSource *gIdleDpmTimer    = nullptr;
+IOTimerEventSource *gIdleDpmUmqTimer = nullptr; // runs only while Low
 
 void smu_idle_dpm_arm_timer_ms(uint32_t ms) {
     IOLock *l = __atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE);
@@ -459,6 +462,23 @@ void smu_idle_dpm_kick_async_ms(uint32_t ms, bool overrideArmed) {
         }
     }
     IOLockUnlock(l);
+}
+
+// User queues are kicked by a doorbell write, so no submit hint reaches the governor while it is Low.
+void idle_dpm_umq_timer_cb(OSObject *, IOTimerEventSource *sender) {
+    if (__atomic_load_n(&gIdleDpmStopping, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) == 0u || !gIdleDpmUmqFn) {
+        return;
+    }
+    const rdna4pwr::UmqActivity activity = gIdleDpmUmqFn();
+    const bool busyBefore = gIdleDpmUmqBusy;
+    gIdleDpmUmqBusy = (activity != rdna4pwr::UmqActivity::None);
+    const rdna4pwr::UmqWatchHint hint =
+        rdna4pwr::idle_dpm_umq_watch(activity, busyBefore, smu_idle_dpm_cached_gfx_activity_pct());
+    if (hint.note) smu_idle_dpm_note_activity(/*canBlock=*/false, hint.heavy);
+    if (hint.compute) compute_power_note_kcq_submit(/*directCompute=*/true);
+    (void)sender->setTimeoutMS(gIdleDpmUmqBusy && !busyBefore ? rdna4pwr::kIdleDpmUmqConfirmMs
+                                                              : rdna4pwr::kIdleDpmUmqWatchMs);
 }
 
 void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
@@ -555,7 +575,14 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
                     }
 
                     const bool isLow = gov.active() && gov.is_low();
-                    __atomic_store_n(&gIdleDpmInLow, isLow ? 1u : 0u, __ATOMIC_RELEASE);
+                    const bool wasLow =
+                        __atomic_exchange_n(&gIdleDpmInLow, isLow ? 1u : 0u, __ATOMIC_ACQ_REL) != 0u;
+                    if (isLow && !wasLow) {
+                        gIdleDpmUmqBusy = false;
+                        if (IOTimerEventSource *t = __atomic_load_n(&gIdleDpmUmqTimer, __ATOMIC_ACQUIRE)) {
+                            (void)t->setTimeoutMS(rdna4pwr::kIdleDpmUmqWatchMs);
+                        }
+                    }
                     compute_power_tick(nowNs, gfxActPct, /*knownComputeBusy=*/computeBusy);
                     if ((gov.active() && !gov.is_low()) || compute_power_needs_poll()) {
                         if (nextTimerMs == 0u || nextTimerMs > kIdleDpmPollMs) {
@@ -1408,7 +1435,7 @@ ScopedGfxOffGuard::~ScopedGfxOffGuard() {
 void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         bool dpmEnabled, bool idleClamp,
                         IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
-                        IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx) {
+                        IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx, IdleDpmUmqFn umqFn) {
     smu_idle_dpm_stop(/*unclampGfxclk=*/false);
 
 #ifdef KERNEL
@@ -1432,6 +1459,7 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
         gIdleDpmBusyCtx   = hwBusyCtx;
         gIdleDpmKcqBusyFn = kcqBusyFn;
         gIdleDpmKcqBusyCtx = kcqBusyCtx;
+        gIdleDpmUmqFn      = umqFn;
         __atomic_store_n(&gIdleDpmLastActNs, nowNs, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmWantBoost, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
@@ -1456,9 +1484,18 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
     }
     timer->enable();
 
+    IOTimerEventSource *umqTimer = IOTimerEventSource::timerEventSource(wl, &idle_dpm_umq_timer_cb);
+    if (umqTimer && wl->addEventSource(umqTimer) != kIOReturnSuccess) {
+        umqTimer->release();
+        umqTimer = nullptr;
+    }
+    if (umqTimer) umqTimer->enable();
+    else SMU_LOG("idle-dpm: no user-queue timer; user queues cannot lift the idle clock limit");
+
     IOLock *l = __atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE);
     if (l) IOLockLock(l);
     gIdleDpmWorkLoop = wl;
+    __atomic_store_n(&gIdleDpmUmqTimer, umqTimer, __ATOMIC_RELEASE);
     gIdleDpmTimer    = timer;
     __atomic_store_n(&gIdleDpmInCb, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gIdleDpmTimerArmed, 0u, __ATOMIC_RELEASE);
@@ -1488,12 +1525,20 @@ void smu_idle_dpm_stop(bool unclampGfxclk) {
 
 #ifdef KERNEL
     IOTimerEventSource *timer = nullptr;
+    IOTimerEventSource *umqTimer = nullptr;
     IOWorkLoop         *wl    = nullptr;
     IOLock *l = __atomic_load_n(&gIdleDpmCtlLock, __ATOMIC_ACQUIRE);
     if (l) IOLockLock(l);
     timer = gIdleDpmTimer;    gIdleDpmTimer    = nullptr;
+    umqTimer = __atomic_exchange_n(&gIdleDpmUmqTimer, nullptr, __ATOMIC_ACQ_REL);
     wl    = gIdleDpmWorkLoop; gIdleDpmWorkLoop = nullptr;
     if (l) IOLockUnlock(l);
+
+    if (umqTimer) {
+        umqTimer->cancelTimeout();
+        umqTimer->disable();
+        if (wl) wl->removeEventSource(umqTimer);
+    }
 
     if (timer) {
         timer->cancelTimeout();
@@ -1505,6 +1550,7 @@ void smu_idle_dpm_stop(bool unclampGfxclk) {
          ++ms) {
         IOSleep(1);
     }
+    if (umqTimer) umqTimer->release();
     if (timer) timer->release();
     if (wl)    wl->release();
 #endif
@@ -1527,6 +1573,7 @@ void smu_idle_dpm_stop(bool unclampGfxclk) {
         gIdleDpmBusyCtx   = nullptr;
         gIdleDpmKcqBusyFn = nullptr;
         gIdleDpmKcqBusyCtx = nullptr;
+        gIdleDpmUmqFn      = nullptr;
         __atomic_store_n(&gSmuLastGfxActPct, rdna4pwr::kIdleDpmUnknownActivityPct, __ATOMIC_RELEASE);
         __atomic_store_n(&gSmuLastGfxActNs, 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmLowProbeArmNs, 0ull, __ATOMIC_RELEASE);
