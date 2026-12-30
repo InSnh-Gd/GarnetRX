@@ -642,6 +642,7 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
         markBootKCLateBind: true
     )
     let runnerRelFiles = [
+        "optional/GarnetRecover.efi",
         "optional/GarnetPCIBarCompat.kext/Contents/Info.plist",
         "optional/GarnetPCIBarCompat.kext/Contents/MacOS/GarnetPCIBarCompat",
         "optional/bootkc/Garnet.kext/Contents/Info.plist",
