@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Fixed a small memory leak for every shader function created with function constants.
 - Release builds of the Metal driver are now optimized with a profile of real shader compiles and Metal workloads.
 - `garnetctl verify` no longer reports the Metal self-check as passed when macOS runs it on another GPU. `mtlprobe-direct` now honours `GARNET_METAL_BUNDLE`; before, it always checked the installed driver.
+- When the GPU firmware refuses to reset the direct queue of a program that quit or hit a page fault, the driver now removes that queue normally instead of giving it up. After a page fault, giving up stopped all GPU work until reboot.
 
 ## [0.4.0-alpha] - 2026-12-30
 

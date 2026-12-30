@@ -857,15 +857,23 @@ kern_return_t MesUmqManager::drainAndUnmapQueue(const DeviceContext &dev,
     if (!gfxGuard.ok()) return gfxGuard.status;
     const bool ownsGfxOff = gfxGuard.kernelOwnsGfxOff();
 
-    if (!resetBeforeRemove && drained) {
+    const bool removeFirst = !resetBeforeRemove && drained;
+    if (removeFirst) {
         if (callRemoveQueue(dev, mes, qType, dbOff, gangCtx, 0u, ownsGfxOff) == kIOReturnSuccess) {
             return kIOReturnSuccess;
         }
     }
     const kern_return_t resetKr = callResetQueue(dev, mes, qType, dbOff, gangCtx, ownsGfxOff);
-    if (resetKr != kIOReturnSuccess) return resetKr;
-    const uint32_t rmFlags = mes_remove_umq_after_reset_flags(true, mes.sched_version);
-    return callRemoveQueue(dev, mes, qType, dbOff, gangCtx, rmFlags, ownsGfxOff);
+    if (resetKr == kIOReturnSuccess) {
+        const uint32_t rmFlags = mes_remove_umq_after_reset_flags(true, mes.sched_version);
+        const kern_return_t rmKr = callRemoveQueue(dev, mes, qType, dbOff, gangCtx, rmFlags, ownsGfxOff);
+        if (rmKr != kIOReturnError || rmFlags == 0u) return rmKr;
+    } else if (resetKr != kIOReturnError || removeFirst) {
+        return resetKr;
+    }
+    // kIOReturnError: the firmware answered and refused. It resets, and drops after a reset, only a queue
+    // it holds to be hung; any other queue leaves with an ordinary remove. No retry after a timeout.
+    return callRemoveQueue(dev, mes, qType, dbOff, gangCtx, 0u, ownsGfxOff);
 }
 
 kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
