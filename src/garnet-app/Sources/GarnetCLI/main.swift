@@ -92,6 +92,8 @@ struct GarnetCLI {
                 return OdV2CLI.runOdV2(args: rest)
             case "mps-fp32":
                 return OdV2CLI.runMpsFP32(args: rest)
+            case "umq-status":
+                return OdV2CLI.runUmqStatus(args: rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -1519,6 +1521,7 @@ struct GarnetCLI {
           fan clear-saved [--gpu <index>] [--profile-path <path>] [--json]
           tuning <status|set|curve|zero-rpm|ppt|auto|reset|saved-status|apply-saved|clear-saved> [...]
           ppt status [--json] | <signed-pct>% | reset [--save] [--gpu <index>]
+          umq-status [--json]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]

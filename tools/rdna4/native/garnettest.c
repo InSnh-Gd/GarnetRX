@@ -150,6 +150,30 @@ static int connect_driver(void) {
     return 0;
 }
 
+static int connect_driver_readonly_or_root(void) {
+    io_service_t svc = IOServiceGetMatchingService(
+        kIOMainPortDefault, IOServiceMatching(GARNET_DRIVER_CLASS));
+    if (svc == IO_OBJECT_NULL) {
+        fprintf(stderr,
+                "garnettest: service %s not present in IORegistry (is Garnet.kext loaded?)\n",
+                GARNET_DRIVER_CLASS);
+        return -1;
+    }
+    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), RDNA4_UC_TYPE_TELEMETRY, &g_uc_conn);
+    if (kr != KERN_SUCCESS) {
+        kr = IOServiceOpen(svc, mach_task_self(), 0u, &g_uc_conn);
+    }
+    IOObjectRelease(svc);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "garnettest: IOServiceOpen failed (0x%x)%s\n",
+                (unsigned)kr,
+                kr == kIOReturnNotPermitted ? " (administrator privileges required)" : "");
+        g_uc_conn = IO_OBJECT_NULL;
+        return -1;
+    }
+    return 0;
+}
+
 static void disconnect_driver(void) {
     if (g_uc_conn != IO_OBJECT_NULL) {
         IOServiceClose(g_uc_conn);
@@ -1926,12 +1950,86 @@ static int dispatch_accel(int argc, char **argv) {
     return 2;
 }
 
+static int run_umqstat(void) {
+    uint32_t start_index = 0u;
+    bool printed_header = false;
+    uint32_t total_printed = 0u;
+
+    for (uint32_t page = 0u; page < 16u; ++page) {
+        struct RDNA4UmqSnapshot snap;
+        memset(&snap, 0, sizeof(snap));
+        uint64_t start_in = (uint64_t)start_index;
+        size_t out_size = sizeof(snap);
+        kern_return_t kr = IOConnectCallMethod(
+            g_uc_conn, kGarnetUcGetUmqSnapshot,
+            &start_in, 1u, NULL, 0u,
+            NULL, NULL, &snap, &out_size);
+        if (kr != KERN_SUCCESS || out_size < sizeof(snap)) {
+            fprintf(stderr, "garnettest: umqstat failed (kr=0x%x, out_size=%zu)\n",
+                    (unsigned)kr, out_size);
+            return 1;
+        }
+        if (snap.abi_version != RDNA4_UMQ_SNAPSHOT_ABI_VERSION ||
+            snap.entry_count > RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES) {
+            fprintf(stderr, "garnettest: umqstat invalid snapshot (abi=%u, entries=%u)\n",
+                    snap.abi_version, snap.entry_count);
+            return 1;
+        }
+        if (!printed_header) {
+            printf("UMQ Status: ready=%u quarantined=%u s3_quiesced=%u gang_quantum_us=%u\n",
+                   (snap.flags & RDNA4_UMQ_SNAP_FLAG_READY) ? 1u : 0u,
+                   (snap.flags & RDNA4_UMQ_SNAP_FLAG_QUARANTINED) ? 1u : 0u,
+                   (snap.flags & RDNA4_UMQ_SNAP_FLAG_S3_QUIESCED) ? 1u : 0u,
+                   snap.gang_quantum_us);
+            printf("Totals: active=%u compute_mapped=%u gfx_mapped=%u tombstoned=%u unmap_unconfirmed=%u\n",
+                   snap.total_active, snap.total_compute_mapped, snap.total_gfx_mapped,
+                   snap.total_tombstoned, snap.total_unmap_unconfirmed);
+            printf("%-4s %-4s %-5s %-7s %-6s %-6s %-4s %-6s %-10s %-10s %-10s %-7s\n",
+                   "slot", "sess", "qid", "type", "pid", "mapped", "tomb", "unconf",
+                   "rptr", "wptr", "lastW", "pending");
+            printed_header = true;
+        }
+        for (uint32_t i = 0u; i < snap.entry_count; ++i) {
+            const struct RDNA4UmqQueueInfo *q = &snap.entries[i];
+            const bool active = (q->flags & RDNA4_UMQ_QFLAG_ACTIVE) != 0u;
+            const char *type_str = !active
+                                       ? "-"
+                                       : (q->queue_type == 1u ? "compute"
+                                                              : (q->queue_type == 0u ? "gfx" : "?"));
+            uint32_t pending = 0u;
+            if (active && q->ring_size_bytes >= 16384u &&
+                (q->ring_size_bytes & (q->ring_size_bytes - 1u)) == 0u) {
+                const uint32_t mask = (q->ring_size_bytes >> 2) - 1u;
+                pending = (((uint32_t)q->wptr) - ((uint32_t)q->rptr)) & mask;
+            }
+            printf("%-4u %-4u %-5u %-7s %-6" PRId32 " %-6u %-4u %-6u 0x%08" PRIx64
+                   " 0x%08" PRIx64 " 0x%08" PRIx64 " %-7u\n",
+                   q->slot_index, q->session_slot, q->queue_id, type_str, q->pid,
+                   (q->flags & RDNA4_UMQ_QFLAG_HW_MAPPED) ? 1u : 0u,
+                   (q->flags & RDNA4_UMQ_QFLAG_TOMBSTONED) ? 1u : 0u,
+                   (q->flags & RDNA4_UMQ_QFLAG_UNMAP_UNCONFIRMED) ? 1u : 0u,
+                   q->rptr, q->wptr, q->last_observed_wptr, pending);
+            ++total_printed;
+        }
+        if (snap.next_start_index == RDNA4_UMQ_SNAPSHOT_END ||
+            snap.next_start_index <= start_index) {
+            break;
+        }
+        start_index = snap.next_start_index;
+    }
+    if (total_printed == 0u) {
+        printf("(no active or tombstoned UMQ slots)\n");
+    }
+    return 0;
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s <command> [args...]\n"
             "Commands:\n"
             "  info                                      Device ABI, stage, VRAM, and BAR0 summary\n"
             "  counters                                  KCQ, GFX, and VCN submission/recovery counters\n"
+            "  umqstat                                   Read-only per-queue MES UMQ status (no root required)\n"
             "  reg <dword_addr>                          Read a single BAR5 MMIO register\n"
             "  regs [addr[:label] ...]                   Batch MMIO register census (argv or stdin)\n"
             "  vramread <offset> [dwords]                Read-only VRAM dword dump (1..1024 dwords)\n"
@@ -1990,7 +2088,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (connect_driver() != 0) {
+    const bool readonly_cmd = (strcmp(cmd, "umqstat") == 0);
+    if ((readonly_cmd ? connect_driver_readonly_or_root() : connect_driver()) != 0) {
         return 1;
     }
 
@@ -1999,6 +2098,8 @@ int main(int argc, char **argv) {
         rc = run_info();
     } else if (strcmp(cmd, "counters") == 0) {
         rc = run_counters();
+    } else if (strcmp(cmd, "umqstat") == 0) {
+        rc = run_umqstat();
     } else if (strcmp(cmd, "reg") == 0 && argc == 3) {
         rc = run_reg(argv[2]);
     } else if (strcmp(cmd, "regs") == 0) {

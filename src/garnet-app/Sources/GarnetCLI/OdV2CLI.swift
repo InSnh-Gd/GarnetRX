@@ -82,4 +82,35 @@ enum OdV2CLI {
             return 0
         }
     }
+
+    static func runUmqStatus(args: [String]) -> Int32 {
+        let wantsJson = args.contains("--json")
+        guard let snap = GarnetReadOnlyTelemetryReader.readUmqSnapshot(gpuIndex: 0) else {
+            fputs("garnetctl umq-status: unable to read UMQ snapshot from read-only telemetry client\n", stderr)
+            return 1
+        }
+        if wantsJson {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(snap), let text = String(data: data, encoding: .utf8) {
+                print(text)
+                return 0
+            }
+            return 1
+        }
+        print("UMQ Status: ready=\(snap.isReady ? 1 : 0) quarantined=\(snap.isQuarantined ? 1 : 0) s3Quiesced=\(snap.isS3Quiesced ? 1 : 0) gangQuantumUs=\(snap.gangQuantumUs)")
+        print("Totals: active=\(snap.totalActive) computeMapped=\(snap.totalComputeMapped) gfxMapped=\(snap.totalGfxMapped) tombstoned=\(snap.totalTombstoned) unmapUnconfirmed=\(snap.totalUnmapUnconfirmed)")
+        if snap.entries.isEmpty {
+            print("(no active or tombstoned UMQ slots)")
+            return 0
+        }
+        print("slot sess qid type pid mapped tomb unconf rptr wptr lastW pending")
+        for q in snap.entries {
+            let rptrHex = String(format: "0x%08llx", q.rptr)
+            let wptrHex = String(format: "0x%08llx", q.wptr)
+            let lastHex = String(format: "0x%08llx", q.lastObservedWptr)
+            print("\(q.slotIndex) \(q.sessionSlot) \(q.queueId) \(q.queueTypeName) \(q.pid) \(q.isHwMapped ? 1 : 0) \(q.isTombstoned ? 1 : 0) \(q.isUnmapUnconfirmed ? 1 : 0) \(rptrHex) \(wptrHex) \(lastHex) \(q.pendingDwords)")
+        }
+        return 0
+    }
 }
