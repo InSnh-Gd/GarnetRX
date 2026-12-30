@@ -579,16 +579,19 @@ public enum ChannelReleaseManager {
     public static let applePlatformMarkerOID = "1.2.840.113635.100.6.22"
     public static let displayAudioHALPath = "/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver"
     public static let openCLICDDylibPath = "/usr/local/lib/libgarnetopencl.dylib"
-    public static let afmfLayerDylibPath = GarnetPaths.gpuBundlesDir + "/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib"
+    public static let afmfLayerDylibPath = SystemDiskInstaller.afmfDylibPath
 
     public static let defaultSignableTargets: [LocalCASigningTarget] = [
         LocalCASigningTarget(name: "libgarnetopencl.dylib", installPath: openCLICDDylibPath, kind: .dylib, required: true, signOrder: 10),
         LocalCASigningTarget(name: "clspv", installPath: GarnetPaths.openclCompilerPath, kind: .executable, required: true, signOrder: 10),
         LocalCASigningTarget(name: "libgarnet_afmf_layer.dylib", installPath: afmfLayerDylibPath, kind: .dylib, required: true, signOrder: 10),
         LocalCASigningTarget(name: "garnetctl", installPath: GarnetPaths.selfContainedCLIPath, kind: .executable, required: true, signOrder: 20),
+        LocalCASigningTarget(name: "garnet-shader-prewarm", installPath: GarnetPaths.shaderPrewarmBinPath, kind: .executable, required: true, signOrder: 20),
         LocalCASigningTarget(name: "GarnetDisplayAudio.driver", installPath: displayAudioHALPath, kind: .halDriverBundle, required: true, signOrder: 30),
         LocalCASigningTarget(name: "GarnetMetal.bundle", installPath: GarnetPaths.gpuBundlesDir + "/GarnetMetal.bundle", kind: .gpuBundle, required: true, signOrder: 30),
         LocalCASigningTarget(name: "GarnetVADriver.bundle", installPath: GarnetPaths.vaDriverBundlePath, kind: .gpuBundle, required: true, signOrder: 30),
+        LocalCASigningTarget(name: "GarnetVulkan.bundle", installPath: GarnetPaths.vulkanBundlePath, kind: .gpuBundle, required: true, signOrder: 30),
+        LocalCASigningTarget(name: "GarnetZinkGLDriver.bundle", installPath: GarnetPaths.zinkGLBundlePath, kind: .gpuBundle, required: true, signOrder: 30),
         LocalCASigningTarget(name: "Garnet.app", installPath: GarnetPaths.appInstallPath, kind: .appBundle, required: true, signOrder: 40)
     ]
 

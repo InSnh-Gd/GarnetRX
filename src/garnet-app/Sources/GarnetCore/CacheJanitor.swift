@@ -533,6 +533,14 @@ public enum CacheJanitor {
                 tiers.append(ManagedTier(kind: .userCaches, label: "User Persistent Cache", path: userCaches))
             }
         }
+        if let nativeUserCaches = normalizeAbsolutePath(homePath + "/" + GarnetPaths.userNativeMetalCacheRelPath) {
+            if isForbiddenTCCContainerPath(nativeUserCaches) {
+                throw CacheJanitorError.forbiddenContainerPath(nativeUserCaches)
+            }
+            if seenPaths.insert(nativeUserCaches).inserted {
+                tiers.append(ManagedTier(kind: .userCaches, label: "User NativeMetal Cache", path: nativeUserCaches))
+            }
+        }
 
         let darwinDir: String?
         if let explicitDarwin = options.darwinUserCacheDir {
@@ -547,6 +555,10 @@ public enum CacheJanitor {
             let darwinGarnet = normDarwin + "/org.garnet"
             if !isForbiddenTCCContainerPath(darwinGarnet) && seenPaths.insert(darwinGarnet).inserted {
                 tiers.append(ManagedTier(kind: .darwinUserCache, label: "Darwin User Cache", path: darwinGarnet))
+            }
+            let darwinNativeMetal = normDarwin + "/org.garnet.metal.native"
+            if !isForbiddenTCCContainerPath(darwinNativeMetal) && seenPaths.insert(darwinNativeMetal).inserted {
+                tiers.append(ManagedTier(kind: .darwinUserCache, label: "Darwin NativeMetal Cache", path: darwinNativeMetal))
             }
         }
 
@@ -1062,7 +1074,7 @@ public enum CacheJanitor {
                 }
             case "msl-cache":
                 mslBytes = mslBytes &+ b
-            case "pipecache":
+            case "pipecache", "grba-v3", "grba-v4":
                 pipecacheBytes = pipecacheBytes &+ b
             case "radv-cache":
                 radvBytes = radvBytes &+ b

@@ -714,6 +714,18 @@ public enum BootKCMigrationRunner {
         let includeHDAU = includeOptionalHDAUKext ?? hdauPayloadExists
         let digests = try collectPayloadBootKCDigests(payloadURL: payloadRoot, includeOptionalHDAUKext: includeHDAU)
 
+        // Optional SMCGarnetGPU.kext in payload: verify bundle structure before touching EFI.
+        var smcGarnetSrc: URL?
+        let candSMC = payloadRoot.appendingPathComponent("optional/SMCGarnetGPU.kext")
+        if lstatExists(candSMC.path) {
+            do {
+                try OpenCoreValidator.verifySMCGarnetKext(at: candSMC)
+            } catch {
+                throw BootKCMigrationError.payloadVerificationFailed("\(error)")
+            }
+            smcGarnetSrc = candSMC
+        }
+
         // Validate pinned Root CA SPKI/SKID on GarnetAnchorInjector.kext and signer chain on
         // BootKC kexts before touching the ESP (never blocks upgrades signed by the same Root CA).
         let effectiveAnchor: GarnetPinnedRootAnchor? = allowUntrustedPayload ? nil : expectedRootAnchor
@@ -721,6 +733,7 @@ public enum BootKCMigrationRunner {
             payloadRoot: payloadRoot,
             useAMFIAnchor: useAMFIAnchor,
             includeHDAU: includeHDAU,
+            smcGarnetSrc: smcGarnetSrc,
             verifyCodeSignatures: verifyCodeSignatures,
             expectedRootAnchor: effectiveAnchor,
             signerChainVerifier: signerChainVerifier,
@@ -772,13 +785,39 @@ public enum BootKCMigrationRunner {
             dryRun: dryRun
         ))
 
+        let ocDir = resolvedConfig.deletingLastPathComponent()
+        let kextsDir = ocDir.appendingPathComponent("Kexts")
+        let smcInEFI = kextsDir.appendingPathComponent("SMCGarnetGPU.kext")
+        var smcInEFISt = stat()
+        let smcPresentOnESP = lstat(smcInEFI.path, &smcInEFISt) == 0 && (smcInEFISt.st_mode & S_IFMT) == S_IFDIR
+        let liluVersion = OpenCoreValidator.readLiluVersion(inKextsDir: kextsDir)
+        let virtualSMCVersion = OpenCoreValidator.readKextVersion(named: "VirtualSMC.kext", inKextsDir: kextsDir)
+        let smcDepsMeetMinimum = (liluVersion?.meetsMinimumForAMFIAnchor ?? true)
+            && (virtualSMCVersion?.meetsMinimumForSMCGarnetVirtualSMC ?? true)
+
+        var patchedPlistData = plan.openCorePatch?.patchedPlistData
+        var shouldStageSMCGarnet = false
+        if let basePlistData = patchedPlistData, smcGarnetSrc != nil {
+            let smcPatch = try applyOptionalSMCGarnetToPatchedPlist(
+                basePlistData,
+                smcGarnetAvailableInPayload: true,
+                smcGarnetPresentOnESP: smcPresentOnESP,
+                smcDepsMeetMinimum: smcDepsMeetMinimum
+            )
+            patchedPlistData = smcPatch.data
+            shouldStageSMCGarnet = smcPatch.shouldStage
+        }
+
+        var stagedKextNames = plan.bootKCKextsToStage
+        if shouldStageSMCGarnet && !stagedKextNames.contains("SMCGarnetGPU.kext") {
+            stagedKextNames.append("SMCGarnetGPU.kext")
+        }
+
         var backupPath: String?
         if !dryRun {
-            guard let patch = plan.openCorePatch else {
+            guard let finalPlistData = patchedPlistData else {
                 throw BootKCMigrationError.invalidOpenCorePlist("Step 1 plan did not produce an OpenCore patch")
             }
-            let ocDir = resolvedConfig.deletingLastPathComponent()
-            let kextsDir = ocDir.appendingPathComponent("Kexts")
             try rejectSymlinkPath(kextsDir.path)
             try FileManager.default.createDirectory(at: kextsDir, withIntermediateDirectories: true)
 
@@ -805,6 +844,9 @@ public enum BootKCMigrationRunner {
                     bundlesToCopy.append((amfiSrc, "AMFIAnchor.kext", nil))
                 }
             }
+            if shouldStageSMCGarnet, let smcSrc = smcGarnetSrc {
+                bundlesToCopy.append((smcSrc, "SMCGarnetGPU.kext", nil))
+            }
 
             for item in bundlesToCopy {
                 if let check = item.verifyBootKC {
@@ -818,7 +860,7 @@ public enum BootKCMigrationRunner {
                 try replaceBundleSafely(from: item.src, to: dst)
             }
 
-            backupPath = try writePatchedConfigAtomically(patch.patchedPlistData, to: resolvedConfig)
+            backupPath = try writePatchedConfigAtomically(finalPlistData, to: resolvedConfig)
             try BootKCMigrator.savePersistedState(
                 plan.nextState,
                 to: resolvedStatePath,
@@ -826,10 +868,31 @@ public enum BootKCMigrationRunner {
             )
         }
 
-        let msg = dryRun
+        let bundleState = DiagnosticsManager.inspectInstalledGPUBundleState(
+            env: env,
+            payloadURL: payloadRoot,
+            installMode: .bootkc
+        )
+        let crossVersionWarning: String
+        if bundleState.metalBundlePresent && !bundleState.matchesCurrentPayload {
+            let installedDesc = [bundleState.installedVersion, bundleState.installedBuildUTC]
+                .compactMap { $0 }
+                .joined(separator: " / ")
+            let payloadDesc = [bundleState.payloadVersion, bundleState.payloadBuildUTC]
+                .compactMap { $0 }
+                .joined(separator: " / ")
+            let installedLabel = installedDesc.isEmpty ? "unknown" : installedDesc
+            let payloadLabel = payloadDesc.isEmpty ? "current payload" : payloadDesc
+            crossVersionWarning = " WARNING: installed userspace GPU bundles (\(installedLabel)) differ from staged payload (\(payloadLabel)); install matching userspace bundles before or during Step 2 (purge-legacy --payload) to avoid cross-version mismatch."
+        } else {
+            crossVersionWarning = ""
+        }
+
+        let msg = (dryRun
             ? "Dry-run Step 1 passed: verified \(plan.verifiedArtifacts.count) BootKC artifacts and prepared OpenCore Kernel.Add patch (CSR preserved, reboot required after applying)."
             : "Step 1 complete: staged Pure BootKC kexts onto EFI/OC/Kexts/ and patched OpenCore (SIP preserved). Reboot now, then run Step 2 (purge-legacy)."
-            + (espRecovery.baselineNote.map { " \($0)" } ?? "")
+            + (espRecovery.baselineNote.map { " \($0)" } ?? ""))
+            + crossVersionWarning
 
         return BootKCMigrationExecutionResult(
             executed: !dryRun,
@@ -843,7 +906,7 @@ public enum BootKCMigrationRunner {
             requiresReboot: plan.requiresReboot,
             steps: plan.steps,
             verifiedArtifacts: plan.verifiedArtifacts,
-            bootKCKextsToStage: plan.bootKCKextsToStage,
+            bootKCKextsToStage: stagedKextNames,
             legacyPathsToPurge: plan.legacyPathsToPurge,
             diffSummary: plan.diffSummary,
             configPath: resolvedConfig.path,
@@ -902,6 +965,17 @@ public enum BootKCMigrationRunner {
                     signerChainVerifier: signerChainVerifier
                 )
                 _ = try SystemDiskInstaller.install(payloadURL: payloadURL, options: opts, env: env)
+                let payloadStandaloneRadv = payloadURL.standardizedFileURL
+                    .appendingPathComponent("optional/vulkan/libvulkan_radeon.dylib")
+                if FileManager.default.fileExists(atPath: payloadStandaloneRadv.path) {
+                    let sharedRadv = env.url(forSystemPath: GarnetPaths.sharedRadvDylibPath)
+                    guard FileManager.default.fileExists(atPath: sharedRadv.path) else {
+                        throw BootKCMigrationError.liveVerificationFailed(
+                            detail: "GarnetVulkan.bundle RADV library missing at \(sharedRadv.path) after Tier 1 install",
+                            rollbackGuidance: BootKCMigrator.rollbackGuidance
+                        )
+                    }
+                }
             } else {
                 let metalBundle = env.url(forSystemPath: GarnetPaths.gpuBundlesDir + "/GarnetMetal.bundle")
                 guard FileManager.default.fileExists(atPath: metalBundle.path) else {
@@ -909,6 +983,19 @@ public enum BootKCMigrationRunner {
                         detail: "Tier 1 bundle missing at \(metalBundle.path); pass --payload <dir> to install Tier 1 bundles during Step 2",
                         rollbackGuidance: BootKCMigrator.rollbackGuidance
                     )
+                }
+                let icdURL = env.url(forSystemPath: GarnetPaths.vulkanICDPath)
+                if let icdText = try? String(contentsOf: icdURL, encoding: .utf8),
+                   icdText.contains("GarnetVulkan.bundle") {
+                    let vkBundle = env.url(forSystemPath: GarnetPaths.vulkanBundlePath)
+                    let sharedRadv = env.url(forSystemPath: GarnetPaths.sharedRadvDylibPath)
+                    guard FileManager.default.fileExists(atPath: vkBundle.path),
+                          FileManager.default.fileExists(atPath: sharedRadv.path) else {
+                        throw BootKCMigrationError.liveVerificationFailed(
+                            detail: "GarnetVulkan.bundle missing at \(vkBundle.path) while \(GarnetPaths.vulkanICDPath) references it; pass --payload <dir> to install Tier 1 bundles during Step 2",
+                            rollbackGuidance: BootKCMigrator.rollbackGuidance
+                        )
+                    }
                 }
                 // List the AuxKC and build its replacement first: a failure must leave everything in place.
                 let auxURL = env.url(forSystemPath: GarnetPaths.auxKCPath)
@@ -1092,6 +1179,7 @@ public enum BootKCMigrationRunner {
         payloadRoot: URL,
         useAMFIAnchor: Bool,
         includeHDAU: Bool,
+        smcGarnetSrc: URL? = nil,
         verifyCodeSignatures: Bool,
         expectedRootAnchor: GarnetPinnedRootAnchor?,
         signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)?,
@@ -1138,6 +1226,9 @@ public enum BootKCMigrationRunner {
                     }
                     kextsToVerify.append(amfiURL)
                 }
+            }
+            if let smcURL = smcGarnetSrc {
+                kextsToVerify.append(smcURL)
             }
             let bridgedVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = signerChainVerifier.map { fn in
                 { try fn($0, $1) }
@@ -1236,6 +1327,81 @@ public enum BootKCMigrationRunner {
         }
     }
 
+    private static func applyOptionalSMCGarnetToPatchedPlist(
+        _ plistData: Data,
+        smcGarnetAvailableInPayload: Bool,
+        smcGarnetPresentOnESP: Bool,
+        smcDepsMeetMinimum: Bool
+    ) throws -> (data: Data, shouldStage: Bool) {
+        guard smcGarnetAvailableInPayload else { return (plistData, false) }
+        guard var root = try PropertyListSerialization.propertyList(
+            from: plistData,
+            options: [],
+            format: nil
+        ) as? [String: Any],
+              var kernel = root["Kernel"] as? [String: Any],
+              var kernelAdd = kernel["Add"] as? [[String: Any]] else {
+            return (plistData, false)
+        }
+
+        let liluIdx = kernelAdd.firstIndex { entry in
+            let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "Lilu.kext" && (entry["Enabled"] as? Bool) == true
+        }
+        let virtualSMCIdx = kernelAdd.firstIndex { entry in
+            let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return base == "VirtualSMC.kext" && (entry["Enabled"] as? Bool) == true
+        }
+        let hasExistingSMCEntry = kernelAdd.contains { entry in
+            (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent == "SMCGarnetGPU.kext"
+        }
+
+        let canEnableSMC: Bool
+        if smcDepsMeetMinimum, let li = liluIdx, let vi = virtualSMCIdx, li < vi {
+            canEnableSMC = true
+        } else {
+            canEnableSMC = false
+        }
+
+        var shouldStage = false
+        if canEnableSMC {
+            shouldStage = true
+            kernelAdd.removeAll { entry in
+                (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent == "SMCGarnetGPU.kext"
+            }
+            if let insertAfter = kernelAdd.firstIndex(where: { entry in
+                let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                return base == "VirtualSMC.kext" && (entry["Enabled"] as? Bool) == true
+            }) {
+                let smcEntry: [String: Any] = [
+                    "Arch": "x86_64",
+                    "BundlePath": "SMCGarnetGPU.kext",
+                    "Comment": "Garnet RDNA 4 VirtualSMC GPU sensor plugin",
+                    "Enabled": true,
+                    "ExecutablePath": "Contents/MacOS/SMCGarnetGPU",
+                    "MaxKernel": "25.99.99",
+                    "MinKernel": "20.0.0",
+                    "PlistPath": "Contents/Info.plist"
+                ]
+                kernelAdd.insert(smcEntry, at: insertAfter + 1)
+            }
+        } else if smcGarnetPresentOnESP || hasExistingSMCEntry {
+            shouldStage = true
+            for idx in kernelAdd.indices {
+                let base = (((kernelAdd[idx]["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                if base == "SMCGarnetGPU.kext" {
+                    kernelAdd[idx]["Enabled"] = false
+                }
+            }
+        }
+
+        guard shouldStage else { return (plistData, false) }
+        kernel["Add"] = kernelAdd
+        root["Kernel"] = kernel
+        let updated = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
+        return (updated, true)
+    }
+
     private static func replaceBundleSafely(from src: URL, to dst: URL) throws {
         let fm = FileManager.default
         try rejectSymlinkPath(src.path)
@@ -1244,6 +1410,7 @@ public enum BootKCMigrationRunner {
         let tmp = parent.appendingPathComponent(".\(dst.lastPathComponent).garnet-stage-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: tmp) }
         try fm.copyItem(at: src, to: tmp)
+        SystemDiskInstaller.stripQuarantineXattr(at: tmp)
         if lstatExists(dst.path) {
             try fm.removeItem(at: dst)
         }

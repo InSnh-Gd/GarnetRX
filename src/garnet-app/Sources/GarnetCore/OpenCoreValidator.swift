@@ -2738,11 +2738,12 @@ public enum OpenCoreValidator {
             }
 
             if willStageSMCGarnet, let smcSrc = smcGarnetSrc {
-                if let pinned = GarnetBuildTrustAnchor.pinnedRoot {
+                if let pinned = expectedRootAnchor {
                     try PayloadVerifier.verifySignedBundle(
                         at: smcSrc,
-                        runner: ProcessCommandRunner(),
-                        expectedRootAnchor: pinned
+                        runner: commandRunner,
+                        expectedRootAnchor: pinned,
+                        signerChainVerifier: signerChainVerifier
                     )
                 }
                 try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
@@ -3182,7 +3183,7 @@ public enum OpenCoreValidator {
         return expectedBundleIDs.contains(bid)
     }
 
-    private static func verifySMCGarnetKext(at kextURL: URL) throws {
+    internal static func verifySMCGarnetKext(at kextURL: URL) throws {
         try rejectSymlink(at: kextURL)
         guard isRegularDir(at: kextURL) else {
             throw OpenCoreConfigureError.failed("SMCGarnetGPU.kext bundle missing or not a directory: \(kextURL.path)")

@@ -664,6 +664,8 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
 public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
     public let metalBundlePresent: Bool
     public let vaDriverPresent: Bool
+    public let vulkanBundlePresent: Bool
+    public let zinkGLBundlePresent: Bool
     public let installedVersion: String?
     public let payloadVersion: String?
     public let installedBuildUTC: String?
@@ -675,12 +677,14 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
     public let mismatchedLoadedKexts: [String]
 
     public var anyProtectedBundlePresent: Bool {
-        metalBundlePresent || vaDriverPresent
+        metalBundlePresent || vaDriverPresent || vulkanBundlePresent || zinkGLBundlePresent
     }
 
     public init(
         metalBundlePresent: Bool,
         vaDriverPresent: Bool = false,
+        vulkanBundlePresent: Bool = false,
+        zinkGLBundlePresent: Bool = false,
         installedVersion: String? = nil,
         payloadVersion: String? = nil,
         installedBuildUTC: String? = nil,
@@ -693,6 +697,8 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
     ) {
         self.metalBundlePresent = metalBundlePresent
         self.vaDriverPresent = vaDriverPresent
+        self.vulkanBundlePresent = vulkanBundlePresent
+        self.zinkGLBundlePresent = zinkGLBundlePresent
         self.installedVersion = installedVersion
         self.payloadVersion = payloadVersion
         self.installedBuildUTC = installedBuildUTC
@@ -702,6 +708,23 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
         self.expectedDriverUUID = expectedDriverUUID
         self.driverKextMatchesPayload = driverKextMatchesPayload
         self.mismatchedLoadedKexts = mismatchedLoadedKexts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.metalBundlePresent = try c.decode(Bool.self, forKey: .metalBundlePresent)
+        self.vaDriverPresent = try c.decodeIfPresent(Bool.self, forKey: .vaDriverPresent) ?? false
+        self.vulkanBundlePresent = try c.decodeIfPresent(Bool.self, forKey: .vulkanBundlePresent) ?? false
+        self.zinkGLBundlePresent = try c.decodeIfPresent(Bool.self, forKey: .zinkGLBundlePresent) ?? false
+        self.installedVersion = try c.decodeIfPresent(String.self, forKey: .installedVersion)
+        self.payloadVersion = try c.decodeIfPresent(String.self, forKey: .payloadVersion)
+        self.installedBuildUTC = try c.decodeIfPresent(String.self, forKey: .installedBuildUTC)
+        self.payloadBuildUTC = try c.decodeIfPresent(String.self, forKey: .payloadBuildUTC)
+        self.matchesCurrentPayload = try c.decode(Bool.self, forKey: .matchesCurrentPayload)
+        self.loadedDriverUUID = try c.decodeIfPresent(String.self, forKey: .loadedDriverUUID)
+        self.expectedDriverUUID = try c.decodeIfPresent(String.self, forKey: .expectedDriverUUID)
+        self.driverKextMatchesPayload = try c.decodeIfPresent(Bool.self, forKey: .driverKextMatchesPayload)
+        self.mismatchedLoadedKexts = try c.decodeIfPresent([String].self, forKey: .mismatchedLoadedKexts) ?? []
     }
 }
 
@@ -2432,8 +2455,12 @@ public enum DiagnosticsManager {
         let fm = FileManager.default
         let metalURL = env.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
         let vaURL = env.url(forSystemPath: GarnetPaths.vaDriverBundlePath)
+        let vulkanURL = env.url(forSystemPath: GarnetPaths.vulkanBundlePath)
+        let zinkURL = env.url(forSystemPath: GarnetPaths.zinkGLBundlePath)
         let metalPresent = fm.fileExists(atPath: metalURL.path)
         let vaPresent = fm.fileExists(atPath: vaURL.path)
+        let vulkanPresent = fm.fileExists(atPath: vulkanURL.path)
+        let zinkPresent = fm.fileExists(atPath: zinkURL.path)
 
         let primaryManifestURL = env.url(forSystemPath: GarnetPaths.manifestPath)
         let legacyManifestURL = env.url(forSystemPath: GarnetPaths.legacyManifestPath)
@@ -2519,14 +2546,46 @@ public enum DiagnosticsManager {
             driverKextMatchesPayload = nil
         }
 
+        let vulkanMatchesPayload: Bool = {
+            guard let payloadURL else { return true }
+            let payloadRadvURL = payloadURL.appendingPathComponent("optional/vulkan/libvulkan_radeon.dylib")
+            guard fm.fileExists(atPath: payloadRadvURL.path) else { return true }
+            let installedRadvURL = env.url(forSystemPath: GarnetPaths.sharedRadvDylibPath)
+            guard vulkanPresent,
+                  fm.fileExists(atPath: installedRadvURL.path),
+                  let expectedHash = try? PayloadVerifier.sha256Hex(fileURL: payloadRadvURL),
+                  let actualHash = try? PayloadVerifier.sha256Hex(fileURL: installedRadvURL) else {
+                return false
+            }
+            return expectedHash == actualHash
+        }()
+
+        let zinkMatchesPayload: Bool = {
+            guard let payloadURL else { return true }
+            let payloadZinkURL = payloadURL.appendingPathComponent(GarnetPaths.zinkGLPayloadRelPath)
+            guard fm.fileExists(atPath: payloadZinkURL.path) else { return true }
+            guard zinkPresent else { return false }
+            let payloadExecURL = payloadZinkURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.zinkGLExecutableName)")
+            guard fm.fileExists(atPath: payloadExecURL.path) else { return true }
+            let installedExecURL = env.url(forSystemPath: GarnetPaths.zinkGLExecutablePath)
+            guard fm.fileExists(atPath: installedExecURL.path),
+                  let expectedHash = try? PayloadVerifier.sha256Hex(fileURL: payloadExecURL),
+                  let actualHash = try? PayloadVerifier.sha256Hex(fileURL: installedExecURL) else {
+                return false
+            }
+            return expectedHash == actualHash
+        }()
+
         return InstalledGPUBundleState(
             metalBundlePresent: metalPresent,
             vaDriverPresent: vaPresent,
+            vulkanBundlePresent: vulkanPresent,
+            zinkGLBundlePresent: zinkPresent,
             installedVersion: installedVersion?.isEmpty == true ? nil : installedVersion,
             payloadVersion: payloadVersion?.isEmpty == true ? nil : payloadVersion,
             installedBuildUTC: installedBuildUTC?.isEmpty == true ? nil : installedBuildUTC,
             payloadBuildUTC: payloadBuildUTC?.isEmpty == true ? nil : payloadBuildUTC,
-            matchesCurrentPayload: metalPresent && versionMatches,
+            matchesCurrentPayload: metalPresent && versionMatches && vulkanMatchesPayload && zinkMatchesPayload,
             loadedDriverUUID: loadedDriverUUID,
             expectedDriverUUID: expectedDriverUUID,
             driverKextMatchesPayload: driverKextMatchesPayload,
