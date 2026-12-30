@@ -182,13 +182,7 @@ static const void *gm_resource_root(id obj) {
     dispatch_queue_t _retireQueue;
     NSUInteger _maxCount;
     std::mutex _seqMutex;
-    uint64_t _lastComputeSeq;
-    uint64_t _lastSdmaSeq;
-    uint64_t _lastGfxSeq;
-    uint64_t _lastGfxCompSeq;
-    uint64_t _lastComputeTlVal;
-    uint64_t _lastSdmaTlVal;
-    uint64_t _lastGfxTlVal;
+    gm::native::QueueEngineState _engineState;
     uint64_t _nextTlVal;
     std::shared_ptr<gm::native::NativeTimelineEvent> _queueTimeline;
     bool _queueTimelineInitAttempted;
@@ -214,13 +208,7 @@ static const void *gm_resource_root(id obj) {
     _core = std::move(core);
     _device = device;
     _maxCount = maxCount;
-    _lastComputeSeq = 0ull;
-    _lastSdmaSeq = 0ull;
-    _lastGfxSeq = 0ull;
-    _lastGfxCompSeq = 0ull;
-    _lastComputeTlVal = 0ull;
-    _lastSdmaTlVal = 0ull;
-    _lastGfxTlVal = 0ull;
+    _engineState = {};
     _nextTlVal = 1ull;
     _queueTimelineInitAttempted = false;
     _queueTimelineReady = false;
@@ -423,7 +411,7 @@ static const void *gm_resource_root(id obj) {
 
 - (uint64_t)gmLastComputeSeq {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    return _lastComputeSeq;
+    return _engineState.last_compute_seq;
 }
 
 - (void)gmSetLastComputeSeq:(uint64_t)seq {
@@ -432,14 +420,14 @@ static const void *gm_resource_root(id obj) {
 
 - (void)gmSetLastComputeSeq:(uint64_t)seq tlVal:(uint64_t)tlVal {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    _lastComputeSeq = seq;
-    _lastComputeTlVal = tlVal;
+    _engineState.last_compute_seq = seq;
+    _engineState.last_compute_tl_val = tlVal;
     if (_core) gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedComputeSeq, seq);
 }
 
 - (uint64_t)gmLastSdmaSeq {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    return _lastSdmaSeq;
+    return _engineState.last_sdma_seq;
 }
 
 - (void)gmSetLastSdmaSeq:(uint64_t)seq {
@@ -448,26 +436,26 @@ static const void *gm_resource_root(id obj) {
 
 - (void)gmSetLastSdmaSeq:(uint64_t)seq tlVal:(uint64_t)tlVal {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    _lastSdmaSeq = seq;
-    _lastSdmaTlVal = tlVal;
+    _engineState.last_sdma_seq = seq;
+    _engineState.last_sdma_tl_val = tlVal;
     if (_core) gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedSdmaSeq, seq);
 }
 
 - (uint64_t)gmLastGfxSeq {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    return _lastGfxSeq;
+    return _engineState.last_gfx_seq;
 }
 
 - (uint64_t)gmLastGfxCompSeq {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    return _lastGfxCompSeq;
+    return _engineState.last_gfx_comp_seq;
 }
 
 - (void)gmSetLastGfxSeq:(uint64_t)seq compSeq:(uint64_t)compSeq tlVal:(uint64_t)tlVal {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    _lastGfxSeq = seq;
-    _lastGfxCompSeq = compSeq;
-    _lastGfxTlVal = tlVal;
+    _engineState.last_gfx_seq = seq;
+    _engineState.last_gfx_comp_seq = compSeq;
+    _engineState.last_gfx_tl_val = tlVal;
     if (_core) {
         gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedGfxSeq, seq);
         gm::native::advance_atomic_tagged_seqno(_core->lastSubmittedGfxCompSeq, compSeq);
@@ -476,32 +464,28 @@ static const void *gm_resource_root(id obj) {
 
 - (gm::native::QueueEngineState)gmEngineStateSnapshot {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    gm::native::QueueEngineState st{};
-    st.last_compute_seq = _lastComputeSeq;
-    st.last_sdma_seq = _lastSdmaSeq;
-    st.last_gfx_seq = _lastGfxSeq;
-    st.last_gfx_comp_seq = _lastGfxCompSeq;
-    st.last_compute_tl_val = _lastComputeTlVal;
-    st.last_sdma_tl_val = _lastSdmaTlVal;
-    st.last_gfx_tl_val = _lastGfxTlVal;
-    return st;
+    if (_queueTimelineReady && _queueTimeline && _queueTimeline->is_valid()) {
+        gm::native::clear_retired_queue_engine_watermarks(
+            _engineState, _queueTimeline->completed_seq());
+    }
+    return _engineState;
 }
 
 - (void)gmClearWaitedEngines:(const gm::native::CrossEngineOrderPlan &)plan {
     std::lock_guard<std::mutex> lock(_seqMutex);
-    if (plan.wait_compute_cpu && _lastComputeSeq == plan.compute_cpu_seq) {
-        _lastComputeSeq = 0ull;
-        _lastComputeTlVal = 0ull;
+    if (plan.wait_compute_cpu && _engineState.last_compute_seq == plan.compute_cpu_seq) {
+        _engineState.last_compute_seq = 0ull;
+        _engineState.last_compute_tl_val = 0ull;
     }
-    if (plan.wait_sdma_cpu && _lastSdmaSeq == plan.sdma_cpu_seq) {
-        _lastSdmaSeq = 0ull;
-        _lastSdmaTlVal = 0ull;
+    if (plan.wait_sdma_cpu && _engineState.last_sdma_seq == plan.sdma_cpu_seq) {
+        _engineState.last_sdma_seq = 0ull;
+        _engineState.last_sdma_tl_val = 0ull;
     }
-    if (plan.wait_gfx_cpu && _lastGfxSeq == plan.gfx_cpu_seq &&
-        _lastGfxCompSeq == plan.gfx_comp_cpu_seq) {
-        _lastGfxSeq = 0ull;
-        _lastGfxCompSeq = 0ull;
-        _lastGfxTlVal = 0ull;
+    if (plan.wait_gfx_cpu && _engineState.last_gfx_seq == plan.gfx_cpu_seq &&
+        _engineState.last_gfx_comp_seq == plan.gfx_comp_cpu_seq) {
+        _engineState.last_gfx_seq = 0ull;
+        _engineState.last_gfx_comp_seq = 0ull;
+        _engineState.last_gfx_tl_val = 0ull;
     }
 }
 
