@@ -7,6 +7,7 @@
  */
 #include "gm_native_mtl_gfx_state.h"
 #include "gm_native_copy_pure.h"
+#include "gm_native_xr10_pure.h"
 
 #include <algorithm>
 #include <cmath>
@@ -174,6 +175,12 @@ constexpr MtlFormatTraits kFormatTable[] = {
     {255u, 4, 1, 1, 2, false, false, true,  true,  false, true,  kFC_D32F_S8},
     {260u, 4, 1, 1, 2, false, false, true,  true,  false, true,  kFC_D32F_S8},
     {261u, 1, 1, 1, 1, false, false, false, true,  true,  false, kFC_D32F_S8},
+    /* Apple Extended Range (XR10): backed on GFX12 by linear RGBA16Float (8 BPE).
+     * kFC_None allows same-format views while refusing cross-sRGB bit reinterpretation. */
+    {552u, 8, 1, 1, 4, false, false, false, false, false, true,  kFC_None},
+    {553u, 8, 1, 1, 4, true,  false, false, false, false, true,  kFC_None},
+    {554u, 8, 1, 1, 3, false, false, false, false, false, true,  kFC_None},
+    {555u, 8, 1, 1, 3, true,  false, false, false, false, true,  kFC_None},
 };
 
 inline bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t &out) {
@@ -445,6 +452,10 @@ gm_native_gfx_format_t mtl_format_to_gfx_format(uint32_t mtl_pixel_format) {
     case 253u: return GM_NATIVE_FMT_STENCIL8;
     case 255u: return GM_NATIVE_FMT_DEPTH32F_S8; /* D24S8 backed by native GFX12 D32F_S8 */
     case 260u: return GM_NATIVE_FMT_DEPTH32F_S8;
+    case 552u: return GM_NATIVE_FMT_BGRA10_XR;
+    case 553u: return GM_NATIVE_FMT_BGRA10_XR_SRGB;
+    case 554u: return GM_NATIVE_FMT_BGR10_XR;
+    case 555u: return GM_NATIVE_FMT_BGR10_XR_SRGB;
     case 10u:
     case 11u:
     case 12u:
@@ -496,7 +507,11 @@ uint8_t mtl_format_to_color_attachment_fmt(uint32_t mtl_pixel_format) {
     case 71u:  return 2u;  /* GM_COLOR_FMT_RGBA8_UNORM */
     case 90u:
     case 94u:  return 3u;  /* GM_COLOR_FMT_RGB10A2_UNORM */
-    case 115u: return 4u;  /* GM_COLOR_FMT_RGBA16_FLOAT */
+    case 115u:
+    case 552u:
+    case 553u:
+    case 554u:
+    case 555u: return 4u;  /* GM_COLOR_FMT_RGBA16_FLOAT */
     case 125u: return 5u;  /* GM_COLOR_FMT_RGBA32_FLOAT */
     case 55u:  return 6u;  /* GM_COLOR_FMT_R32_FLOAT */
     case 105u: return 7u;  /* GM_COLOR_FMT_RG32_FLOAT */
@@ -866,8 +881,11 @@ MtlStatus validate_texture_region(const ValidatedTexDesc &desc,
 
     const uint64_t row_blocks = (reg.width + desc.blk_w - 1u) / desc.blk_w;
     const uint64_t row_count = (reg.height + desc.blk_h - 1u) / desc.blk_h;
+    const uint32_t caller_bpe = xr10::is_xr10_mtl_format(desc.pixel_format)
+                                    ? xr10::xr10_logical_bpe(desc.pixel_format)
+                                    : desc.bpe;
     uint64_t min_row_bytes = 0ull;
-    if (!mul_u64_checked(row_blocks, desc.bpe, min_row_bytes)) {
+    if (!mul_u64_checked(row_blocks, caller_bpe, min_row_bytes)) {
         out_error = "region row byte count overflow";
         return MtlStatus::OutOfBounds;
     }
@@ -952,8 +970,14 @@ MtlStatus plan_tiled_texture_cpu_transfer(const ValidatedTexDesc &desc,
         out_error = "tiled CPU transfer requires non-empty region";
         return MtlStatus::InvalidArgument;
     }
+    const uint64_t row_blocks = (out.region.width + desc.blk_w - 1u) / desc.blk_w;
+    uint64_t gpu_row_bytes = 0ull;
+    if (!mul_u64_checked(row_blocks, desc.bpe, gpu_row_bytes) || gpu_row_bytes == 0ull) {
+        out_error = "tiled CPU transfer GPU row byte overflow";
+        return MtlStatus::OutOfBounds;
+    }
     const uint64_t aligned_pitch =
-        (out.region.row_copy_bytes + 255ull) & ~255ull;
+        (gpu_row_bytes + 255ull) & ~255ull;
     if (aligned_pitch == 0ull || aligned_pitch > 0xFFFFFFFFull) {
         out_error = "tiled CPU transfer bounce pitch overflow";
         return MtlStatus::OutOfBounds;
@@ -1001,6 +1025,9 @@ MtlStatus copy_texture_region_cpu(void *tex_base,
 
     auto *tex_bytes = static_cast<uint8_t *>(tex_base);
     auto *ext_bytes = static_cast<uint8_t *>(caller_ptr);
+    const bool is_xr10 = xr10::is_xr10_mtl_format(desc.pixel_format);
+    const uint64_t tex_row_bytes =
+        ((static_cast<uint64_t>(reg.width) + desc.blk_w - 1u) / desc.blk_w) * desc.bpe;
 
     for (uint32_t z = 0u; z < reg.depth; ++z) {
         const uint64_t tex_z_off = slice_base + static_cast<uint64_t>(reg.origin_z + z) * ml.slice_bytes;
@@ -1009,11 +1036,21 @@ MtlStatus copy_texture_region_cpu(void *tex_base,
             const uint64_t tex_row_off =
                 tex_z_off + (y_blk + r) * ml.pitch_bytes + x_blk * desc.bpe;
             const uint64_t ext_row_off = ext_z_off + r * reg.src_row_stride;
-            if (tex_row_off + reg.row_copy_bytes > layout.total_bytes) {
+            if (tex_row_off + tex_row_bytes > layout.total_bytes) {
                 out_error = "computed texture row write exceeds allocation bounds";
                 return MtlStatus::OutOfBounds;
             }
-            if (upload_to_texture) {
+            if (is_xr10) {
+                if (upload_to_texture) {
+                    xr10::transcode_xr10_row_to_rgba16f(
+                        desc.pixel_format, ext_bytes + ext_row_off,
+                        tex_bytes + tex_row_off, reg.width);
+                } else {
+                    xr10::transcode_rgba16f_row_to_xr10(
+                        desc.pixel_format, tex_bytes + tex_row_off,
+                        ext_bytes + ext_row_off, reg.width);
+                }
+            } else if (upload_to_texture) {
                 std::memcpy(tex_bytes + tex_row_off, ext_bytes + ext_row_off,
                             static_cast<size_t>(reg.row_copy_bytes));
             } else {
@@ -1325,6 +1362,10 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
         b.write_mask = static_cast<uint8_t>(
             ((mw & 0x8u) ? 0x1u : 0u) | ((mw & 0x4u) ? 0x2u : 0u) |
             ((mw & 0x2u) ? 0x4u : 0u) | ((mw & 0x1u) ? 0x8u : 0u));
+        /* BGR10_XR[_sRGB] has no alpha storage; mask alpha writes on the RGBA16F backing. */
+        if (xr10::is_xr10_mtl_format(c.pixel_format) && !xr10::is_xr10_has_alpha(c.pixel_format)) {
+            b.write_mask &= 0x7u;
+        }
         if (!mtl_blend_factor_to_native(c.src_rgb, b.src_rgb) ||
             !mtl_blend_factor_to_native(c.dst_rgb, b.dst_rgb) ||
             !mtl_blend_factor_to_native(c.src_alpha, b.src_alpha) ||
@@ -1619,6 +1660,26 @@ bool encode_clear_color_pixel(uint32_t mtl_pixel_format,
         };
         return write_f32(f, 4u);
     }
+    case 552u: /* BGRA10_XR */
+    case 553u: /* BGRA10_XR_sRGB */
+    case 554u: /* BGR10_XR */
+    case 555u: { /* BGR10_XR_sRGB */
+        const bool is_srgb = xr10::is_xr10_srgb_format(mtl_pixel_format);
+        const bool has_alpha = xr10::is_xr10_has_alpha(mtl_pixel_format);
+        const double rc = xr10::xr10_clamp_linear_channel(r, is_srgb);
+        const double gc = xr10::xr10_clamp_linear_channel(g, is_srgb);
+        const double bc = xr10::xr10_clamp_linear_channel(b, is_srgb);
+        const double ac = has_alpha
+            ? (std::isnan(a) ? 0.0 : std::clamp(a, 0.0, 1.0))
+            : 1.0;
+        const uint16_t h[4] = {
+            xr10::float_to_fp16_bits(static_cast<float>(rc)),
+            xr10::float_to_fp16_bits(static_cast<float>(gc)),
+            xr10::float_to_fp16_bits(static_cast<float>(bc)),
+            xr10::float_to_fp16_bits(static_cast<float>(ac)),
+        };
+        return write_u16(h, 4u);
+    }
     default:
         /* Compressed (BC1-7), depth/stencil, invalid, and unknown formats fail closed. */
         return false;
@@ -1627,6 +1688,18 @@ bool encode_clear_color_pixel(uint32_t mtl_pixel_format,
 
 bool clear_color_shader_words(uint32_t mtl_pixel_format, double r, double g, double b, double a, uint32_t out[4]) {
     const MtlFormatTraits *t = lookup_mtl_format_traits(mtl_pixel_format);
+    if (xr10::is_xr10_mtl_format(mtl_pixel_format)) {
+        const bool is_srgb = xr10::is_xr10_srgb_format(mtl_pixel_format);
+        const bool has_alpha = xr10::is_xr10_has_alpha(mtl_pixel_format);
+        const float v[4] = {
+            static_cast<float>(xr10::xr10_clamp_linear_channel(r, is_srgb)),
+            static_cast<float>(xr10::xr10_clamp_linear_channel(g, is_srgb)),
+            static_cast<float>(xr10::xr10_clamp_linear_channel(b, is_srgb)),
+            has_alpha ? static_cast<float>(std::isnan(a) ? 0.0 : std::clamp(a, 0.0, 1.0)) : 1.0f,
+        };
+        std::memcpy(out, v, sizeof(v));
+        return true;
+    }
     if (!t || !t->is_integer) {
         const float v[4] = {static_cast<float>(r), static_cast<float>(g), static_cast<float>(b), static_cast<float>(a)};
         std::memcpy(out, v, sizeof(v));

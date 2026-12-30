@@ -17,6 +17,7 @@
 
 #include "gm_native_hybrid_blit.h"
 #include "gm_native_resource_sync_pure.h"
+#include "gm_native_xr10_pure.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -72,6 +73,10 @@ static uint32_t iosurface_fourcc_from_mtl_fmt(uint32_t mtl_fmt) {
     case 90u:  return gm::native::kIosFourccAB30;
     case 94u:  return gm::native::kIosFourccL10R;
     case 115u: return gm::native::kIosFourccRGhA;
+    case 552u:
+    case 553u: return gm::native::kIosFourccW40A;
+    case 554u:
+    case 555u: return gm::native::kIosFourccW30R;
     default:   return 0u;
     }
 }
@@ -93,10 +98,13 @@ static bool normalize_cpu_texture_strides(const gm::native::mtl::ValidatedTexDes
                                           NSUInteger &bytesPerImage) {
     const uint64_t bw = desc.blk_w ? desc.blk_w : 1u;
     const uint64_t bh = desc.blk_h ? desc.blk_h : 1u;
+    const uint64_t callerBpe = gm::native::xr10::is_xr10_mtl_format(desc.pixel_format)
+                                   ? gm::native::xr10::xr10_logical_bpe(desc.pixel_format)
+                                   : std::max<uint64_t>(1u, desc.bpe);
     const uint64_t rowBlocks = (static_cast<uint64_t>(region.size.width) + bw - 1u) / bw;
     const uint64_t rows = (static_cast<uint64_t>(region.size.height) + bh - 1u) / bh;
-    if (!rowBlocks || !rows || rowBlocks > UINT64_MAX / std::max<uint64_t>(1u, desc.bpe)) return false;
-    const uint64_t minRow = rowBlocks * std::max<uint64_t>(1u, desc.bpe);
+    if (!rowBlocks || !rows || rowBlocks > UINT64_MAX / callerBpe) return false;
+    const uint64_t minRow = rowBlocks * callerBpe;
     uint64_t row = bytesPerRow ? bytesPerRow : minRow;
     if (row < minRow) return false;
     if (rows > 1u && (rows - 1u) > (UINT64_MAX - minRow) / row) return false;
@@ -497,8 +505,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         const size_t iosW = IOSurfaceGetWidthOfPlane(surface, plane);
         const size_t iosH = IOSurfaceGetHeightOfPlane(surface, plane);
         const size_t allocSize = IOSurfaceGetAllocSize(surface);
+        const uint32_t surfPlaneBpe = static_cast<uint32_t>(IOSurfaceGetBytesPerElementOfPlane(surface, plane));
+        const uint32_t iosBpe = gm::native::xr10::is_xr10_mtl_format(_desc.pixel_format)
+                                    ? (surfPlaneBpe ? surfPlaneBpe : gm::native::xr10::xr10_logical_bpe(_desc.pixel_format))
+                                    : _desc.bpe;
         if (iosW < _desc.width || iosH < _desc.height ||
-            bpr < static_cast<uint64_t>(_desc.width) * _desc.bpe) {
+            bpr < static_cast<uint64_t>(_desc.width) * iosBpe) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     5, @"IOSurface dimensions or bytesPerRow smaller than MTLTextureDescriptor");
@@ -519,7 +531,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         iosDesc.width = _desc.width;
         iosDesc.height = _desc.height;
         iosDesc.bytes_per_row = bpr;
-        iosDesc.bytes_per_elem = _desc.bpe;
+        iosDesc.bytes_per_elem = iosBpe;
         iosDesc.plane_count = static_cast<uint32_t>(planeCount);
         iosDesc.plane_index = static_cast<uint32_t>(plane);
         iosDesc.mtl_usage = static_cast<uint32_t>(_desc.usage);
@@ -1470,6 +1482,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     gm::native::mtl::TexDescInput in;
     in.texture_type = static_cast<uint64_t>(td.textureType);
     in.pixel_format = static_cast<uint32_t>(td.pixelFormat);
+    if (gm::native::xr10::is_xr10_mtl_format(in.pixel_format)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"buffer-backed XR10 texture aliasing is unsupported on GFX12");
+        }
+        return nil;
+    }
     in.width = static_cast<uint64_t>(td.width);
     in.height = static_cast<uint64_t>(td.height);
     in.depth = static_cast<uint64_t>(td.depth);
@@ -2372,7 +2391,14 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     const uintptr_t surfBase = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(_iosurface));
     const uintptr_t planeBase = reinterpret_cast<uintptr_t>(base);
     size_t planeOff = 0u;
-    const uint64_t rowBytes = static_cast<uint64_t>(_desc.width) * _desc.bpe;
+    const uint32_t surfFourcc = IOSurfaceGetPixelFormat(_iosurface);
+    const uint32_t surfBpe = static_cast<uint32_t>(IOSurfaceGetBytesPerElementOfPlane(_iosurface, _iosurfacePlane));
+    const uint32_t iosBpe = gm::native::xr10::is_xr10_mtl_format(_desc.pixel_format)
+                                ? (surfBpe ? surfBpe : gm::native::xr10::xr10_logical_bpe(_desc.pixel_format))
+                                : _desc.bpe;
+    const bool xr10Transcode =
+        gm::native::xr10::xr10_iosurface_requires_transcode(_desc.pixel_format, surfFourcc, iosBpe);
+    const uint64_t rowBytes = static_cast<uint64_t>(_desc.width) * iosBpe;
     const uint64_t span = (static_cast<uint64_t>(_desc.height - 1u) * _iosBytesPerRow) + rowBytes;
     const bool boundsOk = base && gm::native::iosurface_locked_plane_bounds_ok(
                                       surfBase, planeBase, span, allocSize, &planeOff);
@@ -2380,7 +2406,15 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         const auto &mip0 = _linearLayout.mips[0];
         auto *dst = static_cast<uint8_t *>(_bo.cpu);
         const auto *src = static_cast<const uint8_t *>(base);
-        if (mip0.pitch_bytes == _iosBytesPerRow && rowBytes == _iosBytesPerRow) {
+        if (xr10Transcode) {
+            for (uint32_t y = 0u; y < _desc.height; ++y) {
+                gm::native::xr10::transcode_xr10_row_to_rgba16f(
+                    _desc.pixel_format,
+                    src + static_cast<uint64_t>(y) * _iosBytesPerRow,
+                    dst + static_cast<uint64_t>(y) * mip0.pitch_bytes,
+                    _desc.width);
+            }
+        } else if (mip0.pitch_bytes == _iosBytesPerRow && rowBytes == _iosBytesPerRow) {
             std::memcpy(dst, src, static_cast<size_t>(static_cast<uint64_t>(_desc.height) * rowBytes));
         } else {
             for (uint32_t y = 0u; y < _desc.height; ++y) {
@@ -2436,7 +2470,14 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     const uintptr_t surfBase = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(_iosurface));
     const uintptr_t planeBase = reinterpret_cast<uintptr_t>(base);
     size_t planeOff = 0u;
-    const uint64_t rowBytes = static_cast<uint64_t>(_desc.width) * _desc.bpe;
+    const uint32_t surfFourcc = IOSurfaceGetPixelFormat(_iosurface);
+    const uint32_t surfBpe = static_cast<uint32_t>(IOSurfaceGetBytesPerElementOfPlane(_iosurface, _iosurfacePlane));
+    const uint32_t iosBpe = gm::native::xr10::is_xr10_mtl_format(_desc.pixel_format)
+                                ? (surfBpe ? surfBpe : gm::native::xr10::xr10_logical_bpe(_desc.pixel_format))
+                                : _desc.bpe;
+    const bool xr10Transcode =
+        gm::native::xr10::xr10_iosurface_requires_transcode(_desc.pixel_format, surfFourcc, iosBpe);
+    const uint64_t rowBytes = static_cast<uint64_t>(_desc.width) * iosBpe;
     const uint64_t span = (static_cast<uint64_t>(_desc.height - 1u) * _iosBytesPerRow) + rowBytes;
     const bool boundsOk = base && gm::native::iosurface_locked_plane_bounds_ok(
                                       surfBase, planeBase, span, allocSize, &planeOff);
@@ -2445,7 +2486,15 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         const auto &mip0 = _linearLayout.mips[0];
         const auto *src = static_cast<const uint8_t *>(_bo.cpu);
         auto *dst = static_cast<uint8_t *>(base);
-        if (mip0.pitch_bytes == _iosBytesPerRow) {
+        if (xr10Transcode) {
+            for (uint32_t y = 0u; y < _desc.height; ++y) {
+                gm::native::xr10::transcode_rgba16f_row_to_xr10(
+                    _desc.pixel_format,
+                    src + static_cast<uint64_t>(y) * mip0.pitch_bytes,
+                    dst + static_cast<uint64_t>(y) * _iosBytesPerRow,
+                    _desc.width);
+            }
+        } else if (mip0.pitch_bytes == _iosBytesPerRow) {
             gm::native::copy_rows_wc_streaming(
                 dst, src, static_cast<size_t>(rowBytes),
                 static_cast<size_t>(_iosBytesPerRow), static_cast<size_t>(_desc.height));
@@ -2565,12 +2614,18 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             auto *dst = static_cast<uint8_t *>(bounceBo.cpu);
             const uint64_t bounceSlice = static_cast<uint64_t>(tplan.bounce_row_pitch) *
                                          tplan.region.row_count;
+            const bool xr10Upload = gm::native::xr10::is_xr10_mtl_format(_desc.pixel_format);
             for (uint32_t z = 0u; z < tplan.region.depth; ++z) {
                 for (uint64_t r = 0ull; r < tplan.region.row_count; ++r) {
-                    std::memcpy(dst + z * bounceSlice + r * tplan.bounce_row_pitch,
-                                src + static_cast<uint64_t>(z) * tplan.region.src_image_stride +
-                                          r * tplan.region.src_row_stride,
-                                static_cast<size_t>(tplan.region.row_copy_bytes));
+                    const uint8_t *srow = src + static_cast<uint64_t>(z) * tplan.region.src_image_stride +
+                                          r * tplan.region.src_row_stride;
+                    uint8_t *drow = dst + z * bounceSlice + r * tplan.bounce_row_pitch;
+                    if (xr10Upload) {
+                        gm::native::xr10::transcode_xr10_row_to_rgba16f(
+                            _desc.pixel_format, srow, drow, tplan.region.width);
+                    } else {
+                        std::memcpy(drow, srow, static_cast<size_t>(tplan.region.row_copy_bytes));
+                    }
                 }
             }
             cpu_barrier_release();
@@ -2835,13 +2890,19 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 cpu_barrier_acquire();
                 const auto *src = static_cast<const uint8_t *>(bounceBo.cpu);
                 auto *dst = static_cast<uint8_t *>(pixelBytes);
+                const bool xr10Read = gm::native::xr10::is_xr10_mtl_format(_desc.pixel_format);
                 for (uint32_t z = 0u; z < tplan.region.depth; ++z) {
                     for (uint64_t r = 0ull; r < tplan.region.row_count; ++r) {
-                        std::memcpy(dst + static_cast<uint64_t>(z) * tplan.region.src_image_stride +
-                                          r * tplan.region.src_row_stride,
-                                    src + static_cast<uint64_t>(z) * bounceSlice +
-                                          r * tplan.bounce_row_pitch,
-                                    static_cast<size_t>(tplan.region.row_copy_bytes));
+                        const uint8_t *srow = src + static_cast<uint64_t>(z) * bounceSlice +
+                                              r * tplan.bounce_row_pitch;
+                        uint8_t *drow = dst + static_cast<uint64_t>(z) * tplan.region.src_image_stride +
+                                        r * tplan.region.src_row_stride;
+                        if (xr10Read) {
+                            gm::native::xr10::transcode_rgba16f_row_to_xr10(
+                                _desc.pixel_format, srow, drow, tplan.region.width);
+                        } else {
+                            std::memcpy(drow, srow, static_cast<size_t>(tplan.region.row_copy_bytes));
+                        }
                     }
                 }
             }

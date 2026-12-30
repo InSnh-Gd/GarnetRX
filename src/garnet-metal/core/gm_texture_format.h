@@ -98,6 +98,10 @@ enum {
     GM_PF_Depth24Unorm_Stencil8 = 255u,
     GM_PF_Depth32Float_Stencil8 = 260u,
     GM_PF_X32_Stencil8          = 261u,
+    GM_PF_BGRA10_XR             = 552u,
+    GM_PF_BGRA10_XR_sRGB        = 553u,
+    GM_PF_BGR10_XR              = 554u,
+    GM_PF_BGR10_XR_sRGB         = 555u,
 };
 
 typedef enum {

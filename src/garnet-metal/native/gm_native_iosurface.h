@@ -43,10 +43,13 @@ inline constexpr uint32_t kIosFourccXRGB     = 0x58524742u; /* 'XRGB' */
 inline constexpr uint32_t kIosFourccBGRA     = 0x42475241u; /* 'BGRA' */
 inline constexpr uint32_t kIosFourccBGRX     = 0x42475258u; /* 'BGRX' */
 inline constexpr uint32_t kIosFourccRGBA     = 0x52474241u; /* 'RGBA' */
-inline constexpr uint32_t kIosFourccL10R     = 0x6C313072u; /* 'l10r' (BGR10A2) */
-inline constexpr uint32_t kIosFourccW30R     = 0x77333072u; /* 'w30r' (PQ 10-bit) */
-inline constexpr uint32_t kIosFourccAB30     = 0x41423330u; /* 'AB30' (RGB10A2) */
-inline constexpr uint32_t kIosFourccRGhA     = 0x52476841u; /* 'RGhA' (RGBA16F HDR10) */
+inline constexpr uint32_t kIosFourccL10R     = 0x6C313072u; /* 'l10r' (BGR10A2 Unorm / HDR10 PQ wire) */
+inline constexpr uint32_t kIosFourccW30R     = 0x77333072u; /* 'w30r' (BGR10_XR extended wide-gamut) */
+inline constexpr uint32_t kIosFourccW40A     = 0x77343061u; /* 'w40a' (BGRA10_XR 64-bit wide-gamut) */
+inline constexpr uint32_t kIosFourccW40M     = 0x7734306Du; /* 'w40m' (BGRA10_XR premultiplied) */
+inline constexpr uint32_t kIosFourccAB30     = 0x41423330u; /* 'AB30' (RGB10A2 Unorm) */
+inline constexpr uint32_t kIosFourccR10K     = 0x5231306Bu; /* 'R10k' (RGB10A2 Unorm) */
+inline constexpr uint32_t kIosFourccRGhA     = 0x52476841u; /* 'RGhA' (RGBA16F HDR10 / EDR) */
 inline constexpr uint32_t kIosFourccNV12_420v = 0x34323076u; /* '420v' (NV12 video range) */
 inline constexpr uint32_t kIosFourccNV12_420f = 0x34323066u; /* '420f' (NV12 full range) */
 inline constexpr uint32_t kIosFourccP010_x420 = 0x78343230u; /* 'x420' (P010 video range) */
@@ -63,7 +66,9 @@ inline bool native_iosurface_zerocopy_ready(bool is_windowserver, const char *en
     return !(env_override && env_override[0] == '0' && env_override[1] == '\0');
 }
 
-/* Displayable FourCC whitelist for ioaccel_vram zero-copy scanout. */
+/* Displayable FourCC whitelist for ioaccel_vram zero-copy scanout.
+ * XR10 surfaces ('w30r', 'w40a', 'w40m') are excluded: DCN 4.01 HUBP has no
+ * native (u - 384) / 510 bias/scale mode and would scan out biased values. */
 constexpr bool is_displayable_scanout_fourcc(uint32_t fourcc, uint32_t bpe) {
     if (bpe == 8u) {
         return fourcc == kIosFourccRGhA;
@@ -72,7 +77,7 @@ constexpr bool is_displayable_scanout_fourcc(uint32_t fourcc, uint32_t bpe) {
         return fourcc == kIosFourccARGB || fourcc == kIosFourccXRGB ||
                fourcc == kIosFourccBGRA || fourcc == kIosFourccBGRX ||
                fourcc == kIosFourccRGBA || fourcc == kIosFourccL10R ||
-               fourcc == kIosFourccW30R || fourcc == kIosFourccAB30;
+               fourcc == kIosFourccAB30;
     }
     return false;
 }
@@ -300,8 +305,10 @@ bool validate_kernel_ioaccel_import_status(uint32_t raw_status,
  * Plan an IOSurface import directly against Mesa ac_surface / libaddrlib via
  * NativeSurfaceContext:
  * - Single-plane scanout-eligible RGB/HDR10 formats ('BGRA', 'RGBA', 'l10r',
- *   'w30r', 'AB30', 'RGhA') select SW_64KB_2D + Inline DCC when permitted and
+ *   'AB30', 'RGhA') select SW_64KB_2D + Inline DCC when permitted and
  *   DCC-compatible, or cleanly fall back to SW_64KB_2D (no DCC) / SW_LINEAR.
+ * - XR10 extended wide-gamut surfaces ('w30r', 'w40a', 'w40m') route to
+ *   CpuMirror for XR10 <-> linear RGBA16Float transcoding.
  * - Unaligned strides (bytes_per_row % 16 != 0) or planar formats (NV12/P010)
  *   route deterministically to HostImport rather than failing into an invalid
  *   scanout layout.

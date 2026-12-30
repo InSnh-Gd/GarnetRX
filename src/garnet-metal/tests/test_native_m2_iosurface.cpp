@@ -107,7 +107,11 @@ static int test_dcn_dml_parity_and_planar_all_skus() {
     CHECK(f_l10r.scanout_eligible && f_l10r.hubp_fmt == 10u && f_l10r.cnvc_fmt == 10u &&
           !f_l10r.swap_rb && !f_l10r.is_pq_encoded);
     const DcnPipeFormatSpec f_w30r = resolve_dcn_scanout_format(kIosFourccW30R, 4u);
-    CHECK(f_w30r.scanout_eligible && f_w30r.hubp_fmt == 10u && f_w30r.is_pq_encoded);
+    CHECK(!f_w30r.scanout_eligible && f_w30r.default_mtl_fmt == PixelFormat::BGR10_XR &&
+          f_w30r.hubp_fmt == 0u && !f_w30r.is_pq_encoded);
+    const DcnPipeFormatSpec f_w40a = resolve_dcn_scanout_format(kIosFourccW40A, 8u);
+    CHECK(!f_w40a.scanout_eligible && f_w40a.default_mtl_fmt == PixelFormat::BGRA10_XR &&
+          f_w40a.hubp_fmt == 0u && !f_w40a.is_pq_encoded);
     const DcnPipeFormatSpec f_ab30 = resolve_dcn_scanout_format(kIosFourccAB30, 4u);
     CHECK(f_ab30.scanout_eligible && f_ab30.hubp_fmt == 10u && f_ab30.swap_rb);
     const DcnPipeFormatSpec f_rgha = resolve_dcn_scanout_format(kIosFourccRGhA, 8u);
@@ -856,17 +860,19 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     CHECK(!native_iosurface_zerocopy_ready(true, "0"));
     CHECK(native_iosurface_zerocopy_ready(true, "1"));
 
-    /* 2. Displayable FourCC whitelist (RGBA/AB30 must match DCN scanout parity). */
-    const uint32_t allowed4[8] = {
+    /* 2. Displayable FourCC whitelist (RGBA/AB30 match DCN scanout; XR10 'w30r'/'w40a' excluded). */
+    const uint32_t allowed4[7] = {
         kIosFourccARGB, kIosFourccXRGB, kIosFourccBGRA,
         kIosFourccBGRX, kIosFourccRGBA, kIosFourccL10R,
-        kIosFourccW30R, kIosFourccAB30,
+        kIosFourccAB30,
     };
     for (uint32_t fcc : allowed4) {
         CHECK(is_displayable_scanout_fourcc(fcc, 4u));
         CHECK(!is_displayable_scanout_fourcc(fcc, 8u));
         CHECK(resolve_dcn_scanout_format(fcc, 4u).scanout_eligible);
     }
+    CHECK(!is_displayable_scanout_fourcc(kIosFourccW30R, 4u));
+    CHECK(!is_displayable_scanout_fourcc(kIosFourccW40A, 8u));
     CHECK(is_displayable_scanout_fourcc(kIosFourccRGhA, 8u));
     CHECK(!is_displayable_scanout_fourcc(kIosFourccRGhA, 4u));
     CHECK(!is_displayable_scanout_fourcc(kIosFourccNV12_420v, 1u));

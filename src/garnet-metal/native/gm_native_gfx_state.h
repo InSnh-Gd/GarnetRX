@@ -89,6 +89,10 @@ typedef enum gm_native_gfx_format {
     GM_NATIVE_FMT_DEPTH32_FLOAT  = 252u,
     GM_NATIVE_FMT_STENCIL8       = 253u,
     GM_NATIVE_FMT_DEPTH32F_S8    = 260u,
+    GM_NATIVE_FMT_BGRA10_XR      = 552u,
+    GM_NATIVE_FMT_BGRA10_XR_SRGB = 553u,
+    GM_NATIVE_FMT_BGR10_XR       = 554u,
+    GM_NATIVE_FMT_BGR10_XR_SRGB  = 555u,
 } gm_native_gfx_format_t;
 
 /* ---- High-Level State Descriptors ---- */
@@ -969,6 +973,12 @@ static inline bool gm_native_gfx_encode_cb_color_info(gm_native_gfx_format_t fmt
         swap = GM_NATIVE_CB_SWAP_ALT;
         break;
     case GM_NATIVE_FMT_RGBA16_FLOAT:
+    case GM_NATIVE_FMT_BGRA10_XR:
+    case GM_NATIVE_FMT_BGRA10_XR_SRGB:
+    case GM_NATIVE_FMT_BGR10_XR:
+    case GM_NATIVE_FMT_BGR10_XR_SRGB:
+        /* XR10 formats use linear RGBA16Float GPU backing so CB blending preserves
+         * negative extended-gamut and >1.0 EDR values without [0, 1] clamping. */
         hw_fmt = GM_NATIVE_CB_FMT_16_16_16_16;
         num_type = GM_NATIVE_CB_NUM_FLOAT;
         swap = GM_NATIVE_CB_SWAP_STD;

@@ -1508,23 +1508,42 @@ void test_format_conversion_and_transition_guard(Suite &s) {
     s.check(l10r_to_bgra8(0xC00003FFu) == 0xFF0000FFu, "l10r_to_bgra8 pure blue");
     s.check(l10r_to_bgra8(0xFFFFFFFFu) == 0xFFFFFFFFu, "l10r_to_bgra8 pure white");
 
-    // 2. Format admission matrix (including pure-integer 'RGhA' fallback).
+    // 2. Format admission matrix (including pure-integer 'RGhA' and 'w30r' XR10 fallback).
     s.check(copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB8888) == kCopyRaw &&
             copy_op_for_formats(kFmtL10R, kPlaneFmtARGB2101010) == kCopyRaw &&
             copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB2101010) == kCopyBgraToL10r &&
             copy_op_for_formats(kFmtL10R, kPlaneFmtARGB8888) == kCopyL10rToBgra &&
+            copy_op_for_formats(kFmtW30R, kPlaneFmtARGB8888) == kCopyW30rToBgra &&
+            copy_op_for_formats(kFmtW30R, kPlaneFmtARGB2101010) == kCopyW30rToL10r &&
             copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB8888) == kCopyRghaToBgra &&
             copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB2101010) == kCopyRghaToL10r,
-            "copy_op_for_formats routes BGRA, l10r, and RGhA onto 8-bit and 10-bit planes");
+            "copy_op_for_formats routes BGRA, l10r, w30r (XR10), and RGhA onto 8-bit and 10-bit planes");
     s.check(copy_op_for_formats(kFmtBGRA, 0u) == kCopyReject &&
             copy_op_for_formats(kFmtBGRA, 14u) == kCopyReject &&
-            copy_op_for_formats(0x77333072u, kPlaneFmtARGB2101010) == kCopyReject,
+            copy_op_for_formats(0x34323076u /* '420v' */, kPlaneFmtARGB2101010) == kCopyReject,
             "copy_op_for_formats fails closed on unknown plane or surface formats");
     s.check(source_admitted(0ull, 1u, kFmtRGhA, 8u, kPlaneFmtARGB8888) &&
             source_admitted(0ull, 1u, kFmtRGhA, 8u, kPlaneFmtARGB2101010) &&
+            source_admitted(0ull, 1u, kFmtW30R, 4u, kPlaneFmtARGB8888) &&
+            source_admitted(0ull, 1u, kFmtW30R, 4u, kPlaneFmtARGB2101010) &&
+            !source_admitted(0ull, 1u, kFmtW30R, 8u, kPlaneFmtARGB2101010) &&
             !source_admitted(0ull, 1u, kFmtRGhA, 4u, kPlaneFmtARGB2101010) &&
             !source_admitted(0ull, 1u, kFmtBGRA, 8u, kPlaneFmtARGB8888),
-            "source_admitted enforces exact bpe=8 for RGhA and bpe=4 for BGRA/l10r");
+            "source_admitted enforces exact bpe=8 for RGhA and bpe=4 for BGRA/l10r/w30r");
+    // Pure integer XR10 ('w30r') decode: <384 clamps to 0, 384 -> 0, 894 -> peak, >894 clamps to peak.
+    {
+        const uint32_t w30rNeg   = (0u << 20) | (200u << 10) | 384u;     // (-0.75, -0.36, 0.0) -> black
+        const uint32_t w30rWhite = (894u << 20) | (894u << 10) | 894u;   // (1.0, 1.0, 1.0) -> SDR white
+        const uint32_t w30rEdr   = (1023u << 20) | (639u << 10) | 384u;  // (1.25, 0.5, 0.0) -> (max, mid, 0)
+        s.check(w30r_to_bgra8(w30rNeg) == 0xFF000000u &&
+                w30r_to_bgra8(w30rWhite) == 0xFFFFFFFFu &&
+                w30r_to_bgra8(w30rEdr) == 0xFFFF8000u,
+                "w30r_to_bgra8 decodes XR10 bias=384 scale=510 accurately in pure integer");
+        s.check(w30r_to_l10r(w30rNeg) == 0xC0000000u &&
+                w30r_to_l10r(w30rWhite) == 0xFFFFFFFFu &&
+                w30r_to_l10r(w30rEdr) == ((0x3u << 30) | (1023u << 20) | (512u << 10) | 0u),
+                "w30r_to_l10r decodes XR10 bias=384 scale=510 accurately in pure integer");
+    }
     // Pure integer FP16 decoder edge cases (0.0, 0.5, 1.0, >1.0, negative, NaN, +Inf).
     s.check(fp16_to_unorm16(0x0000u) == 0u &&
             fp16_to_unorm16(0x8000u) == 0u &&
@@ -1617,10 +1636,10 @@ void test_format_conversion_and_transition_guard(Suite &s) {
             env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
             "unknown live plane format fails closed with kPfFormat");
     env.primaryPlaneFmt = kPlaneFmtARGB2101010;
-    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x77333072u); // 'w30r'
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x34323076u); // '420v' planar YCbCr
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
             env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
-            "unsupported source format ('w30r') fails closed with kPfFormat");
+            "unsupported source format ('420v') fails closed with kPfFormat");
     // 'RGhA' with wrong bpe=4 fails closed with kPfFormat.
     env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
@@ -2010,8 +2029,8 @@ void test_vram_flip_pure_validation(Suite &s) {
                 "BGRA resolves to CNVC=8 HUBP=8 without R/B swap");
         s.check(fL10r.cnvcFmt == kPlaneFmtARGB2101010 && !fL10r.swapRb && !fL10r.isPqEncoded,
                 "l10r resolves to CNVC=10 without R/B swap or PQ flag");
-        s.check(fW30r.cnvcFmt == kPlaneFmtARGB2101010 && !fW30r.swapRb && fW30r.isPqEncoded,
-                "w30r resolves to CNVC=10 with PQ flag and without R/B swap");
+        s.check(fW30r.cnvcFmt == 0u && fW30r.hubpFmt == 0u && fW30r.bpe == 0u && !fW30r.isPqEncoded,
+                "w30r (Apple XR10) fails closed from direct raw HUBP=10 zero-copy flip");
         s.check(fAb30.cnvcFmt == kPlaneFmtARGB2101010 && fAb30.swapRb && !fAb30.isFp16,
                 "AB30 resolves to CNVC=10 with HUBPRET R/B swap");
         s.check(fRgha.cnvcFmt == kPlaneFmtABGR16161616F && fRgha.hubpFmt == kPlaneFmtARGB16161616F &&
@@ -2022,7 +2041,7 @@ void test_vram_flip_pure_validation(Suite &s) {
     s.check(vram_flip_format_bpe(kFmtBGRA, 4u, kPlaneFmtARGB8888) == 4u &&
             vram_flip_format_bpe(kFmtBGRA, 4u, kPlaneFmtARGB2101010) == 4u &&
             vram_flip_format_bpe(kFmtL10R, 4u, kPlaneFmtARGB8888) == 4u &&
-            vram_flip_format_bpe(kFmtW30R, 4u, kPlaneFmtARGB2101010) == 4u &&
+            vram_flip_format_bpe(kFmtW30R, 4u, kPlaneFmtARGB2101010) == 0u &&
             vram_flip_format_bpe(kFmtAB30, 4u, kPlaneFmtARGB8888) == 4u &&
             vram_flip_format_bpe(kFmtRGhA, 8u, kPlaneFmtARGB8888) == 8u &&
             vram_flip_format_bpe(kFmtRGhA, 8u, kPlaneFmtABGR16161616F) == 8u &&
@@ -2654,7 +2673,7 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
 
     // 2. Display 0 HDR10 FP16 ('RGhA') -> 8-BPP DML upgrade -> CNVC=25 + swapRb + hdr10Fp16=false
     //    (CoreDisplay already writes BT.2020 ST.2084 PQ into 'RGhA' under AGDC FLAT_ONLY)
-    //    -> switch to 'w30r' (CNVC=10, hdr10Fp16=false) -> deferred 4-BPP DML reclaim only AFTER HUBP leaves FP16
+    //    -> switch to 'l10r' (CNVC=10, hdr10Fp16=false) -> deferred 4-BPP DML reclaim only AFTER HUBP leaves FP16
     //    -> fallback to SysMem copy uses console fallbackFmt=8 (never stale 25) and restores fallbackFmt=8.
     {
         MockEnv env;
@@ -2700,16 +2719,16 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
                 env.flipTable.s[0].fallbackFmt == kPlaneFmtARGB8888,
                 "RGhA on HDR10 pipe programs CNVC=25 + HUBPRET swapRb with hdr10Fp16=false (no double-PQ) and retains fallbackFmt=8");
 
-        // Switch to pre-encoded PQ 'w30r' (4-BPP): first submit keeps 8-BPP DML until HUBP flips off FP16!
+        // Switch to wire-format PQ 'l10r' (4-BPP): first submit keeps 8-BPP DML until HUBP flips off FP16!
         env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
-        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtW30R);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtL10R);
         env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, 256ull);
         env.mem.wr<uint64_t>(env.resAddr + kResBpr, 256ull);
         env.mem.wr<uint64_t>(env.smAddr + kSmLen, sizeof(env.consoleBuf));
-        constexpr uint64_t kBoW30r = 0xB602ull;
-        constexpr uint64_t kMcW30r = 0x0000020520000000ull;
+        constexpr uint64_t kBoL10r = 0xB602ull;
+        constexpr uint64_t kMcL10r = 0x0000020520000000ull;
         env.boByRes[env.resAddr] = ScanoutBoFlow{
-            kBoW30r, kMcW30r, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+            kBoL10r, kMcL10r, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
         };
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
                 env.dmlBppByDisp[0] == 8u,
@@ -2717,11 +2736,11 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
         env.hwFlipLatched[0] = true;
         env.hwEarliestMc[0] = kMcFp16;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
-                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[0] == kMcW30r &&
+                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[0] == kMcL10r &&
                 env.hwLastCnvcFmt[0] == kPlaneFmtARGB2101010 &&
                 !env.hwLastSwapRb[0] && !env.hwLastHdr10Fp16[0] &&
                 env.flipTable.s[0].fallbackFmt == kPlaneFmtARGB8888,
-                "w30r switches HUBP/CNVC to 10, clears swapRb/hdr10Fp16, and preserves original fallbackFmt=8");
+                "l10r switches HUBP/CNVC to 10, clears swapRb/hdr10Fp16, and preserves original fallbackFmt=8");
 
         // Second 4-BPP submit now sees primaryPlaneFmt == 10 != 25 -> reclaims 4-BPP DML safely!
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&

@@ -94,6 +94,10 @@ enum class PixelFormat : uint32_t {
     Depth24Unorm_Stencil8 = 255u,
     Depth32Float_Stencil8 = 260u,
     X32_Stencil8          = 261u,
+    BGRA10_XR             = 552u,
+    BGRA10_XR_sRGB        = 553u,
+    BGR10_XR              = 554u,
+    BGR10_XR_sRGB         = 555u,
 };
 
 /* Metal texture types (matching MTLTextureType). */

@@ -1926,11 +1926,15 @@ static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
     pitch_overflow.alloc_size = 65552ull * 8192ull;
     assert(!gm_ioaccel_tex_import_preflight_ok(42u, &pitch_overflow));
 
-    /* 8-BPP linear FP16 ('RGhA') and 4-BPP extended-range ('w30r'/'AB30') DisplaySurfaces
-     * pass import preflight with 256B-aligned vram_pitch and map cleanly to Metal formats. */
+    /* 8-BPP linear FP16 ('RGhA'), 4-BPP standard 10-bit ('l10r'/'AB30'/'R10k'), and
+     * Apple XR10 ('w30r'/'w40a'/'w40m') IOSurfaces map to their exact Metal formats. */
     assert(gm_mtl_fmt_for_iosurface_fourcc(0x52476841u, 8u) == GM_PF_RGBA16Float);
-    assert(gm_mtl_fmt_for_iosurface_fourcc(0x77333072u, 4u) == GM_PF_BGR10A2Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x6C313072u, 4u) == GM_PF_BGR10A2Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x77333072u, 4u) == GM_PF_BGR10_XR);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x77343061u, 8u) == GM_PF_BGRA10_XR);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x7734306Du, 8u) == GM_PF_BGRA10_XR);
     assert(gm_mtl_fmt_for_iosurface_fourcc(0x41423330u, 4u) == GM_PF_RGB10A2Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x5231306Bu, 4u) == GM_PF_RGB10A2Unorm);
     gm_ioaccel_tex_preflight_t fp16_hdr = pf;
     fp16_hdr.width = 3840u;
     fp16_hdr.plane_width = 3840u;

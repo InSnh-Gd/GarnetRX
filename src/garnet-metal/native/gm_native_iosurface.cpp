@@ -8,6 +8,7 @@
  * GarnetGLDrawable / garnet_glir_bridge handoff builders.
  */
 #include "gm_native_iosurface.h"
+#include "gm_native_xr10_pure.h"
 
 #if __has_include("garnet_mesa_abi_flags.h")
 #include "garnet_mesa_abi_flags.h"
@@ -340,12 +341,21 @@ DcnPipeFormatSpec resolve_dcn_scanout_format(uint32_t fourcc, uint32_t bpe) {
                 4u, false, false, false, true};
     }
     if (fourcc == kIosFourccW30R && bpe == 4u) {
-        return {fourcc, PixelFormat::BGR10A2Unorm, kDcnFmtArgb2101010, kDcnFmtArgb2101010,
-                4u, false, false, true, true};
+        /* 'w30r' is Apple BGR10_XR ((u - 384) / 510), not ST.2084 PQ ARGB2101010. */
+        return {fourcc, PixelFormat::BGR10_XR, kDcnFmtUnsupported, kDcnFmtUnsupported,
+                4u, false, false, false, false};
+    }
+    if ((fourcc == kIosFourccW40A || fourcc == kIosFourccW40M) && bpe == 8u) {
+        return {fourcc, PixelFormat::BGRA10_XR, kDcnFmtUnsupported, kDcnFmtUnsupported,
+                8u, false, false, false, false};
     }
     if (fourcc == kIosFourccAB30 && bpe == 4u) {
         return {fourcc, PixelFormat::RGB10A2Unorm, kDcnFmtArgb2101010, kDcnFmtArgb2101010,
                 4u, true, false, false, true};
+    }
+    if (fourcc == kIosFourccR10K && bpe == 4u) {
+        return {fourcc, PixelFormat::RGB10A2Unorm, kDcnFmtArgb2101010, kDcnFmtArgb2101010,
+                4u, true, false, false, false};
     }
     if (fourcc == kIosFourccRGhA && bpe == 8u) {
         /* DCN 4.01 pairs HUBP=24 + CNVC=25 + HUBPRET R/B crossbar swap for linear FP16 'RGhA'. */
@@ -589,6 +599,22 @@ IoSurfaceImportPlan plan_iosurface_import(const NativeSurfaceContext &surf_ctx,
     const DcnPipeFormatSpec fmt_spec = resolve_dcn_scanout_format(desc.fourcc, desc.bytes_per_elem);
     const PixelFormat eff_mtl_fmt =
         (desc.mtl_format != PixelFormat::Invalid) ? desc.mtl_format : fmt_spec.default_mtl_fmt;
+    const uint32_t eff_mtl_raw = static_cast<uint32_t>(eff_mtl_fmt);
+    if (xr10::is_xr10_mtl_format(eff_mtl_raw) || xr10::is_xr10_fourcc(desc.fourcc)) {
+        if (!xr10::xr10_iosurface_compatible(eff_mtl_raw, desc.fourcc, desc.bytes_per_elem)) {
+            plan.path = IoSurfaceBackingPath::Rejected;
+            plan.reject_reason = IoSurfaceImportReject::UnsupportedFormat;
+            plan.diagnostic = "XR10 IOSurface FourCC, Metal format, or BPE mismatch";
+            return plan;
+        }
+        if (xr10::xr10_iosurface_requires_transcode(eff_mtl_raw, desc.fourcc, desc.bytes_per_elem)) {
+            plan.path = IoSurfaceBackingPath::CpuMirror;
+            plan.reject_reason = IoSurfaceImportReject::None;
+            plan.linear_fallback = true;
+            plan.diagnostic = "XR10 IOSurface routes to CPU-mirror RGBA16Float transcoder";
+            return plan;
+        }
+    }
     const PixelFormatInfo *pfi = lookup_pixel_format(eff_mtl_fmt);
     if (!pfi || pfi->bpe != desc.bytes_per_elem) {
         plan.path = IoSurfaceBackingPath::Rejected;
