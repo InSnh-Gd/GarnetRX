@@ -38,6 +38,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Fixed the CPU reading old data from a Managed buffer when another command queue had committed a synchronize that was still waiting for an event.
 - Window animations use less CPU: WindowServer no longer allocates and frees several megabytes for each render pass once a frame has more than 32 of them.
 - Window animations send about a third as many GPU submissions: WindowServer now joins render passes that draw into the same private texture again.
+- Fixed shaders that read the color already on screen (framebuffer fetch) getting old pixels when the pass before had just drawn there.
 - WindowServer reuses the memory of its compressed layer textures instead of allocating it in the kernel in every animation frame.
 - Fixed render passes that write memory from a pixel shader, or read textures through a heap or argument buffer, possibly running before the pass they depend on had finished.
 - Closing Show Desktop runs smoother on a 5K display, about 74 instead of 58 frames per second: WindowServer submits its work without changing threads, and copies, clears and frees less for each pass.

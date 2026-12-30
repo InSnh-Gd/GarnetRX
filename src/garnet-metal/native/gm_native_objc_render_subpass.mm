@@ -1096,6 +1096,17 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
             }
         }
         msp.reads_undeclared = pools.usesUndeclaredTextures;
+        const bool fetchesColor = std::any_of(draws.begin(), draws.end(), [&](const RecordedDraw &rd) {
+            if (rd.icb && ![rd.icb->icb gmInheritPipelineState])
+                return gm::native::mtl::render_icb_color_fetch_mask(*enc->core) != 0u;
+            return (rd.pipeline && [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask != 0u) ||
+                   (rd.meshPipeline && [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask != 0u);
+        });
+        if (fetchesColor) {
+            /* The shader reads its own targets, so a clear or pass before it must be flushed. */
+            for (const auto &rt : msp.color_targets)
+                if (rt.enabled) msp.hazard_read_keys.push_back(rt.gpu_va);
+        }
         for (const auto &rd : draws) {
             for (const auto *rng :
                  {&rd.vsTextures, &rd.fsTextures, &rd.objTextures}) {
