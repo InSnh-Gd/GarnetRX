@@ -63,6 +63,26 @@ Pre-release of GarnetRX `0.4.0-alpha` (`cutting-edge` branch). Compared against 
 - Pure-native background `.metallib` pretranslation (`GARNET_NATIVE_PRETRANSLATE=1`) remains opt-in pending lock-free compiler decoupling.
 - Live hot-unplugging of a secondary DisplayPort display while the primary HDMI display switches back from 60 Hz to 120 Hz can still trigger PCIe link-loss on RX 9060 XT.
 
+## [0.3.5b1] - Unreleased
+
+### Added
+- **Kernel recovery and Metal quarantine gating**: evolved `RecoveryBudget` into a 3-entry sliding-window timestamp ring (`kRecoveryRefillNs = 10 min`, fail-closed on clock regression, `garnet-recovery-refill=0` kill-switch preserved), kept split zero-progress hang thresholds (`2 s` KGQ/WS-pending KCQ, `30 s` default tunable non-WS KCQ via `garnet-compute-hang-ms`) over existing `2 s` wait slices, added lock-safe `n1c_set_gpu_restart_callback()` / `n1c_notify_gpu_restart()` notifications fired outside ring/VMID/hang locks, and added a 3-attempt, 5-minute sliding-window `VkDevice` quarantine recovery gate in `GarnetMetal`: after a wait times out, a background probe (`gm_vk_try_recover`) lets the application submit again once every queue has drained.
+- **Purgeable memory, selective S3 discard, and allocation accounting**: added singular UMQ-safe `ioaccel_res_set_purgeable()` (failing closed with `kIOReturnBusy` while UMQ-mapped, scanout-pinned, prepared, or under unlocked I/O, and reclaiming detached `Empty` VRAM outside `gResRegLock` and Ranks 0..4), quiesced S3 selective discard of non-scanout-pinned `Volatile`/`Empty` shared VRAM BOs (preserving all `NonVolatile` live and orphaned `gLiveSharedBos` ranges with DCC deduplication and reporting `kPurgeEmpty` post-wake), and `ioaccel_res_describe_allocations()` for per-PID and driver-private VRAM/GTT totals without double-counting aliased `sharedVramBo` handles.
+- **Primary framebuffer PM overrides, additive attributes, and triage helpers**: overrode `maxCapabilityForDomainState`, `initialPowerStateForDomainState`, `powerStateForDomainState`, and `didTerminate` on `AMDGarnetPrimaryFramebuffer` without adding virtual slots; aligned `'pwrs'`/`'spwr'` while preserving `IOFramebuffer::setAttribute('powr')` base forwarding and wired `IOHibernate*`, `DarkWake`, `"startup-timing"`, and `"AAPL,gray-value"` handoff; added strictly additive `'dsdp'` (bounded `4..36 B` allowlisted SDP validator with privileged `"Garnet,SdpPacket"` ingestion, fail-closed non-zero scalar rejection), `'vrrs'`, `'fsrt'`, `'txni'`, `'hdcs'`, and `'tgst'` attributes; added direct-color `setCLUTWithEntries()` and DisplayPipe-armed HDR10 `setGammaTable()` no-ops; and exposed non-virtual `getTriageData()` / `getVrrStampInfo()` helpers.
+
+### Fixed
+- A shared surface emptied with `setPurgeable(Empty)` can be used again. It kept a buffer without memory, and every later import of it failed.
+- Unloading the accelerator while the driver reports a GPU restart no longer uses freed memory.
+- A DisplayPort dock or repeater that is slower than the display is now respected, so macOS no longer offers modes that the link cannot carry.
+- A secondary HDMI 2.1 display goes back to TMDS on shutdown and restart, so firmware can show a picture on it.
+- When a secondary display cannot start VRR, the primary display gets its low-power memory clock switching back instead of losing it until the next mode change.
+- OpenCL kernels that take a struct larger than 128 bytes by value now build. Garnet reported a limit of 1024 bytes but refused them.
+- A display mode that macOS prepares and applies more than 5 seconds later now reaches the screen. The hold watchdog dropped it.
+
+### Changed
+- Enforced the 5 s WSAA Defer watchdog (`kWsaaDeferMaxHoldNs`) under `fFbLock` and auto-cleared Defer on `'powr'`/`'pwrs'=0` and `'spwr'` sleep/shutdown/teardown while preserving `'vrsv'`, `"AAPL,boot-display"`, non-native HDR10 mode flags, `'vrr?'`, `'sHDC'`, `Garnet,HdrMetaV1`, fail-closed `'hdrm'` scalar rejection, and `depth 0/1` HDR10 signaling.
+- Defined `GarnetMetalOps` ABI 8 (`reportGPURestart`, `describeDriverAllocations`, singular `setPurgeable`, `validateTransaction`, `triage`, `reportVRRStampInfo`, `systemWillSleep`, `systemDidWake`, `displayModeWillChange`, `displayModeDidChange`, `submitSwapCopy`) with documented sleep/wake and `IOGraphicsWorkLoop` lock rules.
+
 ## [0.3.2] - 2026-12-29
 
 Stable release for `main`. Consolidates `0.3.2b2` and `0.3.2b3` along with display, audio, kernel recovery, Metal, VideoToolbox, OpenCL, MetalFX, installer, and security fixes.

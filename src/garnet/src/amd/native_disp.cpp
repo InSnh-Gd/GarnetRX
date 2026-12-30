@@ -102,6 +102,11 @@ struct State {
     volatile uint32_t autoFallbackInFlight;
     volatile uint32_t autoFallbackMask;
     thread_call_t     autoFallbackCall;
+    volatile uint32_t dmInModeChange;
+    volatile uint64_t dmModeEpoch;
+    volatile uint64_t swapCopyCount;
+    volatile uint64_t validateCalls;
+    volatile uint64_t validateRejects;
 };
 
 State gD {};
@@ -1283,6 +1288,12 @@ int rdna4disp_hook(void *ctx, uint32_t cls, uint32_t slot, void *self,
     const int h = rdna4disp::hook_dispatch(
         env, cls, slot, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)),
         args, nargs, ret);
+    if (cls == GARNET_VC_DISPLAYPIPE && slot == 276u) {
+        __atomic_add_fetch(&gD.validateCalls, 1ull, __ATOMIC_RELAXED);
+        if (h && ret && *ret != 0ull) {
+            __atomic_add_fetch(&gD.validateRejects, 1ull, __ATOMIC_RELAXED);
+        }
+    }
     const int k = slot == 267u ? 0 : slot == 277u ? 1 : slot == 278u ? 2 : slot == 279u ? 3 : -1;
     if (k >= 0 && cls == GARNET_VC_DISPLAYPIPE) {
         __atomic_add_fetch(&gD.hookCalls[k], 1ull, __ATOMIC_RELAXED);
@@ -1354,6 +1365,45 @@ void rdna4disp_on_mode_change(void) {
     if (!rdna4disp_latched_on()) return;
     KernelEnv env;
     rdna4disp::mode_change_arm_flow(env);
+}
+
+// Software-only DisplayMachine mode-change epoch tracking (never takes fFbLock or leases).
+void rdna4disp_on_dm_mode_change(bool willChange, uint64_t epoch) {
+    __atomic_store_n(&gD.dmInModeChange, willChange ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gD.dmModeEpoch, epoch, __ATOMIC_RELEASE);
+}
+
+void rdna4disp_note_swap_copy(void *srcRes, void *dstRes) {
+    (void)srcRes;
+    (void)dstRes;
+    __atomic_add_fetch(&gD.swapCopyCount, 1ull, __ATOMIC_RELAXED);
+}
+
+size_t rdna4disp_format_triage(void *pipe, char *outText, size_t outCap) {
+    if (!outText || outCap == 0u) return 0u;
+    const uint32_t dispIdx = pipe
+        ? gD.pipeMap.lookup(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pipe)))
+        : rdna4disp::kInvalidDispIndex;
+    const uint32_t armed = __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE);
+    const uint32_t adopted = __atomic_load_n(&gD.adopted, __ATOMIC_ACQUIRE);
+    const uint32_t cause = __atomic_load_n(&gD.autoCause, __ATOMIC_ACQUIRE);
+    const uint64_t dmEpoch = __atomic_load_n(&gD.dmModeEpoch, __ATOMIC_ACQUIRE);
+    const uint64_t vCalls = __atomic_load_n(&gD.validateCalls, __ATOMIC_RELAXED);
+    const uint64_t vRej = __atomic_load_n(&gD.validateRejects, __ATOMIC_RELAXED);
+    const uint64_t swaps = __atomic_load_n(&gD.swapCopyCount, __ATOMIC_RELAXED);
+    const int n = snprintf(
+        outText, outCap,
+        "disp=%u armed=%u adopted=%u cause=%s dmEpoch=%llu val=%llu/%llu swap=%llu",
+        (unsigned)dispIdx, (unsigned)armed, (unsigned)adopted,
+        rdna4disp::auto_cause_name(cause),
+        (unsigned long long)dmEpoch,
+        (unsigned long long)vCalls, (unsigned long long)vRej,
+        (unsigned long long)swaps);
+    if (n <= 0) {
+        outText[0] = '\0';
+        return 0u;
+    }
+    return (static_cast<size_t>(n) >= outCap) ? (outCap - 1u) : static_cast<size_t>(n);
 }
 
 void rdna4disp_on_primary_modeset(bool restoreHw) {

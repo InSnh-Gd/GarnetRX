@@ -1117,7 +1117,7 @@ IOReturn late_fb_do_i2c_request(void *self, UInt32 bus, struct IOI2CBusTiming *t
 
 // ---- 15-class dynamic slot resolver + override table builder ----
 
-constexpr uint32_t kMaxOverridesPerClass = 40u;
+constexpr uint32_t kMaxOverridesPerClass = 48u;
 
 struct OverrideScratch {
     uint16_t  ovrSlots[kAccelClassCount][kMaxOverridesPerClass];
@@ -1188,9 +1188,13 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator25startEP9IOService", 184, outSlots.accelStart) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator24stopEP9IOService", 185, outSlots.accelStop) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator213newUserClientEP4taskPvjPP12IOUserClient", 239, outSlots.accelNewUC4) ||
+        !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator214submitSwapCopyEP12IOAccelEventP16IOAccelResource2S3_", 309 + accDelta, outSlots.accelSubmitSwapCopy) ||
+        !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator215systemWillSleepEv", 315 + accDelta, outSlots.accelWillSleep) ||
+        !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator213systemDidWakeEv", 316 + accDelta, outSlots.accelDidWake) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator219newSharedUserClientEv", 322 + accDelta, outSlots.accelNewSharedUC) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator214newDisplayPipeEv", 329 + accDelta, outSlots.accelNewDisplayPipe) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator213newStatisticsEv", 336 + accDelta, outSlots.accelNewStatistics) ||
+        !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator225describeDriverAllocationsEP21IOAccelAllocationInfo", 347 + accDelta, outSlots.accelDescribeAllocs) ||
         !resolveSym(kClsAccelerator, "__ZN22IOGraphicsAccelerator215newCommandQueueEv", 348 + accDelta, outSlots.accelNewCommandQueue)) {
         return false;
     }
@@ -1213,6 +1217,7 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
     uint16_t resGetInfoSlot = 0u;
     if (!resolveSym(kClsMemoryMap, "__ZN16IOAccelMemoryMap4freeEv", 18, outSlots.mmFree) ||
         !resolveSym(kClsVidMemory, "__ZN16IOAccelVidMemory4freeEv", 18, outSlots.vmFree) ||
+        !resolveSym(kClsVidMemory, "__ZN16IOAccelVidMemory12setPurgeableEjPj", 44, outSlots.vmSetPurgeable) ||
         !resolveSym(kClsResource, "__ZN16IOAccelResource24freeEv", 18, outSlots.resFree) ||
         !resolveSym(kClsResource, "__ZN16IOAccelResource210initializeEP22IOAccelNewResourceArgsy", 40, outSlots.resInitialize) ||
         !resolveSym(kClsResource, "__ZN16IOAccelResource27prepareEv", 46, outSlots.resPrepare) ||
@@ -1268,9 +1273,11 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
     }
 
     if (!resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2", 267 + pipeDelta, outSlots.pipeInitFbRes) ||
+        !resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe19validateTransactionEP30IOAccelDisplayPipeTransaction2", 276 + pipeDelta, outSlots.pipeValidateTxn) ||
         !resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe18performTransactionEP30IOAccelDisplayPipeTransaction2", 277 + pipeDelta, outSlots.pipePerformTxn) ||
         !resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe21isTransactionCompleteEP30IOAccelDisplayPipeTransaction2", 278 + pipeDelta, outSlots.pipeIsTxnComplete) ||
-        !resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe17submitTransactionEP30IOAccelDisplayPipeTransaction2", 279 + pipeDelta, outSlots.pipeSubmitTxn)) {
+        !resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe17submitTransactionEP30IOAccelDisplayPipeTransaction2", 279 + pipeDelta, outSlots.pipeSubmitTxn) ||
+        !resolveSym(kClsDisplayPipe, "__ZN18IOAccelDisplayPipe6triageEPPcPy", 295 + pipeDelta, outSlots.pipeTriage)) {
         return false;
     }
 
@@ -1404,7 +1411,7 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
     GARNET_ADD_OSDEFINE(14u);
 #undef GARNET_ADD_OSDEFINE
 
-    // [0] GarnetAccelerator (26 method overrides + 3 OSDefine = 29)
+    // [0] GarnetAccelerator (30 method overrides + 3 OSDefine = 33)
     if (!add(kClsAccelerator, outSlots.accelFree,           &late_accel_free) ||
         !add(kClsAccelerator, outSlots.accelProbe,          &late_accel_probe) ||
         !add(kClsAccelerator, outSlots.accelStart,          &late_accel_start) ||
@@ -1413,10 +1420,13 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         !add(kClsAccelerator, ov->accPure[0],               &late_accel_stamp_mem) ||
         !add(kClsAccelerator, ov->accPure[1],               &late_accel_new_em) ||
         !add(kClsAccelerator, ov->accPure[2],               &late_accel_new_user_task) ||
+        !add(kClsAccelerator, outSlots.accelSubmitSwapCopy, &late_accel_submit_swap_copy) ||
         !add(kClsAccelerator, ov->accPure[3],               &late_accel_populate_cfg) ||
         !add(kClsAccelerator, ov->accPure[4],               &late_accel_configure) ||
         !add(kClsAccelerator, ov->accPure[5],               &late_accel_teardown) ||
         !add(kClsAccelerator, ov->accPure[6],               &late_accel_new_kern_task) ||
+        !add(kClsAccelerator, outSlots.accelWillSleep,      &late_accel_will_sleep) ||
+        !add(kClsAccelerator, outSlots.accelDidWake,        &late_accel_did_wake) ||
         !add(kClsAccelerator, ov->accPure[7],               &late_accel_new_disp_machine) ||
         !add(kClsAccelerator, outSlots.accelNewSharedUC,    &late_accel_new_shared_uc) ||
         !add(kClsAccelerator, ov->accPure[8],               &late_accel_new_gl_ctx) ||
@@ -1430,6 +1440,7 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         !add(kClsAccelerator, ov->accPure[15],              &late_accel_new_resource) ||
         !add(kClsAccelerator, outSlots.accelNewStatistics,  &late_accel_new_statistics) ||
         !add(kClsAccelerator, ov->accPure[16],              &late_accel_new_mem_map) ||
+        !add(kClsAccelerator, outSlots.accelDescribeAllocs, &late_accel_describe_allocs) ||
         !add(kClsAccelerator, outSlots.accelNewCommandQueue,&late_accel_new_cmd_queue)) {
         return false;
     }
@@ -1461,10 +1472,11 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
     }
 
     // [6] GarnetVidMemory
-    if (!add(kClsVidMemory, outSlots.vmFree, &late_vidmem_free) ||
-        !add(kClsVidMemory, ov->vmPure[0], &late_vidmem_phys_seg) ||
-        !add(kClsVidMemory, ov->vmPure[1], &late_vidmem_alloc) ||
-        !add(kClsVidMemory, ov->vmPure[2], &late_vidmem_dealloc)) {
+    if (!add(kClsVidMemory, outSlots.vmFree,         &late_vidmem_free) ||
+        !add(kClsVidMemory, outSlots.vmSetPurgeable, &late_vidmem_set_purgeable) ||
+        !add(kClsVidMemory, ov->vmPure[0],           &late_vidmem_phys_seg) ||
+        !add(kClsVidMemory, ov->vmPure[1],           &late_vidmem_alloc) ||
+        !add(kClsVidMemory, ov->vmPure[2],           &late_vidmem_dealloc)) {
         return false;
     }
 
@@ -1512,9 +1524,11 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
 
     // [11] GarnetDisplayPipe
     if (!add(kClsDisplayPipe, outSlots.pipeInitFbRes,     &late_pipe_init_fb_res) ||
+        !add(kClsDisplayPipe, outSlots.pipeValidateTxn,   &late_pipe_validate_txn) ||
         !add(kClsDisplayPipe, outSlots.pipePerformTxn,    &late_pipe_perform_txn) ||
         !add(kClsDisplayPipe, outSlots.pipeIsTxnComplete, &late_pipe_is_txn_complete) ||
-        !add(kClsDisplayPipe, outSlots.pipeSubmitTxn,     &late_pipe_submit_txn)) {
+        !add(kClsDisplayPipe, outSlots.pipeSubmitTxn,     &late_pipe_submit_txn) ||
+        !add(kClsDisplayPipe, outSlots.pipeTriage,        &late_pipe_triage)) {
         return false;
     }
 

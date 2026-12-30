@@ -823,6 +823,11 @@ GARNET_INTERNAL_EXTERN rdna4dc_caps rdna4_device_caps(void);
 GARNET_INTERNAL_EXTERN rdna4dc_metal3_caps rdna4_metal3_caps(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_radv_open(NSError **err);
 GARNET_INTERNAL_EXTERN GM_COLD void rdna4_quarantine(id obj, VkResult fault);
+/* While the device is quarantined, probe in the background whether it can take work again. */
+GARNET_INTERNAL_EXTERN GM_COLD void rdna4_schedule_recovery(void);
+static inline void rdna4_recover_if_quarantined(void) {
+    if (gm_vk_is_quarantined(&RDNA4R.coreDev)) rdna4_schedule_recovery();
+}
 GARNET_INTERNAL_EXTERN uint64_t rdna4_now(void);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_resource_uid(_Atomic uint64_t *slot);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_managed_any_dirty_count(void);

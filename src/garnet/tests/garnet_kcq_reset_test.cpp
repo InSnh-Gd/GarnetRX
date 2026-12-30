@@ -495,6 +495,7 @@ constexpr uint32_t kNativeVmid = 8u;
 struct Session {
     bool     open = true, ws = false, isApp = false, poisoned = false, guilty = false;
     uint32_t id = 7u, boundVmid = 0u;
+    int32_t  ownerPid = 4242;
     uint64_t appKey = 0ull;
 };
 struct Lock { bool held = false; };
@@ -533,7 +534,12 @@ garnet_telem::RingAcctState gKcqAcct {};
 uint32_t gKcqLastSessionId = 0u, gKcqLastVmid = 0u, gKcqLastNSigs = 0u;
 bool gHung = false;
 unsigned gResets = 0u;
+unsigned gRestartNotifies = 0u;
+uint32_t gLastRestartRing = 0xFFFFFFFFu;
+uint32_t gLastRestartPid = 0u;
+bool gRestartNotifySawLock = false;
 void (*gBeforeRingLock)() = nullptr;
+constexpr uint32_t kRestartRingKcq = 1u;
 
 struct ScopedGfxOffGuard {
     explicit ScopedGfxOffGuard(const DeviceContext &) {
@@ -551,6 +557,14 @@ bool n1c_hung() { return gHung; }
 void hang_announce(const char *) { gHung = true; }
 void n1c_video_strike(uint64_t) {}
 void n1c_irq_notify() {}
+void n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const char *) {
+    ++gRestartNotifies;
+    gLastRestartRing = ringKind;
+    gLastRestartPid = guiltyPid;
+    if (gKcqRingLock.held || gHangLock.held || gVmidLock.held) {
+        gRestartNotifySawLock = true;
+    }
+}
 kern_return_t program_root_locked(uint32_t, uint64_t) { return kIOReturnSuccess; }
 bool mes_timeout_seen() { return false; }
 template <class... Args> kern_return_t fake_ok(const Args &...) { return kIOReturnSuccess; }
@@ -640,6 +654,10 @@ void stall() {
     gTimelineMgr.completions = 0u;
     gHung = false;
     gResets = 0u;
+    gRestartNotifies = 0u;
+    gLastRestartRing = 0xFFFFFFFFu;
+    gLastRestartPid = 0u;
+    gRestartNotifySawLock = false;
     gBeforeRingLock = nullptr;
 }
 
@@ -648,6 +666,9 @@ void test_one_reset_per_stall() {
     expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess, "stalled queue recovers");
     expect(gResets == 1u && gSeqSlot == 5u && gTimelineMgr.completions == 1u,
            "a stalled queue is reset once and its jobs are retired");
+    expect(gRestartNotifies == 1u && gLastRestartRing == kRestartRingKcq &&
+           gLastRestartPid == 4242u && !gRestartNotifySawLock,
+           "kcq_recover notifies GPU restart outside all locks with guilty PID");
 
     expect(gResetImpact.resets == 1u && gResetImpact.jobs == 3u && gResetImpact.sessions == 1u &&
            gResetImpact.sessId[3] == 7u && gResetImpact.sessJobs[3] == 3u, "the reset records the 3 jobs it dropped");
@@ -689,28 +710,34 @@ void stage_next_stall(uint32_t sessId) {
 void test_kcq_recovery_budget_refill() {
     using rdna4native::g2::kRecoveryRefillNs;
 
-    // Refill enabled: 3 consecutive hangs charge the budget and succeed; 4th stops;
-    // advancing by kRecoveryRefillNs refunds 1 charge so a single subsequent hang recovers.
+    // Refill enabled: sliding-window expiry at t0, t0+0.6R, t0+0.9R exhausts budget at t0+0.9R,
+    // and the first stamp expires at t0+R even though the latest reset was only 0.1R ago.
     stall();
-    gNowNs = 1000000000ull;
+    const uint64_t t0 = 1000000000ull;
     gRecoveryRefillNs = kRecoveryRefillNs;
-    for (uint32_t i = 1u; i <= 3u; ++i) {
-        stage_next_stall(10u + i);
+    const uint64_t faultTimes[3] = {
+        t0,
+        t0 + (kRecoveryRefillNs * 6ull) / 10ull,
+        t0 + (kRecoveryRefillNs * 9ull) / 10ull,
+    };
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        gNowNs = faultTimes[i];
+        stage_next_stall(11u + i);
         expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess,
-               "hang within recovery budget recovers");
-        expect_u("recovery budget charged on reset", recovery_budget_used_now(), i);
-        expect_u("reset count tracks recovery", gResets, i);
+               "hang within sliding-window budget recovers");
+        expect_u("recovery budget charged on reset", recovery_budget_used_now(), i + 1u);
+        expect_u("reset count tracks recovery", gResets, i + 1u);
     }
     stage_next_stall(14u);
     expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnAborted,
-           "4th consecutive hang exhausts budget and aborts");
+           "4th hang within window exhausts budget and aborts");
     expect(gHung && gResets == 3u, "exhausted budget latches GPU without a 4th reset");
 
-    gNowNs += kRecoveryRefillNs;
-    expect_u("one charge refills after kRecoveryRefillNs", recovery_budget_used_now(), 2u);
+    gNowNs = t0 + kRecoveryRefillNs;
+    expect_u("oldest stamp expires independently at t0+R", recovery_budget_used_now(), 2u);
     stage_next_stall(15u);
     expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess && gResets == 4u,
-           "refilled charge allows one more recovery");
+           "expired oldest stamp allows one more recovery despite recent 3rd fault");
     expect_u("post-refill recovery re-fills budget to 3", recovery_budget_used_now(), 3u);
 
     stage_next_stall(16u);
@@ -805,7 +832,51 @@ void test_busy_queue_is_not_reset() {
 }
 } // namespace recover_host
 
+// The production restart notification, against an accelerator that goes away while it is told.
+namespace restart_host {
+struct IOLock { bool held { false }; };
+struct ScopedLock {
+    IOLock *lock;
+    explicit ScopedLock(IOLock *l) : lock(l) { lock->held = true; }
+    ~ScopedLock() { lock->held = false; }
+};
+struct OSObject {
+    int refs { 1 };
+    void retain() { ++refs; }
+    void release() { --refs; }
+};
+using GpuRestartNotifyFn = void (*)(void *, uint32_t, uint32_t, const char *);
+IOLock gHangStorage;
+IOLock *gHangLock = &gHangStorage;
+GpuRestartNotifyFn gGpuRestartFn = nullptr;
+void *gGpuRestartCtx = nullptr;
+
+#include "restart_notify_actual.inc"
+
+int gRefsInCallback = 0, gCalls = 0;
+bool gLockedInCallback = false;
+
+void test_accelerator_unloads_during_notification() {
+    OSObject accel;
+    n1c_set_gpu_restart_callback([](void *ctx, uint32_t, uint32_t, const char *) {
+        auto *self = static_cast<OSObject *>(ctx);
+        ++gCalls;
+        gLockedInCallback = gHangLock->held;
+        n1c_set_gpu_restart_callback(nullptr, nullptr);
+        self->release(); // the last reference of its owner
+        gRefsInCallback = self->refs;
+    }, &accel);
+    n1c_notify_gpu_restart(0u, 0u, nullptr);
+    expect(gCalls == 1 && !gLockedInCallback && gRefsInCallback == 1,
+           "the accelerator stays alive until its restart callback returns");
+    expect(accel.refs == 0, "the notification drops its reference afterwards");
+    n1c_notify_gpu_restart(0u, 0u, nullptr);
+    expect(gCalls == 1, "an unregistered callback is not called");
+}
+} // namespace restart_host
+
 int main() {
+    restart_host::test_accelerator_unloads_during_notification();
     recover_host::test_busy_queue_is_not_reset();
     recover_host::test_one_reset_per_stall();
     recover_host::test_kcq_recovery_budget_refill();

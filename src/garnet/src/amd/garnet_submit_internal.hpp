@@ -915,6 +915,15 @@ IOReturn bo_gpu_gl2_inv_async(uint64_t *seqOut = nullptr);
 void     n1c_s3_rezero_sdma_src(BringupContext &ctx);
 
 // Hang detection & G1/G2 recovery (garnet_hang_recovery.cpp)
+constexpr uint32_t kRestartRingGfx   = 0u;
+constexpr uint32_t kRestartRingKcq   = 1u;
+constexpr uint32_t kRestartRingLatch = 2u;
+
+typedef void (*GpuRestartNotifyFn)(void *ctx, uint32_t ringKind, uint32_t guiltyPid, const char *reason);
+// ctx must be an OSObject or null: it is retained while the callback runs.
+void     n1c_set_gpu_restart_callback(GpuRestartNotifyFn fn, void *ctx);
+void     n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const char *reason);
+
 void     hang_log(const char *tag, uint64_t emitted, uint64_t retired);
 void     hang_announce(const char *why);
 IOReturn hang_poll();

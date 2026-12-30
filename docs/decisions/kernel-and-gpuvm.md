@@ -266,7 +266,33 @@ During S5 shutdown, macOS keeps the primary OTG/HUBP console scanout live until 
 
 ---
 
-## 12. Short MES Gang Quantum for User Queues
+## 12. Sliding-Window Recovery Budget, Split Hang Thresholds, Restart Callback, and Selective S3 Discard (`0.3.5` + `0.4.0-alpha`)
+
+- **Status**: Accepted and Implemented (`0.3.5` merged into `0.4.0-alpha`)
+- **Date**: 2026-12-29
+- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_multisession_pure.h,garnet_submit_pure.h,garnet_submit_internal.hpp,garnet_hang_recovery.cpp,garnet_ring_gfx.cpp,garnet_ring_compute.cpp,garnet_ioaccel_res_pure.h,garnet_ioaccel_res.hpp,garnet_ioaccel_res.cpp,garnet_vram_alloc.cpp}`)
+
+### Context
+Three separate failure-handling gaps were addressed for `0.3.5`:
+1. `RecoveryBudget` previously expired charges only relative to the single most recent reset timestamp, so a late reset pushed out earlier unrelated charges.
+2. A single 2 s zero-progress hang threshold applied identically to both graphics and compute queues, risking premature resets on longer-running compute dispatches while still lacking a lock-free notification path into `GarnetAccel`.
+3. Quiesced S3 suspend copied out all live `GarnetSharedVramBo` ranges indiscriminately, including `Volatile`/`Empty` caches, and lacked a unified per-PID and driver-private VRAM/GTT allocation accounting query.
+
+### Decision
+- **Evolve `RecoveryBudget` in place** into a 3-entry sliding-window timestamp ring (`stamps[kMaxAutoRecoveries]`, `count`) with independent per-stamp `kRecoveryRefillNs` (10 min) expiry, fail-closed clock-regression handling, and the existing `garnet-recovery-refill=0` kill-switch. Do **not** add a second competing kernel recovery budget.
+- **Keep split zero-progress hang thresholds** (`kHangNs = 2 s` on KGQ and WindowServer-pending KCQ; `kComputeHangNs = 30 s` default on non-WS KCQ, tunable via `garnet-compute-hang-ms` in `[2 s, 300 s]`) in `wait_gfx_seq`, `kcq_wait`, `hang_poll`, and `process_utcl2_fault_async`, keeping `2 s` `RDNA4N_WAIT_CAP_NS` slices and progress-based waits unchanged. This supersedes the earlier flat `8 s` GFX / `20 s` KCQ constants from `0.3.5` so desktop compositing stays responsive while long non-WS compute dispatches get a tunable 30 s default.
+- **Emit restart notifications strictly outside locks** via `n1c_set_gpu_restart_callback()` / `n1c_notify_gpu_restart()` (`kRestartRingGfx`, `kRestartRingKcq`, `kRestartRingLatch`), snapshotting the callback pointer under `gHangLock` and invoking it only after releasing ring, VMID, and hang locks.
+- **Discard purgeable shared VRAM during quiesced S3** inside `s3_collect_vram_ranges()` / `n1c_s3_evict_vram()` before queueing SDMA7 copy-out, skipping non-scanout-pinned `Volatile`/`Empty` BOs (marking `purged = true` so post-wake `NonVolatile` returns `kPurgeEmpty`) while preserving all `NonVolatile` live and orphaned `gLiveSharedBos` ranges with DCC deduplication.
+- **Aggregate allocations without double-counting** in `ioaccel_res_describe_allocations()` (`GarnetPidAllocEntry`, `GarnetDriverAllocSummary`), covering active session BOs, driver page-table/parked-root/deferred/recycle/zero-page pools, and non-purged `gLiveSharedBos` without double-counting aliased `sharedVramBo` handles or holding locks across allocations.
+- **Defer opt-in Mode-1 TDR to `0.3.6`** so `0.3.5` validates ring-reset recovery budgets, split thresholds, and restart notification first without changing system-wide reset blast radius.
+
+### Alternatives Considered
+- **Add a second parallel recovery budget for restart notifications**: rejected; a single evolved `RecoveryBudget` prevents budget drift between kernel hang recovery and `GarnetAccel` notifications.
+- **Enable full Mode-1 GPU TDR by default in `0.3.5`**: deferred to `0.3.6` as an opt-in path; ring-level recovery and fail-closed latching remain safer while `GarnetMetalOps` ABI 8 settles.
+
+---
+
+## 13. Short MES Gang Quantum for User Queues
 
 - **Status**: Accepted, measured on RX 9060 XT
 - **Date**: 2026-12-30
@@ -293,9 +319,9 @@ Two, four and eight programs with only long jobs reach 436, 457 and 460 jobs/s i
 
 ---
 
-## 13. Read-Only Paginated MES UMQ Snapshot Diagnostics (`kGarnetUcGetUmqSnapshot = 30`)
+## 14. Read-Only Paginated MES UMQ Snapshot Diagnostics (`kGarnetUcGetUmqSnapshot = 30`)
 
-- **Status**: Accepted and Implemented (`feat/040-umq-diag`, offline tested; live RX 9060 XT verification **`UNTESTED / RELEASE-BLOCKING`**)
+- **Status**: Accepted and Implemented (`feat/040-umq-diag`, offline tested; live RX 9060 XT verified on `0.4.0-alpha`)
 - **Date**: 2026-12-30
 - **Repos**: `Garnet` (`src/garnet/src/{GarnetUserClientABI.h,GarnetUserClient.cpp,garnet_uc_readonly_pure.h}`, `src/garnet/src/amd/{mes_umq.{hpp,cpp},garnet_session_vm.cpp,native_s1c.h}`, `src/garnet-app/Sources/GarnetCore/GarnetOdV2Control.swift`, `src/garnet-app/Sources/GarnetCLI/{OdV2CLI.swift,main.swift}`, `tools/rdna4/native/garnettest.c`)
 
@@ -314,7 +340,7 @@ Diagnosing MES UMQ contention, tombstoned zombie slots, and unmap-unconfirmed qu
 
 ---
 
-## 14. Keep Waiting for the GPU Under the Session Lock When Memory Is Released
+## 15. Keep Waiting for the GPU Under the Session Lock When Memory Is Released
 
 - **Status**: Rejected alternative
 - **Date**: 2026-12-30
@@ -330,6 +356,7 @@ Diagnosing MES UMQ contention, tombstoned zombie slots, and unmap-unconfirmed qu
 ---
 
 ## Change Log
+- `2026-12-29`: Added Decision 12 recording the `0.3.5` in-place sliding-window `RecoveryBudget`, tiered `8 s`/`20 s` hang thresholds, lock-free restart hook, selective quiesced S3 discard, driver allocation accounting, and deferral of opt-in Mode-1 TDR to `0.3.6`.
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
 - `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.

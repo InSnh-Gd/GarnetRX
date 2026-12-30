@@ -925,6 +925,40 @@ int main() {
               repCur.verdict == AccelLateBindVerdict::kOk && repCur.readyToRegister);
     }
 
+    // 11. ABI 8 override synthesis: GarnetAccelerator (309/315/316/347), GarnetVidMemory (44),
+    //     and GarnetDisplayPipe (276/295) + non-virtual symbol name checks.
+    {
+        Fixture14 fx;
+        std::vector<uint16_t> accOvr = { 0u, 1u, 7u, 309u, 315u, 316u, 347u };
+        std::vector<uintptr_t> accFns;
+        for (size_t i = 0u; i < accOvr.size(); ++i) accFns.push_back(Fixture14::kOwnLo + 0x200u + i * 0x10u);
+        fx.bindings[0].overrideSlots = accOvr.data();
+        fx.bindings[0].overrideFns   = accFns.data();
+        fx.bindings[0].numOverrides  = static_cast<uint32_t>(accOvr.size());
+
+        std::vector<uint16_t> vmOvr = { 0u, 1u, 7u, 44u };
+        std::vector<uintptr_t> vmFns;
+        for (size_t i = 0u; i < vmOvr.size(); ++i) vmFns.push_back(Fixture14::kOwnLo + 0x400u + i * 0x10u);
+        fx.bindings[6].overrideSlots = vmOvr.data();
+        fx.bindings[6].overrideFns   = vmFns.data();
+        fx.bindings[6].numOverrides  = static_cast<uint32_t>(vmOvr.size());
+
+        std::vector<uint16_t> dpOvr = { 0u, 1u, 7u, 276u, 295u };
+        std::vector<uintptr_t> dpFns;
+        for (size_t i = 0u; i < dpOvr.size(); ++i) dpFns.push_back(Fixture14::kOwnLo + 0x600u + i * 0x10u);
+        fx.bindings[11].overrideSlots = dpOvr.data();
+        fx.bindings[11].overrideFns   = dpFns.data();
+        fx.bindings[11].numOverrides  = static_cast<uint32_t>(dpOvr.size());
+
+        const AccelLateBindReport rep8 = fx.run();
+        check("15-class BootKC gate passes with ABI 8 overrides (accel 309/315/316/347, vm 44, pipe 276/295)",
+              rep8.verdict == AccelLateBindVerdict::kOk && rep8.readyToRegister);
+        check("ABI 8 non-virtual SysKC symbols well-formed",
+              strstr(kSymIOGraphicsAccelReportRestart, "reportGPURestart") != nullptr &&
+              strstr(kSymIOAccelAllocInfoDeclareSysMem, "declareAdditionalSystemMemory") != nullptr &&
+              strstr(kSymIOAccelDisplayPipeReportVRR, "reportVRRStampInfo") != nullptr);
+    }
+
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

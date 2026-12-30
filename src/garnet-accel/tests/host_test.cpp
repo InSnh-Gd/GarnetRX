@@ -247,15 +247,17 @@ void test_metal_ops_and_asan_short_buffers() {
     bad = o; bad.stamp_va = nullptr;        check("ops_check missing stamp_va", ops_check(&bad) == kOpsMissing);
     bad = o; bad.task_window = nullptr;     check("ops_check missing task_window", ops_check(&bad) == kOpsMissing);
 
-    // ASan exact-size short-buffer bounds checks for ABI 1..5 tables.
-    const uint32_t abiSizes[5] = {
+    // ASan exact-size short-buffer bounds checks for ABI 1..7 tables.
+    const uint32_t abiSizes[7] = {
         GARNET_METAL_OPS_MIN,
         GARNET_METAL_OPS_V2,
         GARNET_METAL_OPS_V3,
         GARNET_METAL_OPS_V4,
         GARNET_METAL_OPS_V5,
+        GARNET_METAL_OPS_V6,
+        GARNET_METAL_OPS_V7,
     };
-    for (uint32_t idx = 0u; idx < 5u; ++idx) {
+    for (uint32_t idx = 0u; idx < 7u; ++idx) {
         const uint32_t abi = idx + 1u;
         const uint32_t sz = abiSizes[idx];
         void *buf = malloc(sz);
@@ -264,12 +266,20 @@ void test_metal_ops_and_asan_short_buffers() {
         GarnetMetalOps full = make_valid_ops(abi, sz);
         full.caps = GARNET_CAP_VHOOK | GARNET_CAP_NATIVE_OPEN |
                     GARNET_CAP_PRE_REGISTER | GARNET_CAP_TELEMETRY |
-                    GARNET_CAP_TELEMETRY_V2;
+                    GARNET_CAP_TELEMETRY_V2 | GARNET_CAP_TELEMETRY_V3 |
+                    GARNET_CAP_ACCEL_LIFECYCLE;
         full.disp_flags = GARNET_DISP_F_ON;
         full.disp_hook = stub_disp_hook;
         full.native_open = stub_native_open;
         full.pre_register = stub_pre_register;
         full.get_telemetry = stub_telemetry;
+        full.get_telemetry_v2 = stub_telemetry_v2;
+        full.get_client_gpu_time = stub_gpu_time;
+        full.submitter_open = stub_sub_open;
+        full.submitter_close = stub_sub_close;
+        full.submitter_external_method = stub_sub_ext;
+        full.submitter_client_memory = stub_sub_mem;
+        full.get_telemetry_v3 = [](void *, GarnetTelemetryV3 *) -> int32_t { return 0; };
         memcpy(buf, &full, sz);
         const auto *shortOps = static_cast<const GarnetMetalOps *>(buf);
 
@@ -278,8 +288,17 @@ void test_metal_ops_and_asan_short_buffers() {
         check("short ops native_open_usable gated by abi>=3", native_open_usable(shortOps) == (abi >= 3u));
         check("short ops link_usable gated by abi>=4", link_usable(shortOps) == (abi >= 4u));
         check("short ops telemetry_enabled gated by abi>=5", telemetry_enabled(shortOps) == (abi >= 5u));
-        check("short ops telemetry_v2_enabled false on abi<6", !telemetry_v2_enabled(shortOps));
-        check("short ops submitter_enabled false on abi<6", !submitter_enabled(shortOps));
+        check("short ops telemetry_v2_enabled gated by abi>=6", telemetry_v2_enabled(shortOps) == (abi >= 6u));
+        check("short ops submitter_enabled gated by abi>=6", submitter_enabled(shortOps) == (abi >= 6u));
+        check("short ops telemetry_v3_enabled gated by abi>=7", telemetry_v3_enabled(shortOps) == (abi >= 7u));
+        check("short ops ABI 8 helpers false on abi<8 without OOB read",
+              !restart_cb_enabled(shortOps) &&
+              !describe_allocs_enabled(shortOps) &&
+              !purgeable_enabled(shortOps) &&
+              !display_triage_enabled(shortOps) &&
+              !vrr_stamp_enabled(shortOps) &&
+              !lifecycle_enabled(shortOps) &&
+              !swap_copy_enabled(shortOps));
         free(buf);
     }
 
@@ -958,6 +977,133 @@ void test_secondary_vrr_rotation_and_hdrm_parity() {
           sizeof(GarnetDispCursorReq) == 56u);
 }
 
+void test_abi8_lifecycle_alloc_purge_triage_vrr() {
+    using namespace garnetaccel;
+
+    // 1. ABI 8 capability gating and null-pointer guards.
+    GarnetMetalOps v8 = make_valid_ops(8u, GARNET_METAL_OPS_V8);
+    v8.caps = GARNET_CAP_ACCEL_LIFECYCLE;
+    v8.set_gpu_restart_callback = [](void *, GarnetGpuRestartCallback, void *) {};
+    v8.describe_allocations = [](void *, GarnetAllocEntry *, uint32_t, uint32_t *, GarnetAllocSummary *) -> int32_t { return 0; };
+    v8.set_resource_purgeable = [](void *, void *, uint32_t, uint32_t *) -> int32_t { return 0; };
+    v8.get_display_triage = [](void *, void *, char *, uint32_t, uint32_t *) -> int32_t { return 0; };
+    v8.get_vrr_stamp_info = [](void *, void *, GarnetVrrStampSnapshot *) -> int32_t { return 0; };
+    v8.notify_lifecycle = [](void *, uint32_t, uint64_t, uint64_t) {};
+    v8.submit_swap_copy = [](void *, void *, void *, void *, void *) -> int32_t { return 0; };
+
+    check("ABI 8 all 7 helpers enabled with V8 + cap + fns",
+          restart_cb_enabled(&v8) && describe_allocs_enabled(&v8) && purgeable_enabled(&v8) &&
+          display_triage_enabled(&v8) && vrr_stamp_enabled(&v8) && lifecycle_enabled(&v8) &&
+          swap_copy_enabled(&v8));
+
+    GarnetMetalOps v8NoCap = v8;
+    v8NoCap.caps = 0u;
+    check("ABI 8 helpers disabled without GARNET_CAP_ACCEL_LIFECYCLE",
+          !restart_cb_enabled(&v8NoCap) && !describe_allocs_enabled(&v8NoCap) &&
+          !purgeable_enabled(&v8NoCap) && !display_triage_enabled(&v8NoCap) &&
+          !vrr_stamp_enabled(&v8NoCap) && !lifecycle_enabled(&v8NoCap) &&
+          !swap_copy_enabled(&v8NoCap));
+
+    GarnetMetalOps v8Short = v8;
+    v8Short.size = GARNET_METAL_OPS_V7;
+    check("ABI 8 helpers fail closed when size == V7", !restart_cb_enabled(&v8Short));
+
+    // 2. Apple <-> Garnet purgeable enum translation.
+    uint32_t gSt = 99u;
+    check("apple KeepCurrent(1) -> garnet KeepCurrent(3)",
+          apple_to_garnet_purge_state(kApplePurgeKeepCurrent, gSt) && gSt == GARNET_PURGE_KEEP_CURRENT);
+    check("apple NonVolatile(2) -> garnet NonVolatile(0)",
+          apple_to_garnet_purge_state(kApplePurgeNonVolatile, gSt) && gSt == GARNET_PURGE_NONVOLATILE);
+    check("apple Volatile(3) -> garnet Volatile(1)",
+          apple_to_garnet_purge_state(kApplePurgeVolatile, gSt) && gSt == GARNET_PURGE_VOLATILE);
+    check("apple Empty(4) -> garnet Empty(2)",
+          apple_to_garnet_purge_state(kApplePurgeEmpty, gSt) && gSt == GARNET_PURGE_EMPTY);
+    check("apple invalid purgeable states fail closed",
+          !apple_to_garnet_purge_state(0u, gSt) && !apple_to_garnet_purge_state(5u, gSt));
+    check("garnet -> apple reverse mapping",
+          garnet_to_apple_purge_state(GARNET_PURGE_NONVOLATILE) == kApplePurgeNonVolatile &&
+          garnet_to_apple_purge_state(GARNET_PURGE_VOLATILE) == kApplePurgeVolatile &&
+          garnet_to_apple_purge_state(GARNET_PURGE_EMPTY) == kApplePurgeEmpty &&
+          garnet_to_apple_purge_state(GARNET_PURGE_KEEP_CURRENT) == kApplePurgeKeepCurrent);
+
+    // 3. Driver allocation accounting emitter.
+    struct EmitRec { uint64_t bytes; int32_t pid; std::string desc; };
+    std::vector<EmitRec> emitted;
+    GarnetAllocEntry ents[3] = {
+        { 100, 2u, 4096ull, 8192ull, 0ull },
+        { 0,   1u, 1024ull, 0ull,    0ull }, // pid <= 0 skipped
+        { 200, 1u, 0ull,    2048ull, 0ull }, // VRAM=0 skipped, GTT emitted
+    };
+    GarnetAllocSummary sum {};
+    sum.driver_vram_bytes = 65536ull;
+    sum.driver_gtt_bytes  = 16384ull;
+    const uint32_t nEmit = emit_driver_allocations(
+        ents, 3u, &sum, &emitted,
+        [](void *ctx, uint64_t bytes, int32_t pid, const char *desc) {
+            static_cast<std::vector<EmitRec> *>(ctx)->push_back({ bytes, pid, desc ? desc : "" });
+        });
+    check("emit_driver_allocations emits per-PID VRAM/GTT + driver VRAM/GTT",
+          nEmit == 5u && emitted.size() == 5u &&
+          emitted[0].pid == 100 && emitted[0].bytes == 4096ull && emitted[0].desc == "Garnet VRAM" &&
+          emitted[1].pid == 100 && emitted[1].bytes == 8192ull && emitted[1].desc == "Garnet GTT" &&
+          emitted[2].pid == 200 && emitted[2].bytes == 2048ull && emitted[2].desc == "Garnet GTT" &&
+          emitted[3].pid == 0   && emitted[3].bytes == 65536ull && emitted[3].desc == "Garnet Driver VRAM" &&
+          emitted[4].pid == 0   && emitted[4].bytes == 16384ull && emitted[4].desc == "Garnet Driver GTT");
+
+    // 4. DisplayPipe triage bounded append.
+    char tbuf[32] {};
+    char *p = tbuf;
+    uint64_t rem = sizeof(tbuf);
+    check("triage_append_line fits cleanly",
+          triage_append_line(&p, &rem, "otg=0 ok") &&
+          strcmp(tbuf, "\ngarnet: otg=0 ok\n") == 0 &&
+          rem == sizeof(tbuf) - strlen(tbuf));
+    char small[12] {};
+    char *ps = small;
+    uint64_t remS = sizeof(small);
+    check("triage_append_line truncates safely without overrun",
+          !triage_append_line(&ps, &remS, "very-long-triage-string") &&
+          remS == 1ull && small[sizeof(small) - 1u] == '\0');
+
+    // 5. VRR stamp wire packing & deduplication.
+    GarnetVrrStampSnapshot vs {};
+    vs.version = GARNET_VRR_STAMP_VERSION;
+    vs.flags = GARNET_VRR_FLAG_SUPPORTED | GARNET_VRR_FLAG_OS_ENABLED | GARNET_VRR_FLAG_ACTIVE;
+    vs.min_hz = 48u;
+    vs.max_hz = 160u;
+    vs.vbl_period_us = 6250u;
+    vs.vbl_count = 42ull;
+    vs.last_vbl_ns = 123456789ull;
+    VrrStampWire wire {};
+    check("pack_vrr_stamp_wire packs active VRR stamp",
+          pack_vrr_stamp_wire(&vs, 0ull, &wire) &&
+          wire.lastVblNs == 123456789ull &&
+          wire.vblPeriodNs == 6250000ull &&
+          wire.minPeriodNs == 1000000000ull / 160ull &&
+          wire.maxPeriodNs == 1000000000ull / 48ull &&
+          wire.vblCount == 42ull);
+    check("pack_vrr_stamp_wire deduplicates identical last_vbl_ns",
+          !pack_vrr_stamp_wire(&vs, 123456789ull, &wire));
+    vs.flags &= ~GARNET_VRR_FLAG_ACTIVE;
+    check("pack_vrr_stamp_wire skips inactive VRR",
+          !pack_vrr_stamp_wire(&vs, 0ull, &wire));
+
+    // 6. Software lifecycle epoch helpers.
+    AccelLifecycleState als {};
+    check("accel_on_will_sleep sets suspended and advances sleepEpoch",
+          accel_on_will_sleep(&als) == 1ull && als.suspended == 1u && als.sleepEpoch == 1ull);
+    check("accel_on_did_wake clears suspended and advances wakeEpoch",
+          accel_on_did_wake(&als) == 1ull && als.suspended == 0u && als.wakeEpoch == 1ull);
+    DisplayMachineLifecycleState dmls {};
+    check("dm_on_mode_will_change/did_change advance epoch",
+          dm_on_mode_will_change(&dmls) == 1ull && dmls.inModeChange == 1u &&
+          dm_on_mode_did_change(&dmls) == 2ull && dmls.inModeChange == 0u);
+    check("restart_ring_name labels all ring kinds",
+          strcmp(restart_ring_name(GARNET_RESTART_RING_GFX), "GFX") == 0 &&
+          strcmp(restart_ring_name(GARNET_RESTART_RING_KCQ), "KCQ") == 0 &&
+          strcmp(restart_ring_name(GARNET_RESTART_RING_LATCH), "LATCH") == 0);
+}
+
 } // namespace
 
 int main() {
@@ -969,6 +1115,7 @@ int main() {
     test_metadata_and_header_parity();
     test_ioreport_statistics();
     test_secondary_vrr_rotation_and_hdrm_parity();
+    test_abi8_lifecycle_alloc_purge_triage_vrr();
 
     printf("host_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;

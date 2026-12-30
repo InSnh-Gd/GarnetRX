@@ -2554,6 +2554,13 @@ constexpr bool wsaa_defer_expired(bool deferred, uint64_t enterNs, uint64_t nowN
     return deferred && enterNs != 0ull && nowNs >= enterNs && (nowNs - enterNs) >= maxHoldNs;
 }
 
+// The watchdog may drop Defer only while no mode is staged. A staged mode is already the
+// software mode, so dropping it would leave the old one on screen until the next modeset.
+constexpr bool wsaa_watchdog_may_reset(uint32_t wsaaState, bool modeStaged,
+                                       uint64_t enterNs, uint64_t nowNs) {
+    return !modeStaged && wsaa_defer_expired(wsaa_state_is_defer(wsaaState), enterNs, nowNs);
+}
+
 // Lock-free WSAA Defer mirror evaluated under disp_pipe_lock / ScopedOtgUpdateLock
 // without IOService retain/release. Encodes active state and monotonic entry timestamp
 // in one 64-bit word (0 = inactive) so CAS expiration cannot clobber a newer epoch.
@@ -2599,8 +2606,15 @@ struct WsaaDeferMirror {
     }
 };
 
-constexpr bool gamma_should_noop_success(bool hdrActive, uint32_t wsaaState) {
-    return hdrActive || wsaa_state_is_defer(wsaaState);
+constexpr bool gamma_should_noop_success(bool hdrActive, uint32_t wsaaState,
+                                         bool displayPipeArmed = false) {
+    return hdrActive || wsaa_state_is_defer(wsaaState) || (displayPipeArmed && hdrActive);
+}
+
+// 32-bit direct-color modes (IO32BitDirectPixels / IO30BitDirectPixels) do not use indexed
+// hardware CLUT palettes; legacy setCLUTWithEntries() returns kIOReturnSuccess as a no-op.
+constexpr bool clut_should_noop_direct_color(uint32_t consoleDepthBits, int32_t currentDepth) {
+    return consoleDepthBits == 32u || currentDepth == 0 || currentDepth == 1;
 }
 
 // Primary DisplayPipe flips hold back while DCN is in a modeset/HDR transition or while
@@ -2609,6 +2623,372 @@ constexpr bool gamma_should_noop_success(bool hdrActive, uint32_t wsaaState) {
 constexpr bool primary_pipe_should_hold_flips(bool displayTransitionBusy,
                                               bool wsaaDeferActive) {
     return displayTransitionBusy || wsaaDeferActive;
+}
+
+// ---- PM Domain Overrides, 'pwrs'/'spwr', DarkWake & Hibernate/Boot Parity ----
+constexpr uint32_t kFbAttrPowerState      = 0x70777273u; // 'pwrs' (kIOPowerStateAttribute)
+constexpr uint32_t kFbAttrPower           = 0x706f7772u; // 'powr' (kIOPowerAttribute)
+constexpr uint32_t kFbAttrSystemPower     = 0x73707772u; // 'spwr' (kIOSystemPowerAttribute)
+constexpr uint32_t kFbAttrDsdp            = 0x64736470u; // 'dsdp' (Secondary Data Packet)
+constexpr uint32_t kFbAttrVrrState        = 0x76727273u; // 'vrrs' (VRR state)
+constexpr uint32_t kFbAttrFsRate          = 0x66737274u; // 'fsrt' (FreeSync/VRR rate info)
+constexpr uint32_t kFbAttrTxInfo          = 0x74786e69u; // 'txni' (Transaction/pipe info)
+constexpr uint32_t kFbAttrHdcpStatus      = 0x68646373u; // 'hdcs' (HDCP status)
+constexpr uint32_t kFbAttrTriageState     = 0x74677374u; // 'tgst' (Triage state)
+
+constexpr uint32_t kPmFlagPowerOn         = 0x00000002u; // kIOPMPowerOn
+constexpr uint32_t kPmFlagDoze            = 0x00000400u; // kIOPMDoze
+constexpr uint32_t kPmFlagRootDomainState = 0x00000200u; // kIOPMRootDomainState
+constexpr uint32_t kPmFlagDeviceUsable    = 0x00008000u; // kIOPMDeviceUsable
+
+constexpr uint32_t kPmStateOff            = 0u;
+constexpr uint32_t kPmStateDoze           = 1u;
+constexpr uint32_t kPmStateOn             = 2u;
+
+// IOKit system power message codes delivered via kIOSystemPowerAttribute ('spwr').
+constexpr uint32_t kSysPowerMsgWillPowerOff   = 0xe0000250u;
+constexpr uint32_t kSysPowerMsgWillSleep      = 0xe0000280u;
+constexpr uint32_t kSysPowerMsgHasPoweredOn   = 0xe0000300u;
+constexpr uint32_t kSysPowerMsgWillRestart    = 0xe0000310u;
+
+constexpr uint32_t max_capability_for_domain_state(uint32_t domainState) {
+    if ((domainState & kPmFlagPowerOn) == 0u) return kPmStateOff;
+    if ((domainState & kPmFlagDoze) != 0u) return kPmStateDoze;
+    return kPmStateOn;
+}
+
+constexpr uint32_t initial_power_state_for_domain_state(uint32_t domainState, bool darkWake) {
+    if ((domainState & kPmFlagPowerOn) == 0u) return kPmStateOff;
+    if (darkWake || (domainState & kPmFlagDoze) != 0u) return kPmStateDoze;
+    return kPmStateOn;
+}
+
+constexpr uint32_t power_state_for_domain_state(uint32_t domainState,
+                                                uint32_t currentPowerState,
+                                                bool darkWake) {
+    if ((domainState & kPmFlagPowerOn) == 0u) return kPmStateOff;
+    if (darkWake || (domainState & kPmFlagDoze) != 0u) return kPmStateDoze;
+    if (currentPowerState == kPmStateOff || currentPowerState > kPmStateOn) return kPmStateOn;
+    return currentPowerState;
+}
+
+enum class SystemPowerAttrAction : uint8_t {
+    ForwardBase     = 0u,
+    ShutdownQuiesce = 1u,
+    SleepQuiesce    = 2u,
+    WakeResume      = 3u,
+};
+
+constexpr SystemPowerAttrAction classify_system_power_attr(uint64_t value) {
+    if (value == 0ull || value == kSysPowerMsgWillPowerOff || value == kSysPowerMsgWillRestart) {
+        return SystemPowerAttrAction::ShutdownQuiesce;
+    }
+    if (value == kSysPowerMsgWillSleep) {
+        return SystemPowerAttrAction::SleepQuiesce;
+    }
+    if (value == 1ull || value == kSysPowerMsgHasPoweredOn) {
+        return SystemPowerAttrAction::WakeResume;
+    }
+    return SystemPowerAttrAction::ForwardBase;
+}
+
+// Clear WSAA Defer on any sleep/off power transition or system shutdown/sleep message so
+// hardware never remains stuck in Defer across DPMS, S3, or shutdown.
+constexpr bool wsaa_defer_should_clear_on_power_attr(uint32_t attribute, uint64_t value) {
+    if (attribute == kFbAttrPower || attribute == kFbAttrPowerState) {
+        return value == 0ull;
+    }
+    if (attribute == kFbAttrSystemPower) {
+        const SystemPowerAttrAction act = classify_system_power_attr(value);
+        return act == SystemPowerAttrAction::ShutdownQuiesce ||
+               act == SystemPowerAttrAction::SleepQuiesce;
+    }
+    return false;
+}
+
+// DarkWake / Hibernate / startup-handoff boot state classification.
+constexpr uint32_t kHibernateStateInactive   = 0u;
+constexpr uint32_t kHibernateStateHibernating = 1u;
+constexpr uint32_t kHibernateStateWaking     = 2u;
+constexpr uint32_t kBootGrayBlackTheme       = 0x00000000u;
+constexpr uint32_t kBootGrayLightTheme       = 0x00bfbfbfu;
+
+struct HibernateBootState {
+    uint32_t hibernateState { 0u };
+    uint32_t efiGfxStatus   { 0u };
+    bool     previewActive  { false };
+    bool     darkWake       { false };
+    bool     hasStartupTiming { false };
+    uint32_t grayValue      { kBootGrayBlackTheme };
+    bool     publishGrayValue { false };
+};
+
+constexpr bool is_hibernate_resuming(uint32_t hibernateState) {
+    return hibernateState == kHibernateStateWaking;
+}
+
+constexpr uint32_t resolve_boot_gray_value(bool hasExplicitGray, uint32_t explicitGray,
+                                           bool blackBootTheme = true) {
+    if (hasExplicitGray) return explicitGray;
+    return blackBootTheme ? kBootGrayBlackTheme : kBootGrayLightTheme;
+}
+
+constexpr HibernateBootState classify_hibernate_boot_state(uint32_t hibernateState,
+                                                           uint32_t efiGfxStatus,
+                                                           bool previewActive,
+                                                           bool darkWake,
+                                                           bool ownsBootConsole,
+                                                           uint64_t consolePhys,
+                                                           bool hasStartupTiming,
+                                                           bool hasExplicitGray,
+                                                           uint32_t explicitGray,
+                                                           bool blackBootTheme = true) {
+    HibernateBootState st {};
+    st.hibernateState   = hibernateState;
+    st.efiGfxStatus     = efiGfxStatus;
+    st.previewActive    = previewActive;
+    st.darkWake         = darkWake;
+    st.hasStartupTiming = hasStartupTiming;
+    st.grayValue        = resolve_boot_gray_value(hasExplicitGray, explicitGray, blackBootTheme);
+    st.publishGrayValue = should_publish_boot_display(ownsBootConsole, consolePhys);
+    return st;
+}
+
+// ---- Strictly Validated Secondary Data Packet ('dsdp') Helpers ----
+constexpr size_t kSdpHeaderBytes  = 4u;
+constexpr size_t kSdpPayloadBytes = 32u;
+constexpr size_t kSdpTotalBytes   = kSdpHeaderBytes + kSdpPayloadBytes;
+
+constexpr uint8_t kSdpTypeDpVsc          = 0x07u;
+constexpr uint8_t kSdpTypeDpAdaptiveSync = 0x22u;
+constexpr uint8_t kSdpTypeHdmiEmp        = 0x7Fu;
+constexpr uint8_t kSdpTypeVendorSpecific = 0x81u;
+constexpr uint8_t kSdpTypeAvi            = 0x82u;
+constexpr uint8_t kSdpTypeSpd            = 0x83u;
+constexpr uint8_t kSdpTypeHdrDrm         = 0x87u;
+
+struct SdpPacketRecord {
+    bool    valid      { false };
+    uint8_t packetType { 0u };
+    uint8_t payloadLen { 0u };
+    uint8_t reserved0  { 0u };
+    uint8_t bytes[kSdpTotalBytes] {};
+};
+
+constexpr bool sdp_packet_type_allowed(uint8_t hb1) {
+    switch (hb1) {
+    case kSdpTypeDpVsc:
+    case kSdpTypeDpAdaptiveSync:
+    case kSdpTypeHdmiEmp:
+    case kSdpTypeVendorSpecific:
+    case kSdpTypeAvi:
+    case kSdpTypeSpd:
+    case kSdpTypeHdrDrm:
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool validate_sdp_packet(const uint8_t *raw, size_t len, SdpPacketRecord *out) {
+    if (!raw || !out || len < kSdpHeaderBytes || len > kSdpTotalBytes) return false;
+    const uint8_t hb1 = raw[1];
+    if (!sdp_packet_type_allowed(hb1)) return false;
+    // Reject all-zero header packets.
+    if ((raw[0] | raw[1] | raw[2] | raw[3]) == 0u) return false;
+    SdpPacketRecord rec {};
+    rec.valid      = true;
+    rec.packetType = hb1;
+    rec.payloadLen = static_cast<uint8_t>(len - kSdpHeaderBytes);
+    for (size_t i = 0u; i < len; ++i) {
+        rec.bytes[i] = raw[i];
+    }
+    *out = rec;
+    return true;
+}
+
+constexpr uint64_t encode_dsdp_attr_value(bool valid, uint8_t lastType, uint32_t ingestCount) {
+    return (valid ? 1ull : 0ull) |
+           (static_cast<uint64_t>(lastType) << 8u) |
+           ((static_cast<uint64_t>(ingestCount) & 0xFFFFull) << 16u);
+}
+
+// ---- Strictly Additive VRR ('vrrs'/'fsrt'), Pipe ('txni'), & Triage ('tgst') ----
+constexpr uint32_t kVrrsBitSupported   = (1u << 0);
+constexpr uint32_t kVrrsBitOsEnabled   = (1u << 1);
+constexpr uint32_t kVrrsBitActive      = (1u << 2);
+constexpr uint32_t kVrrsBitFams2Armed  = (1u << 3);
+
+constexpr uint64_t encode_vrrs_state(bool gateEnabled, bool capsValid, bool supported,
+                                     bool osEnabled, bool active, bool fams2Armed) {
+    const bool sup = gateEnabled && capsValid && supported;
+    uint64_t bits = 0ull;
+    if (sup) bits |= kVrrsBitSupported;
+    if (sup && osEnabled) bits |= kVrrsBitOsEnabled;
+    if (sup && active) bits |= kVrrsBitActive;
+    if (fams2Armed) bits |= kVrrsBitFams2Armed;
+    return bits;
+}
+
+constexpr uint64_t encode_fsrt_rate_info(uint32_t minHz, uint32_t maxHz,
+                                         uint32_t nominalHz, bool active) {
+    const uint64_t lo  = (minHz > 0xFFFFu) ? 0xFFFFull : static_cast<uint64_t>(minHz);
+    const uint64_t hi  = (maxHz > 0xFFFFu) ? 0xFFFFull : static_cast<uint64_t>(maxHz);
+    const uint64_t nom = (nominalHz > 0xFFFFu) ? 0xFFFFull : static_cast<uint64_t>(nominalHz);
+    return lo | (hi << 16u) | (nom << 32u) | (active ? (1ull << 48u) : 0ull);
+}
+
+constexpr uint32_t fsrt_min_hz(uint64_t v)     { return static_cast<uint32_t>(v & 0xFFFFull); }
+constexpr uint32_t fsrt_max_hz(uint64_t v)     { return static_cast<uint32_t>((v >> 16u) & 0xFFFFull); }
+constexpr uint32_t fsrt_nominal_hz(uint64_t v) { return static_cast<uint32_t>((v >> 32u) & 0xFFFFull); }
+constexpr bool     fsrt_active(uint64_t v)     { return ((v >> 48u) & 1ull) != 0ull; }
+
+constexpr uint64_t encode_txni_info(uint32_t otg, uint32_t depth, bool connected,
+                                    bool dpmsBlanked, bool wsaaDefer, bool hdrActive,
+                                    bool vrrActive, bool dscOn, bool odmCombined,
+                                    bool pipeArmed, uint64_t modeGeneration = 0ull) {
+    uint64_t v = static_cast<uint64_t>(otg & 0xFu) |
+                 (static_cast<uint64_t>(depth & 0xFu) << 4u);
+    if (connected)   v |= (1ull << 8u);
+    if (dpmsBlanked) v |= (1ull << 9u);
+    if (wsaaDefer)   v |= (1ull << 10u);
+    if (hdrActive)   v |= (1ull << 11u);
+    if (vrrActive)   v |= (1ull << 12u);
+    if (dscOn)       v |= (1ull << 13u);
+    if (odmCombined) v |= (1ull << 14u);
+    if (pipeArmed)   v |= (1ull << 15u);
+    v |= ((modeGeneration & 0xFFFFull) << 16u);
+    return v;
+}
+
+constexpr uint32_t kTriageDataVersion     = 1u;
+constexpr uint32_t kTriageFlagConnected   = (1u << 0);
+constexpr uint32_t kTriageFlagDpmsBlanked = (1u << 1);
+constexpr uint32_t kTriageFlagHdrActive   = (1u << 2);
+constexpr uint32_t kTriageFlagVrrActive   = (1u << 3);
+constexpr uint32_t kTriageFlagDscOn       = (1u << 4);
+constexpr uint32_t kTriageFlagOdmCombined = (1u << 5);
+constexpr uint32_t kTriageFlagFams2Live   = (1u << 6);
+constexpr uint32_t kTriageFlagWsaaDefer   = (1u << 7);
+constexpr uint32_t kTriageFlagPipeArmed   = (1u << 8);
+constexpr uint32_t kTriageFlagBootConsole = (1u << 9);
+constexpr uint32_t kTriageFlagDarkWake    = (1u << 10);
+constexpr uint32_t kTriageFlagStopping    = (1u << 11);
+
+struct PrimaryFbTriageData {
+    uint32_t version         { kTriageDataVersion };
+    uint32_t gpuIndex        { 0xFFFFFFFFu };
+    uint32_t activeOtg       { 0u };
+    uint32_t partnerPipe     { 0xFFFFFFFFu };
+    uint32_t powerState      { 0u };
+    uint32_t connPower       { 0u };
+    uint32_t wsaaState       { 0u };
+    uint32_t currentMode     { 0u };
+    int32_t  currentDepth    { 0 };
+    uint32_t transform       { 0u };
+    uint32_t vblPeriodUs     { 0u };
+    uint32_t activePixClkKhz { 0u };
+    uint32_t flags           { 0u };
+    uint32_t hibernateState  { 0u };
+    uint32_t sdpCount        { 0u };
+    uint32_t lastSdpType     { 0u };
+    uint64_t modeGeneration  { 0ull };
+    uint64_t vblCount        { 0ull };
+    uint64_t lastVblNs       { 0ull };
+};
+
+static_assert(sizeof(PrimaryFbTriageData) == 88u, "PrimaryFbTriageData layout drift");
+
+constexpr uint32_t kVrrStampInfoVersion  = 1u;
+constexpr uint32_t kVrrStampFlagSupported = (1u << 0);
+constexpr uint32_t kVrrStampFlagOsEnabled = (1u << 1);
+constexpr uint32_t kVrrStampFlagActive    = (1u << 2);
+constexpr uint32_t kVrrStampFlagVblArmed  = (1u << 3);
+
+struct VrrStampInfo {
+    uint32_t version        { kVrrStampInfoVersion };
+    uint32_t activeOtg      { 0u };
+    uint32_t flags          { 0u };
+    uint32_t minHz          { 0u };
+    uint32_t maxHz          { 0u };
+    uint32_t nominalHz      { 0u };
+    uint32_t vblPeriodUs    { 0u };
+    uint32_t reserved0      { 0u };
+    uint64_t vblCount       { 0ull };
+    uint64_t lastVblNs      { 0ull };
+    uint64_t modeGeneration { 0ull };
+};
+
+static_assert(sizeof(VrrStampInfo) == 56u, "VrrStampInfo layout drift");
+
+constexpr uint64_t encode_triage_state_word(const PrimaryFbTriageData &d) {
+    return (static_cast<uint64_t>(d.activeOtg & 0xFu)) |
+           (static_cast<uint64_t>(d.powerState & 0x3u) << 4u) |
+           (static_cast<uint64_t>(d.wsaaState & 0x1Fu) << 6u) |
+           (static_cast<uint64_t>(d.flags & 0xFFFFu) << 16u);
+}
+
+namespace detail {
+
+inline void append_str(char *buf, size_t cap, size_t &pos, const char *s) {
+    if (!buf || cap == 0u || !s) return;
+    while (*s != '\0' && pos + 1u < cap) {
+        buf[pos++] = *s++;
+    }
+    buf[pos] = '\0';
+}
+
+inline void append_u64_dec(char *buf, size_t cap, size_t &pos, uint64_t val) {
+    char tmp[24] {};
+    size_t n = 0u;
+    do {
+        tmp[n++] = static_cast<char>('0' + (val % 10ull));
+        val /= 10ull;
+    } while (val != 0ull && n < sizeof(tmp));
+    while (n > 0u && pos + 1u < cap) {
+        buf[pos++] = tmp[--n];
+    }
+    if (buf && cap > 0u) buf[pos] = '\0';
+}
+
+inline void append_u32_hex(char *buf, size_t cap, size_t &pos, uint32_t val) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    append_str(buf, cap, pos, "0x");
+    char tmp[8] {};
+    size_t n = 0u;
+    do {
+        tmp[n++] = kHex[val & 0xFu];
+        val >>= 4u;
+    } while (val != 0u && n < sizeof(tmp));
+    while (n > 0u && pos + 1u < cap) {
+        buf[pos++] = tmp[--n];
+    }
+    if (buf && cap > 0u) buf[pos] = '\0';
+}
+
+}  // namespace detail
+
+inline size_t format_triage_summary(const PrimaryFbTriageData &d, char *buf, size_t cap) {
+    if (!buf || cap == 0u) return 0u;
+    size_t pos = 0u;
+    buf[0] = '\0';
+    detail::append_str(buf, cap, pos, "otg=");
+    detail::append_u64_dec(buf, cap, pos, d.activeOtg);
+    detail::append_str(buf, cap, pos, " pwr=");
+    detail::append_u64_dec(buf, cap, pos, d.powerState);
+    detail::append_str(buf, cap, pos, " wsaa=");
+    detail::append_u32_hex(buf, cap, pos, d.wsaaState);
+    detail::append_str(buf, cap, pos, " mode=");
+    detail::append_u32_hex(buf, cap, pos, d.currentMode);
+    detail::append_str(buf, cap, pos, " d=");
+    detail::append_u64_dec(buf, cap, pos, (d.currentDepth >= 0) ? static_cast<uint64_t>(d.currentDepth) : 0ull);
+    detail::append_str(buf, cap, pos, " flg=");
+    detail::append_u32_hex(buf, cap, pos, d.flags);
+    detail::append_str(buf, cap, pos, " vbl=");
+    detail::append_u64_dec(buf, cap, pos, d.vblCount);
+    detail::append_str(buf, cap, pos, " gen=");
+    detail::append_u64_dec(buf, cap, pos, d.modeGeneration);
+    return pos;
 }
 
 }  // namespace rdna4fbprimary

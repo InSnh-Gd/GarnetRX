@@ -1,5 +1,6 @@
 #include "garnet_s3_driver_pure.h"
 #include "garnet_s3_pm_pure.h"
+#include "garnet_ioaccel_res_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include <atomic>
 #include <cstdio>
@@ -586,6 +587,7 @@ static void test_source_contracts(const std::string &root) {
     const std::string ip    = slurp(srcDir + "/amd/amdgpu_ip.h");
     const std::string init  = slurp(srcDir + "/amd/amdgpu_init.cpp");
     const std::string vram  = slurp(srcDir + "/amd/garnet_vram_alloc.cpp");
+    const std::string iores = slurp(srcDir + "/amd/garnet_ioaccel_res.cpp");
     const std::string ring  = slurp(srcDir + "/amd/garnet_session_vm.cpp") + "\n" +
                               slurp(srcDir + "/amd/garnet_ring_gfx.cpp") + "\n" +
                               slurp(srcDir + "/amd/garnet_ring_compute.cpp");
@@ -661,8 +663,16 @@ static void test_source_contracts(const std::string &root) {
            vram.find("s3_sdma_transfer_chunk(") != std::string::npos &&
            vram.find("n1c_sdma_copy_batch_locked(") != std::string::npos &&
            vram.find("select_s3_vram_copy_mode(") != std::string::npos &&
-           vram.find("s3_sdma_fallback_allowed(") != std::string::npos,
-           "garnet_vram_alloc.cpp evicts and restores visible+high VRAM via batched SDMA7 with BAR0 fallback rail");
+           vram.find("s3_sdma_fallback_allowed(") != std::string::npos &&
+           vram.find("ioaccel_res::s3_collect_vram_ranges(pushSharedCb, &pushRange") != std::string::npos &&
+           vram.find("ioaccel_res_describe_allocations(") != std::string::npos,
+           "garnet_vram_alloc.cpp evicts/restores VRAM via SDMA7 with selective purgeable discard and allocation accounting");
+    expect(iores.find("IOReturn ioaccel_res_set_purgeable(") != std::string::npos &&
+           iores.find("transition_purgeable_state(") != std::string::npos &&
+           iores.find("classify_shared_bo_for_s3(") != std::string::npos &&
+           iores.find("void collect_shared_allocations(") != std::string::npos &&
+           iores.find("s_set_resources_purgeable") == std::string::npos,
+           "garnet_ioaccel_res.cpp implements singular UMQ-safe setPurgeable, selective S3 discard, and shared accounting without plural stub");
     expect(ring.find("n1c_pm_begin_suspend(") != std::string::npos &&
            ring.find("wait_gfx_seq(") != std::string::npos &&
            ring.find("n1c_s3_restore_contexts(") != std::string::npos &&
@@ -922,6 +932,93 @@ static void test_dchubbub_s3_snapshot_and_restore() {
              fake.regs[kSeg2DramStateCntl], 0x20001032u);
 }
 
+static void test_selective_s3_purgeable_eviction() {
+    using namespace garnet_ioaccel;
+
+    // 1. Live UMQ-mapped BO refuses discard for Volatile and Empty (fail closed).
+    const PurgeableState liveNonVol { static_cast<uint8_t>(kPurgeNonVolatile), false };
+    const PurgeTransitionResult mappedEmpty = transition_purgeable_state(
+        liveNonVol, kPurgeEmpty, /*umqMapped=*/true, /*scanoutPinned=*/false, true);
+    expect(!mappedEmpty.ok && mappedEmpty.action == PurgeAction::kRefuseMapped &&
+           !mappedEmpty.newPurged,
+           "active UMQ-mapped BO refuses live Empty discard");
+    expect(!can_discard_purgeable_live(PurgeableState{ static_cast<uint8_t>(kPurgeVolatile), false },
+                                       /*umqMapped=*/true, /*scanoutPinned=*/false, true),
+           "active UMQ-mapped Volatile BO refuses live discard");
+
+    // 2. Unmapped, unpinned Empty BO discards immediately.
+    const PurgeTransitionResult unmappedEmpty = transition_purgeable_state(
+        liveNonVol, kPurgeEmpty, /*umqMapped=*/false, /*scanoutPinned=*/false, true);
+    expect(unmappedEmpty.ok && unmappedEmpty.action == PurgeAction::kDiscardNow &&
+           unmappedEmpty.newState == kPurgeEmpty && unmappedEmpty.newPurged,
+           "unmapped unpinned Empty BO discards immediately");
+
+    // 3. Quiesced S3 discards Volatile BOs without queueing SDMA copy ranges while preserving
+    //    NonVolatile live & orphaned gLiveSharedBos ranges with DCC deduplication.
+    struct S3MockBo {
+        uint64_t       mc           { 0ull };
+        uint64_t       size         { 0ull };
+        bool           hi           { false };
+        bool           dcc          { false };
+        uint8_t        dccMaxBlock  { kDccMaxBlock256B };
+        bool           scanoutPin   { false };
+        PurgeableState purge        {};
+        S3MockBo      *live_prev    { nullptr };
+        S3MockBo      *live_next    { nullptr };
+        bool           live_linked  { false };
+    };
+    LiveSharedBoList<S3MockBo> live {};
+    S3MockBo nonVol   { 0x80000000ull, 0x100000ull, false, true,  kDccMaxBlock128B, false, { static_cast<uint8_t>(kPurgeNonVolatile), false } };
+    S3MockBo orphan   { 0x90000000ull, 0x200000ull, true,  true,  kDccMaxBlock64B,  false, { static_cast<uint8_t>(kPurgeNonVolatile), false } };
+    S3MockBo orphanDu { 0x90000000ull, 0x100000ull, true,  false, kDccMaxBlock256B, false, { static_cast<uint8_t>(kPurgeNonVolatile), false } };
+    S3MockBo volBo    { 0xA0000000ull, 0x400000ull, false, true,  kDccMaxBlock256B, false, { static_cast<uint8_t>(kPurgeVolatile),    false } };
+    live.link(&nonVol);
+    live.link(&orphan);
+    live.link(&orphanDu);
+    live.link(&volBo);
+
+    S3VramRangeSnap queued[8] {};
+    uint32_t queuedCount = 0u;
+    uint32_t purgedCount = 0u;
+    for (S3MockBo *b = live.head; b; b = b->live_next) {
+        const S3SharedBoSelectResult sel = classify_shared_bo_for_s3(
+            b->purge, b->scanoutPin, /*s3Quiesced=*/true, b->size, b->size);
+        if (sel.pushRange) {
+            expect(s3_vram_range_merge_or_append(
+                       queued, 8u, &queuedCount, b->mc, b->size, b->hi, b->dcc, b->dccMaxBlock),
+                   "S3 non-purgeable range appended");
+        } else if (sel.markPurged) {
+            b->purge.purged = true;
+            ++purgedCount;
+        }
+    }
+    expect_u("quiesced S3 discards 1 Volatile BO", purgedCount, 1u);
+    expect(volBo.purge.purged && !nonVol.purge.purged && !orphan.purge.purged,
+           "quiesced S3 marks only Volatile BO purged");
+    expect_u("quiesced S3 queues 2 deduplicated NonVolatile ranges", queuedCount, 2u);
+    bool foundNonVol = false, foundOrphan = false, foundVol = false;
+    for (uint32_t i = 0u; i < queuedCount; ++i) {
+        if (queued[i].mc == 0x80000000ull) {
+            foundNonVol = (queued[i].size == 0x100000ull && queued[i].dcc &&
+                           queued[i].dccMaxBlock == kDccMaxBlock128B);
+        } else if (queued[i].mc == 0x90000000ull) {
+            foundOrphan = (queued[i].size == 0x200000ull && queued[i].hi && queued[i].dcc &&
+                           queued[i].dccMaxBlock == kDccMaxBlock64B);
+        } else if (queued[i].mc == 0xA0000000ull) {
+            foundVol = true;
+        }
+    }
+    expect(foundNonVol && foundOrphan && !foundVol,
+           "quiesced S3 preserves NonVolatile + orphaned DCC ranges and skips Volatile BO");
+
+    // 4. Returning NonVolatile after S3 discard honestly reports kPurgeEmpty.
+    const PurgeTransitionResult postS3 = transition_purgeable_state(
+        volBo.purge, kPurgeNonVolatile, /*umqMapped=*/true, /*scanoutPinned=*/false, true);
+    expect(postS3.ok && postS3.oldState == kPurgeEmpty &&
+           postS3.newState == kPurgeNonVolatile && !postS3.newPurged,
+           "returning NonVolatile after S3 discard honestly reports kPurgeEmpty");
+}
+
 int main(int argc, char **argv) {
     test_opt_in_gates();
     test_suspend_barrier();
@@ -931,6 +1028,7 @@ int main(int argc, char **argv) {
     test_pci_s5_quiesce();
     test_sdma7_eviction_policy_and_ring_seed();
     test_dchubbub_s3_snapshot_and_restore();
+    test_selective_s3_purgeable_eviction();
     if (argc > 1) test_source_contracts(argv[1]);
     std::printf("garnet_s3_kernel_test: %u checks, %u failed\n", gRun, gFail);
     return gFail ? 1 : 0;
