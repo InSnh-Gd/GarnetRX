@@ -14,6 +14,13 @@
 #include "dcn_hdmi_modeset_pure.h"
 #include "dml21-oracle/fixture.h"
 
+// Lock DCN 4.01 DIO HDMI offsets verified against silicon and dcn_4_1_0_offset.h.
+static_assert(rdna4hdmi::kSeg2Dig0HdmiGenPktCtrl0 == 0x20a5u, "DIG0_HDMI_GENERIC_PACKET_CONTROL0");
+static_assert(rdna4hdmi::kSeg2Dig0HdmiGc == 0x20a8u, "DIG0_HDMI_GC");
+static_assert(rdna4hdmi::kSeg2Dig0HdmiGenPktCtrl1 == 0x20a9u, "DIG0_HDMI_GENERIC_PACKET_CONTROL1");
+static_assert(rdna4hdmi::kSeg2Dig0HdmiGenPktCtrl2 == 0x20aau, "DIG0_HDMI_GENERIC_PACKET_CONTROL2");
+static_assert(rdna4hdmi::kSeg2Dig0HdmiDbCtrl == 0x20b1u, "DIG0_HDMI_DB_CONTROL");
+
 namespace {
 
 int gChecks = 0;
