@@ -7,6 +7,7 @@
 // pageon/pageoff skip & fallback, lock-order verification, refcounted
 // GarnetSharedVramBo lifecycle, and GRNT ABI 2.2 wire contracts.
 
+#include <initializer_list>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -1810,6 +1811,24 @@ void test_live_shared_bo_list_and_s3_range_dedup() {
     assert(list.count == 0u && list.head == nullptr);
 }
 
+static void test_slot_end() {
+    struct Entry { bool inUse; } table[8] {};
+    garnet_ioaccel::SlotEnd end;
+    end.trim(table);
+    assert(end.value == 0u);
+    for (uint32_t slot : { 0u, 5u, 2u }) {
+        table[slot].inUse = true;
+        end.used(slot);
+    }
+    assert(end.value == 6u);
+    table[2].inUse = false;
+    end.trim(table);
+    assert(end.value == 6u);
+    table[5].inUse = false;
+    end.trim(table);
+    assert(end.value == 1u);
+}
+
 int main() {
     struct Descriptor {
         unsigned depth = 1u;
@@ -1850,6 +1869,7 @@ int main() {
     test_dcc_zero_path_seed_publish_and_pageon_status();
     test_accel_lock_pair_verifier_and_token_match();
     test_live_shared_bo_list_and_s3_range_dedup();
+    test_slot_end();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

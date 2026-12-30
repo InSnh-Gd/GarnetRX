@@ -73,8 +73,9 @@ using garnet_pmap_t  = void *;
 using PmapFindPhysFn = uint32_t (*)(garnet_pmap_t pmap, addr64_t va);
 using ProcUniqueIdFn = uint64_t (*)(proc_t p);
 
-constexpr uint32_t kResTableCap         = 2048u;
-constexpr uint32_t kVmTableCap          = 1024u;
+// Shared by all processes. A surface without an entry has no shared VRAM and is copied on every use.
+constexpr uint32_t kResTableCap         = 8192u;
+constexpr uint32_t kVmTableCap          = 4096u;
 constexpr uint32_t kStageMaxPages       = kPagingStageChunkBytes >> kPageShift; // 4096 pages = 16 MiB
 constexpr uint32_t kStageBatchOpsCap    = 256u;
 constexpr uint32_t kBar0BounceBytes     = 4096u;
@@ -275,6 +276,8 @@ MetaCache          gMeta              {};
 GarnetOffsetProber gProber            {};
 GarnetResEntry    *gResTable          { nullptr };
 GarnetVmEntry     *gVmTable           { nullptr };
+SlotEnd            gResEnd            {}; // under gResRegLock, like the tables
+SlotEnd            gVmEnd             {};
 LiveSharedBoList<GarnetSharedVramBo> gLiveSharedBos {};
 PrimarySurfaceSet  gPrimarySurfaces   {};
 uint64_t           gResSeq            { 0ull };
@@ -1562,7 +1565,7 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
 
 GarnetVmEntry *find_vm_locked(void *vmSelf) {
     if (!gVmTable || !vmSelf) return nullptr;
-    for (uint32_t i = 0u; i < kVmTableCap; ++i) {
+    for (uint32_t i = 0u; i < gVmEnd.value; ++i) {
         if (gVmTable[i].inUse && gVmTable[i].vm_self == vmSelf) return &gVmTable[i];
     }
     return nullptr;
@@ -1570,7 +1573,7 @@ GarnetVmEntry *find_vm_locked(void *vmSelf) {
 
 GarnetResEntry *find_res_locked(void *resSelf) {
     if (!gResTable || !resSelf) return nullptr;
-    for (uint32_t i = 0u; i < kResTableCap; ++i) {
+    for (uint32_t i = 0u; i < gResEnd.value; ++i) {
         if (gResTable[i].inUse && gResTable[i].res_self == resSelf) return &gResTable[i];
     }
     return nullptr;
@@ -1580,12 +1583,12 @@ void table_usage_locked(uint32_t &vmUsed, uint32_t &resUsed) {
     vmUsed = 0u;
     resUsed = 0u;
     if (gVmTable) {
-        for (uint32_t i = 0u; i < kVmTableCap; ++i) {
+        for (uint32_t i = 0u; i < gVmEnd.value; ++i) {
             if (gVmTable[i].inUse) ++vmUsed;
         }
     }
     if (gResTable) {
-        for (uint32_t i = 0u; i < kResTableCap; ++i) {
+        for (uint32_t i = 0u; i < gResEnd.value; ++i) {
             if (gResTable[i].inUse) ++resUsed;
         }
     }
@@ -1593,18 +1596,19 @@ void table_usage_locked(uint32_t &vmUsed, uint32_t &resUsed) {
 
 GarnetResEntry *alloc_or_find_res_locked(void *resSelf) {
     if (!ensure_tables_locked() || !resSelf) return nullptr;
-    GarnetResEntry *freeSlot = nullptr;
-    for (uint32_t i = 0u; i < kResTableCap; ++i) {
+    uint32_t slot = gResEnd.value;
+    for (uint32_t i = 0u; i < gResEnd.value; ++i) {
         if (gResTable[i].inUse && gResTable[i].res_self == resSelf) return &gResTable[i];
-        if (!gResTable[i].inUse && !freeSlot) freeSlot = &gResTable[i];
+        if (!gResTable[i].inUse && slot == gResEnd.value) slot = i;
     }
-    if (freeSlot) {
-        bzero(freeSlot, sizeof(*freeSlot));
-        freeSlot->inUse = true;
-        freeSlot->res_self = resSelf;
-        freeSlot->seq = ++gResSeq;
-    }
-    return freeSlot;
+    if (slot >= kResTableCap) return nullptr;
+    GarnetResEntry *e = &gResTable[slot];
+    bzero(e, sizeof(*e));
+    e->inUse = true;
+    e->res_self = resSelf;
+    e->seq = ++gResSeq;
+    gResEnd.used(slot);
+    return e;
 }
 
 // ---- Concurrent Multi-Slot VMID 0 GART + Bounded LRU Persistent IOVA Cache --
@@ -3273,6 +3277,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
             if (!winner) {
                 for (uint32_t i = 0u; i < kVmTableCap; ++i) {
                     if (!gVmTable[i].inUse) {
+                        gVmEnd.used(i);
                         gVmTable[i].inUse   = true;
                         gVmTable[i].vm_self = vmSelf;
                         gVmTable[i].bo      = bo;
@@ -3771,6 +3776,7 @@ int handle_vidmem_dealloc_or_free(void *vmSelf, uint64_t *ret) {
             ve->inUse   = false;
             ve->vm_self = nullptr;
             ve->bo      = nullptr;
+            gVmEnd.trim(gVmTable);
         }
     }
     if (dropBo) {
@@ -3871,7 +3877,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         // Cross-process IOSurface reuse: if another GarnetResource already bound the same
         // IOSurface* to a GarnetSharedVramBo, alias that BO cleanly.
         if (!bo && gResTable) {
-            for (uint32_t i = 0u; i < kResTableCap; ++i) {
+            for (uint32_t i = 0u; i < gResEnd.value; ++i) {
                 if (gResTable[i].inUse && gResTable[i].surf_ptr == surfPtr && gResTable[i].bo) {
                     bo = gResTable[i].bo;
                     break;
@@ -4031,9 +4037,10 @@ int handle_res_free(void *resSelf, uint64_t *ret) {
             void *freedSurf = e->surf_ptr;
             dropBo = e->bo;
             bzero(e, sizeof(*e));
+            gResEnd.trim(gResTable);
             if (freedSurf && gResTable) {
                 bool stillRef = false;
-                for (uint32_t i = 0u; i < kResTableCap; ++i) {
+                for (uint32_t i = 0u; i < gResEnd.value; ++i) {
                     if (gResTable[i].inUse && gResTable[i].surf_ptr == freedSurf) {
                         stillRef = true;
                         break;
@@ -4264,7 +4271,7 @@ GarnetResEntry *find_owned_res_locked(task_t callerTask, uint32_t iosurfId, uint
     uint64_t bestUnboundSeq = 0ull;
     bool seenOtherTask = false;
 
-    for (uint32_t i = 0u; i < kResTableCap; ++i) {
+    for (uint32_t i = 0u; i < gResEnd.value; ++i) {
         GarnetResEntry &e = gResTable[i];
         if (!e.inUse) continue;
         const bool hasBacking = (e.bo != nullptr) ||
@@ -4343,7 +4350,7 @@ bool note_display_source(void *res, void *surface, uint32_t dispIdx, void *md) {
                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)), dispIdx);
         }
         if (gResTable) {
-            for (uint32_t i = 0u; i < kResTableCap; ++i) {
+            for (uint32_t i = 0u; i < gResEnd.value; ++i) {
                 GarnetResEntry &e = gResTable[i];
                 if (!e.inUse || !e.bo) continue;
                 const bool matchRes = (res != nullptr && e.res_self == res &&
@@ -4383,7 +4390,7 @@ void shutdown() {
         {
             ScopedLock lk(gResRegLock);
             if (gResTable) {
-                for (uint32_t i = 0u; i < kResTableCap && dropN < 64u; ++i) {
+                for (uint32_t i = 0u; i < gResEnd.value && dropN < 64u; ++i) {
                     if (gResTable[i].inUse) {
                         if (gResTable[i].bo) dropList[dropN++] = gResTable[i].bo;
                         bzero(&gResTable[i], sizeof(GarnetResEntry));
@@ -4391,7 +4398,7 @@ void shutdown() {
                 }
             }
             if (gVmTable) {
-                for (uint32_t i = 0u; i < kVmTableCap && dropN < 64u; ++i) {
+                for (uint32_t i = 0u; i < gVmEnd.value && dropN < 64u; ++i) {
                     if (gVmTable[i].inUse) {
                         if (gVmTable[i].bo) dropList[dropN++] = gVmTable[i].bo;
                         bzero(&gVmTable[i], sizeof(GarnetVmEntry));
@@ -5573,7 +5580,7 @@ GarnetResEntry *find_scanout_res_locked(void *resPtr, void *surfPtr) {
     }
     if (surfPtr && gResTable) {
         GarnetResEntry *best = nullptr;
-        for (uint32_t i = 0u; i < kResTableCap; ++i) {
+        for (uint32_t i = 0u; i < gResEnd.value; ++i) {
             GarnetResEntry &cand = gResTable[i];
             if (!cand.inUse || !cand.bo || cand.surf_ptr != surfPtr) continue;
             if (!best || cand.seq >= best->seq) {
