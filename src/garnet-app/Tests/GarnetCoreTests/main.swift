@@ -7237,6 +7237,36 @@ struct GarnetCoreTestsRunner {
         check("efiBootKCKextsMatchPayload returns true when all 3 BootKC EFI kexts match payload UUIDs",
               DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == true)
 
+        // 3b. efiBootKCKextsMatchPayload detects stale or missing GarnetAnchorInjector.kext / AMFIAnchor.kext
+        let payloadAnchorPlist = fix.payloadDir.appendingPathComponent("optional/GarnetAnchorInjector.kext/Contents/Info.plist")
+        let efiAnchorPlist = efiKextsDir.appendingPathComponent("GarnetAnchorInjector.kext/Contents/Info.plist")
+        try fm.createDirectory(at: payloadAnchorPlist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "<plist>new-ca-skid</plist>".write(to: payloadAnchorPlist, atomically: true, encoding: .utf8)
+        check("efiBootKCKextsMatchPayload returns false when payload has GarnetAnchorInjector.kext missing from EFI",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try fm.createDirectory(at: efiAnchorPlist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "<plist>old-ca-skid</plist>".write(to: efiAnchorPlist, atomically: true, encoding: .utf8)
+        check("efiBootKCKextsMatchPayload returns false when EFI GarnetAnchorInjector.kext differs from payload",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try "<plist>new-ca-skid</plist>".write(to: efiAnchorPlist, atomically: true, encoding: .utf8)
+        check("efiBootKCKextsMatchPayload returns true when EFI GarnetAnchorInjector.kext matches payload",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == true)
+
+        let amfiUUIDBytes: [UInt8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xAB, 0xCD]
+        let staleAmfiUUIDBytes: [UInt8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xAB, 0xCE]
+        try writeKextExec(baseDir: fix.payloadDir.appendingPathComponent("optional"), bundle: "AMFIAnchor.kext", exec: "AMFIAnchor", uuidBytes: amfiUUIDBytes)
+        try writeKextExec(baseDir: efiKextsDir, bundle: "AMFIAnchor.kext", exec: "AMFIAnchor", uuidBytes: staleAmfiUUIDBytes)
+        check("efiBootKCKextsMatchPayload returns false when EFI AMFIAnchor.kext UUID is stale",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try writeKextExec(baseDir: efiKextsDir, bundle: "AMFIAnchor.kext", exec: "AMFIAnchor", uuidBytes: amfiUUIDBytes)
+        check("efiBootKCKextsMatchPayload returns true when EFI AMFIAnchor.kext UUID matches payload",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == true)
+        try fm.removeItem(at: fix.payloadDir.appendingPathComponent("optional/GarnetAnchorInjector.kext"))
+        try fm.removeItem(at: fix.payloadDir.appendingPathComponent("optional/AMFIAnchor.kext"))
+
         // 4. PreflightChecker BootKC warnings: legacy /L/E residue + stale loaded Garnet.kext UUID
         let mock = MockCommandRunner()
         mock.csrutilStatus = "System Integrity Protection status: enabled (Custom Configuration)."
@@ -9035,7 +9065,7 @@ struct GarnetCoreTestsRunner {
         var verifiedAnchorSKID: String?
         let smcCfgRes = try OpenCoreValidator.configure(
             targetURL: cfgURL,
-            mode: .small,
+            mode: .modeSmall,
             amfiMode: .legacy,
             payloadURL: smcPayload,
             installMode: .auxkc,

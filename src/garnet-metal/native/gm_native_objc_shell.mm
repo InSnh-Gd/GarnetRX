@@ -391,6 +391,17 @@ static const CapabilityEnv &capability_env() {
     std::string surfErr;
     core->surfaceCtxReady =
         core->surfaceCtx.init_from_radeon_info(core->runner->radeon_info(), surfErr);
+    if (!core->surfaceCtxReady && gm::native::mtl::is_current_process_window_server()) {
+        /* Fail closed in WindowServer so macOS falls back to visible software compositing
+         * instead of a black screen with hardware cursor when surface layout init fails. */
+        if (error) {
+            NSString *msg = [NSString stringWithFormat:@"surface context init failed in WindowServer: %s",
+                                                       surfErr.c_str()];
+            *error = make_native_error(GMNativeMetalErrorInitFailed, msg);
+        }
+        core->runner.reset();
+        return nil;
+    }
 
     const std::string &mkt = core->runner->marketing_name();
     _deviceName = mkt.empty()

@@ -2418,9 +2418,11 @@ public enum DiagnosticsManager {
         return results
     }
 
-    /// Verifies that EFI/OC/Kexts/{Garnet,GarnetHDAU,GarnetAccel}.kext match the payload BootKC kexts by LC_UUID.
+    /// Verifies that EFI/OC/Kexts/{Garnet,GarnetHDAU,GarnetAccel}.kext (plus bundled
+    /// GarnetAnchorInjector.kext and AMFIAnchor.kext when present in payload) match the payload.
     /// Returns `nil` if the payload does not provide readable BootKC kext binaries.
     public static func efiBootKCKextsMatchPayload(configURL: URL, payloadURL: URL) -> Bool? {
+        let fm = FileManager.default
         let kextsDir = configURL.deletingLastPathComponent().appendingPathComponent("Kexts")
         let targets: [(bundle: String, exec: String)] = [
             ("Garnet.kext", "Garnet"),
@@ -2441,6 +2443,28 @@ public enum DiagnosticsManager {
                 .appendingPathComponent("Contents/MacOS")
                 .appendingPathComponent(target.exec)
             guard let actualUUID = readMachOUUID(at: efiExec), actualUUID == expectedUUID else {
+                return false
+            }
+        }
+        // Prevent AMFI black-screen-with-cursor boots when Root CA / AMFIAnchor drifts in EFI.
+        let payloadAnchorPlist = payloadURL.appendingPathComponent("optional/GarnetAnchorInjector.kext/Contents/Info.plist")
+        if fm.fileExists(atPath: payloadAnchorPlist.path) {
+            let efiAnchorPlist = kextsDir.appendingPathComponent("GarnetAnchorInjector.kext/Contents/Info.plist")
+            var st = stat()
+            guard lstat(efiAnchorPlist.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  let expectedData = try? Data(contentsOf: payloadAnchorPlist),
+                  let actualData = try? Data(contentsOf: efiAnchorPlist),
+                  actualData == expectedData else {
+                return false
+            }
+        }
+        let payloadAmfiExec = payloadURL.appendingPathComponent("optional/AMFIAnchor.kext/Contents/MacOS/AMFIAnchor")
+        if fm.fileExists(atPath: payloadAmfiExec.path) {
+            let efiAmfiExec = kextsDir.appendingPathComponent("AMFIAnchor.kext/Contents/MacOS/AMFIAnchor")
+            guard let expectedUUID = readMachOUUID(at: payloadAmfiExec),
+                  let actualUUID = readMachOUUID(at: efiAmfiExec),
+                  actualUUID == expectedUUID else {
                 return false
             }
         }

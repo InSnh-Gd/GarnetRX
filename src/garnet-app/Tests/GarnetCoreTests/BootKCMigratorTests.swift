@@ -993,6 +993,7 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
     // 10. stageBootKC stages optional SMCGarnetGPU.kext (when Lilu + VirtualSMC enabled), emits cross-version
     //     GarnetMetal.bundle warning, and verifyAndPurgeLegacy checks GarnetVulkan.bundle when referenced by ICD.
     let smcStageWork = workDir.appendingPathComponent("smc-crossver-stage")
+    try fm.createDirectory(at: smcStageWork, withIntermediateDirectories: true)
     let smcStagePayload = smcStageWork.appendingPathComponent("payload")
     try fm.copyItem(at: rootPinPayload, to: smcStagePayload)
     try Data("GARNET_VERSION=0.4.0-alpha\nBUILD_UTC=2026-12-30T12:00:00Z\n".utf8)

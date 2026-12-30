@@ -1684,7 +1684,7 @@ public enum SystemDiskInstaller {
             let stagedHasBundledRadv = fm.fileExists(atPath: stagedMetal.appendingPathComponent("Contents/Resources/libvulkan_radeon.dylib").path)
             let metalDst = env.url(forSystemPath: "\(gpuBundlesDir)/GarnetMetal.bundle")
             try recordAndBackup(target: metalDst)
-            try replaceDirectoryPreferringSwap(from: stagedMetal, to: metalDst, isSandbox: isSandbox)
+            try replaceDirectoryPreferringSwap(from: stagedMetal, to: metalDst, isSandbox: isSandbox, env: env)
             if !stagedHasBundledRadv {
                 for staleRel in [
                     "Contents/Resources/libvulkan_radeon.dylib",
@@ -1733,14 +1733,14 @@ public enum SystemDiskInstaller {
                 let vaSrc = payloadRoot.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath)
                 try PayloadVerifier.verifyVADriverBundle(at: vaSrc)
                 try recordAndBackup(target: vaDriverDstURL)
-                try replaceDirectoryPreferringSwap(from: vaSrc, to: vaDriverDstURL, isSandbox: isSandbox)
+                try replaceDirectoryPreferringSwap(from: vaSrc, to: vaDriverDstURL, isSandbox: isSandbox, env: env)
             } else if fm.fileExists(atPath: vaDriverDstURL.path) {
                 try recordAndBackup(target: vaDriverDstURL)
                 try fm.removeItem(at: vaDriverDstURL)
             }
             if hasZinkGLBundle {
                 try recordAndBackup(target: zinkBundleDstURL)
-                try replaceDirectoryPreferringSwap(from: zinkBundleSrcURL, to: zinkBundleDstURL, isSandbox: isSandbox)
+                try replaceDirectoryPreferringSwap(from: zinkBundleSrcURL, to: zinkBundleDstURL, isSandbox: isSandbox, env: env)
             }
             if hasDisplayAudio {
                 try recordAndBackup(target: displayAudioDstURL)
@@ -3453,7 +3453,12 @@ public enum SystemDiskInstaller {
     /// temp files/renames in `/Library/GPUBundles` are denied with EPERM).
     /// Falls back to `replaceItem(from:to:)` in sandboxes, on fresh installs, or when the
     /// target bundle lacks a regular `Contents/` directory.
-    private static func replaceDirectoryPreferringSwap(from src: URL, to dst: URL, isSandbox: Bool) throws {
+    private static func replaceDirectoryPreferringSwap(
+        from src: URL,
+        to dst: URL,
+        isSandbox: Bool,
+        env: HostEnvironment
+    ) throws {
         let fm = FileManager.default
         if !isSandbox && !bundleSubtreeIsRestricted(at: dst.path) {
             let srcContents = src.appendingPathComponent("Contents")
@@ -3472,6 +3477,18 @@ public enum SystemDiskInstaller {
                 do {
                     try fm.copyItem(at: srcContents, to: stagedContents)
                     stripQuarantineXattr(at: stagedContents)
+                    // Normalize ownership and permissions BEFORE swapping live so WindowServer
+                    // never observes restrictive tarball modes or build-host uid/gid.
+                    if env.effectiveUID == 0 {
+                        let ch = env.runner.run("/usr/sbin/chown", ["-R", "root:wheel", stagedContents.path])
+                        if ch.exitCode != 0 {
+                            throw SystemInstallError.transactionFailed("chown root:wheel \(stagedContents.path) failed: \(ch.stderr)")
+                        }
+                    }
+                    let cm = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", stagedContents.path])
+                    if cm.exitCode != 0 {
+                        throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(stagedContents.path) failed: \(cm.stderr)")
+                    }
                     try swapDirectories(at: dstContents.path, with: stagedContents.path)
                     try? fm.removeItem(at: stagedContents)
                     return
@@ -3556,7 +3573,7 @@ public enum SystemDiskInstaller {
             guard lstat(bak.path, &bakSt) == 0 else { return "\(target.path) (its backup is gone)" }
             do {
                 if !isSandbox && target.path.hasPrefix("\(gpuBundlesDir)/") && target.path.hasSuffix(".bundle") {
-                    try replaceDirectoryPreferringSwap(from: bak, to: target, isSandbox: isSandbox)
+                    try replaceDirectoryPreferringSwap(from: bak, to: target, isSandbox: isSandbox, env: env)
                 } else {
                     try replaceItem(from: bak, to: target)
                 }
