@@ -13,13 +13,15 @@ static NSString *const kSource = @"#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct Draw { float4 rect, color; };\n"
     "struct V { float4 p [[position]]; float4 c; };\n"
-    "vertex V vs(uint v [[vertex_id]], uint i [[instance_id]], constant Draw *d [[buffer(0)]]) {\n"
+    "static V corner(uint v, uint i, constant Draw *d) {\n"
     "  float2 c = float2(v & 1, v >> 1); V o;\n"
     "  o.p = float4(mix(d[i].rect.xy, d[i].rect.zw, c), 0, 1); o.c = d[i].color; return o; }\n"
+    "vertex V vs(uint v [[vertex_id]], uint i [[instance_id]], constant Draw *d [[buffer(0)]]) {\n"
+    "  return corner(v, i, d); }\n"
     "vertex V vsStore(uint v [[vertex_id]], uint i [[instance_id]], constant Draw *d [[buffer(0)]],\n"
     "                 device float4 *tints [[buffer(1)]]) {\n"
     "  if (i == 0) tints[v] = d[0].color * (0.5 + 0.125 * float(v));\n"
-    "  return vs(v, i, d); }\n"
+    "  return corner(v, i, d); }\n"
     "fragment float4 plain(V in [[stage_in]]) { return in.c; }\n"
     "fragment float4 sampled(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
     "  uint2 p = (uint2(in.p.xy) + 3) % uint2(t.get_width(), t.get_height());\n"
@@ -134,6 +136,7 @@ int main(int argc, const char **argv) {
         queue = [dev newCommandQueue];
         NSError *error = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:kSource options:nil error:&error];
+        if (!lib) printf("%s\n", error.localizedDescription.UTF8String);
         CHECK(lib, "library");
         plainPso = pipeline(lib, @"vs", @"plain");
         sampledPso = pipeline(lib, @"vs", @"sampled");
