@@ -222,28 +222,34 @@ constexpr uint64_t bo_place_align(uint64_t size, uint64_t reqAlign, uint64_t poo
     return leavesGap && poolFree < poolSize / 5ull ? reqAlign : kHuge2mBytes;
 }
 
-// ---- Seqno ring tagging (bit 62 = Compute, bit 61 = VCN) -------------------
+// ---- Seqno ring tagging (bit 62 = Compute, bit 61 = VCN, bit 59 = JPEG) ----
+constexpr uint64_t kSeqRingTagMask =
+    RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | RDNA4N_SEQ_RING_JPEG;
+
 constexpr bool seq_is_compute(uint64_t seq) {
     return seq != RDNA4N_SEQ_LAST &&
-           (seq & RDNA4N_SEQ_RING_COMPUTE) != 0ull &&
-           (seq & RDNA4N_SEQ_RING_VCN) == 0ull;
+           (seq & kSeqRingTagMask) == RDNA4N_SEQ_RING_COMPUTE;
 }
 constexpr bool seq_is_vcn(uint64_t seq) {
     return seq != RDNA4N_SEQ_LAST &&
-           (seq & RDNA4N_SEQ_RING_VCN) != 0ull &&
-           (seq & RDNA4N_SEQ_RING_COMPUTE) == 0ull;
+           (seq & kSeqRingTagMask) == RDNA4N_SEQ_RING_VCN;
+}
+constexpr bool seq_is_jpeg(uint64_t seq) {
+    return seq != RDNA4N_SEQ_LAST &&
+           (seq & kSeqRingTagMask) == RDNA4N_SEQ_RING_JPEG;
 }
 constexpr bool seq_tags_valid(uint64_t seq) {
     if (seq == RDNA4N_SEQ_LAST) return true;
-    const uint64_t tags = seq & (RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
-    return tags != (RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
+    const uint64_t tags = seq & kSeqRingTagMask;
+    return tags == 0ull || (tags & (tags - 1ull)) == 0ull;
 }
 constexpr uint64_t seq_raw(uint64_t seq) {
-    return seq & ~(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN);
+    return seq & ~kSeqRingTagMask;
 }
 constexpr uint32_t seq_ring_index(uint64_t seq) {
     if (seq_is_compute(seq)) return 1u;
     if (seq_is_vcn(seq))     return 2u;
+    if (seq_is_jpeg(seq))    return 3u;
     return 0u;
 }
 constexpr uint64_t seq_with_ring(uint64_t raw, bool compute) {
@@ -252,6 +258,9 @@ constexpr uint64_t seq_with_ring(uint64_t raw, bool compute) {
 }
 constexpr uint64_t seq_with_vcn(uint64_t raw) {
     return seq_raw(raw) | RDNA4N_SEQ_RING_VCN;
+}
+constexpr uint64_t seq_with_jpeg(uint64_t raw) {
+    return seq_raw(raw) | RDNA4N_SEQ_RING_JPEG;
 }
 
 // ---- GTT limits ------------------------------------------------------------
@@ -1325,7 +1334,8 @@ inline void cs_ib(const void *buf, uint32_t idx, uint64_t *vaOut, uint32_t *byte
 }
 
 inline uint32_t cs_parse(const void *buf, uint32_t bytes, CsView *out,
-                         bool allowCompute = false, bool allowVcn = false) {
+                         bool allowCompute = false, bool allowVcn = false,
+                         bool allowJpeg = false) {
     if (out == nullptr) return kBadArg;
     *out = CsView{};
     if (buf == nullptr || bytes < sizeof(rdna4n_cs_in)) return kBadArg;
@@ -1358,7 +1368,8 @@ inline uint32_t cs_parse(const void *buf, uint32_t bytes, CsView *out,
         if (rec.ip_instance != 0u || rec.ring != 0u) return kBadArg;
         const bool ipOk = (rec.ip_type == RDNA4N_HW_IP_GFX) ||
                           (allowCompute && rec.ip_type == RDNA4N_HW_IP_COMPUTE) ||
-                          (allowVcn && rec.ip_type == RDNA4N_HW_IP_VCN_UNIFIED);
+                          (allowVcn && rec.ip_type == RDNA4N_HW_IP_VCN_UNIFIED) ||
+                          (allowJpeg && rec.ip_type == RDNA4N_HW_IP_VCN_JPEG);
         if (!ipOk) return kBadArg;
         if (batchIp == 0xFFFFFFFFu) batchIp = rec.ip_type;
         else if (rec.ip_type != batchIp) return kBadArg;

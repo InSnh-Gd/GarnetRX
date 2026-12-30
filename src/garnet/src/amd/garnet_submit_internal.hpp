@@ -247,6 +247,8 @@ struct Session {
     uint64_t  lastVcnSeq  { 0ull };
     uint64_t  emittedVcn  { 0ull };
     uint64_t  vcnFaultSeq { 0ull };
+    uint64_t  emittedJpeg  { 0ull };
+    uint64_t  jpegFaultSeq { 0ull };
     uint32_t  vcnInstMask { 0u };
     garnet_vcn_ib_ring_t videoIbRing {};
     uint64_t  videoIbPa[kVideoIbSlots][kVideoIbPages] {};

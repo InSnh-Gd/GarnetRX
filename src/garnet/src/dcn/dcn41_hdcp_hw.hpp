@@ -120,9 +120,14 @@ public:
     HdcpAttrResult setHdcpStateAttr(uint32_t head, uint32_t requestVal);
 
     // Explicit authentication, integrity polling, and CP_IRQ handling
+    static constexpr uint32_t kLinkIntegrityPollIntervalMs = 2000u;
     bool authenticateHead(uint32_t head, uint32_t maxSteps = 64u);
     bool pollLinkIntegrity(uint32_t head);
+    uint32_t pollAllAuthenticatedHeads();
+    bool isLinkPollArmed() const;
     bool onCpIrq(uint32_t head);
+    bool forwardDpCpIrqByAux(uint32_t auxInst);
+    bool forwardDpCpIrqByOtg(uint32_t otgInst);
 
     // Deterministic progress hook for the asynchronous per-head authentication worker.
     // In kernel builds the worker is driven by a dedicated thread_call; host tests (and
@@ -218,13 +223,16 @@ private:
     void applyHeadBindingLocked(HeadSlot &slot, const hdcp_hw::HdcpHeadBinding &binding);
     bool registerDtmTopologyLocked(uint32_t head, bool enable);
 
-    // Per-head asynchronous authentication worker (thread_call in kernel builds).
+    // Per-head asynchronous authentication worker and periodic link-integrity timer.
     // Workers never sleep while holding fLock: runAuthLoopLocked drops it across waits.
     bool authWorkerGateOpen() const;
     void scheduleAuthWorkerLocked(uint32_t head);
+    void scheduleLinkPollLocked();
+    bool anyHeadAuthenticatedLocked() const;
     void stopAuthWorkersOutsideLock(bool freeCalls, bool drain);
 #ifdef KERNEL
     static void authWorkerTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+    static void linkPollTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 #endif
 
     // Static trampolines for rdna4hdcp::LinkTransportOps & PspTaCryptoOps
@@ -313,10 +321,13 @@ private:
 
 #ifdef KERNEL
     thread_call_t              fAuthCall[hdcp_hw::kMaxHeads] {};
+    thread_call_t              fLinkPollCall = nullptr;
 #endif
     volatile uint32_t          fAuthPending[hdcp_hw::kMaxHeads] {};
     volatile uint32_t          fAuthInFlight[hdcp_hw::kMaxHeads] {};
     volatile uint32_t          fAuthWorkerActive[hdcp_hw::kMaxHeads] {};
+    volatile uint32_t          fLinkPollArmed = 0u;
+    volatile uint32_t          fLinkPollActive = 0u;
     volatile uint32_t          fAuthStopping = 0u;
 };
 

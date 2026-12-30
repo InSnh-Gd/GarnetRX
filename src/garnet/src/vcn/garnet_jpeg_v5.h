@@ -29,8 +29,10 @@ public:
     bool regWrite(uint32_t reg, uint32_t value);
     bool regWait(uint32_t reg, uint32_t mask);
     bool nop();
+    bool indirectBuffer(uint32_t vmid, uint64_t ibVa, uint32_t ibDwords);
     bool fence(uint32_t lmiExtRegLo, uint32_t lmiExtRegHi, uint32_t fenceReg,
                uint32_t trapReg, uint64_t fenceVa, uint32_t seq);
+    bool padTo(size_t targetDwords);
 
 private:
     bool append2(uint32_t w0, uint32_t w1);
@@ -57,5 +59,19 @@ size_t stage_jpeg5_ib(const amdgpu::vcn5::IbRange &range,
                       uint32_t *dstWords, size_t capacity,
                       const amdgpu::vcn5::IbMappings &mappings,
                       JpegIbSummary *summaryOut = nullptr);
+
+/*
+ * Pack a 32-dword JRBC ring submission block: VMID + IB address/size + fence
+ * writeback + IH trap + NOP padding.
+ */
+bool build_jpeg5_ring_submission(uint32_t vmid, uint64_t ibVa, uint32_t ibDwords,
+                                 uint64_t fenceVa, uint32_t seq,
+                                 uint32_t (&outBlock)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]);
+
+/*
+ * Pack a 32-dword JRBC fence-only probe block for boot/bringup health checks.
+ */
+bool build_jpeg5_fence_probe(uint64_t fenceVa, uint32_t seq,
+                             uint32_t (&outBlock)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]);
 
 } // namespace amdgpu::jpeg5

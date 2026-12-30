@@ -1088,6 +1088,90 @@ inline void appendTimingIfBounded(ModeList &list, const DetailedTiming &t, uint3
     ++list.count;
 }
 
+// Swap two 18-byte DTD descriptors in EDID Base Block 0 (slots 0..3).
+// Because byte addition mod 256 is commutative, the swap is strictly checksum-invariant
+// (byte 127 does not change and baseBlockValid() stays true).
+inline bool swapBaseDtdsChecksumInvariant(uint8_t *baseBlock, size_t slotA, size_t slotB) {
+    if (!baseBlock || slotA >= 4u || slotB >= 4u || !baseBlockValid(baseBlock)) return false;
+    if (slotA == slotB) return true;
+    uint8_t *dA = baseBlock + 54u + slotA * 18u;
+    uint8_t *dB = baseBlock + 54u + slotB * 18u;
+    if ((dA[0] == 0u && dA[1] == 0u) || (dB[0] == 0u && dB[1] == 0u)) return false;
+    for (size_t i = 0u; i < 18u; ++i) {
+        const uint8_t tmp = dA[i];
+        dA[i] = dB[i];
+        dB[i] = tmp;
+    }
+    return blockChecksumOk(baseBlock);
+}
+
+// Promote the largest (or equal-area higher-refresh) DTD in Base Block 0 slots 1..3
+// into slot 0 using a checksum-invariant swap so macOS sees the native timing first.
+inline bool promotePreferredBaseDtdChecksumInvariant(uint8_t *edid, size_t edidBytes) {
+    if (!edid || edidBytes < BlockSize || !baseBlockValid(edid)) return false;
+    DetailedTiming slot0 {};
+    if (!parseDtd(edid + 54u, true, slot0)) return false;
+    uint64_t bestArea = static_cast<uint64_t>(slot0.width) * static_cast<uint64_t>(slot0.height);
+    uint32_t bestHz = slot0.refreshMilliHz();
+    size_t bestSlot = 0u;
+    for (size_t s = 1u; s < 4u; ++s) {
+        DetailedTiming cand {};
+        if (!parseDtd(edid + 54u + s * 18u, false, cand) || cand.interlaced) continue;
+        const uint64_t area = static_cast<uint64_t>(cand.width) * static_cast<uint64_t>(cand.height);
+        const uint32_t hz = cand.refreshMilliHz();
+        if (area > bestArea || (area == bestArea && hz > bestHz)) {
+            bestArea = area;
+            bestHz = hz;
+            bestSlot = s;
+        }
+    }
+    if (bestSlot == 0u) return false;
+    return swapBaseDtdsChecksumInvariant(edid, 0u, bestSlot);
+}
+
+// When a monitor's native timing exceeds EDID 1.4's 12-bit base-DTD width ceiling (4095 px,
+// e.g. 5120x1440 super-ultrawide or 5K/6K/8K) and lives in a DisplayID extension block,
+// promote that preferred DisplayID mode to modes[0] ahead of the lower-resolution base DTD.
+inline bool promotePreferredDisplayIdMode(ModeList &list) {
+    if (list.count < 2u) return false;
+    const DetailedTiming &cur0 = list.modes[0].timing;
+    const uint64_t cur0Area = static_cast<uint64_t>(cur0.width) * static_cast<uint64_t>(cur0.height);
+    size_t bestIdx = 0u;
+    uint64_t bestArea = cur0Area;
+    uint32_t bestHz = cur0.refreshMilliHz();
+    bool bestPreferred = cur0.preferred;
+    for (size_t i = 1u; i < list.count; ++i) {
+        const DetailedTiming &t = list.modes[i].timing;
+        if (t.source != SourceDisplayId || t.interlaced) continue;
+        if (!t.preferred && t.width <= 4095u) continue;
+        const uint64_t area = static_cast<uint64_t>(t.width) * static_cast<uint64_t>(t.height);
+        const uint32_t hz = t.refreshMilliHz();
+        const bool beatsBase = (area > bestArea) ||
+                               (area == bestArea && t.preferred && !bestPreferred) ||
+                               (area == bestArea && t.preferred == bestPreferred && hz > bestHz && t.width > 4095u);
+        if (beatsBase) {
+            bestIdx = i;
+            bestArea = area;
+            bestHz = hz;
+            bestPreferred = t.preferred;
+        }
+    }
+    if (bestIdx == 0u) return false;
+    Mode promoted = list.modes[bestIdx];
+    promoted.timing.preferred = true;
+    for (size_t i = bestIdx; i > 0u; --i) {
+        list.modes[i] = list.modes[i - 1u];
+    }
+    if (list.modes[1].timing.source == SourceEdid) {
+        list.modes[1].timing.preferred = false;
+    }
+    list.modes[0] = promoted;
+    for (size_t i = 0u; i < list.count; ++i) {
+        list.modes[i].modeId = static_cast<uint32_t>(i + 1u);
+    }
+    return true;
+}
+
 inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uint32_t fbHeight,
                     uint32_t rowBytes, ModeList &out, uint64_t maxClockHz = MaxPixelClockHz,
                     bool sameSizeOnly = false, bool synthesizeRefreshSteps = false,
@@ -1129,6 +1213,7 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
                 });
             }
         }
+        (void)promotePreferredDisplayIdMode(out);
     }
 
     if (surfaceFitsFramebuffer(fbWidth, fbHeight, fbWidth, fbHeight, rowBytes)) {

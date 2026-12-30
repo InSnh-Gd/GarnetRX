@@ -39,6 +39,7 @@
 #define RDNA4N_SEQ_RING_COMPUTE   (1ull << 62)
 #define RDNA4N_SEQ_RING_VCN       (1ull << 61)
 #define RDNA4N_SEQ_RING_SDMA      (1ull << 60)
+#define RDNA4N_SEQ_RING_JPEG      (1ull << 59)
 
 /* Special clientMemoryForType handles (outside 1..RDNA4N_MAX_BOS-1 BO range). */
 #define RDNA4N_MEM_SEQNO_RO_PAGE      0x80000001u /* Per-session 4 KiB read-only WB seqno page */
@@ -191,6 +192,7 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_buffer_op) == 48, "rdna4n_buffer_op mu
 #define RDNA4N_HW_IP_COMPUTE     1u
 #define RDNA4N_HW_IP_VCN_UNIFIED 2u
 #define RDNA4N_HW_IP_SDMA        3u
+#define RDNA4N_HW_IP_VCN_JPEG    4u
 
 #define RDNA4N_IB_FLAG_CE                    (1u << 0)
 #define RDNA4N_IB_FLAG_PREAMBLE              (1u << 1)
@@ -292,6 +294,7 @@ struct rdna4n_info {
 #define RDNA4N_CAP_VCN5_MULTI_SUBMIT (1u << 22)
 #define RDNA4N_CAP_IOACCEL_RES       (1u << 23)
 #define RDNA4N_CAP_SDMA_TIMELINE     (1u << 24)
+#define RDNA4N_CAP_VCN_JPEG          (1u << 25)
 #define RDNA4N_INFO_F_SDMA_TIMELINE  RDNA4N_CAP_SDMA_TIMELINE
 #define GARNET_CAP_SEQNO_RO_PAGE     RDNA4N_CAP_SEQNO_RO_PAGE
 #define GARNET_CAP_TIMELINE_SYNCOBJ  RDNA4N_CAP_TIMELINE_SYNCOBJ
@@ -300,6 +303,7 @@ struct rdna4n_info {
 #define GARNET_CAP_MES_UMQ           RDNA4N_CAP_MES_UMQ
 #define GARNET_CAP_VCN5_MULTI_SUBMIT RDNA4N_CAP_VCN5_MULTI_SUBMIT
 #define GARNET_CAP_SDMA_TIMELINE     RDNA4N_CAP_SDMA_TIMELINE
+#define GARNET_CAP_VCN_JPEG          RDNA4N_CAP_VCN_JPEG
 #define GARNET_NATIVE_CAP_IOACCEL_RES RDNA4N_CAP_IOACCEL_RES
 
 /* ---- Async SDMA transfer ring ABI (selectors 40..43) ---- */

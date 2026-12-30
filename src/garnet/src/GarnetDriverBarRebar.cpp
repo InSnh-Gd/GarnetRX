@@ -292,12 +292,51 @@ void GarnetDriver::unmapBars() {
 // ---- Boot console framebuffer discovery ------------------------------------
 void GarnetDriver::locateBootFramebuffer() {
     const PE_Video &v = PE_state.video;
-    const rdna4fbprimary::BootConsolePlan plan = rdna4fbprimary::planBootConsole(
+    rdna4fbprimary::BootConsolePlan plan = rdna4fbprimary::planBootConsole(
         bar0Phys, bar0Size,
         static_cast<uint64_t>(v.v_baseAddr),
         static_cast<uint32_t>(v.v_width),
         static_cast<uint32_t>(v.v_height),
         static_cast<uint32_t>(v.v_rowBytes));
+
+    // OpenCore ResizeAppleGpuBars can relocate BAR0 after UEFI GOP initializes PE_state.video,
+    // leaving v_baseAddr outside [bar0Phys, bar0Phys + bar0Size). Recover the live scanout
+    // offset from MC_VM_FB_LOCATION_BASE and active DCN 4.01 HUBP instances.
+    if (!plan.ownsBootConsole && v.v_width > 0 && v.v_height > 0 &&
+        devCtx.rmmio != nullptr &&
+        devCtx.ip.isResolved(amdgpu::IPBlock::MMHUB) &&
+        devCtx.ip.isResolved(amdgpu::IPBlock::DMU, 2)) {
+        const uint32_t row = (static_cast<uint32_t>(v.v_rowBytes) >= static_cast<uint32_t>(v.v_width) * 4u)
+                                 ? static_cast<uint32_t>(v.v_rowBytes)
+                                 : ((static_cast<uint32_t>(v.v_width) * 4u + 255u) & ~255u);
+        const uint64_t estLen = (static_cast<uint64_t>(row) * static_cast<uint64_t>(v.v_height) + 0xFFFFull) & ~0xFFFFull;
+        const uint32_t mmhubBase = devCtx.ip.getBase(amdgpu::IPBlock::MMHUB, 0);
+        const uint32_t dmuSeg2   = devCtx.ip.getBase(amdgpu::IPBlock::DMU, 2);
+        const uint32_t fbLocRaw  = mmioRead32(mmhubBase + amdgpu::MMHUBRegs::MMMC_VM_FB_LOCATION_BASE);
+        uint64_t hubpMc[rdna4rebar::kHubpMaxInstances] {};
+        for (uint32_t h = 0u; h < rdna4rebar::kHubpMaxInstances; ++h) {
+            const uint32_t lo = mmioRead32(dmuSeg2 + rdna4rebar::hubp_pri_addr_lo_off(h));
+            const uint32_t hi = mmioRead32(dmuSeg2 + rdna4rebar::hubp_pri_addr_hi_off(h));
+            if (lo != 0xFFFFFFFFu && hi != 0xFFFFFFFFu) {
+                hubpMc[h] = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+            }
+        }
+        const rdna4rebar::HubpConsoleFallback fb = rdna4rebar::rebar_hubp_console_fallback(
+            bar0Phys, bar0Size, estLen, fbLocRaw, hubpMc, rdna4rebar::kHubpMaxInstances);
+        if (fb.found) {
+            plan = rdna4fbprimary::planBootConsole(
+                bar0Phys, bar0Size,
+                fb.consolePhys,
+                static_cast<uint32_t>(v.v_width),
+                static_cast<uint32_t>(v.v_height),
+                static_cast<uint32_t>(v.v_rowBytes));
+            if (plan.valid && plan.ownsBootConsole) {
+                RDNA4LOG("console: ReBAR BAR0 relocation recovered via HUBP%u mc=%#llx off=%#llx phys=%#llx",
+                         fb.hubpIndex, (unsigned long long)fb.mcAddr,
+                         (unsigned long long)fb.vramOffset, (unsigned long long)fb.consolePhys);
+            }
+        }
+    }
 
     if (plan.valid && plan.ownsBootConsole) {
         bootConsoleOwned = true;

@@ -120,3 +120,14 @@ Run the verification steps below on non-kicker AI PRO R9700 / R9700S and new RX 
 7. With `garnet-dmcub-fw=1 garnet-subvp=1 garnet-subvp-stage=4`, check the display MALL budget and verify UCLK switching without display underflows or SMU timeouts. The MALL decoder maps 256-bit Navi 48 boards (32 UMC half-channels) to 64 MiB and 192-bit RX 9070 GRE boards (`rev 0xC2`, 24 UMC half-channels) to 48 MiB.
 
 For rendering corruption or queue hangs, test with `garnet-dcc=0` or `garnet-async-compute=0` to isolate the failure. Use the [Small-BAR recovery steps](#independent-disable-and-recovery) if the large aperture prevents a clean boot.
+
+## 7. UEFI GOP resolution, OpenCore ReBAR relocation, and KPI-safe `-v` verbose boot
+
+When OpenCore enables `ResizeAppleGpuBars` (`0` for full BAR, or `8`/`9`/`10` for explicit sizes), PCIe BAR0 can be relocated after UEFI GOP initializes `PE_state.video.v_baseAddr`. Garnet handles this within public IOKit/KPI boundaries:
+
+- **Relocated boot console recovery**: If `PE_state.video.v_baseAddr` falls outside the relocated `[bar0Phys, bar0Phys + bar0Size)` window, `GarnetDriver::locateBootFramebuffer()` reads `MC_VM_FB_LOCATION_BASE` and scans all active DCN 4.01 `HUBPREQ*_DCSURF_PRIMARY_SURFACE_ADDRESS` instances (`HUBP0..HUBP3`) to recover the live console offset inside BAR0.
+- **KPI-safe `-v` verbose console boundary**: Garnet never patches XNU's `setPlatformConsole` or accesses private kernel symbols via Lilu. Early `-v` text rendering relies entirely on the UEFI GOP framebuffer configured by firmware and OpenCore before `Garnet.kext` attaches.
+- **Recommended OpenCore UEFI GOP settings for `-v` boot**:
+  - Set `UEFI -> Output -> ProvideConsoleGop = true` and `UEFI -> Output -> TextRenderer = BuiltinGraphics` (or `SystemGraphics` on boards with native high-res GOP).
+  - Set `UEFI -> Output -> Resolution = Max` (or an explicit `1920x1080` / `2560x1440` fallback if a super-ultrawide or high-refresh DSC panel ships a low-resolution GOP mode table) so verbose boot logs stay readable without overflowing small pre-ReBAR apertures.
+  - Keep `UEFI -> Output -> IgnoreTextInGraphics = false` when using `-v` diagnostics.

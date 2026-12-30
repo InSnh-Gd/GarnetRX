@@ -12,6 +12,7 @@
 #include "mes_kern_gfx.hpp"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
+#include "../vcn/garnet_jpeg_v5.h"
 
 namespace amdgpu {
 
@@ -589,6 +590,15 @@ IOReturn own_wait(Session *s, uint64_t timeoutNs, uint64_t drainDeadlineNs) {
         const uint64_t ownVcn = __atomic_load_n(&s->emittedVcn, __ATOMIC_ACQUIRE);
         const IOReturn mainRc = waitOneVcn(ownVcn);
         if (mainRc != kIOReturnSuccess) return mainRc;
+        const uint64_t ownJpeg = __atomic_load_n(&s->emittedJpeg, __ATOMIC_ACQUIRE);
+        if (ownJpeg != 0ull) {
+            uint64_t jout[3] {};
+            const kern_return_t jkr = vcn5::wait_jpeg(*gCtx, ownJpeg, s->jpegFaultSeq, timeoutNs, jout);
+            const bool jDrained = (jkr == kIOReturnAborted) && (seq_raw(jout[1]) >= ownJpeg);
+            if (!jDrained && (jkr != kIOReturnSuccess || jout[0] != 0ull)) {
+                return (jkr != kIOReturnSuccess) ? jkr : kIOReturnTimeout;
+            }
+        }
         for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
             const uint64_t slotSeq = s->videoIbRing.slot_seq[sl];
             if (slotSeq != 0ull && slotSeq != ownVcn &&
@@ -861,6 +871,49 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
     return vkr;
 }
 
+IOReturn submit_jpeg_user(Session &session, const void *input, uint32_t ibCount, uint64_t *sequence) {
+    if (!gCtx || !gCtx->dev || ibCount != 1u) return kIOReturnBadArgument;
+    uint64_t userIbVa = 0ull;
+    uint32_t userIbBytes = 0u;
+    cs_ib(input, 0u, &userIbVa, &userIbBytes);
+
+    const vcn5::IbMappings mappings {
+        [](void *context, uint64_t va, uint32_t bytes, uint32_t *dest) {
+            return video_read(*static_cast<const Session *>(context), va, bytes, dest, kIbNeedFlags);
+        },
+        [](void *context, uint64_t va, uint32_t bytes, uint32_t *dest) {
+            return video_read(*static_cast<const Session *>(context), va, bytes, dest, RDNA4N_VM_PAGE_READABLE);
+        },
+        video_write_mapped,
+        [](void *context, uint64_t va, uint32_t bytes) {
+            const auto &owner = *static_cast<const Session *>(context);
+            const auto *map = video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE);
+            return map && !owner.bo[map->handle].hro;
+        },
+        &session,
+        [](void *context, uint64_t va, uint32_t bytes) {
+            const auto &owner = *static_cast<const Session *>(context);
+            return video_mapping(owner, va, bytes, RDNA4N_VM_PAGE_READABLE) != nullptr;
+        },
+    };
+
+    uint32_t staged[GARNET_JPEG5_MAX_IB_DWORDS] {};
+    const size_t dwords = amdgpu::jpeg5::stage_jpeg5_ib(
+        {userIbVa, userIbBytes}, staged, GARNET_JPEG5_MAX_IB_DWORDS, mappings, nullptr);
+    if (dwords == 0u) return kIOReturnBadArgument;
+
+    vcn5::UserIb uib { userIbVa, static_cast<uint32_t>(dwords) };
+    uint64_t jpegSeq = 0ull;
+    const kern_return_t jkr = vcn5::submit_jpeg(
+        *gCtx, reinterpret_cast<uintptr_t>(&session), session.rootPa, session.tlbSeq,
+        uib, jpegSeq, session.jpegFaultSeq);
+    if (jkr == kIOReturnSuccess) {
+        __atomic_store_n(&session.emittedJpeg, jpegSeq, __ATOMIC_RELEASE);
+        *sequence = seq_with_jpeg(jpegSeq);
+    }
+    return jkr;
+}
+
 } // namespace
 
 // ---- User-fence address resolution -----------------------------------------
@@ -902,8 +955,9 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
 
     const bool allowCompute = n1c_async_compute_on();
     const bool allowVcn = (gCtx != nullptr) && (vcn5::submit_mask(*gCtx) != 0u);
+    const bool allowJpeg = (gCtx != nullptr) && (vcn5::jpeg_submit_mask(*gCtx) != 0u);
     CsView v {};
-    const uint32_t prc = cs_parse(inBuf, inBytes, &v, allowCompute, allowVcn);
+    const uint32_t prc = cs_parse(inBuf, inBytes, &v, allowCompute, allowVcn, allowJpeg);
     if (prc != kOk) return static_cast<IOReturn>(prc);
 
     // Hint idle-DPM asynchronously before taking Session::lock so app/compute
@@ -1006,6 +1060,20 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
         const IOReturn vrc = submit_video(*s, inBuf, v.nIbs, seqOut);
         IOLockUnlock(s->lock);
         return vrc;
+    }
+
+    if (v.ipType == RDNA4N_HW_IP_VCN_JPEG) {
+        if (s->ws) {
+            IOLockUnlock(s->lock);
+            return kIOReturnNotPrivileged;
+        }
+        if ((v.flags & RDNA4N_CS_HAS_FENCE) != 0u) {
+            IOLockUnlock(s->lock);
+            return kIOReturnUnsupported;
+        }
+        const IOReturn jrc = submit_jpeg_user(*s, inBuf, v.nIbs, seqOut);
+        IOLockUnlock(s->lock);
+        return jrc;
     }
 
     uint32_t vmid = 0u;
@@ -1314,6 +1382,31 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
         out[1] = vout[1];
         out[2] = vout[2];
         return vrc;
+    }
+
+    if (seq_is_jpeg(targetSeq)) {
+        if (!gCtx) { IOLockUnlock(s->lock); return kIOReturnNotReady; }
+        const uint64_t raw = seq_raw(targetSeq);
+        const uint64_t emittedJpeg = __atomic_load_n(&s->emittedJpeg, __ATOMIC_ACQUIRE);
+        if (raw > emittedJpeg) { IOLockUnlock(s->lock); return kIOReturnBadArgument; }
+        IOLockUnlock(s->lock);
+        struct JpegWaitCtx { N1cRef ref; Session *s; };
+        JpegWaitCtx wctx { ref, s };
+        auto alive = [](void *p) -> bool {
+            const auto *c = static_cast<const JpegWaitCtx *>(p);
+            if (c->ref.slot >= kMaxSessions || c->ref.id == 0u) return false;
+            Session *cur = __atomic_load_n(&gSlot[c->ref.slot], __ATOMIC_ACQUIRE);
+            return cur == c->s && cur->open && __atomic_load_n(&cur->id, __ATOMIC_ACQUIRE) == c->ref.id;
+        };
+        uint64_t jout[3] {};
+        const IOReturn jrc = vcn5::wait_jpeg(*gCtx, raw, s->jpegFaultSeq, wait_timeout_ns(timeoutNs), jout, alive, &wctx);
+        if (jrc == kIOReturnSuccess) {
+            n1c_hdp_invalidate_ring(kHdpRingVcn, seq_raw(jout[1]));
+        }
+        out[0] = jout[0];
+        out[1] = jout[1];
+        out[2] = jout[2];
+        return jrc;
     }
 
     if (seq_is_compute(targetSeq)) {

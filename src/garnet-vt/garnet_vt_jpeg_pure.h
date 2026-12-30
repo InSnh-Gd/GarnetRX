@@ -96,6 +96,7 @@ enum garnet_vt_jpeg_status {
     GARNET_VT_JPEG_ERR_MISSING_TABLE,
     GARNET_VT_JPEG_ERR_BAD_SCAN,
     GARNET_VT_JPEG_ERR_OVERFLOW,
+    GARNET_VT_JPEG_ERR_HW_UNAVAILABLE,
 };
 
 enum garnet_vt_jpeg_subsampling {

@@ -5,6 +5,7 @@
 #include "garnet_vcn_queue_pure.h"
 #include "rdna4_vmid_pool.h"
 #include "vcn_v5_0_0.h"
+#include "../vcn/garnet_jpeg_v5_pure.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOReturn.h>
 
@@ -38,6 +39,22 @@ struct Device {
         bool staticPowered = false;
     } instances[2];
 
+    struct JpegInstance {
+        VRAMAllocation backing {};
+        garnet_jpeg5_vram_layout_t memory {};
+        garnet_jpeg_pg_state_t pg {};
+        uint32_t base = 0;
+        uint32_t writePointer = 0;
+        uint64_t emitted = 0;
+        uint64_t retired = 0;
+        bool routed = false;
+        bool ringEnabled = false;
+    } jpeg[2];
+
+    uint32_t jpegProbeMask = 0;
+    uint64_t jpegUserEmitted = 0;
+    uint64_t jpegUserRetired = 0;
+
     IOWorkLoop *workLoop = nullptr;
     IOTimerEventSource *timer = nullptr;
     IOLock *lock = nullptr;
@@ -64,6 +81,7 @@ struct VcnVmRegs;
 struct BatchUsage;
 struct UserIb { uint64_t va; uint32_t dwords; };
 uint32_t submit_mask(const BringupContext &ctx);
+uint32_t jpeg_submit_mask(const BringupContext &ctx);
 bool is_active(const BringupContext &ctx);
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
@@ -71,6 +89,10 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
                           const volatile uint32_t *hostIbWords = nullptr,
                           uint32_t ownerPid = 0u);
 kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3],
+                        bool (*aliveFn)(void *) = nullptr, void *aliveCtx = nullptr);
+kern_return_t submit_jpeg(BringupContext &ctx, uintptr_t owner, uint64_t root, uint64_t tlbSeq,
+                          const UserIb &ib, uint64_t &sequence, uint64_t &fault);
+kern_return_t wait_jpeg(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3],
                         bool (*aliveFn)(void *) = nullptr, void *aliveCtx = nullptr);
 kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner);
 kern_return_t mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, VcnVmRegs &regs, uint32_t engine = 17u);

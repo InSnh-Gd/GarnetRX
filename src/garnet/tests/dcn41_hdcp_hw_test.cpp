@@ -1000,6 +1000,85 @@ void test_dual_display_dtm_topology_and_async_modeset_resume() {
     // Shutdown cleanly drains and clears pending workers.
     ctrl.onShutdown(/*skipTaUnload=*/false);
     CHECK(!ctrl.runPendingAuthWork(0u) && !ctrl.runPendingAuthWork(1u));
+    CHECK(!ctrl.isLinkPollArmed());
+}
+
+void test_periodic_link_poll_and_secondary_dp_cp_irq() {
+    TestHarness &h = harness();
+    MockHwEnv &env = h.env;
+    DisplayHdcpController &ctrl = h.ctrl;
+
+    // Bind two DP heads on non-zero OTG/AUX instances (OTG 1 / AUX 2 and OTG 3 / AUX 1)
+    // to verify multi-monitor parameterization without hardcoding OTG0/AUX0.
+    DisplayBinding dpPrimary = makeDpBinding(0u);
+    dpPrimary.otg = 1u;
+    dpPrimary.dig = 1u;
+    dpPrimary.link = 1u;
+    dpPrimary.aux_or_ddc = 2u;
+    dpPrimary.display_id = 1u;
+
+    DisplayBinding dpSecondary = makeDpBinding(1u);
+    dpSecondary.otg = 3u;
+    dpSecondary.dig = 3u;
+    dpSecondary.link = 3u;
+    dpSecondary.aux_or_ddc = 1u;
+    dpSecondary.display_id = 2u;
+
+    ctrl.bindHead(0u, dpPrimary, true);
+    ctrl.bindHead(1u, dpSecondary, true);
+
+    CHECK(ctrl.authenticateHead(0u));
+    CHECK(ctrl.authenticateHead(1u));
+    CHECK(ctrl.isLinkPollArmed());
+
+    // Periodic poll across all authenticated heads succeeds while both links are healthy.
+    env.nowMs += DisplayHdcpController::kLinkIntegrityPollIntervalMs;
+    CHECK(ctrl.pollAllAuthenticatedHeads() == 2u);
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
+    CHECK(ctrl.getHdcpStateAttr(1u).value == 2u);
+    CHECK(ctrl.isLinkPollArmed());
+
+    // Inject DP CP_IRQ link failure on secondary DP head via parameterized AUX forwarding.
+    // Primary head (AUX 2 / OTG 1) must stay authenticated; secondary head (AUX 1 / OTG 3)
+    // must tear down fail-closed and automatically queue re-authentication.
+    env.dpLinkFail = true;
+    CHECK(!ctrl.forwardDpCpIrqByAux(1u));
+    CHECK(ctrl.getHdcpStateAttr(1u).value == 0u);
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
+    CHECK(ctrl.isLinkPollArmed());
+
+    // Clear sink fault and drain queued re-auth worker on secondary head: must recover cleanly.
+    env.dpLinkFail = false;
+    CHECK(ctrl.runPendingAuthWork(1u));
+    CHECK(ctrl.getHdcpStateAttr(1u).value == 2u);
+
+    // Inject link failure during periodic poll across all authenticated heads:
+    // both heads fail closed, disarm link poll, and automatically queue re-authentication.
+    env.dpLinkFail = true;
+    env.nowMs += DisplayHdcpController::kLinkIntegrityPollIntervalMs;
+    CHECK(ctrl.pollAllAuthenticatedHeads() == 0u);
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 0u);
+    CHECK(ctrl.getHdcpStateAttr(1u).value == 0u);
+    CHECK(!ctrl.isLinkPollArmed());
+
+    // Clear fault and verify automatic re-auth recovery across both heads + link poll re-arm.
+    env.dpLinkFail = false;
+    CHECK(ctrl.runAllPendingAuthWork() == 2u);
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
+    CHECK(ctrl.getHdcpStateAttr(1u).value == 2u);
+    CHECK(ctrl.isLinkPollArmed());
+
+    // Forwarding CP_IRQ by OTG index (OTG 3 -> head 1) routes cleanly to secondary head only.
+    env.dpLinkFail = true;
+    CHECK(!ctrl.forwardDpCpIrqByOtg(3u));
+    CHECK(ctrl.getHdcpStateAttr(1u).value == 0u);
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
+    env.dpLinkFail = false;
+
+    // Unknown AUX / OTG indices fail closed without disturbing active sessions.
+    CHECK(!ctrl.forwardDpCpIrqByAux(5u));
+    CHECK(!ctrl.forwardDpCpIrqByOtg(5u));
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
 }
 
 } // namespace
@@ -1020,6 +1099,8 @@ int main() {
         { "multi_head_independent_sessions",     test_multi_head_independent_sessions },
         { "dual_display_dtm_topology_and_async_modeset_resume",
           test_dual_display_dtm_topology_and_async_modeset_resume },
+        { "periodic_link_poll_and_secondary_dp_cp_irq",
+          test_periodic_link_poll_and_secondary_dp_cp_irq },
     };
 
     for (const auto &tc : cases) {

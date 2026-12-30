@@ -169,6 +169,47 @@ void test_bartest_planning_and_execution(Suite &s) {
     s.check(wrap_out.status == kBtCanaryCorrupt, "32-bit BAR0 wrap caught immediately by low canary");
 }
 
+void test_rebar_hubp_console_fallback(Suite &s) {
+    // Verify DCN 4.01 HUBP stride matches hardware census (0x060a + n * 0x00dc).
+    s.check(hubp_pri_addr_lo_off(0u) == 0x060au && hubp_pri_addr_hi_off(0u) == 0x060bu,
+            "HUBP0 primary surface address offsets match DCN 4.01");
+    s.check(hubp_pri_addr_lo_off(1u) == 0x06e6u && hubp_pri_addr_lo_off(2u) == 0x07c2u &&
+            hubp_pri_addr_lo_off(3u) == 0x089eu,
+            "HUBP1..3 primary surface address offsets parameterized cleanly");
+
+    // Relocated 16 GiB BAR0 at 0x40_0000_0000; MC_VM_FB_LOCATION_BASE = 0x80_0000_0000 (raw 0x8000).
+    const uint64_t bar0Phys = 0x4000000000ull;
+    const uint64_t bar0Size = 16ull * kGiB;
+    const uint64_t consoleLen = 32ull * kMiB;
+    const uint32_t fbLocRaw = 0x008000u; // 0x8000 << 24 = 0x80_0000_0000
+
+    // Non-zero active HUBP2 (HUBP0/1 inactive = 0, HUBP2 active at fbBase + 4 MiB).
+    const uint64_t hubp2Active[4] = { 0ull, 0ull, 0x8000400000ull, 0ull };
+    const HubpConsoleFallback fb2 = rebar_hubp_console_fallback(
+        bar0Phys, bar0Size, consoleLen, fbLocRaw, hubp2Active, 4u);
+    s.check(fb2.found && fb2.hubpIndex == 2u && fb2.vramOffset == 0x400000ull &&
+            fb2.consolePhys == bar0Phys + 0x400000ull,
+            "rebar_hubp_console_fallback recovers relocated console on non-zero HUBP2");
+
+    // HUBP0 dead-bus (0xFFFFFFFF), HUBP3 valid at fbBase + 0.
+    const uint64_t hubp3Active[4] = { 0xFFFFFFFFFFFFFFFFull, 0x8000000040ull, 0ull, 0x8000000000ull };
+    const HubpConsoleFallback fb3 = rebar_hubp_console_fallback(
+        bar0Phys, bar0Size, consoleLen, fbLocRaw, hubp3Active, 4u);
+    s.check(fb3.found && fb3.hubpIndex == 3u && fb3.vramOffset == 0ull &&
+            fb3.consolePhys == bar0Phys,
+            "rebar_hubp_console_fallback skips dead-bus/unaligned HUBPs and recovers HUBP3");
+
+    // Fails closed on dead-bus FB_LOCATION_BASE or out-of-BAR0 MC address.
+    const HubpConsoleFallback badFb = rebar_hubp_console_fallback(
+        bar0Phys, bar0Size, consoleLen, 0xFFFFFFFFu, hubp2Active, 4u);
+    s.check(!badFb.found, "rebar_hubp_console_fallback fails closed on dead-bus FB_LOCATION_BASE");
+
+    const uint64_t oobHubp[4] = { 0x8000000000ull + bar0Size, 0ull, 0ull, 0ull };
+    const HubpConsoleFallback oob = rebar_hubp_console_fallback(
+        bar0Phys, bar0Size, consoleLen, fbLocRaw, oobHubp, 4u);
+    s.check(!oob.found, "rebar_hubp_console_fallback rejects MC address beyond BAR0");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -177,6 +218,7 @@ int main(int argc, char **argv) {
     Suite s;
     test_census_and_plan_bar0(s);
     test_bartest_planning_and_execution(s);
+    test_rebar_hubp_console_fallback(s);
     std::printf("native_rebar_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

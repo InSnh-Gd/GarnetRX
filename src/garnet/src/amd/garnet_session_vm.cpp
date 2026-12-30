@@ -1119,6 +1119,8 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->lastVcnSeq = 0ull;
     chosen->emittedVcn = 0ull;
     chosen->vcnFaultSeq = 0ull;
+    chosen->emittedJpeg = 0ull;
+    chosen->jpegFaultSeq = 0ull;
     chosen->vcnInstMask = 0u;
     garnet_vcn_ib_ring_reset(&chosen->videoIbRing);
     for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
@@ -1356,7 +1358,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
 
     // 2. Release any VCN MMHUB VMID owned by this session; fail closed (leak) if busy/failed.
-    if (gCtx && s->emittedVcn != 0ull) {
+    if (gCtx && (s->emittedVcn != 0ull || s->emittedJpeg != 0ull)) {
         const kern_return_t vrel = vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s));
         if (vrel != kIOReturnSuccess) {
             mustLeak = true;
@@ -1631,6 +1633,9 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (n1c_async_compute_on()) infoFlags |= RDNA4N_CAP_ASYNC_COMPUTE;
     if (vcn5::submit_mask(*gCtx) != 0u) {
         infoFlags |= RDNA4N_CAP_VCN_UNIFIED | RDNA4N_CAP_VCN5_MULTI_SUBMIT;
+    }
+    if (vcn5::jpeg_submit_mask(*gCtx) != 0u) {
+        infoFlags |= RDNA4N_CAP_VCN_JPEG;
     }
     if (garnet_accel_link::ready() && !n1c_hung()) infoFlags |= RDNA4N_INFO_READY;
     if (rdna4disp_is_armed()) infoFlags |= RDNA4N_INFO_DISPLAY_ACTIVE;

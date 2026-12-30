@@ -416,4 +416,60 @@ constexpr bool cpu_map_vram_ok(uint64_t mcAddr, uint64_t size,
     return true;
 }
 
+// ---- OpenCore ReBAR BAR0 relocation HUBP console fallback ------------------
+constexpr uint32_t kHubpMaxInstances      = 4u;
+constexpr uint32_t kSeg2HubpReq0PriAddrLo = 0x060au; // HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS
+constexpr uint32_t kSeg2HubpReq0PriAddrHi = 0x060bu; // HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH
+constexpr uint32_t kSeg2HubpReqStride     = 0x00dcu; // DCN 4.01 per-HUBP register stride (dwords)
+
+constexpr uint32_t hubp_pri_addr_lo_off(uint32_t hubpIdx) {
+    return kSeg2HubpReq0PriAddrLo + hubpIdx * kSeg2HubpReqStride;
+}
+
+constexpr uint32_t hubp_pri_addr_hi_off(uint32_t hubpIdx) {
+    return kSeg2HubpReq0PriAddrHi + hubpIdx * kSeg2HubpReqStride;
+}
+
+struct HubpConsoleFallback {
+    bool     found       { false };
+    uint32_t hubpIndex   { 0u };
+    uint64_t mcAddr      { 0ull };
+    uint64_t vramOffset  { 0ull };
+    uint64_t consolePhys { 0ull };
+};
+
+// When OpenCore ResizeAppleGpuBars relocates PCIe BAR0 after UEFI GOP sets
+// PE_state.video.v_baseAddr, PE_Video points at the stale pre-relocation BAR0
+// address. Recover the live console offset inside the relocated BAR0 by reading
+// MC_VM_FB_LOCATION_BASE and scanning all active DCN 4.01 HUBP instances.
+constexpr HubpConsoleFallback rebar_hubp_console_fallback(
+    uint64_t bar0Phys, uint64_t bar0Size, uint64_t consoleLen,
+    uint32_t fbLocationBaseRaw,
+    const uint64_t *hubpMcAddrs, uint32_t hubpCount) {
+    HubpConsoleFallback out {};
+    if (bar0Phys == 0ull || bar0Size < 4096ull || consoleLen == 0ull ||
+        consoleLen > bar0Size || !hubpMcAddrs || hubpCount == 0u) {
+        return out;
+    }
+    if (fbLocationBaseRaw == 0xFFFFFFFFu) return out;
+    const uint64_t fbBase = static_cast<uint64_t>(fbLocationBaseRaw & 0xFFFFFFu) << 24;
+    const uint32_t limit = (hubpCount <= kHubpMaxInstances) ? hubpCount : kHubpMaxInstances;
+    for (uint32_t i = 0u; i < limit; ++i) {
+        const uint64_t mc = hubpMcAddrs[i];
+        if (mc == 0ull || mc == ~0ull || (mc & 0xFFFFFFFFull) == 0xFFFFFFFFull) continue;
+        if ((mc & 255ull) != 0ull) continue;
+        if (mc < fbBase) continue;
+        const uint64_t off = mc - fbBase;
+        if (off > bar0Size || consoleLen > bar0Size - off) continue;
+        if (bar0Phys > ~0ull - off || (bar0Phys + off) > ~0ull - consoleLen) continue;
+        out.found       = true;
+        out.hubpIndex   = i;
+        out.mcAddr      = mc;
+        out.vramOffset  = off;
+        out.consolePhys = bar0Phys + off;
+        return out;
+    }
+    return out;
+}
+
 } // namespace rdna4rebar

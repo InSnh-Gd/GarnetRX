@@ -21,6 +21,15 @@ extern "C" {
 #define GARNET_JPEG5_MAX_DIM                16384u
 #define GARNET_JPEG5_MAX_PITCH              65536u
 #define GARNET_JPEG5_RING_FETCH_DWORDS      16u
+#define GARNET_JPEG5_SUBMIT_BLOCK_DWORDS    32u
+#define GARNET_JPEG5_RING_BYTES             16384u
+#define GARNET_JPEG5_RING_DWORDS            (GARNET_JPEG5_RING_BYTES / 4u)
+#define GARNET_JPEG5_FENCE_BYTES            4096u
+#define GARNET_JPEG5_SCRATCH_BYTES          4096u
+#define GARNET_JPEG5_VRAM_BYTES             (GARNET_JPEG5_RING_BYTES + GARNET_JPEG5_FENCE_BYTES + GARNET_JPEG5_SCRATCH_BYTES)
+#define GARNET_JPEG5_DOORBELL_ENABLE        (1u << 30)
+#define GARNET_JPEG5_IH_SRCID_DECODE        153u
+#define GARNET_JPEG5_MAX_INSTANCES          2u
 
 #define GARNET_JPEG5_PKTJ_REG_MASK          0x0003FFFFu
 #define GARNET_JPEG5_PKTJ_RES_MASK          0x00FC0000u
@@ -40,12 +49,15 @@ extern "C" {
      (((uint32_t)(cond) & GARNET_JPEG5_PKTJ_COND_MASK) << GARNET_JPEG5_PKTJ_COND_SHIFT) | \
      (((uint32_t)(type) & GARNET_JPEG5_PKTJ_TYPE_MASK) << GARNET_JPEG5_PKTJ_TYPE_SHIFT))
 
-/* VCN 5.0 JRBC packet registers (RDECODE_JPEG_VER_3 aperture). */
+/* VCN 5.0 JRBC ring, doorbell, VMID, and IH control registers (relative to VCN base). */
+#define GARNET_JPEG5_MM_JPEG_DOORBELL_CTRL  0x0073u
 #define GARNET_JPEG5_MM_CNTL                0x4000u
 #define GARNET_JPEG5_MM_RB_BASE             0x4001u
 #define GARNET_JPEG5_MM_RB_WPTR             0x4002u
 #define GARNET_JPEG5_MM_RB_RPTR             0x4003u
 #define GARNET_JPEG5_MM_RB_SIZE             0x4004u
+#define GARNET_JPEG5_MM_JPEG_POWER_STATUS   0x4005u
+#define GARNET_JPEG5_MM_JPEG_IH_CTRL        0x4009u
 #define GARNET_JPEG5_MM_INT_EN              0x400au
 #define GARNET_JPEG5_MM_INT_STAT            0x400bu
 #define GARNET_JPEG5_MM_TIER_CNTL2_1        0x400eu
@@ -70,8 +82,23 @@ extern "C" {
 #define GARNET_JPEG5_MM_DEC_Y_TILING_1      0x4048u
 #define GARNET_JPEG5_MM_DEC_UV_TILING_1     0x4049u
 #define GARNET_JPEG5_MM_DEC_ADDR_MODE_1     0x404bu
+#define GARNET_JPEG5_MM_JRBC_RB_CNTL        0x404eu
+#define GARNET_JPEG5_MM_JRBC_RB_RPTR        0x404fu
+#define GARNET_JPEG5_MM_JRBC_RB_WPTR        0x4050u
 #define GARNET_JPEG5_MM_DEC_SOFT_RST_1      0x4051u
 #define GARNET_JPEG5_MM_FC_SPS_INFO         0x4052u
+#define GARNET_JPEG5_MM_JRBC_RB_BASE_LO     0x4060u
+#define GARNET_JPEG5_MM_JRBC_RB_BASE_HI     0x4061u
+#define GARNET_JPEG5_MM_JRBC_RB_SIZE        0x4062u
+#define GARNET_JPEG5_MM_JRBC_STATUS         0x4063u
+#define GARNET_JPEG5_MM_LMI_JRBC_RB_VMID    0x4064u
+#define GARNET_JPEG5_MM_LMI_JRBC_IB_VMID    0x4065u
+#define GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_LO  0x4066u
+#define GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_HI  0x4067u
+#define GARNET_JPEG5_MM_LMI_JRBC_IB_BAR_LO  0x4068u
+#define GARNET_JPEG5_MM_LMI_JRBC_IB_BAR_HI  0x4069u
+#define GARNET_JPEG5_MM_JRBC_RB_FENCE_DATA  0x406au
+#define GARNET_JPEG5_MM_JPEG_TRAP           0x406bu
 #define GARNET_JPEG5_MM_JRBC_COND_RD_TIMER  0x408eu
 #define GARNET_JPEG5_MM_JRBC_REF_DATA       0x408fu
 #define GARNET_JPEG5_MM_LMI_RD_BAR_LO_1     0x40b2u
@@ -166,6 +193,126 @@ static inline int garnet_jpeg5_ring_reserve(uint32_t rptr, uint32_t wptr,
     if (used + needDwords + 2u > ringDwords) return 0;
     *outOffset = wptr & mask;
     return 1;
+}
+
+typedef struct garnet_jpeg5_vram_layout {
+    uint64_t ring;
+    uint64_t fence;
+    uint64_t scratch;
+} garnet_jpeg5_vram_layout_t;
+
+static inline int garnet_jpeg5_make_vram_layout(uint64_t baseVa, uint64_t bytes,
+                                                garnet_jpeg5_vram_layout_t *out) {
+    if (!out || baseVa == 0ull || (baseVa & 4095ull) != 0ull || bytes < GARNET_JPEG5_VRAM_BYTES) {
+        return 0;
+    }
+    if (baseVa > UINT64_MAX - GARNET_JPEG5_VRAM_BYTES) return 0;
+    out->ring    = baseVa;
+    out->fence   = baseVa + GARNET_JPEG5_RING_BYTES;
+    out->scratch = out->fence + GARNET_JPEG5_FENCE_BYTES;
+    return 1;
+}
+
+static inline uint32_t garnet_jpeg5_doorbell_ctrl(uint32_t doorbellIndex) {
+    return (doorbellIndex << 2) | GARNET_JPEG5_DOORBELL_ENABLE;
+}
+
+/*
+ * Refcounted SMU PowerUpJpeg (0x2C) / PowerDownJpeg (0x2D) power-gating state.
+ * Callers hold the VCN/JPEG device lock across all transitions.
+ */
+typedef struct garnet_jpeg_pg_state {
+    uint32_t refcount;
+    uint32_t powered;
+    uint32_t suspended;
+    uint32_t power_up_count;
+    uint32_t power_down_count;
+    uint32_t power_err_count;
+    uint64_t idle_deadline;
+} garnet_jpeg_pg_state_t;
+
+static inline void garnet_jpeg_pg_init(garnet_jpeg_pg_state_t *st) {
+    if (!st) return;
+    st->refcount = 0u;
+    st->powered = 0u;
+    st->suspended = 0u;
+    st->power_up_count = 0u;
+    st->power_down_count = 0u;
+    st->power_err_count = 0u;
+    st->idle_deadline = 0ull;
+}
+
+/*
+ * Acquire a JPEG power reference. Returns 1 on success; sets *needPowerUp = 1
+ * when the caller must issue SMU PowerUpJpeg (0x2C) and then call
+ * garnet_jpeg_pg_commit_powerup(). Fails closed (0) when suspended or saturated.
+ */
+static inline int garnet_jpeg_pg_acquire(garnet_jpeg_pg_state_t *st, int *needPowerUp) {
+    if (!st || !needPowerUp) return 0;
+    *needPowerUp = 0;
+    if (st->suspended != 0u || st->refcount == UINT32_MAX) return 0;
+    st->idle_deadline = 0ull;
+    if (st->powered == 0u) {
+        *needPowerUp = 1;
+        return 1;
+    }
+    ++st->refcount;
+    return 1;
+}
+
+static inline void garnet_jpeg_pg_commit_powerup(garnet_jpeg_pg_state_t *st, int ok) {
+    if (!st) return;
+    if (ok) {
+        st->powered = 1u;
+        ++st->refcount;
+        ++st->power_up_count;
+        st->idle_deadline = 0ull;
+    } else {
+        ++st->power_err_count;
+    }
+}
+
+static inline void garnet_jpeg_pg_release(garnet_jpeg_pg_state_t *st, uint64_t now, uint64_t idleDelay) {
+    if (!st) return;
+    if (st->refcount > 0u) --st->refcount;
+    if (st->refcount == 0u && st->powered != 0u) {
+        st->idle_deadline = (now <= UINT64_MAX - idleDelay) ? (now + idleDelay) : UINT64_MAX;
+    }
+}
+
+static inline int garnet_jpeg_pg_idle_ready(const garnet_jpeg_pg_state_t *st,
+                                            uint64_t now, uint64_t retired, uint64_t emitted) {
+    if (!st) return 0;
+    return (st->powered != 0u && st->suspended == 0u && st->refcount == 0u &&
+            st->idle_deadline != 0ull && now >= st->idle_deadline && retired == emitted) ? 1 : 0;
+}
+
+static inline void garnet_jpeg_pg_commit_powerdown(garnet_jpeg_pg_state_t *st, int ok) {
+    if (!st) return;
+    if (ok) {
+        st->powered = 0u;
+        st->refcount = 0u;
+        st->idle_deadline = 0ull;
+        ++st->power_down_count;
+    } else {
+        ++st->power_err_count;
+    }
+}
+
+static inline void garnet_jpeg_pg_suspend(garnet_jpeg_pg_state_t *st) {
+    if (!st) return;
+    st->suspended = 1u;
+    st->idle_deadline = 0ull;
+}
+
+static inline void garnet_jpeg_pg_resume(garnet_jpeg_pg_state_t *st, int hwReset) {
+    if (!st) return;
+    st->suspended = 0u;
+    st->idle_deadline = 0ull;
+    if (hwReset) {
+        st->powered = 0u;
+        st->refcount = 0u;
+    }
 }
 
 #ifdef __cplusplus
