@@ -1324,6 +1324,32 @@ static inline bool gm_native_blit_use_compute_copy(
     return !cfg->sdma_supports_timeline_dag || byte_count < cfg->min_bytes;
 }
 
+/* Managed dual-copy uploads/readbacks up to 2 MiB (covering 1 MiB compute+readback
+ * workloads) stay inline in the adjacent Compute IB when compute blits are enabled
+ * at default threshold, avoiding a split IB and an unused queue timeline signal that
+ * forces the preceding Compute batch off Same-VMID UMQ onto kernel SUBMIT_TIMELINE. */
+#define GM_NATIVE_MANAGED_INLINE_COMPUTE_COPY_MAX_BYTES (2ull * 1024ull * 1024ull)
+
+static inline bool gm_native_blit_use_compute_copy_managed(
+    const gm_native_compute_blit_config_t *cfg,
+    uint64_t src_va,
+    uint64_t dst_va,
+    uint64_t byte_count,
+    bool is_managed_copy) {
+    if (gm_native_blit_use_compute_copy(cfg, src_va, dst_va, byte_count))
+        return true;
+    if (!is_managed_copy || !cfg || !cfg->enabled ||
+        cfg->min_bytes < GM_NATIVE_COMPUTE_BLIT_DEFAULT_MIN_BYTES ||
+        byte_count == 0ull || byte_count > GM_NATIVE_MANAGED_INLINE_COMPUTE_COPY_MAX_BYTES)
+        return false;
+    if (!gm_native_blit_va_range_valid(src_va, 0ull, byte_count, NULL) ||
+        !gm_native_blit_va_range_valid(dst_va, 0ull, byte_count, NULL))
+        return false;
+    if (gm_native_blit_ranges_overlap(src_va, dst_va, byte_count))
+        return false;
+    return gm_native_compute_blit_groups_x(byte_count) != 0u;
+}
+
 static inline bool gm_native_blit_use_compute_fill(
     const gm_native_compute_blit_config_t *cfg,
     uint64_t dst_va,

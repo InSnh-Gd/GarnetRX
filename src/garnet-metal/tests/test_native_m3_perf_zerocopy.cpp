@@ -2269,6 +2269,21 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               "ComputeBlitCopy: kill-switch forces SDMA even for 64 MiB");
         CHECK(!gm_native_blit_use_compute_copy(&sdma_tl_cfg, kSrc, kSrc + 1024ull, kMiB),
               "ComputeBlitCopy: overlapping src/dst is not compute-routed");
+        /* Managed inline compute-copy fusion up to 2 MiB (eliminates 1 MiB Fluid UMQ split). */
+        CHECK(gm_native_blit_use_compute_copy_managed(&sdma_tl_cfg, kSrc, kDst, kMiB, true),
+              "ComputeBlitManaged: 1 MiB Managed copy fuses inline into Compute UMQ IB");
+        CHECK(gm_native_blit_use_compute_copy_managed(&sdma_tl_cfg, kSrc, kDst, 2ull * kMiB, true),
+              "ComputeBlitManaged: 2 MiB Managed copy fuses inline into Compute UMQ IB");
+        CHECK(!gm_native_blit_use_compute_copy_managed(&sdma_tl_cfg, kSrc, kDst, 2ull * kMiB + 1ull, true),
+              "ComputeBlitManaged: > 2 MiB Managed copy stays on separate BlitCopy path");
+        CHECK(!gm_native_blit_use_compute_copy_managed(&sdma_tl_cfg, kSrc, kDst, kMiB, false),
+              "ComputeBlitManaged: non-Managed 1 MiB copy keeps existing >= 1 MiB policy");
+        CHECK(!gm_native_blit_use_compute_copy_managed(&off_cfg, kSrc, kDst, kMiB, true),
+              "ComputeBlitManaged: GARNET_NATIVE_COMPUTE_BLIT=0 disables Managed inline fusion");
+        auto low_cfg = sdma_tl_cfg;
+        low_cfg.min_bytes = 65536ull;
+        CHECK(!gm_native_blit_use_compute_copy_managed(&low_cfg, kSrc, kDst, kMiB, true),
+              "ComputeBlitManaged: explicit downward MIN_BYTES override is respected");
 
         CHECK(gm_native_blit_use_compute_fill(&sdma_tl_cfg, kDst, kMiB - 1ull),
               "ComputeBlitFill: < 1 MiB stays inline on Compute UMQ");
