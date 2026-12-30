@@ -132,6 +132,18 @@ run_target(
   ],
 )
 
+run_target(
+  'garnet-native-tools',
+  command: [
+    prog_bash,
+    garnet_src_root / 'tools/rdna4/build-native-tools.sh',
+    macos_stage / 'native-tools',
+  ],
+  env: {
+    'GARNET_OPT_BASELINE': metal_opt_baseline,
+  },
+)
+
 # Garnet.app + garnetctl (Swift CLI + SwiftUI app).
 run_target(
   'garnet-app',

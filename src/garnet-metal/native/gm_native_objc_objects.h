@@ -53,6 +53,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 namespace gm::native {
 class NativeIsaDiskCache;
+class PrewarmPsoDiskCache;
 class Nmairpk1Reader;
 class NativePretranslatePool;
 }
@@ -187,6 +188,9 @@ struct GarnetDeviceCore {
     std::mutex diskCacheMutex;
     std::unique_ptr<gm::native::NativeIsaDiskCache> diskCache;
     bool diskCacheInitDone = false;
+    /* Read-only system GRBA v4 prewarm PSO cache tier (guarded by diskCacheMutex). */
+    std::unique_ptr<gm::native::PrewarmPsoDiskCache> prewarmCache;
+    bool prewarmCacheInitDone = false;
 
     /* Read-only pre-baked NMAIRPK1 system shader pack (zero writes; lazy silent fallback). */
     std::mutex shaderPackMutex;

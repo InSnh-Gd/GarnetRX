@@ -966,6 +966,12 @@ if [ -f "$work/garnetctl" ] && [ ! -L "$work/garnetctl" ]; then
         || fail 'garnetctl signature failed'
     has_garnetctl=1
 fi
+has_shader_prewarm=0
+if [ -f "$work/garnet-shader-prewarm" ] && [ ! -L "$work/garnet-shader-prewarm" ]; then
+    codesign --verify --strict "$work/garnet-shader-prewarm" \
+        || fail 'garnet-shader-prewarm signature failed'
+    has_shader_prewarm=1
+fi
 vulkan_agent_garnetctl='/Library/Application Support/Garnet/native/garnetctl'
 if [ "$has_garnetctl" -eq 1 ]; then
     vulkan_agent_garnetctl='/Library/Application Support/Garnet/native/garnetctl'
@@ -1331,6 +1337,9 @@ fi
 if [ "$has_garnetctl" -eq 1 ]; then
     record_path "$support/garnetctl"
 fi
+if [ "$has_shader_prewarm" -eq 1 ]; then
+    record_path "$support/garnet-shader-prewarm"
+fi
 if [ "$has_vulkan_radv" -eq 1 ]; then
     record_path "$GARNET_SHARED_RADV_PATH"
     record_path "$GARNET_VULKAN_BUNDLE_PATH/Contents/Info.plist"
@@ -1642,6 +1651,10 @@ if [ "$has_garnetctl" -eq 1 ]; then
     install_item "$work/garnetctl" "$support/garnetctl"
     chmod 755 "$support/garnetctl"
 fi
+if [ "$has_shader_prewarm" -eq 1 ]; then
+    install_item "$work/garnet-shader-prewarm" "$support/garnet-shader-prewarm"
+    chmod 755 "$support/garnet-shader-prewarm"
+fi
 if [ -f "$work/recover-uninstall.sh" ] && [ ! -L "$work/recover-uninstall.sh" ]; then
     install_item "$work/recover-uninstall.sh" "$support/recover-uninstall.sh"
     chmod 755 "$support/recover-uninstall.sh"
@@ -1854,6 +1867,10 @@ fi
 
 ensure_dir "$GARNET_XLATE_DUMP_DIR"
 ensure_dir "$GARNET_SPV_CACHE_DIR"
+ensure_dir "${GARNET_PSO_PREWARM_CACHE_DIR%/*}"
+ensure_dir "$GARNET_PSO_PREWARM_CACHE_DIR"
+chown root:wheel "${GARNET_PSO_PREWARM_CACHE_DIR%/*}" "$GARNET_PSO_PREWARM_CACHE_DIR"
+chmod 755 "${GARNET_PSO_PREWARM_CACHE_DIR%/*}" "$GARNET_PSO_PREWARM_CACHE_DIR"
 chown root:wheel "$GARNET_XLATE_DUMP_DIR"; chmod 1777 "$GARNET_XLATE_DUMP_DIR"
 chown -hR nobody:nobody "$GARNET_SPV_CACHE_DIR"; chmod 755 "$GARNET_SPV_CACHE_DIR"
 for path in "$GARNET_TRANSLATE_LOGS_DIR/translate.stdout" "$GARNET_TRANSLATE_LOGS_DIR/translate.stderr"; do
@@ -1921,8 +1938,39 @@ clear_install_watchdog_strikes() {
         rm -f "$file" || note "WARN: could not clear $file; run sudo garnetctl watchdog reset before rebooting"
     fi
 }
+run_post_install_shader_prewarm() {
+    if [ "${GARNET_SKIP_SHADER_PREWARM:-0}" = "1" ]; then
+        note "prewarm: skipped (GARNET_SKIP_SHADER_PREWARM=1)"
+        return 0
+    fi
+    local prewarm_bin=${GARNET_SHADER_PREWARM_BIN:-}
+    local target_dir=${GARNET_PSO_PREWARM_DIR:-$GARNET_PSO_PREWARM_CACHE_DIR}
+    if [ -n "$R" ] && [ -z "$prewarm_bin" ]; then
+        note "prewarm: skipped live GPU shader precompilation on test sysroot ($R)"
+        return 0
+    fi
+    if [ -z "$prewarm_bin" ]; then
+        if [ -x "$support/garnet-shader-prewarm" ] && [ ! -L "$support/garnet-shader-prewarm" ]; then
+            prewarm_bin="$support/garnet-shader-prewarm"
+        elif [ -x "$work/garnet-shader-prewarm" ] && [ ! -L "$work/garnet-shader-prewarm" ]; then
+            prewarm_bin="$work/garnet-shader-prewarm"
+        fi
+    fi
+    if [ -z "$prewarm_bin" ] || [ ! -x "$prewarm_bin" ] || [ -L "$prewarm_bin" ]; then
+        note "prewarm: deferred (garnet-shader-prewarm tool unavailable; run garnetctl prewarm-shaders after reboot)"
+        return 0
+    fi
+    local prewarm_out=""
+    if prewarm_out=$("$prewarm_bin" --cache-dir "$target_dir" 2>&1); then
+        [ -n "$prewarm_out" ] && note "prewarm: $prewarm_out"
+    else
+        note "WARN: shader precompilation did not complete (${prewarm_out:-exit non-zero}); continuing (run garnetctl prewarm-shaders after reboot)"
+    fi
+    return 0
+}
 clear_install_watchdog_strikes
 arm_post_install_watchdog
+run_post_install_shader_prewarm
 printf 'INSTALLED profile=%s mode=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$install_mode" "$backup" "$args"
 if [ "$install_mode" = bootkc ]; then
     [ "$legacy_aux_advisory" -eq 0 ] || printf 'LEGACY_AUXKC_ADVISORY=remove /Library/Extensions/Garnet*.kext while SIP 0x0003 is active before flipping to 0x00000000\n'

@@ -6,6 +6,7 @@ buddy=${RDNA4_PLISTBUDDY:-/usr/libexec/PlistBuddy}
 guid=7C436110-AB2A-4BBB-A880-FE41995C9F82
 GARNET_SUPPORT_ROOT="$R/Library/Application Support/Garnet"
 support="$GARNET_SUPPORT_ROOT/native"
+GARNET_PSO_PREWARM_CACHE_DIR="$GARNET_SUPPORT_ROOT/cache/pso-prewarm"
 # Sandboxed video processes (WebKit.GPU) may read /Library/GPUBundles but not /Library/Application Support.
 GARNET_VULKAN_BUNDLE_PATH="$R/Library/GPUBundles/GarnetVulkan.bundle"
 GARNET_SHARED_RADV_PATH="$GARNET_VULKAN_BUNDLE_PATH/Contents/Resources/libvulkan_radeon.dylib"

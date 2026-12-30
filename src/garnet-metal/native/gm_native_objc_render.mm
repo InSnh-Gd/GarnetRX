@@ -992,6 +992,15 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
                 return self;
             }
         }
+        {
+            gm::native::IsaCacheEntry prewarmEntry{};
+            if (gm::native::mtl::lookup_prewarm_pso_entry(core, renderCacheKey, prewarmEntry) &&
+                restoreCached(prewarmEntry.reflection_bytes.data(),
+                              prewarmEntry.reflection_bytes.size())) {
+                if (core) core->inMemRenderPsoCache.put(renderCacheKey, prewarmEntry.reflection_bytes);
+                return self;
+            }
+        }
     }
 
     /* Obtain live radeon_info from compute runner and initialize NativeGfxRunner lazily. */
@@ -1483,6 +1492,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
                     (void)dc->put(newEntry, nullptr);
                 }
             }
+            gm::native::mtl::store_prewarm_pso_entry(core, newEntry);
         }
         if (outPayload) {
             *outPayload = std::move(p);

@@ -12,8 +12,10 @@
 #include "garnet_mesa_abi_flags.h"
 #endif
 
+#if !defined(GARNET_CACHE_NO_MESA_HEADERS)
 #include "amd/common/ac_binary.h"
 #include "amd/common/ac_gpu_info.h"
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -84,10 +86,11 @@ inline void put_le64(uint8_t *p, uint64_t v) {
  *   [NativeShaderConfig (64 B)][elf_bytes (elf_size)][reflection_bytes (reflection_size)]
  */
 constexpr size_t kGrbaDigestOffset = 96u;
+constexpr size_t kGrbaV4DigestOffset = 128u;
 constexpr uint32_t kGrbaFlagHasElf = (1u << 0);
 
-bool ensure_dir_no_symlink(const std::string &path) {
-    if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST)
+bool ensure_dir_no_symlink(const std::string &path, mode_t mode = 0700) {
+    if (::mkdir(path.c_str(), mode) != 0 && errno != EEXIST)
         return false;
     struct stat st = {};
     if (::lstat(path.c_str(), &st) != 0)
@@ -95,19 +98,20 @@ bool ensure_dir_no_symlink(const std::string &path) {
     return S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
 }
 
-int open_partition_dir_fd(const std::string &root_dir,
-                          const std::string &part_hex,
-                          CacheStatus &out_status) {
+int open_versioned_partition_dir_fd(const std::string &root_dir,
+                                    const char *subdir_name,
+                                    const std::string &part_hex,
+                                    CacheStatus &out_status) {
     out_status = CacheStatus::IoError;
-    if (root_dir.empty() || part_hex.empty()) {
+    if (root_dir.empty() || !subdir_name || !subdir_name[0] || part_hex.empty()) {
         out_status = CacheStatus::InvalidArg;
         return -1;
     }
-    const std::string v3_path = (root_dir.back() == '/')
-                                    ? (root_dir + "grba-v3")
-                                    : (root_dir + "/grba-v3");
+    const std::string v_path = (root_dir.back() == '/')
+                                   ? (root_dir + subdir_name)
+                                   : (root_dir + "/" + subdir_name);
     struct stat st = {};
-    if (::lstat(v3_path.c_str(), &st) != 0) {
+    if (::lstat(v_path.c_str(), &st) != 0) {
         out_status = (errno == ENOENT) ? CacheStatus::Miss : CacheStatus::IoError;
         return -1;
     }
@@ -120,8 +124,8 @@ int open_partition_dir_fd(const std::string &root_dir,
         return -1;
     }
 
-    const int v3_fd = ::open(v3_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (v3_fd < 0) {
+    const int v_fd = ::open(v_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (v_fd < 0) {
         if (errno == ELOOP)
             out_status = CacheStatus::SymlinkRefused;
         else if (errno == ENOTDIR)
@@ -134,26 +138,26 @@ int open_partition_dir_fd(const std::string &root_dir,
     }
 
     struct stat pst = {};
-    if (::fstatat(v3_fd, part_hex.c_str(), &pst, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (::fstatat(v_fd, part_hex.c_str(), &pst, AT_SYMLINK_NOFOLLOW) != 0) {
         const int saved_errno = errno;
-        ::close(v3_fd);
+        ::close(v_fd);
         out_status = (saved_errno == ENOENT) ? CacheStatus::Miss : CacheStatus::IoError;
         return -1;
     }
     if (S_ISLNK(pst.st_mode)) {
-        ::close(v3_fd);
+        ::close(v_fd);
         out_status = CacheStatus::SymlinkRefused;
         return -1;
     }
     if (!S_ISDIR(pst.st_mode)) {
-        ::close(v3_fd);
+        ::close(v_fd);
         out_status = CacheStatus::CorruptFormat;
         return -1;
     }
 
-    const int part_fd = ::openat(v3_fd, part_hex.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const int part_fd = ::openat(v_fd, part_hex.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     const int saved_errno = errno;
-    ::close(v3_fd);
+    ::close(v_fd);
     if (part_fd < 0) {
         if (saved_errno == ELOOP)
             out_status = CacheStatus::SymlinkRefused;
@@ -169,7 +173,13 @@ int open_partition_dir_fd(const std::string &root_dir,
     return part_fd;
 }
 
-bool mkdir_p(const std::string &path) {
+int open_partition_dir_fd(const std::string &root_dir,
+                          const std::string &part_hex,
+                          CacheStatus &out_status) {
+    return open_versioned_partition_dir_fd(root_dir, "grba-v3", part_hex, out_status);
+}
+
+bool mkdir_p(const std::string &path, mode_t mode = 0700) {
     if (path.empty())
         return false;
     std::string cur;
@@ -187,7 +197,7 @@ bool mkdir_p(const std::string &path) {
             if (!cur.empty() && cur.back() != '/')
                 cur.push_back('/');
             cur += part;
-            if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST)
+            if (::mkdir(cur.c_str(), mode) != 0 && errno != EEXIST)
                 return false;
         }
         if (slash == std::string::npos)
@@ -196,6 +206,20 @@ bool mkdir_p(const std::string &path) {
     }
     struct stat st = {};
     return ::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+std::string compute_prewarm_partition_hex(const PrewarmCacheIdentity &identity,
+                                          const std::string &build_identity) {
+    Sha256 h;
+    static constexpr char kTag[] = "GARNET-PREWARM-PARTITION-V4";
+    h.update(kTag, sizeof(kTag) - 1u);
+    h.update_u32(identity.family);
+    h.update_u32(identity.chip_rev);
+    h.update_u32(identity.gfx_level);
+    h.update_u32(identity.garnet_abi_version);
+    h.update(identity.compiler_info_digest.data(), identity.compiler_info_digest.size());
+    h.update_len_str(build_identity);
+    return Sha256::to_hex(h.finish()).substr(0u, 32u);
 }
 
 bool write_all(int fd, const uint8_t *buf, size_t len) {
@@ -436,6 +460,7 @@ std::string Sha256::to_hex(const Sha256Digest &d) {
 
 /* ---- Compiler Info Digest & Shader Config ---- */
 
+#if !defined(GARNET_CACHE_NO_MESA_HEADERS)
 Sha256Digest compute_compiler_info_digest(const struct ac_compiler_info *info,
                                           uint32_t family,
                                           uint32_t chip_rev) {
@@ -547,6 +572,7 @@ void NativeShaderConfig::to_ac_shader_config(struct ac_shader_config *ac) const 
     ac->rsrc2 = rsrc2;
     ac->rsrc3 = rsrc3;
 }
+#endif /* !GARNET_CACHE_NO_MESA_HEADERS */
 
 Sha256Digest compute_isa_cache_key(const IsaCacheKeyInput &in) {
     Sha256 h;
@@ -810,6 +836,382 @@ CacheStatus deserialize_grba_v3(const uint8_t *data,
     return CacheStatus::Ok;
 }
 
+/* ---- "GRBA" v4 Prewarm Codec & Read-Only System Prewarm Cache Tier ---- */
+
+CacheStatus serialize_grba_v4(const IsaCacheEntry &entry,
+                              const PrewarmCacheIdentity &identity,
+                              std::vector<uint8_t> &out_bytes) {
+    out_bytes.clear();
+    if (identity.gfx_level == 0u || identity.garnet_abi_version == 0u)
+        return CacheStatus::InvalidArg;
+    if (entry.gfx_level != 0u && entry.gfx_level != identity.gfx_level)
+        return CacheStatus::InvalidArg;
+    if (entry.garnet_abi_version != 0u &&
+        entry.garnet_abi_version != identity.garnet_abi_version)
+        return CacheStatus::InvalidArg;
+    if (!validate_elf_if_present(entry.elf_bytes.data(), entry.elf_bytes.size()))
+        return CacheStatus::InvalidArg;
+
+    const uint64_t body_bytes =
+        static_cast<uint64_t>(kGrbaV3ShaderCfgBytes) +
+        static_cast<uint64_t>(entry.elf_bytes.size()) +
+        static_cast<uint64_t>(entry.reflection_bytes.size());
+    const uint64_t total_bytes = static_cast<uint64_t>(kPrewarmGrbaV4HeaderBytes) + body_bytes;
+    if (total_bytes > kGrbaV3MaxArchiveBytes)
+        return CacheStatus::InvalidArg;
+
+    out_bytes.assign(static_cast<size_t>(total_bytes), 0u);
+    uint8_t *p = out_bytes.data();
+
+    std::memcpy(p + 0, kGrbaMagic, 4u);
+    put_le32(p + 4, kPrewarmGrbaVersionV4);
+    put_le32(p + 8, kPrewarmGrbaV4HeaderBytes);
+    put_le32(p + 12, entry.elf_bytes.empty() ? 0u : kGrbaFlagHasElf);
+    put_le32(p + 16, identity.gfx_level);
+    put_le32(p + 20, identity.garnet_abi_version);
+    put_le32(p + 24, identity.family);
+    put_le32(p + 28, identity.chip_rev);
+    std::memcpy(p + 32, identity.compiler_info_digest.data(), 32u);
+    std::memcpy(p + 64, entry.key.data(), 32u);
+    put_le64(p + 96, static_cast<uint64_t>(entry.elf_bytes.size()));
+    put_le64(p + 104, static_cast<uint64_t>(entry.reflection_bytes.size()));
+    put_le64(p + 112, total_bytes);
+    /* bytes 120..127 remain zero (reserved). */
+
+    uint8_t *body = p + kPrewarmGrbaV4HeaderBytes;
+    serialize_shader_config(entry.shader_config, body);
+    size_t off = kGrbaV3ShaderCfgBytes;
+    if (!entry.elf_bytes.empty()) {
+        std::memcpy(body + off, entry.elf_bytes.data(), entry.elf_bytes.size());
+        off += entry.elf_bytes.size();
+    }
+    if (!entry.reflection_bytes.empty()) {
+        std::memcpy(body + off, entry.reflection_bytes.data(), entry.reflection_bytes.size());
+    }
+
+    Sha256 h;
+    h.update(p, kGrbaV4DigestOffset);
+    h.update(p + kPrewarmGrbaV4HeaderBytes, static_cast<size_t>(body_bytes));
+    const Sha256Digest digest = h.finish();
+    std::memcpy(p + kGrbaV4DigestOffset, digest.data(), 32u);
+    return CacheStatus::Ok;
+}
+
+CacheStatus deserialize_grba_v4(const uint8_t *data,
+                                size_t size,
+                                const Sha256Digest *expected_key,
+                                const PrewarmCacheIdentity *expected_identity,
+                                IsaCacheEntry &out_entry,
+                                PrewarmCacheIdentity *out_identity) {
+    out_entry = {};
+    if (out_identity)
+        *out_identity = {};
+    if (!data || size < 12u)
+        return CacheStatus::CorruptFormat;
+    if (std::memcmp(data, kGrbaMagic, 4u) != 0)
+        return CacheStatus::CorruptFormat;
+
+    const uint32_t version = get_le32(data + 4);
+    if (version < kPrewarmGrbaVersionV4)
+        return CacheStatus::LegacyVersionMiss;
+    if (version != kPrewarmGrbaVersionV4)
+        return CacheStatus::CorruptFormat;
+
+    if (size < kPrewarmGrbaV4HeaderBytes + kGrbaV3ShaderCfgBytes || size > kGrbaV3MaxArchiveBytes)
+        return CacheStatus::CorruptFormat;
+
+    const uint32_t hdr_size = get_le32(data + 8);
+    if (hdr_size != kPrewarmGrbaV4HeaderBytes)
+        return CacheStatus::CorruptFormat;
+    if (get_le64(data + 120) != 0ull)
+        return CacheStatus::CorruptFormat;
+
+    const uint64_t elf_size = get_le64(data + 96);
+    const uint64_t refl_size = get_le64(data + 104);
+    const uint64_t total_size = get_le64(data + 112);
+    if (total_size != static_cast<uint64_t>(size))
+        return CacheStatus::CorruptFormat;
+    if (elf_size > kGrbaV3MaxArchiveBytes || refl_size > kGrbaV3MaxArchiveBytes)
+        return CacheStatus::CorruptFormat;
+    if (kPrewarmGrbaV4HeaderBytes + kGrbaV3ShaderCfgBytes + elf_size + refl_size != total_size)
+        return CacheStatus::CorruptFormat;
+
+    Sha256 h;
+    h.update(data, kGrbaV4DigestOffset);
+    h.update(data + kPrewarmGrbaV4HeaderBytes, size - kPrewarmGrbaV4HeaderBytes);
+    const Sha256Digest computed = h.finish();
+    if (std::memcmp(computed.data(), data + kGrbaV4DigestOffset, 32u) != 0)
+        return CacheStatus::CorruptDigest;
+
+    PrewarmCacheIdentity stored_id{};
+    stored_id.gfx_level = get_le32(data + 16);
+    stored_id.garnet_abi_version = get_le32(data + 20);
+    stored_id.family = get_le32(data + 24);
+    stored_id.chip_rev = get_le32(data + 28);
+    std::memcpy(stored_id.compiler_info_digest.data(), data + 32, 32u);
+
+    if (expected_identity && stored_id != *expected_identity)
+        return CacheStatus::KeyMismatch;
+
+    Sha256Digest stored_key{};
+    std::memcpy(stored_key.data(), data + 64, 32u);
+    if (expected_key && stored_key != *expected_key)
+        return CacheStatus::KeyMismatch;
+
+    const uint8_t *body = data + kPrewarmGrbaV4HeaderBytes;
+    const uint8_t *elf_ptr = body + kGrbaV3ShaderCfgBytes;
+    if (!validate_elf_if_present(elf_ptr, static_cast<size_t>(elf_size)))
+        return CacheStatus::CorruptFormat;
+
+    out_entry.key = stored_key;
+    out_entry.gfx_level = stored_id.gfx_level;
+    out_entry.garnet_abi_version = stored_id.garnet_abi_version;
+    out_entry.shader_config = deserialize_shader_config(body);
+    out_entry.elf_bytes.assign(elf_ptr, elf_ptr + static_cast<size_t>(elf_size));
+    const uint8_t *refl_ptr = elf_ptr + static_cast<size_t>(elf_size);
+    out_entry.reflection_bytes.assign(refl_ptr, refl_ptr + static_cast<size_t>(refl_size));
+    if (out_identity)
+        *out_identity = stored_id;
+    return CacheStatus::Ok;
+}
+
+bool PrewarmPsoDiskCache::init_readonly(const std::string &root_dir,
+                                        const PrewarmCacheIdentity &identity,
+                                        const std::string &build_identity,
+                                        std::string &out_error) {
+    initialized_ = false;
+    writable_ = false;
+    root_dir_.clear();
+    part_hex_.clear();
+    partition_dir_.clear();
+    identity_ = {};
+
+    if (root_dir.empty() || root_dir[0] != '/') {
+        out_error = "prewarm cache root_dir must be an absolute path";
+        return false;
+    }
+    if (identity.gfx_level == 0u || identity.garnet_abi_version == 0u) {
+        out_error = "invalid prewarm cache identity";
+        return false;
+    }
+    struct stat rst = {};
+    if (::lstat(root_dir.c_str(), &rst) != 0) {
+        out_error = "prewarm cache root directory unavailable";
+        return false;
+    }
+    if (S_ISLNK(rst.st_mode) || !S_ISDIR(rst.st_mode)) {
+        out_error = "refused symlink or non-directory prewarm cache root";
+        return false;
+    }
+
+    const std::string part_hex = compute_prewarm_partition_hex(identity, build_identity);
+    CacheStatus dir_st = CacheStatus::IoError;
+    const int dirfd = open_versioned_partition_dir_fd(root_dir, "grba-v4", part_hex, dir_st);
+    if (dirfd < 0) {
+        out_error = (dir_st == CacheStatus::SymlinkRefused)
+                        ? "refused symlink in prewarm cache directory"
+                        : "prewarm cache partition unavailable";
+        return false;
+    }
+    ::close(dirfd);
+
+    root_dir_ = root_dir;
+    part_hex_ = part_hex;
+    partition_dir_ = (root_dir.back() == '/')
+                         ? (root_dir + "grba-v4/" + part_hex)
+                         : (root_dir + "/grba-v4/" + part_hex);
+    identity_ = identity;
+    writable_ = false;
+    initialized_ = true;
+    return true;
+}
+
+bool PrewarmPsoDiskCache::init_writable(const std::string &root_dir,
+                                        const PrewarmCacheIdentity &identity,
+                                        const std::string &build_identity,
+                                        std::string &out_error) {
+    initialized_ = false;
+    writable_ = false;
+    root_dir_.clear();
+    part_hex_.clear();
+    partition_dir_.clear();
+    identity_ = {};
+
+    if (root_dir.empty() || root_dir[0] != '/') {
+        out_error = "prewarm cache root_dir must be an absolute path";
+        return false;
+    }
+    if (identity.gfx_level == 0u || identity.garnet_abi_version == 0u) {
+        out_error = "invalid prewarm cache identity";
+        return false;
+    }
+    if (!mkdir_p(root_dir, 0755)) {
+        out_error = "failed to create prewarm cache root directory";
+        return false;
+    }
+    struct stat rst = {};
+    if (::lstat(root_dir.c_str(), &rst) != 0 || S_ISLNK(rst.st_mode) || !S_ISDIR(rst.st_mode)) {
+        out_error = "refused symlink or invalid prewarm cache root directory";
+        return false;
+    }
+    const std::string v4_dir = (root_dir.back() == '/')
+                                   ? (root_dir + "grba-v4")
+                                   : (root_dir + "/grba-v4");
+    if (!ensure_dir_no_symlink(v4_dir, 0755)) {
+        out_error = "refused symlink or invalid grba-v4 prewarm parent directory";
+        return false;
+    }
+    const std::string part_hex = compute_prewarm_partition_hex(identity, build_identity);
+    const std::string dir = v4_dir + "/" + part_hex;
+    if (!ensure_dir_no_symlink(dir, 0755)) {
+        out_error = "refused symlink or invalid grba-v4 prewarm partition directory";
+        return false;
+    }
+
+    root_dir_ = root_dir;
+    part_hex_ = part_hex;
+    partition_dir_ = dir;
+    identity_ = identity;
+    writable_ = true;
+    initialized_ = true;
+    return true;
+}
+
+std::string PrewarmPsoDiskCache::entry_path(const Sha256Digest &key) const {
+    return partition_dir_ + "/" + Sha256::to_hex(key) + ".grba";
+}
+
+CacheStatus PrewarmPsoDiskCache::get(const Sha256Digest &key, IsaCacheEntry &out_entry) const {
+    out_entry = {};
+    if (!initialized_)
+        return CacheStatus::InvalidArg;
+
+    CacheStatus dir_st = CacheStatus::IoError;
+    const int dirfd = open_versioned_partition_dir_fd(root_dir_, "grba-v4", part_hex_, dir_st);
+    if (dirfd < 0)
+        return dir_st;
+
+    const std::string entry_name = Sha256::to_hex(key) + ".grba";
+    const int fd = ::openat(dirfd, entry_name.c_str(), O_RDONLY | O_NOFOLLOW);
+    ::close(dirfd);
+    if (fd < 0) {
+        if (errno == ENOENT)
+            return CacheStatus::Miss;
+        if (errno == ELOOP)
+            return CacheStatus::SymlinkRefused;
+        return CacheStatus::IoError;
+    }
+
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return CacheStatus::CorruptFormat;
+    }
+    if (st.st_size < 12 || static_cast<uint64_t>(st.st_size) > kGrbaV3MaxArchiveBytes) {
+        ::close(fd);
+        return CacheStatus::CorruptFormat;
+    }
+
+    /* Strictly read-only: no futimes, no unlink, zero mmap. */
+    std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+    const bool ok = read_all(fd, buf.data(), buf.size());
+    ::close(fd);
+    if (!ok)
+        return CacheStatus::IoError;
+
+    return deserialize_grba_v4(buf.data(), buf.size(), &key, &identity_, out_entry, nullptr);
+}
+
+CacheStatus PrewarmPsoDiskCache::put(const IsaCacheEntry &entry, std::string *out_error) {
+    if (!initialized_ || !writable_) {
+        if (out_error)
+            *out_error = "PrewarmPsoDiskCache is not writable";
+        return CacheStatus::InvalidArg;
+    }
+
+    std::vector<uint8_t> bytes;
+    const CacheStatus ser = serialize_grba_v4(entry, identity_, bytes);
+    if (ser != CacheStatus::Ok) {
+        if (out_error)
+            *out_error = "serialize_grba_v4 failed";
+        return ser;
+    }
+
+    CacheStatus dir_st = CacheStatus::IoError;
+    const int dirfd = open_versioned_partition_dir_fd(root_dir_, "grba-v4", part_hex_, dir_st);
+    if (dirfd < 0) {
+        if (out_error)
+            *out_error = "refused symlink or unavailable prewarm cache directory";
+        return dir_st;
+    }
+
+    const std::string final_name = Sha256::to_hex(entry.key) + ".grba";
+    const pid_t pid = ::getpid();
+    int fd = -1;
+    std::string tmp_name;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint64_t nonce = tmp_nonce_.fetch_add(1u, std::memory_order_relaxed);
+        char suffix[64];
+        std::snprintf(suffix, sizeof(suffix), ".tmp.%ld.%llu",
+                      static_cast<long>(pid), static_cast<unsigned long long>(nonce));
+        tmp_name = final_name + suffix;
+        fd = ::openat(dirfd, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        if (fd >= 0)
+            break;
+        if (errno != EEXIST) {
+            const int saved = errno;
+            ::close(dirfd);
+            if (out_error)
+                *out_error = "atomic prewarm temp file create failed";
+            return (saved == ELOOP) ? CacheStatus::SymlinkRefused : CacheStatus::IoError;
+        }
+    }
+    if (fd < 0) {
+        ::close(dirfd);
+        if (out_error)
+            *out_error = "exhausted unique prewarm temp filenames";
+        return CacheStatus::IoError;
+    }
+
+    const bool wrote = write_all(fd, bytes.data(), bytes.size());
+    if (!wrote) {
+        ::close(fd);
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
+        if (out_error)
+            *out_error = "write() failed while writing GRBA v4 prewarm entry";
+        return CacheStatus::IoError;
+    }
+
+    const int fsync_rc = fsync_fn_ ? fsync_fn_(fd) : ::fsync(fd);
+    if (fsync_rc != 0 && !is_seatbelt_nonfatal_fsync_errno(errno)) {
+        ::close(fd);
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
+        if (out_error)
+            *out_error = "fsync() failed with fatal I/O error";
+        return CacheStatus::IoError;
+    }
+
+    if (::close(fd) != 0) {
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
+        if (out_error)
+            *out_error = "close() failed while committing GRBA v4 prewarm entry";
+        return CacheStatus::IoError;
+    }
+
+    if (::renameat(dirfd, tmp_name.c_str(), dirfd, final_name.c_str()) != 0) {
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
+        if (out_error)
+            *out_error = "atomic rename() failed for GRBA v4 prewarm entry";
+        return CacheStatus::IoError;
+    }
+    ::close(dirfd);
+    return CacheStatus::Ok;
+}
+
 /* ---- NativeIsaDiskCache ---- */
 
 bool NativeIsaDiskCache::init(const std::string &root_dir,
@@ -895,6 +1297,11 @@ std::string native_disk_cache_build_identity() {
 
     std::vector<std::string> vars;
     for (; env && *env; ++env) {
+        /* Prewarm location/mode env vars do not affect generated machine code. */
+        if (std::strncmp(*env, "GARNET_PSO_PREWARM_", 19) == 0 ||
+            std::strncmp(*env, "GARNET_SKIP_SHADER_PREWARM=", 27) == 0) {
+            continue;
+        }
         for (const char *prefix : {"GARNET_", "GM_AIR_", "ACO_", "NIR_", "AMD_"}) {
             if (std::strncmp(*env, prefix, std::strlen(prefix)) == 0) {
                 vars.emplace_back(*env);
@@ -1105,16 +1512,30 @@ CacheStatus NativeIsaDiskCache::get(const Sha256Digest &key,
 
     CacheStatus dir_st = CacheStatus::IoError;
     const int dirfd = open_partition_dir_fd(root_dir_, part_hex_, dir_st);
-    if (dirfd < 0)
+    if (dirfd < 0) {
+        if (dir_st == CacheStatus::Miss && readonly_prewarm_ &&
+            readonly_prewarm_->is_initialized() && pso_prewarm_cache_enabled()) {
+            const CacheStatus pst = readonly_prewarm_->get(key, out_entry);
+            if (pst == CacheStatus::Ok)
+                return CacheStatus::Ok;
+        }
         return dir_st;
+    }
 
     const std::string entry_name = Sha256::to_hex(key) + ".grba";
     const int fd = ::openat(dirfd, entry_name.c_str(), O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
         const int saved = errno;
         ::close(dirfd);
-        if (saved == ENOENT)
+        if (saved == ENOENT) {
+            if (readonly_prewarm_ && readonly_prewarm_->is_initialized() &&
+                pso_prewarm_cache_enabled()) {
+                const CacheStatus pst = readonly_prewarm_->get(key, out_entry);
+                if (pst == CacheStatus::Ok)
+                    return CacheStatus::Ok;
+            }
             return CacheStatus::Miss;
+        }
         if (saved == ELOOP)
             return CacheStatus::SymlinkRefused;
         return CacheStatus::IoError;
@@ -1349,6 +1770,39 @@ std::string resolve_nmairpk1_pack_path(const char *env_override_path,
     }
     if (is_abs_nonempty(bundle_default_path)) {
         return std::string(bundle_default_path);
+    }
+    return {};
+}
+
+bool pso_prewarm_cache_enabled(const char *skip_env_override) {
+    const char *env =
+        skip_env_override ? skip_env_override : std::getenv("GARNET_SKIP_SHADER_PREWARM");
+    return !(env && env[0] == '1' && env[1] == '\0');
+}
+
+bool pso_prewarm_write_enabled(const char *write_env_override) {
+    const char *env =
+        write_env_override ? write_env_override : std::getenv("GARNET_PSO_PREWARM_WRITE");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
+std::string resolve_pso_prewarm_dir(const char *env_override_dir,
+                                    const char *default_dir) {
+    const char *override_val =
+        env_override_dir ? env_override_dir : std::getenv("GARNET_PSO_PREWARM_DIR");
+    if (override_val && override_val[0] != '\0') {
+        if (override_val[0] != '/')
+            return {};
+        std::string dir(override_val);
+        while (dir.size() > 1u && dir.back() == '/')
+            dir.pop_back();
+        return dir;
+    }
+    if (is_abs_nonempty(default_dir)) {
+        std::string dir(default_dir);
+        while (dir.size() > 1u && dir.back() == '/')
+            dir.pop_back();
+        return dir;
     }
     return {};
 }

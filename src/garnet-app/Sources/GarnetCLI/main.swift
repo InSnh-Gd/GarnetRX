@@ -74,6 +74,8 @@ struct GarnetCLI {
                 return try cmdOpenGL(rest)
             case "cache":
                 return try cmdCache(rest)
+            case "prewarm-shaders":
+                return try cmdPrewarmShaders(rest)
             case "plugin":
                 return try cmdPlugin(rest)
             case "fx":
@@ -1385,6 +1387,53 @@ struct GarnetCLI {
         return 0
     }
 
+    private static func cmdPrewarmShaders(_ args: [String]) throws -> Int32 {
+        let parsed = try parse(
+            args,
+            valueFlags: ["--cache-dir", "--max-seconds", "--max-memory-mb", "--category", "--sysroot"],
+            boolFlags: ["--dry-run", "--json"]
+        )
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        var maxSec: Int? = nil
+        if let raw = parsed.options["--max-seconds"] {
+            guard let v = Int(raw), v > 0 else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid --max-seconds '\(raw)' (expected positive integer)"
+                ])
+            }
+            maxSec = v
+        }
+        var maxMem: Int? = nil
+        if let raw = parsed.options["--max-memory-mb"] {
+            guard let v = Int(raw), v > 0 else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid --max-memory-mb '\(raw)' (expected positive integer)"
+                ])
+            }
+            maxMem = v
+        }
+        let category = parsed.options["--category"]
+        if let category, !["all", "meta", "ui", "compute"].contains(category) {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid --category '\(category)' (expected all, meta, ui, or compute)"
+            ])
+        }
+        let res = SystemDiskInstaller.runShaderPrewarmBestEffort(
+            env: env,
+            cacheDir: parsed.options["--cache-dir"],
+            maxSeconds: maxSec,
+            maxMemoryMB: maxMem,
+            category: category,
+            dryRun: parsed.flags.contains("--dry-run")
+        )
+        if parsed.flags.contains("--json") {
+            try emitJSON(res)
+        } else {
+            print("Shader prewarm: status=\(res.status) cacheDir=\(res.cacheDir) detail=\(res.detail)")
+        }
+        return res.exitCode
+    }
+
     private static func printUsage() {
         print("""
         Usage: garnetctl <command> [options]
@@ -1443,6 +1492,8 @@ struct GarnetCLI {
           cache prune [--dry-run] [--background] [--budget-mib <N>] [--ttl-days <N>] [--root <dir>] [--json]
           cache clear --yes [--root <dir>] [--json]
           cache janitor <status|install|uninstall> [--cli-path <path>] [--json]
+          prewarm-shaders [--cache-dir <dir>] [--max-seconds <N>] [--max-memory-mb <N>] [--category <all|meta|ui|compute>] [--dry-run] [--sysroot <dir>] [--json]
+            Compile the local high-value first-launch shader corpus into the read-only system GRBA v4 prewarm cache (respects GARNET_SKIP_SHADER_PREWARM=1).
           plugin list [--plugins-dir <dir>] [--json]
           plugin probe <path-to-bundle-or-dylib> [--json]
           plugin install <path-to-bundle-or-dylib> [--trust-quarantine] [--plugins-dir <dir>] [--json]

@@ -110,4 +110,6 @@ build_tool garnet-framepath "$repo/tools/rdna4/native/garnet-framepath.cpp" \
     -std=c++17 -lc++ -I "$repo/src/garnet/src" -framework IOKit -framework CoreFoundation
 build_tool coreml-check "$repo/tools/rdna4/native/coreml-check.m" \
     -fobjc-arc -framework CoreML -framework Foundation -framework Metal
+build_tool garnet-shader-prewarm "$repo/tools/rdna4/native/garnet-shader-prewarm.m" \
+    -I "$repo/tools/rdna4/native" -fobjc-arc -framework Metal -framework Foundation -framework IOKit
 printf '%s\n' "$out"
