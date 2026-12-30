@@ -61,6 +61,12 @@ func runOdV2AndRouteTests(check: (String, Bool) -> Void) {
     }
 
     // 3. garnet:// URL scheme parser.
+    let gib: UInt64 = 1 << 30
+    let vram = GarnetReadOnlyTelemetryReader.vramUsage([16 * gib, 16 * gib, gib / 4, gib / 8, 15 * gib, 12 * gib])
+    check("VRAM usage adds the free bytes of both pools",
+          vram.total == 16 * gib && vram.free == 12 * gib + gib / 8 && vram.used == 4 * gib - gib / 8)
+    let short = GarnetReadOnlyTelemetryReader.vramUsage([16 * gib, 16 * gib, gib, gib])
+    check("VRAM usage is unknown when the kernel returns fewer results", short.total == 0 && short.used == 0)
     check("garnet://tab/cooling parses",
           GarnetURLRoute.parse(URL(string: "garnet://tab/cooling")!) == .openTab("cooling"))
     check("garnet://hud/hide parses",

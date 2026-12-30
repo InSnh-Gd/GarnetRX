@@ -368,7 +368,7 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
     }
 
     case kRDNA4SelGetVramStats: {
-        if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        if (args->scalarOutputCount < RDNA4_VRAM_STATS_SCALARS) return kIOReturnBadArgument;
         if (!ctx->gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
         uint64_t visFree = 0ull, hiFree = 0ull;
         amdgpu::n1c_vram_free_bytes_excl(*ctx, &visFree, &hiFree);

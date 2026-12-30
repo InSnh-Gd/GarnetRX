@@ -196,6 +196,11 @@ struct RDNA4Metrics {
     uint32_t reserved[1];
 };
 
+/* Scalars kGarnetUcGetVramStats returns; the kernel rejects a call with room for fewer:
+ * [0] VRAM size, [1] CPU-visible size, [2]/[3] size and free bytes of the CPU-visible pool,
+ * [4]/[5] size and free bytes of the rest. */
+#define RDNA4_VRAM_STATS_SCALARS     6u
+
 struct RDNA4ComputeTelemetry {
     uint32_t abi_version;
     uint32_t flags;

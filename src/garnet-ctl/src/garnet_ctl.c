@@ -132,17 +132,18 @@ garnet_ctl_status_t garnet_ctl_read_vram_stats(garnet_ctl_t *handle, garnet_ctl_
 #ifndef __APPLE__
     return GARNET_CTL_ERR_UNSUPPORTED;
 #else
-    uint64_t scalars[4] = {0};
-    uint32_t cnt = 4u;
+    uint64_t scalars[RDNA4_VRAM_STATS_SCALARS] = {0};
+    uint32_t cnt = RDNA4_VRAM_STATS_SCALARS;
     kern_return_t kr = IOConnectCallScalarMethod(
         handle->ro_conn, kGarnetUcGetVramStats, NULL, 0u, scalars, &cnt);
-    if (kr != KERN_SUCCESS || cnt < 3u) return GARNET_CTL_ERR_IO;
+    if (kr != KERN_SUCCESS || cnt < RDNA4_VRAM_STATS_SCALARS) return GARNET_CTL_ERR_IO;
     const uint32_t sz = out->struct_size;
     memset(out, 0, sz);
     out->struct_size = sz;
+    /* Used covers driver reservations too, so that used + free is always the total. */
     out->total_bytes = scalars[0];
-    out->used_bytes  = scalars[1];
-    out->free_bytes  = scalars[2];
+    out->free_bytes  = scalars[3] + scalars[5];
+    out->used_bytes  = out->total_bytes > out->free_bytes ? out->total_bytes - out->free_bytes : 0u;
     return GARNET_CTL_OK;
 #endif
 }

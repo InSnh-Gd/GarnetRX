@@ -14,6 +14,8 @@ public enum RDNA4OdV2ABI {
     public static let ucTypeTelemetry: UInt32 = 0x4752_544D // 'GRTM'
     public static let selectorGetTelemetry: UInt32 = 15
     public static let selectorGetVramStats: UInt32 = 16
+    /// The kernel rejects a call with room for fewer results.
+    public static let vramStatsScalars = 6
     public static let selectorOdV2Get: UInt32 = 28
     public static let selectorOdV2Set: UInt32 = 29
     public static let selectorGetUmqSnapshot: UInt32 = 30
@@ -203,6 +205,16 @@ public struct GarnetLiveTelemetrySnapshot: Codable, Equatable, Sendable {
 }
 
 public enum GarnetReadOnlyTelemetryReader {
+    /// Results of selector 16: [0] VRAM size, [3] and [5] free bytes of the CPU-visible and the other pool.
+    /// Used covers driver reservations too, so that used + free is always the total.
+    public static func vramUsage<S: Collection>(_ scalars: S) -> (total: UInt64, used: UInt64, free: UInt64)
+    where S.Element == UInt64 {
+        let s = Array(scalars)
+        guard s.count >= RDNA4OdV2ABI.vramStatsScalars else { return (0, 0, 0) }
+        let free = min(s[0], s[3] &+ s[5])
+        return (s[0], s[0] - free, free)
+    }
+
     /// Opens the unprivileged 'GRTM' read-only UserClient on macOS and queries live telemetry + OD V2 state.
     public static func readSnapshot(gpuIndex: UInt32 = 0) -> GarnetLiveTelemetrySnapshot? {
         #if canImport(IOKit)
@@ -251,15 +263,13 @@ public enum GarnetReadOnlyTelemetryReader {
                 | (UInt32(metricsBuf[off + 3]) << 24)
         }
 
-        var vramScalars = [UInt64](repeating: 0, count: 4)
-        var vramCnt: UInt32 = 4
+        var vramScalars = [UInt64](repeating: 0, count: RDNA4OdV2ABI.vramStatsScalars)
+        var vramCnt = UInt32(vramScalars.count)
         let vKr = IOConnectCallScalarMethod(
             conn, RDNA4OdV2ABI.selectorGetVramStats,
             nil, 0, &vramScalars, &vramCnt
         )
-        let vramTotal = (vKr == KERN_SUCCESS && vramCnt >= 3) ? vramScalars[0] : 0
-        let vramUsed = (vKr == KERN_SUCCESS && vramCnt >= 3) ? vramScalars[1] : 0
-        let vramFree = (vKr == KERN_SUCCESS && vramCnt >= 3) ? vramScalars[2] : 0
+        let vram = vKr == KERN_SUCCESS ? vramUsage(vramScalars.prefix(Int(vramCnt))) : (total: 0, used: 0, free: 0)
 
         var odBuf = [UInt8](repeating: 0, count: RDNA4OdV2ABI.stateSize)
         var odSize = odBuf.count
@@ -289,9 +299,9 @@ public enum GarnetReadOnlyTelemetryReader {
             fanPwmPct: u32(48),
             pcieGen: u32(52),
             pcieWidth: u32(56),
-            vramTotalBytes: vramTotal,
-            vramUsedBytes: vramUsed,
-            vramFreeBytes: vramFree,
+            vramTotalBytes: vram.total,
+            vramUsedBytes: vram.used,
+            vramFreeBytes: vram.free,
             odV2: odSnap
         )
         #else
