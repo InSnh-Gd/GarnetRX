@@ -172,6 +172,7 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
     std::vector<std::pair<GarnetNativeBuffer *, bool>> usedBuffers;
 
     void clear_keep_capacity() {
+        touchedBytes = std::max(touchedBytes, draws.size() * (sizeof(RecordedDraw) + sizeof(gm::native::NativeGfxDrawCall)));
         draws.clear();
         texPool.clear();
         sampPool.clear();

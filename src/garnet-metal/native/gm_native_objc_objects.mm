@@ -603,7 +603,7 @@ GarnetDeviceCore::~GarnetDeviceCore() {
     }
     {
         std::lock_guard<std::mutex> gLock(gfxMutex);
-        recycledRenderPools.clear();
+        recycledRenderPools.clear(); recycledRenderPoolBytes = 0u;
         renderArenaPool.destroy_idle([this](gm::native::NativeBo &bo) {
             if (gfxRunner) {
                 gfxRunner->free_buffer(bo);

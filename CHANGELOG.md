@@ -35,6 +35,10 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Added unprivileged read-only per-queue MES UMQ snapshot diagnostics (`kGarnetUcGetUmqSnapshot = 30`, `RDNA4_UC_ABI_MINOR = 2`, `'GRTM'` allowlist) exposed via `garnettest umqstat` and `garnetctl umq-status [--json]`.
 - Tracked per-buffer GPU dirty ranges for Managed `synchronizeResource:` readbacks (failing closed to full readback for render, indirect, pointer/heap, texture-view, and unknown-write paths) and fused `<= 2 MiB` Managed dual-copy uploads/readbacks inline into adjacent Compute UMQ command buffers (honoring `GARNET_NATIVE_COMPUTE_BLIT=0` and explicit threshold overrides).
 - Migrated unexposed `>= 64 KiB` `MTLStorageModeShared` VRAM readback destinations (from Private/Managed/Texture blits) to `HOST_CACHED` GTT before their CPU pointer or GPU address is ever exposed (`GARNET_SHARED_READBACK_GTT=0` disables).
+- Fixed the CPU reading old data from a Managed buffer when another command queue had committed a synchronize that was still waiting for an event.
+- Window animations use less CPU: WindowServer no longer allocates and frees several megabytes for each render pass once a frame has more than 32 of them.
+- `garnetctl telemetry` reports video memory again instead of 0.
+- `garnet-shader-prewarm` now works when the installer runs it as root, and writes its cache.
 - Split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD macOS x86_64 CPUs and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.
 
 ## [0.3.2] - 2026-12-29

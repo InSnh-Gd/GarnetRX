@@ -335,10 +335,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     _objBindVer = 1ull;
     if (_core) {
         std::lock_guard<std::mutex> gfxLock(_core->gfxMutex);
-        if (!_core->recycledRenderPools.empty()) {
-            _pools = std::static_pointer_cast<RenderEncoderPools>(_core->recycledRenderPools.back());
-            _core->recycledRenderPools.pop_back();
-        }
+        _pools = std::static_pointer_cast<RenderEncoderPools>(_core->take_recycled_render_pools());
     }
     if (!_pools) {
         _pools = std::make_shared<RenderEncoderPools>();
@@ -360,9 +357,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     if (_pools && _core) {
         _pools->clear_keep_capacity();
         std::lock_guard<std::mutex> gfxLock(_core->gfxMutex);
-        if (_core->recycledRenderPools.size() < gm::native::mtl::GarnetDeviceCore::kMaxRecycledRenderPools) {
-            _core->recycledRenderPools.push_back(std::move(_pools));
-        }
+        _core->recycle_render_pools(std::move(_pools));
     }
 }
 

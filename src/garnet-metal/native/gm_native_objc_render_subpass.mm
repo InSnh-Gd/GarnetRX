@@ -750,10 +750,7 @@ void recycle_group_pools(
     for (auto &pools : group.pools) {
         if (!pools) continue;
         pools->clear_keep_capacity();
-        if (group.core->recycledRenderPools.size() <
-            gm::native::mtl::GarnetDeviceCore::kMaxRecycledRenderPools) {
-            group.core->recycledRenderPools.push_back(std::move(pools));
-        }
+        group.core->recycle_render_pools(std::move(pools));
     }
     group.pools.clear();
 }
