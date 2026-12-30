@@ -19,6 +19,7 @@
 
 #include "gm_native_objc_mtl4.h"
 #include "gm_native_inline_sampler.h"
+#include "gm_native_threadgroup_shape.h"
 #include "gm_native_resource_sync_pure.h"
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
@@ -1139,6 +1140,31 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     return YES;
 }
 
+/* Runs the same threads in another threadgroup size when the kernel cannot tell. */
+- (void)gmReshapeThreadgroups:(gm::native::mtl::ComputeDispatchItem &)item {
+    static uint32_t shape[2];
+    static const bool enabled =
+        gm::native::native_threadgroup_shape_from_env(std::getenv("GARNET_THREADGROUP_SHAPE"), shape) &&
+        gm_native_partial_tg_env_enabled(nullptr);
+    const auto &bindings = [_pipeline gmBindings];
+    if (!enabled || !bindings || !bindings->partition_oblivious || bindings->stage_input ||
+        bindings->threadgroup_offsets || bindings->imageblock_stride || _dynamicTgBytes)
+        return;
+    uint64_t threads[3];
+    for (uint32_t a = 0u; a < 3u; ++a)
+        threads[a] = item.useDispatchThreads ? item.grid[a] : uint64_t{item.groups[a]} * item.local[a];
+    uint32_t local[3];
+    if (!gm::native::native_pick_threadgroup_shape(threads, item.local, shape, local)) return;
+    item.useDispatchThreads = true;
+    item.isNonUniform = false;
+    for (uint32_t a = 0u; a < 3u; ++a) {
+        item.local[a] = local[a];
+        item.grid[a] = static_cast<uint32_t>(threads[a]);
+        item.groups[a] = static_cast<uint32_t>((threads[a] + local[a] - 1u) / local[a]);
+        item.isNonUniform |= threads[a] % local[a] != 0u;
+    }
+}
+
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     if (_ended) {
@@ -1180,6 +1206,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     item.groups[2] = static_cast<uint32_t>(threadgroupsPerGrid.depth);
     item.useDispatchThreads = false;
     item.isNonUniform = false;
+    [self gmReshapeThreadgroups:item];
     [self gmSnapshotAndAppendItem:item];
 }
 
@@ -1230,6 +1257,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     item.groups[2] = static_cast<uint32_t>((threadsPerGrid.depth + item.local[2] - 1ull) / item.local[2]);
     item.useDispatchThreads = true;
     item.isNonUniform = nonUniform;
+    [self gmReshapeThreadgroups:item];
     [self gmSnapshotAndAppendItem:item];
 }
 

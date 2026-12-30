@@ -26,6 +26,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Command buffers with many dispatches on the same Managed buffers are submitted faster: each buffer is checked once per batch instead of once per dispatch.
 - Fixed compute work staying at 600 MHz after the GPU had been idle for 4 seconds, up to 5x slower: the driver did not notice work sent through direct GPU queues.
 - Fixed GPU compute losing up to half of its speed while about seven or more other programs also sent small GPU jobs, and those small jobs waiting for up to 26 ms.
+- Many image filters run faster, up to 1.6x: kernels whose result does not depend on the threadgroup size now use one that suits the GPU. `GARNET_THREADGROUP_SHAPE=0` keeps the size that the program chose.
 - Shaders with many dependent integer operations run faster, up to 1.5x in a multiply-only test: the compiler placed one of its timing hints on the wrong instruction.
 
 ## [0.3.2] - 2026-12-29

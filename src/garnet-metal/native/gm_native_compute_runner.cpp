@@ -1273,7 +1273,7 @@ static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const gm::air
     out->uses_heap = compiled.uses_tier2_heap;
     out->reads_pointers = compiled.reads_memory_pointers;
     out->writes_pointers = compiled.writes_memory_pointers;
-    out->uses_buffer_lengths = compiled.uses_buffer_lengths;
+    out->uses_buffer_lengths = compiled.uses_buffer_lengths; out->partition_oblivious = compiled.partition_oblivious;
     out->copy_buffer_masks_from(compiled, 0);
     return out;
 }

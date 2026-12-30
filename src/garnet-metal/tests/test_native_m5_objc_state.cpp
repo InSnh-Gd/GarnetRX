@@ -7,6 +7,7 @@
  * variant hashing, and same-BO-different-offset batch-split tracking used by
  * the M5 pure-native Objective-C++ GarnetMetal.bundle shell.
  */
+#include "native/gm_native_threadgroup_shape.h"
 #include "native/gm_native_mtl_state.h"
 #include "native/gm_native_managed_lifecycle.h"
 #include "native/gm_native_mtl_gfx_state.h"
@@ -14,6 +15,7 @@
 #include "native/gm_native_kernel_bindings.h"
 #include "native/gm_native_resource_sync_pure.h"
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -698,6 +700,13 @@ static void test_inline_commit_and_shared_write_detection() {
     assert(gm::native::NativeKernelBindings::from_words(maskWords, kbDec));
     assert(kbDec.live_buffer_mask == 0x5u && kbDec.written_buffer_mask == 0x4u);
 
+    kb.partition_oblivious = true;
+    kb.imageblock_stride = 16u;
+    assert(gm::native::NativeKernelBindings::from_words(kb.to_words(), kbDec));
+    assert(kbDec.partition_oblivious && kbDec.imageblock_stride == 16u);
+    kb.partition_oblivious = false;
+    assert(gm::native::NativeKernelBindings::from_words(kb.to_words(), kbDec) && !kbDec.partition_oblivious);
+
     /* GARNET_COMPUTE_INTERLEAVE env parsing & UMQ IB-end barrier elision helper. */
     assert(gm_native_compute_interleave_from_env(nullptr) == 64u);
     assert(gm_native_compute_interleave_from_env("") == 64u);
@@ -734,9 +743,36 @@ static void test_inline_commit_and_shared_write_detection() {
     for (uint32_t k = preLen; k < ib.len_dw; ++k) assert(ibBuf[k] == GM_NATIVE_PM4_PKT3_NOP1);
 }
 
+void test_threadgroup_shape() {
+    using namespace gm::native;
+    uint32_t shape[2];
+    assert(!native_threadgroup_shape_from_env("0", shape));
+    assert(native_threadgroup_shape_from_env("256x4", shape) && shape[0] == 256u && shape[1] == 4u);
+    /* Sizes that are too big or leave a wave half empty are ignored. */
+    for (const char *bad : {"", "2048x1", "64x32", "10x3", "64", "x"})
+        assert(native_threadgroup_shape_from_env(bad, shape) && shape[0] * shape[1] % 64u == 0u &&
+               shape[0] * shape[1] <= 1024u);
+    assert(native_threadgroup_shape_from_env(nullptr, shape));
+
+    uint32_t out[3];
+    const auto pick = [&](std::array<uint64_t, 3> threads, std::array<uint32_t, 3> local) {
+        return native_pick_threadgroup_shape(threads.data(), local.data(), shape, out);
+    };
+    assert(pick({2117u, 2823u, 1u}, {256u, 4u, 1u}));
+    assert(out[0] == shape[0] && out[1] == shape[1] && out[2] == 1u);
+    assert(pick({37u, 13u, 5u}, {4u, 4u, 4u}));
+    assert(!pick({2117u, 2823u, 1u}, {shape[0], shape[1], 1u})); /* already that size */
+    assert(!pick({1u << 20, 1u, 1u}, {1024u, 1u, 1u}));          /* one row: nothing to gain */
+    assert(!pick({0u, 8u, 1u}, {64u, 1u, 1u}));
+    assert(!pick({uint64_t{1} << 32, 8u, 1u}, {64u, 1u, 1u}));
+    assert(!pick({64u, 1u << 20, 1u}, {64u, 16u, 1u}));          /* more groups than the hardware counts */
+    assert(!pick({64u, 8u, 70000u}, {64u, 8u, 4u}));
+}
+
 } // namespace
 
 int main() {
+    test_threadgroup_shape();
     test_compute_image_table();
     test_compute_tensor_bindings();
     test_library_classification();
@@ -749,6 +785,6 @@ int main() {
     test_cross_queue_resource_writer_tracking();
     test_compute_gl2_barrier_policy();
     test_inline_commit_and_shared_write_detection();
-    std::printf("test_native_m5_objc_state: PASS (all 12 pure-state/bounds suites)\n");
+    std::printf("test_native_m5_objc_state: PASS (all 13 pure-state/bounds suites)\n");
     return 0;
 }

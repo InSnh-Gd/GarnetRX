@@ -332,6 +332,7 @@ struct gm_aco_compiled_shader {
     uint32_t tidig_comp_cnt = 2u;
     bool uses_buffer_lengths = false;
     bool uses_grid_tiles = false;
+    bool partition_oblivious = false;
     bool folded_indirect_grid = false;
     uint32_t lowered_workgroup_size[3] = {0, 0, 0};
     bool uses_tier2_heap = false;

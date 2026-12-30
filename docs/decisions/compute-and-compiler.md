@@ -422,6 +422,38 @@ Live RX 9060 XT compute profiling identified four runtime synchronization and di
 ### Consequences
 - Measured live on RX 9060 XT: UMQ IB-end barrier elision reduced `host_barriers` by **`-39.9%`** (`29,058 -> 17,470`), the `untrackedImages` fix eliminated **`100%`** of false `hazard_track_override = 0` command buffers (`244 -> 0`), and pure-native NHWC Conv2D WMMA sustained **`12.69–12.98 TFLOP/s`** CNN FP32 (`max_err = 4.3e-5`) with zero faults (`IRQFaults = 0`).
 
+## 18. Own Threadgroup Size for Kernels That Cannot See It
+
+- **Status**: Accepted, measured on RX 9060 XT
+- **Date**: 2026-12-30
+- **Repos**: `Garnet` (`gm_native_threadgroup_shape.h`, `gm_native_objc_encoders.mm`), `NativeMetal-AMD` (`gm_mesa_aco_target_partial.cpp`)
+
+### Context
+Many image kernels only read their position in the grid, so their result does not depend on the threadgroup size. Programs still pick sizes such as 256x4 or 1024x1, some of them after timing a few candidates. On linear buffers the size changed the run time by 10 to 40 %.
+
+### Decision
+- The compiler reports `partition_oblivious` for a kernel that uses no threadgroup memory, barrier, subgroup operation, or ID that depends on the size.
+- Such a kernel runs as 64x1 threadgroups on 2D and 3D grids. Pipelines and encoders keep reporting the size that the program chose.
+- 1D grids, `[[stage_in]]`, imageblocks, threadgroup offsets, and dynamic threadgroup memory keep the caller's size.
+- `GARNET_THREADGROUP_SHAPE=0` keeps the caller's size and `WxH` tries another one.
+
+One run per setting, average dispatch time:
+
+| Kernel type | Caller's size | 64x1 | 128x1 |
+|---|---|---|---|
+| Vertical convolution, buffers | 359 us | 276 us | 272 us |
+| Grayscale blur, buffers | 465 us | 408 us | 409 us |
+| Separable filter, textures | 749 us | 468 us | 475 us |
+| Transpose, buffers | 22.6 us | 27.1 us | 27.5 us |
+| Small pixel conversion, textures | 26.9 us | 34.9 us | 38.7 us |
+
+### Trade-offs
+- Transposes and a few small texture kernels prefer square groups and lose 20 to 30 %, which is 5 to 8 us per dispatch here.
+- 64x1 and 128x1 perform the same overall. 64x1 is one full wave and leaves fewer threads idle on narrow grids.
+
+### Rejected
+- **8x8 for every kernel**: blurs on buffers ran two to three times slower.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
@@ -437,3 +469,4 @@ Live RX 9060 XT compute profiling identified four runtime synchronization and di
 - `2026-12-23`: Added Decision 15 on direct and indirect dispatches above the 16-bit workgroup ID, and recorded the RX 9060 XT run of Decision 14.
 - `2026-12-29`: Added Decision 16 recording the pure-native `MPSMatrixMultiplication` FP32 SGEMM / GFX12 WMMA fast path (`9.51` FP32 / `54.62` FP16 / `12.94` CNN FP32 TFLOP/s on RX 9060 XT), pre-scratch private-array unrolling, and disproven Wave32 / Shared-VRAM / PM4 hypotheses.
 - `2026-12-29`: Added Decision 17 recording UMQ IB-end `GL2_WB` elision (`-39.9%` host barriers), `GARNET_NATIVE_LAZY_START_GL2=0` & `GARNET_COMPUTE_INTERLEAVE=64` hardware verdicts, post-NIR `NativeKernelBindings` hazard narrowing, non-image `imageTableVA` hazard fix (`244 -> 0` false overrides), and NHWC Conv2D WMMA defaults.
+- `2026-12-30`: Added Decision 18 on 64x1 threadgroups for kernels whose result does not depend on the threadgroup size.
