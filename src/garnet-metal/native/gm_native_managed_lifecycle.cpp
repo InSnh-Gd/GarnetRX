@@ -344,6 +344,22 @@ bool NativeManagedBufferState::plan_readback_ranges(bool force_full,
     return true;
 }
 
+bool NativeManagedBufferState::take_readback_ranges(bool force_full,
+                                                    const DirtyRange *extra_ranges,
+                                                    uint32_t extra_count,
+                                                    DirtyRange *out_ranges,
+                                                    uint32_t out_capacity,
+                                                    uint32_t &out_count) {
+    if (!plan_readback_ranges(force_full, extra_ranges, extra_count,
+                              out_ranges, out_capacity, out_count)) {
+        return false;
+    }
+    gpu_written = false;
+    gpu_dirty_full = false;
+    gpu_dirty_range_count = 0u;
+    return true;
+}
+
 bool NativeManagedBufferState::should_demote_vram(uint32_t vram_used_pct,
                                                   bool in_demotion_wave) const {
     /* A pending GPU writer owns the Private copy until readback/retirement. */

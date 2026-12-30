@@ -34,7 +34,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Added an unprivileged read-only telemetry user client (`'GRTM'`), versioned `libgarnetctl` C ABI + `SMAppService` privileged XPC helper daemon, a hideable menu bar HUD with foreground-app SMU profile switching, `garnet://` URL routing, `garnetctl telemetry --json`, and a per-app `GARNET_MPS_FP32_MODE=exact` toggle.
 - Added unprivileged read-only per-queue MES UMQ snapshot diagnostics (`kGarnetUcGetUmqSnapshot = 30`, `RDNA4_UC_ABI_MINOR = 2`, `'GRTM'` allowlist) exposed via `garnettest umqstat` and `garnetctl umq-status [--json]`.
 - Tracked per-buffer GPU dirty ranges for Managed `synchronizeResource:` readbacks (failing closed to full readback for render, indirect, pointer/heap, texture-view, and unknown-write paths) and fused `<= 2 MiB` Managed dual-copy uploads/readbacks inline into adjacent Compute UMQ command buffers (honoring `GARNET_NATIVE_COMPUTE_BLIT=0` and explicit threshold overrides).
-- Migrated unexposed `>= 1.5 MiB` `MTLStorageModeShared` VRAM readback destinations (from Private/Managed/Texture blits) to `HOST_CACHED` GTT before their CPU pointer or GPU address is ever exposed (`GARNET_SHARED_READBACK_GTT=0` disables).
+- Migrated unexposed `>= 64 KiB` `MTLStorageModeShared` VRAM readback destinations (from Private/Managed/Texture blits) to `HOST_CACHED` GTT before their CPU pointer or GPU address is ever exposed (`GARNET_SHARED_READBACK_GTT=0` disables).
 - Split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD macOS x86_64 CPUs and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.
 
 ## [0.3.2] - 2026-12-29

@@ -1832,37 +1832,44 @@ static bool probe_host_range_readonly(const void *ptr,
     return YES;
 }
 
-- (BOOL)gmResolveManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
-                           forceFull:(BOOL)forceFull
-                         extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
-                          extraCount:(uint32_t)extraCount {
+- (BOOL)gmTakeManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
+                        forceFull:(BOOL)forceFull
+                      extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
+                       extraCount:(uint32_t)extraCount
+                        outRanges:(gm::native::NativeManagedBufferState::DirtyRange *)outRanges
+                         outCount:(uint32_t *)outCount {
     std::lock_guard<std::mutex> lock(_managedMu);
-    if (!outCopies || !_managedState.vram_resident || _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull)
+    if (outCount) *outCount = 0u;
+    if (!outCopies || !outRanges || !outCount || !_managedState.vram_resident ||
+        _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull)
         return NO;
-    gm::native::NativeManagedBufferState::DirtyRange ranges[gm::native::kManagedMaxDirtyRanges] = {};
     uint32_t count = 0u;
-    if (!_managedState.plan_readback_ranges(forceFull ? true : false, extraRanges, extraCount,
-                                            ranges, gm::native::kManagedMaxDirtyRanges, count))
+    if (!_managedState.take_readback_ranges(forceFull ? true : false, extraRanges, extraCount,
+                                            outRanges, gm::native::kManagedMaxDirtyRanges, count))
         return NO;
     for (uint32_t i = 0u; i < count; ++i) {
         gm::native::mtl::BlitCopyItem item;
         item.srcBuf = self;
         item.dstBuf = self;
-        item.srcVA = _vramBo.gpu_va + ranges[i].offset;
-        item.dstVA = _bo.gpu_va + ranges[i].offset;
-        item.size = ranges[i].length;
+        item.srcVA = _vramBo.gpu_va + outRanges[i].offset;
+        item.dstVA = _bo.gpu_va + outRanges[i].offset;
+        item.size = outRanges[i].length;
         item.managedCopy = gm::native::mtl::ManagedCopyKind::Readback;
         item.managedCopyLast = (i + 1u == count);
         outCopies->push_back(item);
     }
+    *outCount = count;
     gm::native::mtl::NativeResProfileCounters::instance().managed_gpu_readbacks.fetch_add(
         1ull, std::memory_order_relaxed);
     return YES;
 }
 
-- (BOOL)gmConsumeManagedReadback {
+- (void)gmRestoreManagedReadbackRanges:(const gm::native::NativeManagedBufferState::DirtyRange *)ranges
+                                 count:(uint32_t)count {
     std::lock_guard<std::mutex> lock(_managedMu);
-    return _managedState.consume_readback_needed() ? YES : NO;
+    if (_managedState.dual_copy_enabled) {
+        _managedState.restore_readback_ranges(ranges, count);
+    }
 }
 
 - (BOOL)gmIsPrivate {

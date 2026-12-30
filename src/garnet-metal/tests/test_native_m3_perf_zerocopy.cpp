@@ -2894,6 +2894,36 @@ static void test_managed_gpu_dirty_range_readback() {
     st.restore_readback_ranges(&dummy, kManagedMaxDirtyRanges + 1u);
     CHECK(st.gpu_written && st.gpu_dirty_full,
           "GpuDirtyRange: restore overflow fails closed to full buffer");
+
+    /* Two-queue race regression: Q1 atomically takes [16K, 4K) via take_readback_ranges;
+     * Q2 concurrently writes disjoint [32M, 4K) AND overlapping [16K, 4K). Q1's take
+     * never clears Q2's subsequent writes, and Q1 failure restores Q1's range without
+     * losing Q2's range. */
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt), "GpuDirtyRange: clear before 2-queue race test");
+    st.record_gpu_dirty_range(16384ull, 4096ull);
+    NativeManagedBufferState::DirtyRange q1_taken[kManagedMaxDirtyRanges] = {};
+    uint32_t q1_cnt = 0u;
+    CHECK(st.take_readback_ranges(false, nullptr, 0u, q1_taken, kManagedMaxDirtyRanges, q1_cnt) &&
+              q1_cnt == 1u && q1_taken[0].offset == 16384ull && q1_taken[0].length == 4096ull,
+          "GpuDirtyRange: Q1 atomically takes its 4 KiB dirty range");
+    CHECK(!st.gpu_written && st.gpu_dirty_range_count == 0u,
+          "GpuDirtyRange: Q1 take clears only prior dirty state");
+    /* Q2 concurrently writes disjoint [32M, 4K) while Q1 has not yet submitted. */
+    st.record_gpu_dirty_range(32ull << 20, 4096ull);
+    CHECK(st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == 1u &&
+              st.gpu_dirty_ranges[0].offset == (32ull << 20),
+          "GpuDirtyRange: Q2 disjoint write survives after Q1 atomic take");
+    /* Q1 fails before submit and restores q1_taken -> merges with Q2's range cleanly. */
+    st.restore_readback_ranges(q1_taken, q1_cnt);
+    CHECK(st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == 2u &&
+              st.gpu_dirty_ranges[0].offset == 16384ull &&
+              st.gpu_dirty_ranges[1].offset == (32ull << 20),
+          "GpuDirtyRange: Q1 failure restore merges cleanly without dropping Q2 range");
+    /* Cross-queue wait force_full=true takes full [0, kBufLen) even when clean. */
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt), "GpuDirtyRange: clear before force_full take");
+    CHECK(st.take_readback_ranges(true, nullptr, 0u, q1_taken, kManagedMaxDirtyRanges, q1_cnt) &&
+              q1_cnt == 1u && q1_taken[0].offset == 0ull && q1_taken[0].length == kBufLen,
+          "GpuDirtyRange: cross-queue wait force_full takes full buffer even when clean");
 }
 
 static void test_shared_readback_gtt_migration_policy() {
@@ -2901,7 +2931,7 @@ static void test_shared_readback_gtt_migration_policy() {
     base.is_window_server = false;
     base.storage_mode = StorageMode::Shared;
     base.bo_is_vram = true;
-    base.length_bytes = kSharedReadbackGttMinBytes; /* exact 1.5 MiB */
+    base.length_bytes = kSharedReadbackGttMinBytes; /* exact 64 KiB */
     base.env_override = nullptr;
     base.contents_exposed = false;
     base.gpu_va_bound = false;
@@ -2914,24 +2944,25 @@ static void test_shared_readback_gtt_migration_policy() {
     base.dst_offset = 0ull;
     base.copy_size = kSharedReadbackGttMinBytes;
 
-    CHECK(kSharedReadbackGttMinBytes == 1572864ull, "SharedReadbackGtt: threshold is 1.5 MiB");
+    CHECK(kSharedReadbackGttMinBytes == 65536ull, "SharedReadbackGtt: threshold is 64 KiB");
     CHECK(plan_shared_readback_gtt_migration(base),
-          "SharedReadbackGtt: eligible >= 1.5 MiB unexposed Shared VRAM buffer migrates");
+          "SharedReadbackGtt: eligible >= 64 KiB unexposed Shared VRAM buffer migrates");
 
-    /* Partial copy into uninitialized buffer is allowed. */
+    /* Partial copy into uninitialized buffer (including 1 MiB) is allowed. */
     {
         auto p = base;
+        p.length_bytes = 1024ull * 1024ull;
         p.dst_offset = 4096ull;
         p.copy_size = 65536ull;
         CHECK(plan_shared_readback_gtt_migration(p),
-              "SharedReadbackGtt: partial blit into uninitialized buffer migrates");
+              "SharedReadbackGtt: partial blit into uninitialized 1 MiB buffer migrates");
     }
-    /* Size threshold boundary: < 1.5 MiB rejected. */
+    /* Size threshold boundary: < 64 KiB rejected (already allocated in GTT). */
     {
         auto p = base;
         p.length_bytes = kSharedReadbackGttMinBytes - 1ull;
         p.copy_size = p.length_bytes;
-        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: < 1.5 MiB stays in VRAM");
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: < 64 KiB stays below threshold");
     }
     /* WindowServer & kill-switch =0 rejected; =1 accepted. */
     {

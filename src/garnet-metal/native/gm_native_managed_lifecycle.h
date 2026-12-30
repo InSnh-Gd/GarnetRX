@@ -233,6 +233,14 @@ struct NativeManagedBufferState {
                               DirtyRange *out_ranges,
                               uint32_t out_capacity,
                               uint32_t &out_count) const;
+    /* Atomically plan and consume current GPU-dirty ranges under the buffer mutex so
+     * concurrent writes from another queue after this point are never cleared. */
+    bool take_readback_ranges(bool force_full,
+                              const DirtyRange *extra_ranges,
+                              uint32_t extra_count,
+                              DirtyRange *out_ranges,
+                              uint32_t out_capacity,
+                              uint32_t &out_count);
 
     /* Hysteresis-guarded demotion check (ALWAYS false when BDA-pinned, even at 99% VRAM). */
     bool should_demote_vram(uint32_t vram_used_pct, bool in_demotion_wave) const;

@@ -603,7 +603,7 @@ enum class HeapType : uint8_t {
 };
 
 inline constexpr const char *kSharedReadbackGttEnvVar   = "GARNET_SHARED_READBACK_GTT";
-inline constexpr uint64_t    kSharedReadbackGttMinBytes = 1536ull * 1024ull; /* 1.5 MiB */
+inline constexpr uint64_t    kSharedReadbackGttMinBytes = 64ull * 1024ull; /* 64 KiB */
 
 struct SharedReadbackGttPlanInput {
     bool        is_window_server   = false;
@@ -623,9 +623,9 @@ struct SharedReadbackGttPlanInput {
     uint64_t    copy_size          = 0ull;
 };
 
-/* Decide whether a large (>= 1.5 MiB) Shared VRAM buffer proven to be a blit
- * readback destination from Private/Managed/Texture may safely migrate to
- * HOST_CACHED GTT before its CPU pointer or GPU VA has ever been exposed.
+/* Decide whether a Shared VRAM buffer (>= 64 KiB) proven to be a blit readback
+ * destination from Private/Managed/Texture may safely migrate to HOST_CACHED GTT
+ * before its CPU pointer or GPU VA has ever been exposed.
  * Default-ON for non-WindowServer processes; GARNET_SHARED_READBACK_GTT=0 disables. */
 inline bool plan_shared_readback_gtt_migration(const SharedReadbackGttPlanInput &in) {
     if (in.env_override && in.env_override[0] == '0' && in.env_override[1] == '\0')

@@ -252,12 +252,15 @@ struct ManagedUploadGpuWait {
                              gpuWait:(gm::native::mtl::ManagedUploadGpuWait * _Nullable)gpuWait
                            timeoutNS:(uint64_t)timeoutNS
                                error:(NSError * _Nullable * _Nullable)error;
-/* Emits 1..N coalesced dirty-range readback copies back to the CPU side. NO when nothing was written. */
-- (BOOL)gmResolveManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
-                           forceFull:(BOOL)forceFull
-                         extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
-                          extraCount:(uint32_t)extraCount;
-- (BOOL)gmConsumeManagedReadback;
+/* Atomically takes 1..N coalesced dirty-range readback copies back to the CPU side. NO when nothing was written. */
+- (BOOL)gmTakeManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
+                        forceFull:(BOOL)forceFull
+                      extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
+                       extraCount:(uint32_t)extraCount
+                        outRanges:(gm::native::NativeManagedBufferState::DirtyRange *)outRanges
+                         outCount:(uint32_t *)outCount;
+- (void)gmRestoreManagedReadbackRanges:(const gm::native::NativeManagedBufferState::DirtyRange *)ranges
+                                 count:(uint32_t)count;
 @end
 
 NS_ASSUME_NONNULL_END

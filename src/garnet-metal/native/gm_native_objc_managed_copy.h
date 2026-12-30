@@ -33,12 +33,56 @@ public:
     ManagedCopyGuard &operator=(const ManagedCopyGuard &) = delete;
     ~ManagedCopyGuard() {
         for (const auto &e : open_) {
-            if (e.second == ManagedCopyKind::Upload) [e.first gmAbandonManagedUpload];
-            else [e.first gmMarkManagedGpuWritten];
+            if (e.kind == ManagedCopyKind::Upload) [e.buf gmAbandonManagedUpload];
+            else if (e.rangeCount > 0u) [e.buf gmRestoreManagedReadbackRanges:e.ranges.data() count:e.rangeCount];
+            else [e.buf gmMarkManagedGpuWritten];
         }
     }
 
-    void opened(GarnetNativeBuffer *buf, ManagedCopyKind kind) { open_.emplace_back(buf, kind); }
+    void opened(GarnetNativeBuffer *buf, ManagedCopyKind kind) {
+        OpenEntry entry{};
+        entry.buf = buf;
+        entry.kind = kind;
+        open_.push_back(entry);
+    }
+
+    void openedReadback(GarnetNativeBuffer *buf,
+                        const NativeManagedBufferState::DirtyRange *ranges,
+                        uint32_t count) {
+        OpenEntry entry{};
+        entry.buf = buf;
+        entry.kind = ManagedCopyKind::Readback;
+        entry.rangeCount = std::min<uint32_t>(count, kManagedMaxDirtyRanges);
+        for (uint32_t i = 0u; i < entry.rangeCount; ++i) entry.ranges[i] = ranges[i];
+        open_.push_back(entry);
+        const void *key = (__bridge const void *)buf;
+        for (auto &p : pendingReadbacks_) {
+            if (p.first == key) {
+                ++p.second;
+                return;
+            }
+        }
+        pendingReadbacks_.emplace_back(key, 1u);
+    }
+
+    bool hasPendingReadback(GarnetNativeBuffer * _Nullable buf) const {
+        if (!buf) return false;
+        const void *key = (__bridge const void *)buf;
+        for (const auto &p : pendingReadbacks_)
+            if (p.first == key) return p.second > 0u;
+        return false;
+    }
+
+    void consumePendingReadback(GarnetNativeBuffer * _Nullable buf) {
+        if (!buf) return;
+        const void *key = (__bridge const void *)buf;
+        for (auto &p : pendingReadbacks_) {
+            if (p.first == key && p.second > 0u) {
+                --p.second;
+                return;
+            }
+        }
+    }
 
     /* Some upload is for a buffer that other queues use too: the copies have to signal the timeline. */
     bool wantsSignal() const { return wantsSignal_; }
@@ -64,10 +108,17 @@ private:
         uint64_t timelineValue = 0ull;
     };
 
+    struct OpenEntry {
+        GarnetNativeBuffer *buf = nil;
+        ManagedCopyKind kind = ManagedCopyKind::None;
+        std::array<NativeManagedBufferState::DirtyRange, kManagedMaxDirtyRanges> ranges = {};
+        uint32_t rangeCount = 0u;
+    };
+
     void close(GarnetNativeBuffer * _Nullable buf, ManagedCopyKind kind, const Published &p) {
         if (!buf || kind == ManagedCopyKind::None) return;
-        const auto it = std::find_if(open_.begin(), open_.end(), [&](const auto &e) {
-            return e.first == buf && e.second == kind;
+        const auto it = std::find_if(open_.begin(), open_.end(), [&](const OpenEntry &e) {
+            return e.buf == buf && e.kind == kind;
         });
         if (it == open_.end()) return;
         if (kind == ManagedCopyKind::Upload)
@@ -78,7 +129,8 @@ private:
         open_.erase(it);
     }
 
-    std::vector<std::pair<GarnetNativeBuffer *, ManagedCopyKind>> open_;
+    std::vector<OpenEntry> open_;
+    std::vector<std::pair<const void *, uint32_t>> pendingReadbacks_;
     std::vector<std::shared_ptr<NativeTimelineEvent>> timelines_; /* of waits handed to the GPU */
     bool wantsSignal_ = false;
 };
@@ -188,6 +240,12 @@ inline NSError * _Nullable sync_managed_buffers_for_batch(
                           const NativeManagedBufferState::DirtyRange * _Nullable ranges,
                           uint32_t rangeCount) -> NSError * {
         if (!buf || ![buf gmIsManagedDualCopy]) return nil;
+        /* A later same-CB Readback already took and merged this write (with ManagedCopyGuard
+         * restoring it on submit failure); skipping re-dirty avoids stale residue without
+         * touching concurrent writes from other queues. */
+        if (mayWrite && guard.hasPendingReadback(buf)) {
+            return sync_managed_dual_copy_buf(buf, false, consumeGl2Inv, outNeedsGl2Inv);
+        }
         if (mayWrite && ranges && rangeCount > 0u) {
             if (NSError *e = sync_managed_dual_copy_buf(buf, false, consumeGl2Inv, outNeedsGl2Inv))
                 return e;
@@ -202,28 +260,28 @@ inline NSError * _Nullable sync_managed_buffers_for_batch(
     const auto syncFull = [&](GarnetNativeBuffer * _Nullable buf, bool mayWrite) {
         return sync(buf, mayWrite, nullptr, 0u);
     };
-    const auto readback = [&](GarnetNativeBuffer *buf) {
-        if ([buf gmConsumeManagedReadback]) guard.opened(buf, ManagedCopyKind::Readback);
-    };
     /* Only scan pre-submit retained resources (pointer/BDA/useResource:); ARC
-     * retention appended by earlier batches during submission was already synced. */
+     * retention appended by earlier batches during submission was already synced.
+     * Keep pointer-chased resources conservative (do not suppress marking). */
     const size_t retainedEnd = std::min(retainListCount, retainList.size());
     for (size_t i = retainListSynced; i < retainedEnd; ++i) {
         if (GarnetNativeBuffer *buf = managed_buffer(retainList[i]))
-            if (NSError *e = syncFull(buf, true)) return e;
+            if (NSError *e = sync_managed_dual_copy_buf(buf, true, consumeGl2Inv, outNeedsGl2Inv))
+                return e;
     }
     if (consumeGl2Inv) retainListSynced = retainedEnd;
     ManagedUseMemo memo;
     for (const auto &d : b.dispatches) {
         if (d.managedCopy == ManagedCopyKind::Readback) {
-            readback(d.managedBuf);
+            if (d.managedCopyLast) guard.consumePendingReadback(d.managedBuf);
             memo.clear();
         }
         if (d.managedCopy != ManagedCopyKind::None) continue;
         if (NSError *e = for_each_managed_buffer(d, memo, sync)) return e;
     }
     for (const auto &c : b.copies) {
-        if (c.managedCopy == ManagedCopyKind::Readback) readback(c.srcBuf);
+        if (c.managedCopy == ManagedCopyKind::Readback && c.managedCopyLast)
+            guard.consumePendingReadback(c.srcBuf);
         if (c.managedCopy != ManagedCopyKind::None) continue;
         if (NSError *e = syncFull(c.srcBuf, false)) return e;
         if (GarnetNativeBuffer *dst = managed_buffer(c.dstBuf)) {
@@ -408,12 +466,21 @@ inline NSError * _Nullable resolve_managed_copies(
                 const NativeManagedBufferState::DirtyRange *extraPtr =
                     (!forceFull && it != written.end() && it->count > 0u) ? it->ranges.data() : nullptr;
                 const uint32_t extraCnt = extraPtr ? it->count : 0u;
-                (void)[buf gmResolveManagedReadbackInto:&kept forceFull:(forceFull ? YES : NO)
-                                            extraRanges:extraPtr extraCount:extraCnt];
+                std::array<NativeManagedBufferState::DirtyRange, kManagedMaxDirtyRanges> taken = {};
+                uint32_t takenCnt = 0u;
+                if ([buf gmTakeManagedReadbackInto:&kept forceFull:(forceFull ? YES : NO)
+                                       extraRanges:extraPtr extraCount:extraCnt
+                                         outRanges:taken.data() outCount:&takenCnt] &&
+                    takenCnt > 0u) {
+                    guard.openedReadback(buf, taken.data(), takenCnt);
+                }
                 if (it != written.end()) written.erase(it);
             }
             batch.copies = std::move(kept);
-            if (batch.kind == ExecBatchKind::External || batch.kind == ExecBatchKind::AsyncWork)
+            /* Cross-queue waits may synchronize writes from another queue not yet recorded
+             * in this buffer's dirty list; fail closed to full-buffer readback after them. */
+            if (batch.kind == ExecBatchKind::External || batch.kind == ExecBatchKind::AsyncWork ||
+                batch.kind == ExecBatchKind::WaitEvent || batch.kind == ExecBatchKind::WaitFence)
                 unknownWrites = true;
         }
         if (!uploads.empty()) {
