@@ -719,6 +719,7 @@ struct NativeBo {
     bool      cpu_mapped    = false;
     bool      zeroed        = false;
     bool      has_gfx12_dcc = false;
+    uint64_t  zero_seq      = 0; /* a GPU clear that writes this BO; 0 when none is running */
 };
 
 /*
@@ -738,6 +739,10 @@ struct NativeMemBackendOps {
     void (*free_bo)(void *ctx, NativeBo *bo) = nullptr;
     /* Zero the entire BO contents (CPU memset for mapped BOs or GPU SDMA/compute clear). */
     bool (*zero_bo)(void *ctx, NativeBo *bo) = nullptr;
+    /* Optional: clear BOs without a CPU mapping on the GPU and return at once. zero_done() tells
+     * whether the clear with that number has finished; with wait it waits for it first. */
+    bool (*zero_bos_async)(void *ctx, const std::vector<NativeBo> &bos, uint64_t *out_seq) = nullptr;
+    bool (*zero_done)(void *ctx, uint64_t seq, bool wait) = nullptr;
     void *ctx = nullptr;
 };
 
@@ -759,6 +764,7 @@ struct RecyclePoolStats {
     uint64_t cap_evictions      = 0;
     uint64_t idle_evictions      = 0;
     uint64_t direct_frees       = 0;
+    uint64_t async_zeroes       = 0;
 };
 
 /*
@@ -787,7 +793,8 @@ public:
     /*
      * Acquire a BO of at least size_bytes matching domain, vm_flags, and cpu_map.
      * Reuses a bucketed BO when available; zeroes before returning across different
-     * owner_id values or when require_zeroed is true.
+     * owner_id values or when require_zeroed is true. With zero_bos_async it never waits for
+     * that clear: it starts one for the dirty BOs of the bucket and takes a clean or a new BO.
      */
     bool acquire(uint64_t size_bytes,
                  uint64_t alignment,
@@ -840,6 +847,8 @@ private:
                              uint64_t target_free_bytes,
                              std::vector<NativeBo> &out_victims);
     void destroy_bo(NativeBo &bo);
+    /* Notes which GPU clears of a bucket finished and starts one for its dirty BOs. */
+    void zero_bucket_async(std::deque<Entry> &q);
 
     NativeMemBackendOps ops_;
     uint64_t vram_cap_bytes_ = kDefaultVramRecycleCap;

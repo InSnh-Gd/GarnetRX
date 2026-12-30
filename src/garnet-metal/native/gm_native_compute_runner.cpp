@@ -51,6 +51,7 @@ namespace {
 [[maybe_unused]] constexpr uint32_t kNumWorkgroupsOffsetInSlot = 416u;
 [[maybe_unused]] constexpr uint64_t kAcdSeqRingUmq = 1ull << 59; /* Matches ac_darwin_umq.h ACD_SEQ_RING_UMQ */
 [[maybe_unused]] constexpr uint64_t kShutdownDrainTimeoutNs = 2000000000ull;
+[[maybe_unused]] constexpr uint64_t kPoolZeroTimeoutNs = 5000000000ull;
 #ifdef HAVE_AMDGPU_DARWIN
 extern "C" struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *dev, uint32_t *abi_minor);
 extern "C" uint64_t ac_drm_darwin_peek_retired_seqno(struct ac_drm_device *dev, uint32_t hw_ip_type);
@@ -426,6 +427,23 @@ bool NativeComputeRunner::init(std::string &out_error) {
             /* Use Compute buffer_fill so desktop BO zeroing never consumes OS-wide SDMA slots. */
             const NativeSubmitResult sr = self->run_compute_const_fills({fill});
             return sr.ok;
+        };
+        pool_ops.zero_bos_async = [](void *ctx, const std::vector<NativeBo> &bos, uint64_t *out_seq) -> bool {
+            std::vector<NativeSdmaFillSpec> fills;
+            fills.reserve(bos.size());
+            for (const NativeBo &bo : bos) {
+                NativeSdmaFillSpec fill{};
+                fill.dst_va = bo.gpu_va;
+                fill.byte_count = bo.size;
+                fills.push_back(fill);
+            }
+            auto *self = static_cast<NativeComputeRunner *>(ctx);
+            return self->run_compute_buffer_fills(fills, kPoolZeroTimeoutNs, out_seq).ok;
+        };
+        pool_ops.zero_done = [](void *ctx, uint64_t seq, bool wait) -> bool {
+            auto *self = static_cast<NativeComputeRunner *>(ctx);
+            std::string err;
+            return self->is_seq_retired(seq) || (wait && self->wait_seqno(seq, kPoolZeroTimeoutNs, err));
         };
         impl_->recycle_pool = std::make_unique<PureVramRecyclePool>(
             pool_ops, default_vram_recycle_cap(native_process_is_window_server()),

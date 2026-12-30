@@ -374,6 +374,75 @@ static int test_memory_bar_recycle_and_heap() {
                   got.size == size && dcc_pool.stats().vram_cached_bytes == cached - size);
             dcc_pool.recycle(got);
         }
+        /* Dirty memory is cleared in the background: an allocation never waits for it, never gets
+         * memory whose clear has not finished, and a BO is freed only after its clear. */
+        {
+            struct AsyncCtx {
+                MockMemBackend *inner;
+                PureVramRecyclePool *pool;
+                NativeBo reentrant;
+                std::vector<NativeBo> clearing;
+                uint64_t seq, done;
+                uint32_t waits;
+                bool fail;
+            } actx{&mock, nullptr, {}, {}, 0ull, 0ull, 0u, false};
+            NativeMemBackendOps aops{};
+            aops.ctx = &actx;
+            aops.alloc_bo = [](void *c, uint64_t sz, uint64_t al, MemDomain dom, uint64_t vm, bool map,
+                               NativeBo *out, std::string *e) {
+                auto *a = static_cast<AsyncCtx *>(c);
+                if (!a->inner->ops().alloc_bo(a->inner, sz, al, dom, vm, map, out, e)) return false;
+                out->zeroed = true;
+                return true;
+            };
+            aops.free_bo = [](void *c, NativeBo *bo) {
+                auto *a = static_cast<AsyncCtx *>(c);
+                a->inner->ops().free_bo(a->inner, bo);
+            };
+            aops.zero_bos_async = [](void *c, const std::vector<NativeBo> &bos, uint64_t *seq) {
+                auto *a = static_cast<AsyncCtx *>(c);
+                if (a->reentrant.gpu_va) a->pool->recycle(a->reentrant); /* a submit frees retired buffers */
+                if (a->fail) return false;
+                a->clearing.insert(a->clearing.end(), bos.begin(), bos.end());
+                *seq = ++a->seq;
+                return true;
+            };
+            aops.zero_done = [](void *c, uint64_t seq, bool wait) {
+                auto *a = static_cast<AsyncCtx *>(c);
+                if (seq > a->done && wait) { a->waits++; a->done = seq; }
+                return seq <= a->done;
+            };
+            const uint64_t kb64 = 64ull * 1024ull;
+            PureVramRecyclePool pool(aops, 2ull * kb64, kb64);
+            actx.pool = &pool;
+            NativeBo a{}, b{}, c{};
+            std::string aerr;
+            auto get = [&](NativeBo &bo) {
+                bool hit = false;
+                CHECK(pool.acquire(kb64, kPageBytes, MemDomain::Vram, vram_vm, false, 1u, true, bo, &hit, aerr));
+                CHECK(bo.zeroed && bo.zero_seq == 0ull);
+                return hit;
+            };
+            CHECK(!get(a) && !get(b));
+            const uint64_t va = a.gpu_va;
+            pool.recycle(a);
+            CHECK(!get(c) && actx.seq == 1ull && actx.clearing.size() == 1u && actx.clearing[0].gpu_va == va);
+            CHECK(!get(a) && actx.seq == 1ull && actx.waits == 0u); /* still being cleared */
+            actx.done = 1ull;
+            NativeBo hit{};
+            CHECK(get(hit) && hit.gpu_va == va && actx.waits == 0u && pool.stats().async_zeroes == 1u);
+
+            actx.fail = true; /* no clear was started: the BO stays dirty and is not handed out */
+            pool.recycle(hit);
+            CHECK(!get(hit) && hit.gpu_va != va && pool.stats().async_zeroes == 1u);
+            actx.fail = false;
+            actx.reentrant = b;
+            NativeBo d{};
+            CHECK(!get(d) && actx.seq == 2ull && pool.stats().vram_cached_bytes == 2ull * kb64);
+            pool.recycle(c); /* over the cap: evicts the oldest BO, which the GPU still clears */
+            CHECK(actx.waits == 1u && pool.stats().cap_evictions == 1u);
+            for (NativeBo *bo : {&a, &hit, &d}) aops.free_bo(&actx, bo);
+        }
         NativeBo idle_bo = {};
         CHECK(idle_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
                                 false, 1u, false, idle_bo, &reused, err));

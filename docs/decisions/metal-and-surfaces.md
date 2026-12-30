@@ -265,6 +265,13 @@ The linear `RGBA16Float` backing covers sampling, filtering, blending, render ta
 1. Add `GM_COLOR_FMT_BGR10_XR{,_SRGB}` / `GM_COLOR_FMT_BGRA10_XR{,_SRGB}` to `amd/compiler/gm_mesa_gfx_bridge.h` and emit NIR epilogue pack math (`clamp(round(oetf(rgb) * 510 + 384), 0, 1023)`) into raw `R32_UINT` / `R16G16B16A16_UINT` exports (disabling hardware CB blending or lowering via framebuffer fetch).
 2. Add a NIR texture-read/image-load lowering pass decoding `(u - 384) / 510` (+ signed-reflection sRGB EOTF) for raw packed XR10 descriptors, or dispatch internal compute pack/unpack shaders on `copyFromBuffer:toTexture:` / `copyFromTexture:toBuffer:`.
 
+## Clearing recycled Private buffers
+
+- **Decision**: An allocation starts a GPU clear for the dirty blocks of its size and returns at once with a clean block or a new one from the kernel. Those blocks are used after their clear has finished.
+- **Why**: The clear ran in the allocation and queued behind the work of other command queues. With compute work of 2.3 ms per command buffer an allocation took 6.5 ms (median), under the lock that every submit needs. It now takes 0.003 ms (median) and 0.1 ms (99th percentile).
+- **Cost**: The first allocations after a release take new memory instead of the block just released, within the limit of the pool.
+- **Alternative**: Clearing when a block is released. Rejected: a release can happen inside a submit, and memory that nobody asks for again would be cleared too.
+
 ## Compositor frame cost: merged passes, recycled layers, inline submits
 
 - **Status**: Accepted
@@ -284,6 +291,7 @@ WindowServer starts a frame only after the previous flip has latched. On a 5K di
 
 ## Change Log
 - `2026-12-30`: Added the compositor frame cost decision.
+- `2026-12-30`: Recycled Private buffers are cleared in the background.
 - `2026-12-30`: Turned on GFX12 primitive binning in the native backend with the selection rules of RADV.
 - `2026-12-30`: Replaced broken `'w30r'` -> PQ `BGR10A2Unorm` mis-mapping with accurate Apple XR10 (`BGRA10_XR` 552, `BGRA10_XR_sRGB` 553, `BGR10_XR` 554, `BGR10_XR_sRGB` 555) support backed by linear `RGBA16Float` on GFX12, XR10 <-> FP16 boundary transcoding, and pure-integer DisplayPipe fallback conversion.
 - `2026-12-26`: Documented native-first single-IB render-pass coalescing, full-stack SDMA 7.0 kernel timelines + 1 MiB Compute UMQ blit threshold, bounded `std::shared_ptr` `ioaccel_vram`/`host_import` caches with strict 256B GFX12 planar alignment, and `> 65,535` Y/Z direct/indirect compute dispatch support.

@@ -42,6 +42,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Fixed render passes that write memory from a pixel shader, or read textures through a heap or argument buffer, possibly running before the pass they depend on had finished.
 - Closing Show Desktop runs smoother on a 5K display, about 74 instead of 58 frames per second: WindowServer submits its work without changing threads, and copies, clears and frees less for each pass.
 - Fixed a texture made from a buffer with unaligned rows losing what the GPU wrote to it when a later pass of the same command buffer read it. Each such read also stalled for 0.2 seconds.
+- Creating a Private buffer while the GPU is busy no longer waits for the GPU. It took about 6 ms and held up every other thread of the program that used Metal; now it takes a few microseconds.
 - `garnetctl telemetry` reports video memory again instead of 0.
 - `garnet-shader-prewarm` now works when the installer runs it as root, and writes its cache.
 - Split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD macOS x86_64 CPUs and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.

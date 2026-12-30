@@ -348,11 +348,53 @@ uint32_t PureVramRecyclePool::bucket_index_for(uint64_t bucket_bytes) {
 }
 
 void PureVramRecyclePool::destroy_bo(NativeBo &bo) {
+    /* The GPU still writes this memory. If the clear never ends the memory is not given back. */
+    if (bo.zero_seq != 0ull && !ops_.zero_done(ops_.ctx, bo.zero_seq, true)) {
+        bo = {};
+        return;
+    }
     if (bo.gpu_va != 0ull || bo.bo_opaque != nullptr || bo.cpu != nullptr) {
         if (ops_.free_bo)
             ops_.free_bo(ops_.ctx, &bo);
     }
     bo = {};
+}
+
+void PureVramRecyclePool::zero_bucket_async(std::deque<Entry> &q) {
+    std::vector<Entry> dirty;
+    std::vector<NativeBo> bos;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto it = q.begin(); it != q.end();) {
+            NativeBo &bo = it->bo;
+            if (bo.zero_seq != 0ull && ops_.zero_done(ops_.ctx, bo.zero_seq, false)) {
+                bo.zero_seq = 0ull;
+                bo.zeroed = true;
+            }
+            if (bo.zeroed || bo.zero_seq != 0ull || bo.cpu || bo.has_gfx12_dcc) {
+                ++it;
+                continue;
+            }
+            vram_cached_bytes_ -= bo.size;
+            bos.push_back(bo);
+            dirty.push_back(*it);
+            it = q.erase(it);
+        }
+    }
+    if (dirty.empty())
+        return;
+    /* Submitting can free other buffers into this pool, so the lock is not held here. */
+    uint64_t seq = 0ull;
+    const bool started = ops_.zero_bos_async(ops_.ctx, bos, &seq) && seq != 0ull;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto &e : dirty) {
+        e.bo.zero_seq = started ? seq : 0ull;
+        vram_cached_bytes_ += e.bo.size;
+        q.push_back(e);
+    }
+    std::sort(q.begin(), q.end(), [](const Entry &x, const Entry &y) { return x.lru_seq < y.lru_seq; });
+    if (started)
+        stats_.async_zeroes += dirty.size();
 }
 
 bool PureVramRecyclePool::acquire(uint64_t size_bytes,
@@ -398,6 +440,11 @@ bool PureVramRecyclePool::acquire(uint64_t size_bytes,
             destroy_bo(victim);
     }
 
+    /* A GPU clear queues behind the work of other command queues, so do not wait for it here. */
+    const bool async_zero = ops_.zero_bos_async && ops_.zero_done && domain == MemDomain::Vram && !cpu_map;
+    if (async_zero && bidx < kNumBuckets)
+        zero_bucket_async(vram_buckets_[bidx]);
+
     /* Attempt to reuse from the matching size bucket (prefer same-owner first). */
     while (bidx < kNumBuckets) {
         NativeBo candidate = {};
@@ -411,7 +458,7 @@ bool PureVramRecyclePool::acquire(uint64_t size_bytes,
 
             for (auto it = q.begin(); it != q.end(); ++it) {
                 const NativeBo &b = it->bo;
-                if (b.domain == domain && !b.has_gfx12_dcc &&
+                if (b.domain == domain && !b.has_gfx12_dcc && (!async_zero || b.zeroed) &&
                     b.vm_flags == vm_flags &&
                     b.cpu_mapped == cpu_map &&
                     (b.gpu_va & (eff_align - 1ull)) == 0ull) {

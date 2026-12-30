@@ -1910,17 +1910,22 @@ int main() {
         r.free_buffer(p1);
         NativeBuffer p2{};
         check(r.alloc_private_buffer(65536ull, p2, err, 200ull), "RecyclePool: cross-owner Private VRAM owner 200");
-        check(g_fault.bo_alloc_seq == allocs_after_p1 &&
-                  g_fault.sdma_const_fill_submits == 0 &&
-                  r.recycle_pool_stats().cross_client_zeroes >= 1u,
-              "RecyclePool: cross-owner Private VRAM reuse runs Compute fill(0) with 0 SDMA submits");
+        check(g_fault.bo_alloc_seq == allocs_after_p1 + 1 && r.recycle_pool_stats().async_zeroes == 1u,
+              "RecyclePool: a dirty Private BO is cleared in the background and not handed out");
+        g_fault.peek_compute_seq = g_fault.last_submitted_seq;
+        NativeBuffer p2b{};
+        check(r.alloc_private_buffer(65536ull, p2b, err, 200ull) && g_fault.bo_alloc_seq == allocs_after_p1 + 1 &&
+                  g_fault.sdma_const_fill_submits == 0 && r.recycle_pool_stats().cross_client_hits >= 1u,
+              "RecyclePool: cross-owner Private VRAM reuse after Compute fill(0) with 0 SDMA submits");
+        r.free_buffer(p2b);
         r.free_buffer(p2);
-        /* Fail-closed: if Compute zeroing fails, pool destroys BO instead of leaking stale VRAM. */
+        /* Fail-closed: without a clear the memory stays in the pool instead of leaking stale VRAM. */
         g_fault.submit_ok = false;
         NativeBuffer p3{};
+        const int allocs_before_p3 = g_fault.bo_alloc_seq;
         check(r.alloc_private_buffer(65536ull, p3, err, 300ull) &&
-                  r.recycle_pool_stats().zero_fail_evicts >= 1u,
-              "RecyclePool: Compute zero failure evicts/destroys BO fail-closed");
+                  g_fault.bo_alloc_seq == allocs_before_p3 + 1 && r.recycle_pool_stats().async_zeroes == 1u,
+              "RecyclePool: a failed Compute clear never hands out the dirty BO");
         r.free_buffer(p3);
 
         /* Universal SDMA -> Compute fallback on -ENOMEM (-12) for fills & linear copies; -EINVAL fails closed. */
