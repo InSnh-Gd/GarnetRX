@@ -2752,7 +2752,49 @@ static void test_managed_use_memo() {
     CHECK(!wrong && memo.seen(&bufs[39]) == Use::Write, "ManagedUseMemo: a full table forgets, never mixes up");
 }
 
+static void test_wc_bar0_memcpy_helpers() {
+    const size_t k256K = kAmdDarwinWcMemcpyChunkBytes;
+    CHECK(k256K == 256u * 1024u, "WcBar0Memcpy: chunk size is 256 KiB");
+    const size_t kLens[] = {
+        0u, 1u, 7u, 63u, 64u, 79u,
+        k256K - 1u, k256K, k256K + 1u,
+        2u * k256K, 2u * k256K + 13u,
+    };
+    constexpr size_t kGuard = 32u;
+    constexpr size_t kMaxOff = 17u;
+    constexpr size_t kMaxLen = 2u * 256u * 1024u + 13u;
+    std::vector<uint8_t> src(kGuard + kMaxOff + kMaxLen + kGuard, 0u);
+    std::vector<uint8_t> dst(kGuard + kMaxOff + kMaxLen + kGuard, 0u);
+    for (size_t i = 0u; i < src.size(); ++i)
+        src[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    const size_t kOffsets[] = {0u, 1u, 7u, 15u, 16u};
+    bool all_ok = true;
+    for (size_t len : kLens) {
+        for (size_t off : kOffsets) {
+            if (len >= k256K && off != 0u && off != 7u) continue;
+            for (int mode = 0; mode < 3; ++mode) {
+                std::fill(dst.begin(), dst.end(), 0xA5u);
+                uint8_t *d = dst.data() + kGuard + off;
+                const uint8_t *s = src.data() + kGuard + off;
+                if (mode == 0) wc_bar0_memcpy_chunked(d, s, len, k256K);
+                else if (mode == 1) wc_bar0_memcpy(d, s, len);
+                else wc_bar0_read_memcpy(d, s, len);
+                for (size_t g = 0u; g < kGuard + off; ++g)
+                    if (dst[g] != 0xA5u) all_ok = false;
+                if (len > 0u && std::memcmp(d, s, len) != 0) all_ok = false;
+                for (size_t g = kGuard + off + len; g < dst.size(); ++g)
+                    if (dst[g] != 0xA5u) all_ok = false;
+            }
+        }
+    }
+    wc_bar0_memcpy_chunked(nullptr, src.data(), 64u, k256K);
+    wc_bar0_memcpy(dst.data(), nullptr, 64u);
+    wc_bar0_read_memcpy(nullptr, nullptr, 0u);
+    CHECK(all_ok, "WcBar0Memcpy: chunked write, wc_bar0_memcpy, and MOVNTDQA read preserve bytes and guards");
+}
+
 int main() {
+    test_wc_bar0_memcpy_helpers();
     test_managed_use_memo();
     test_enqueue_order();
     test_gpu_wait_progress();

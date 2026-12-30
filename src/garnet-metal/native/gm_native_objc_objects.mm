@@ -1022,7 +1022,12 @@ static bool probe_host_range_readonly(const void *ptr,
     }
 
     if (bytes && _bo.cpu) {
-        std::memcpy(_bo.cpu, bytes, length);
+        if (_bo.is_vram) {
+            gm::native::wc_bar0_memcpy(_bo.cpu, bytes, length);
+            gm::native::flush_write_combined_store_fence();
+        } else {
+            std::memcpy(_bo.cpu, bytes, length);
+        }
         if (dualCopyOn) {
             _managedState.record_cpu_dirty_range(0ull, static_cast<uint64_t>(length));
         }
@@ -1186,12 +1191,8 @@ static bool probe_host_range_readonly(const void *ptr,
             core->runner->count_client_resource(impBo);
         }
         if (promotedVram) {
-            std::memcpy(impBo.cpu, pointer, length);
-#if defined(__x86_64__) || defined(__i386__)
-            __asm__ __volatile__("sfence" ::: "memory");
-#else
-            std::atomic_thread_fence(std::memory_order_release);
-#endif
+            gm::native::wc_bar0_memcpy(impBo.cpu, pointer, length);
+            gm::native::flush_write_combined_store_fence();
         }
         _core = std::move(core);
         if (_core) {
@@ -1573,9 +1574,9 @@ static bool probe_host_range_readonly(const void *ptr,
     }
     if (useWcFastPath) {
         for (uint32_t i = 0u; i < rangeCount; ++i) {
-            std::memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
-                        static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
-                        static_cast<size_t>(ranges[i].length));
+            gm::native::wc_bar0_memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
+                                       static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
+                                       static_cast<size_t>(ranges[i].length));
         }
         gm::native::flush_write_combined_store_fence();
         _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
@@ -1610,9 +1611,9 @@ static bool probe_host_range_readonly(const void *ptr,
     }
     if (!sr.ok && shadowCpu && vramCpu) {
         for (uint32_t i = 0u; i < rangeCount; ++i) {
-            std::memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
-                        static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
-                        static_cast<size_t>(ranges[i].length));
+            gm::native::wc_bar0_memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
+                                       static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
+                                       static_cast<size_t>(ranges[i].length));
         }
         gm::native::flush_write_combined_store_fence();
         _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
@@ -1684,7 +1685,7 @@ static bool probe_host_range_readonly(const void *ptr,
         }
     }
     if (!sr.ok && _bo.cpu && _vramBo.cpu) {
-        std::memcpy(_bo.cpu, _vramBo.cpu, static_cast<size_t>(len));
+        gm::native::wc_bar0_read_memcpy(_bo.cpu, _vramBo.cpu, static_cast<size_t>(len));
         sr.ok = true;
     }
     if (!sr.ok) {

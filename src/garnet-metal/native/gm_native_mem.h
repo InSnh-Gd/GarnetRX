@@ -11,6 +11,7 @@
 #define GARNET_METAL_NATIVE_GM_NATIVE_MEM_H
 
 #include "gm_native_ws_policy.h"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -136,6 +137,96 @@ inline void flush_write_combined_store_fence() {
     __builtin_ia32_sfence();
 #endif
     __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+inline constexpr size_t kAmdDarwinWcMemcpyChunkBytes = 256u * 1024u;
+
+#if defined(__x86_64__) || defined(__amd64__)
+inline bool is_amd_x86_64_cpu() {
+    static const bool kIsAmd = []() {
+        uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+        __asm__ __volatile__("cpuid"
+                             : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                             : "a"(0u), "c"(0u));
+        /* "AuthenticAMD": EBX="Auth", EDX="enti", ECX="cAMD" */
+        return ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u;
+    }();
+    return kIsAmd;
+}
+
+inline bool cpu_has_sse4_1() {
+    static const bool kHasSse41 = []() {
+        uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+        __asm__ __volatile__("cpuid"
+                             : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                             : "a"(1u), "c"(0u));
+        return (ecx & (1u << 19)) != 0u;
+    }();
+    return kHasSse41;
+}
+
+inline void wc_bar0_read_sse41_aligned(uint8_t *dst, const uint8_t *src, size_t len16) {
+    for (size_t i = 0u; i < len16; i += 16u) {
+        __asm__ __volatile__(
+            "movntdqa (%1), %%xmm0\n\t"
+            "movdqu %%xmm0, (%0)"
+            :
+            : "r"(dst + i), "r"(src + i)
+            : "xmm0", "memory");
+    }
+}
+#endif
+
+/* Split large WC BAR0 writes into 256 KiB chunks so macOS x86_64 libplatform
+ * memcpy stays on its fast WC-friendly path on AuthenticAMD CPUs. */
+inline void wc_bar0_memcpy_chunked(void *dst, const void *src, size_t len,
+                                   size_t chunk_bytes = kAmdDarwinWcMemcpyChunkBytes) {
+    if (!dst || !src || len == 0u) return;
+    if (chunk_bytes == 0u) chunk_bytes = kAmdDarwinWcMemcpyChunkBytes;
+    auto *d = static_cast<uint8_t *>(dst);
+    const auto *s = static_cast<const uint8_t *>(src);
+    size_t off = 0u;
+    while (off < len) {
+        const size_t n = std::min(chunk_bytes, len - off);
+        std::memcpy(d + off, s + off, n);
+        off += n;
+    }
+}
+
+inline void wc_bar0_memcpy(void *dst, const void *src, size_t len) {
+    if (!dst || !src || len == 0u) return;
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__amd64__))
+    if (len > kAmdDarwinWcMemcpyChunkBytes && is_amd_x86_64_cpu()) {
+        wc_bar0_memcpy_chunked(dst, src, len, kAmdDarwinWcMemcpyChunkBytes);
+        return;
+    }
+#endif
+    std::memcpy(dst, src, len);
+}
+
+/* Emergency WC BAR0 streaming-read fallback using SSE4.1 MOVNTDQA for 16B-aligned
+ * body bytes with plain memcpy head/tail when SDMA readback is unavailable. */
+inline void wc_bar0_read_memcpy(void *dst, const void *src, size_t len) {
+    if (!dst || !src || len == 0u) return;
+#if defined(__x86_64__) || defined(__amd64__)
+    if (len >= 64u && cpu_has_sse4_1()) {
+        auto *d = static_cast<uint8_t *>(dst);
+        const auto *s = static_cast<const uint8_t *>(src);
+        const uintptr_t mis = reinterpret_cast<uintptr_t>(s) & 15u;
+        const size_t head = mis ? (16u - static_cast<size_t>(mis)) : 0u;
+        if (head) std::memcpy(d, s, head);
+        const size_t body = (len - head) & ~size_t(15u);
+        if (body) {
+            __asm__ __volatile__("mfence" ::: "memory");
+            wc_bar0_read_sse41_aligned(d + head, s + head, body);
+            __asm__ __volatile__("mfence" ::: "memory");
+        }
+        const size_t tail = len - head - body;
+        if (tail) std::memcpy(d + head + body, s + head + body, tail);
+        return;
+    }
+#endif
+    std::memcpy(dst, src, len);
 }
 
 struct HostImportSpanPlan {

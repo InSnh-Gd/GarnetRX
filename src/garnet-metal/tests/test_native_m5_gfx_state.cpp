@@ -1010,6 +1010,37 @@ static int test_host_texture_prefer_tiled_and_dcc_policy() {
     return 0;
 }
 
+int test_orphan_vertex_layout_acceptance() {
+    ++g_tests_run;
+    std::string err;
+    /* Blender polyline pattern: non-zero layouts[0].stride with 0 active vertex attributes. */
+    uint32_t empty_attribs[4] = {0u, 0u, 0u, 0u};
+    uint32_t active = 99u;
+    CHECK(validate_vertex_descriptor_inputs(0x1u, empty_attribs, 4u, active, err) == MtlStatus::Ok);
+    CHECK(active == 0u);
+    CHECK(validate_vertex_descriptor_inputs(0x1u, nullptr, 0u, active, err) == MtlStatus::Ok);
+    CHECK(active == 0u);
+
+    /* Render pipeline descriptor with no stage_in attributes remains valid. */
+    RenderPipelineDescInput rpd{};
+    rpd.has_vertex_function = true;
+    rpd.vertex_function_type = static_cast<uint64_t>(MtlFunctionType::Vertex);
+    rpd.has_fragment_function = true;
+    rpd.fragment_function_type = static_cast<uint64_t>(MtlFunctionType::Fragment);
+    rpd.color_count = 1u;
+    rpd.colors[0].pixel_format = 80u; /* BGRA8Unorm */
+    gm_native_gfx_blend_state_t blends[kGfx12MaxColorTargets] = {};
+    CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::Ok);
+
+    /* Valid active attribute (MTLVertexFormatFloat3 = 30) succeeds; unknown format fails closed. */
+    uint32_t valid_attribs[2] = {30u, 0u};
+    CHECK(validate_vertex_descriptor_inputs(0x1u, valid_attribs, 2u, active, err) == MtlStatus::Ok);
+    CHECK(active == 1u);
+    uint32_t bad_attribs[1] = {99999u};
+    CHECK(validate_vertex_descriptor_inputs(0x1u, bad_attribs, 1u, active, err) == MtlStatus::Unsupported);
+    return 0;
+}
+
 int main() {
     int rc = 0;
     rc |= test_hw_linear_mip_layout();
@@ -1030,6 +1061,7 @@ int main() {
     rc |= test_draw_indirect_validation();
     rc |= test_occlusion_query_validation_and_resolve_planner();
     rc |= test_vertex_amplification_gate_and_validation();
+    rc |= test_orphan_vertex_layout_acceptance();
     if (rc == 0) {
         std::printf("test_native_m5_gfx_state: PASS (%d tests)\n", g_tests_run);
     }
