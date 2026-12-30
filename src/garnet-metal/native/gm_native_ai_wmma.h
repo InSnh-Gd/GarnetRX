@@ -213,7 +213,7 @@ enum class NativeMpsConv2dEpilogue : uint8_t {
     BiasTanhSigmoid = 6u,
 };
 
-/* Structural proof captured from AIR/NIR lowering (mirrors GmAirMpsConv2dProof). */
+/* Structural proof captured from AIR/NIR lowering (mirrors NmAirMpsConv2dProof). */
 struct NativeMpsConv2dProof {
     uint8_t  eligible         = 0u;
     uint8_t  conv_kind        = 0u; /* NativeMpsConv2dKind */

@@ -317,9 +317,9 @@ void test_two_writing_processes() {
 void test_build_identity() {
     const std::string before = native_disk_cache_build_identity();
     check(!before.empty(), "identity exists");
-    ::setenv("GM_AIR_DISABLE_UBO_PROMOTE", "1", 1);
+    ::setenv("NM_AIR_DISABLE_UBO_PROMOTE", "1", 1);
     check(native_disk_cache_build_identity() != before, "a codegen variable changes the identity");
-    ::unsetenv("GM_AIR_DISABLE_UBO_PROMOTE");
+    ::unsetenv("NM_AIR_DISABLE_UBO_PROMOTE");
     check(native_disk_cache_build_identity() == before, "identity is stable");
 }
 

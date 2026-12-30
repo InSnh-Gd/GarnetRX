@@ -889,7 +889,7 @@ gm_aco_compiled_shader gm_meta_compile_icb_expand_draw(enum radeon_family,
     return s;
 }
 
-namespace gm::air {
+namespace nm::air {
 bool unwrap_bitcode(const uint8_t *, size_t, const uint8_t *&, size_t &, std::string &e) {
     e = "stub"; return false;
 }
@@ -900,14 +900,14 @@ bool parse_air_metadata(AirModule &, std::string &e) {
     e = "stub"; return false;
 }
 std::string extract_itanium_base_name(const std::string &s) { return s; }
-GmAirNirOutput lower_air_to_nir(const GmAirCompilerOptions &, const AirModule &,
-                                const AirEntryPointMeta &, const GmAirLoweringOptions &) {
+NmAirNirOutput lower_air_to_nir(const NmAirCompilerOptions &, const AirModule &,
+                                const AirEntryPointMeta &, const NmAirLoweringOptions &) {
     return {};
 }
 bool parse_mtlb(const uint8_t *, size_t, bool, MtlbArchive &, std::string &e) {
     e = "stub"; return false;
 }
-} // namespace gm::air
+} // namespace nm::air
 
 namespace gm::native {
 

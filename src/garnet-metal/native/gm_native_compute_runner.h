@@ -653,7 +653,7 @@ public:
                                 std::string &out_error);
 
     /* Compile a Metal kernel from LLVM/AIR bitcode with real specialized
-     * MTLFunctionConstantValues forwarded into GmAirLoweringOptions::func_constants. */
+     * MTLFunctionConstantValues forwarded into NmAirLoweringOptions::func_constants. */
     bool compile_air_bitcode_fc(const uint8_t *bc_data,
                                 size_t bc_size,
                                 const std::string &entry_name,

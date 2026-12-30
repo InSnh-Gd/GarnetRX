@@ -9,11 +9,11 @@
 #include "gm_native_dynlib_pure.h"
 #include "gm_native_nir_bundle.h"
 #include "gm_nir_meta_compute.h"
-#include "gm_air_metadata.h"
-#include "gm_air_to_nir.h"
+#include "nm_air_metadata.h"
+#include "nm_air_to_nir.h"
 #include "gm_native_air_link.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 #include "amd/common/ac_shader_util.h"
 #include "gm_native_gpu_profile.h"
 #ifdef HAVE_AMDGPU_DARWIN
@@ -52,23 +52,23 @@ bool NativeComputeRunner::compile_air_bitcode_ex(const uint8_t *bc_data,
 }
 
 #ifdef HAVE_AMDGPU_DARWIN
-static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const gm::air::GmAirReflectionMeta &meta,
+static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const nm::air::NmAirReflectionMeta &meta,
                                                                    const gm_aco_compiled_shader &compiled) {
     auto out = std::make_shared<NativeKernelBindings>();
     for (const auto &b : meta.bindings) {
         if (b.desc_set != 0u) continue; /* argument buffer members live in the resource heap */
-        if (b.kind == gm::air::GM_AIR_BIND_TEXTURE && b.desc_slot >= gm::air::kGmTexSlotBase &&
-            b.desc_slot < gm::air::kGmSamplerSlotBase) {
-            out->images.push_back({static_cast<uint8_t>(b.desc_slot - gm::air::kGmTexSlotBase),
+        if (b.kind == nm::air::NM_AIR_BIND_TEXTURE && b.desc_slot >= nm::air::kNmTexSlotBase &&
+            b.desc_slot < nm::air::kNmSamplerSlotBase) {
+            out->images.push_back({static_cast<uint8_t>(b.desc_slot - nm::air::kNmTexSlotBase),
                                    static_cast<uint8_t>(b.tex_dim),
                                    static_cast<uint8_t>(b.access ? b.access & 3u : 1u)});
-        } else if (b.kind == gm::air::GM_AIR_BIND_SAMPLER && b.desc_slot >= gm::air::kGmSamplerSlotBase &&
-                   b.desc_slot < gm::air::kGmInlineSamplerSlotBase) {
-            out->sampler_mask |= 1u << (b.desc_slot - gm::air::kGmSamplerSlotBase);
+        } else if (b.kind == nm::air::NM_AIR_BIND_SAMPLER && b.desc_slot >= nm::air::kNmSamplerSlotBase &&
+                   b.desc_slot < nm::air::kNmInlineSamplerSlotBase) {
+            out->sampler_mask |= 1u << (b.desc_slot - nm::air::kNmSamplerSlotBase);
         }
     }
     for (const auto &s : meta.inline_samplers)
-        out->inline_samplers.push_back({s.desc_slot - gm::air::kGmInlineSamplerSlotBase,
+        out->inline_samplers.push_back({s.desc_slot - nm::air::kNmInlineSamplerSlotBase,
                                         {s.raw_state[0], s.raw_state[1]}});
     out->threadgroup_offsets = meta.dynamic_threadgroup_table;
     out->stage_input = meta.uses_stage_input;
@@ -113,22 +113,22 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
 
     const uint8_t *raw_bc = nullptr;
     size_t raw_bc_size = 0;
-    if (!gm::air::unwrap_bitcode(bc_data, bc_size, raw_bc, raw_bc_size, out_error)) {
+    if (!nm::air::unwrap_bitcode(bc_data, bc_size, raw_bc, raw_bc_size, out_error)) {
         return false;
     }
 
-    auto mod = std::make_shared<gm::air::AirModule>();
-    if (!gm::air::parse_air_bitcode(raw_bc, raw_bc_size, *mod, out_error)) {
+    auto mod = std::make_shared<nm::air::AirModule>();
+    if (!nm::air::parse_air_bitcode(raw_bc, raw_bc_size, *mod, out_error)) {
         return false;
     }
-    if (!gm::air::parse_air_metadata(*mod, out_error)) {
+    if (!nm::air::parse_air_metadata(*mod, out_error)) {
         return false;
     }
 
-    const gm::air::AirEntryPointMeta *entry = nullptr;
+    const nm::air::AirEntryPointMeta *entry = nullptr;
     for (const auto &ep : mod->entries) {
         if (ep.func_name == entry_name ||
-            gm::air::extract_itanium_base_name(ep.func_name) == entry_name) {
+            nm::air::extract_itanium_base_name(ep.func_name) == entry_name) {
             entry = &ep;
             break;
         }
@@ -141,13 +141,11 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         return false;
     }
 
-    gm::air::GmAirCompilerOptions comp_opts;
-    comp_opts.nir_options = &impl_->nir_opts;
+    nm::air::NmAirCompilerOptions comp_opts =
+        gm_mesa_make_amd_air_compiler_options(&impl_->nir_opts);
     comp_opts.max_shared_memory_bytes = GM_NATIVE_GFX12_MAX_LDS_BYTES;
-    comp_opts.default_wave_size = 64u;
-    comp_opts.simdgroup_wave_size = 32u;
 
-    gm::air::GmAirLoweringOptions low_opts;
+    nm::air::NmAirLoweringOptions low_opts;
     low_opts.partial_threadgroups = partial_threadgroups;
     low_opts.dynamic_workgroup_size = dynamic_workgroup_size;
     /* Pure-native Stage Binding Table has no Tier-1 argbuf descriptor slots (256+);
@@ -173,8 +171,8 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
                             low_opts, out_error))
         return false;
 
-    gm::air::GmAirNirOutput nir_out = gm::air::lower_air_to_nir(comp_opts, *mod, *entry, low_opts);
-    if (nir_out.status != gm::air::GM_AIR_OK || !nir_out.nir) {
+    nm::air::NmAirNirOutput nir_out = nm::air::lower_air_to_nir(comp_opts, *mod, *entry, low_opts);
+    if (nir_out.status != nm::air::NM_AIR_OK || !nir_out.nir) {
         out_error = "lower_air_to_nir failed: " + nir_out.error_detail;
         return false;
     }
@@ -319,14 +317,14 @@ bool NativeComputeRunner::compile_metallib(const uint8_t *mtlb_data,
                                            const uint32_t local_size[3],
                                            NativeCompiledKernel &out_kernel,
                                            std::string &out_error) {
-    gm::air::MtlbArchive archive;
-    if (!gm::air::parse_mtlb(mtlb_data, mtlb_size, true, archive, out_error)) {
+    nm::air::MtlbArchive archive;
+    if (!nm::air::parse_mtlb(mtlb_data, mtlb_size, true, archive, out_error)) {
         return false;
     }
-    const gm::air::MtlbFunctionEntry *fn = archive.find_function(entry_name);
+    const nm::air::MtlbFunctionEntry *fn = archive.find_function(entry_name);
     if (!fn) {
         for (const auto &cand : archive.functions) {
-            if (gm::air::extract_itanium_base_name(cand.name) == entry_name) {
+            if (nm::air::extract_itanium_base_name(cand.name) == entry_name) {
                 fn = &cand;
                 break;
             }

@@ -7,7 +7,7 @@
 
 int main() {
     using namespace gm::native;
-    gm::air::GmAirInlineSamplerInfo air;
+    nm::air::NmAirInlineSamplerInfo air;
     air.address_s = air.address_t = air.address_r = 1;
     air.min_filter = air.mag_filter = 1;
     air.compare_func = 8;

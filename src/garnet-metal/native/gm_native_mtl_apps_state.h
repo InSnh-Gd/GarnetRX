@@ -29,7 +29,7 @@ inline constexpr uint32_t kMaxFuncConstantsPerFn    = 1024u;
 inline constexpr uint32_t kMaxMtl4CounterHeapCount  = 65536u;
 inline constexpr uint32_t kMaxFxDimension           = 16384u;
 
-/* Mirrors gm::air::GM_AIR_FC_* without including NativeMetal-AMD headers. */
+/* Mirrors nm::air::NM_AIR_FC_* without including NativeMetal-AMD headers. */
 enum class AirFcBaseType : uint32_t {
     Bool   = 1u,
     Int8   = 2u,
@@ -86,7 +86,7 @@ struct FxScalerConfig {
     bool     is_interpolator = false;
 };
 
-/* Map Apple MTLDataType (scalar & vec2/3/4 numeric values) -> GM_AIR_FC encoded type & byte size.
+/* Map Apple MTLDataType (scalar & vec2/3/4 numeric values) -> NM_AIR_FC encoded type & byte size.
  * Returns false for unknown/unsupported types (structs, textures, pointers, matrices). */
 bool mtl_data_type_to_air_fc(uint64_t mtl_data_type,
                              uint32_t &out_air_type,

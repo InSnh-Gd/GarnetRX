@@ -364,40 +364,40 @@ gm_aco_compiled_shader gm_meta_compile_icb_expand_draw(enum radeon_family family
                                                        const gm_meta_compile_options &opts);
 nir_shader *gm_nir_build_meta_buffer_copy(const nir_shader_compiler_options *nir_opts);
 
-enum GmVertexFormat : uint8_t { GM_VTX_FMT_INVALID = 0 };
+enum NmVertexFormat : uint8_t { NM_VTX_FMT_INVALID = 0 };
 
-namespace gm::air {
-enum GmAirStatus { GM_AIR_OK = 0 };
+namespace nm::air {
+enum NmAirStatus { NM_AIR_OK = 0 };
 struct AirEntryPointMeta { std::string func_name; };
 struct AirFunction { std::string name; bool is_declaration = true; };
 struct AirModule { std::vector<AirEntryPointMeta> entries; std::vector<AirFunction> functions; };
-struct GmAirCompilerOptions {
+struct NmAirCompilerOptions {
     const nir_shader_compiler_options *nir_options = nullptr;
     uint32_t max_shared_memory_bytes = 65536u;
     uint32_t default_wave_size = 64u;
     uint32_t simdgroup_wave_size = 32u;
 };
-struct GmAirFuncConstBinding {
+struct NmAirFuncConstBinding {
     uint32_t index = 0u;
     uint32_t type = 0u;
     uint32_t size = 0u;
     uint8_t data[32] = {};
 };
-struct GmAirLinkedFunctionTarget {
+struct NmAirLinkedFunctionTarget {
     std::shared_ptr<AirModule> module;
     std::string entry_name;
-    std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
+    std::unordered_map<uint32_t, NmAirFuncConstBinding> func_constants;
 };
-enum GmAirStageInputStep : uint8_t { GM_AIR_STAGE_INPUT_GRID_X = 5 };
-struct GmAirStageInput {
-    struct Attribute { uint32_t index, buffer_index, offset; GmVertexFormat format; };
-    struct Layout { uint32_t buffer_index, stride, step_rate; GmAirStageInputStep step; bool dynamic_stride; };
+enum NmAirStageInputStep : uint8_t { NM_AIR_STAGE_INPUT_GRID_X = 5 };
+struct NmAirStageInput {
+    struct Attribute { uint32_t index, buffer_index, offset; NmVertexFormat format; };
+    struct Layout { uint32_t buffer_index, stride, step_rate; NmAirStageInputStep step; bool dynamic_stride; };
     std::vector<Attribute> attributes;
     std::vector<Layout> layouts;
     uint32_t index_buffer_index = 0;
     bool index_u32 = false;
 };
-struct GmAirLoweringOptions {
+struct NmAirLoweringOptions {
     bool tier2_argbuf = false;
     bool partial_threadgroups = false;
     bool dynamic_workgroup_size = false;
@@ -408,24 +408,24 @@ struct GmAirLoweringOptions {
     bool rt_enable_sidecar_curves_motion = false;
     uint32_t rt_sidecar_slot = UINT32_MAX;
     uint32_t local_size_override[3] = {0, 0, 0};
-    std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
-    std::unordered_map<std::string, GmAirLinkedFunctionTarget> linked_functions;
+    std::unordered_map<uint32_t, NmAirFuncConstBinding> func_constants;
+    std::unordered_map<std::string, NmAirLinkedFunctionTarget> linked_functions;
     std::unordered_map<std::string, std::vector<std::string>> linked_function_groups;
-    std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> visible_function_tables;
-    std::unordered_map<uint32_t, std::vector<GmAirLinkedFunctionTarget>> intersection_function_tables;
-    GmAirStageInput stage_input;
+    std::unordered_map<uint32_t, std::vector<NmAirLinkedFunctionTarget>> visible_function_tables;
+    std::unordered_map<uint32_t, std::vector<NmAirLinkedFunctionTarget>> intersection_function_tables;
+    NmAirStageInput stage_input;
 };
-inline constexpr uint32_t kGmTexSlotBase = 32u, kGmSamplerSlotBase = 160u, kGmInlineSamplerSlotBase = 176u;
-enum : uint32_t { GM_AIR_BIND_TEXTURE = 3, GM_AIR_BIND_SAMPLER = 4 };
-struct GmAirBinding { uint32_t kind = 0, desc_set = 0, desc_slot = 0, access = 0, tex_dim = 0; };
-struct GmAirInlineSamplerInfo { uint32_t desc_slot = 0; uint64_t raw_state[2] = {}; };
-struct GmAirMpsConv2dProof {
+inline constexpr uint32_t kNmTexSlotBase = 32u, kNmSamplerSlotBase = 160u, kNmInlineSamplerSlotBase = 176u;
+enum : uint32_t { NM_AIR_BIND_TEXTURE = 3, NM_AIR_BIND_SAMPLER = 4 };
+struct NmAirBinding { uint32_t kind = 0, desc_set = 0, desc_slot = 0, access = 0, tex_dim = 0; };
+struct NmAirInlineSamplerInfo { uint32_t desc_slot = 0; uint64_t raw_state[2] = {}; };
+struct NmAirMpsConv2dProof {
     uint8_t eligible = 0u, conv_kind = 0u, epilogue = 0u, has_buf23 = 0u;
     uint8_t uses_2d_tiles = 0u, reads_fastdiv_hw = 0u, reads_in_dims = 0u, tile_n_shift = 0u;
     int8_t src_slot = -1, wt_slot = -1, out_slot = -1, bias_slot = -1, res_slot = -1;
     uint32_t buf23_min_bytes = 0u;
 };
-struct GmAirReflectionMeta {
+struct NmAirReflectionMeta {
     bool dynamic_threadgroup_table = false;
     bool uses_stage_input = false;
     bool uses_log = false;
@@ -434,14 +434,14 @@ struct GmAirReflectionMeta {
     bool requires_simdgroup_32 = false;
     bool rt_uses_multi_level = false;
     uint32_t rt_mlas_levels = 1u;
-    std::vector<GmAirBinding> bindings;
-    std::vector<GmAirInlineSamplerInfo> inline_samplers;
-    GmAirMpsConv2dProof mps_conv2d = {};
+    std::vector<NmAirBinding> bindings;
+    std::vector<NmAirInlineSamplerInfo> inline_samplers;
+    NmAirMpsConv2dProof mps_conv2d = {};
 };
-struct GmAirNirOutput {
-    GmAirStatus status = GM_AIR_OK;
+struct NmAirNirOutput {
+    NmAirStatus status = NM_AIR_OK;
     nir_shader *nir = nullptr;
-    GmAirReflectionMeta meta = {};
+    NmAirReflectionMeta meta = {};
     std::string error_detail;
 };
 struct MtlbFunctionEntry {
@@ -458,10 +458,20 @@ bool unwrap_bitcode(const uint8_t *, size_t, const uint8_t *&, size_t &, std::st
 bool parse_air_bitcode(const uint8_t *, size_t, AirModule &, std::string &);
 bool parse_air_metadata(AirModule &, std::string &);
 std::string extract_itanium_base_name(const std::string &);
-GmAirNirOutput lower_air_to_nir(const GmAirCompilerOptions &, const AirModule &,
-                                const AirEntryPointMeta &, const GmAirLoweringOptions &);
+NmAirNirOutput lower_air_to_nir(const NmAirCompilerOptions &, const AirModule &,
+                                const AirEntryPointMeta &, const NmAirLoweringOptions &);
 bool parse_mtlb(const uint8_t *, size_t, bool, MtlbArchive &, std::string &);
-} // namespace gm::air
+} // namespace nm::air
+
+inline nm::air::NmAirCompilerOptions gm_mesa_make_amd_air_compiler_options(
+    const nir_shader_compiler_options *nir_options) {
+    nm::air::NmAirCompilerOptions opts{};
+    opts.nir_options = nir_options;
+    opts.max_shared_memory_bytes = 65536u;
+    opts.default_wave_size = 64u;
+    opts.simdgroup_wave_size = 32u;
+    return opts;
+}
 
 enum gm_wmma_gemm_dtype {
     GM_WMMA_DTYPE_FP16 = 0,

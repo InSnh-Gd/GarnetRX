@@ -13,7 +13,7 @@
 #import "gm_native_objc_vft.h"
 
 #include "gm_native_inline_sampler.h"
-#include "gm_air_to_nir.h"
+#include "nm_air_to_nir.h"
 
 #include <algorithm>
 #include <cstdlib>

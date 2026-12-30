@@ -216,38 +216,40 @@ resolve_mesa_archives() {
 
 collect_nativemetal_sources() {
     local nm_dir="$1"
+    local adir="${nm_dir}/air/compiler"
     local cdir="${nm_dir}/amd/compiler"
+    [ -d "${adir}" ] || fail "NativeMetal-AMD AIR compiler directory not found: ${adir}"
     [ -d "${cdir}" ] || fail "NativeMetal-AMD compiler directory not found: ${cdir}"
     NM_SRCS=(
-        "${cdir}/gm_mtlb_parser.cpp"
-        "${cdir}/bitcode/gm_bitcode_stream.cpp"
-        "${cdir}/bitcode/gm_bitcode_tables.cpp"
-        "${cdir}/bitcode/gm_bitcode_func.cpp"
-        "${cdir}/gm_air_metadata.cpp"
-        "${cdir}/gm_air_mpp.cpp"
-        "${cdir}/gm_air_log.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_driver.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_stitch.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_types_args.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_constants.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_mem_cast.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_tex_img.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_intrinsics.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_icb_render.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_wmma_tensor.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_simd_matrix.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_tensor_ops.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_tensor_matmul.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_tensor_products.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_tensor_conv.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_mesh_tess_tile.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_log.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_rt.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_rt_cm.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_insts.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_ptr_prepass.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_cfg.cpp"
-        "${cdir}/air_to_nir/gm_air_to_nir_sccp.cpp"
+        "${adir}/nm_mtlb_parser.cpp"
+        "${adir}/bitcode/nm_bitcode_stream.cpp"
+        "${adir}/bitcode/nm_bitcode_tables.cpp"
+        "${adir}/bitcode/nm_bitcode_func.cpp"
+        "${adir}/nm_air_metadata.cpp"
+        "${adir}/nm_air_mpp.cpp"
+        "${adir}/nm_air_log.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_driver.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_stitch.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_types_args.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_constants.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_mem_cast.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_tex_img.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_intrinsics.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_icb_render.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_wmma_tensor.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_simd_matrix.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_tensor_ops.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_tensor_matmul.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_tensor_products.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_tensor_conv.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_mesh_tess_tile.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_log.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_rt.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_rt_cm.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_insts.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_ptr_prepass.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_sccp.cpp"
+        "${adir}/air_to_nir/nm_air_to_nir_cfg.cpp"
         "${cdir}/aco_bridge/gm_mesa_aco_target_partial.cpp"
         "${cdir}/aco_bridge/gm_mesa_aco_descriptors.cpp"
         "${cdir}/aco_bridge/gm_mesa_aco_compile.cpp"
@@ -638,17 +640,18 @@ MESA_INC_FLAGS=(
 )
 
 NM_INC_FLAGS=(
+    -I"${NATIVEMETAL_SRC}/air/compiler"
+    -I"${NATIVEMETAL_SRC}/air/compiler/air_to_nir"
+    -I"${NATIVEMETAL_SRC}/air/compiler/bitcode"
     -I"${NATIVEMETAL_SRC}/amd/compiler"
     -I"${NATIVEMETAL_SRC}/amd/compiler/aco_bridge"
-    -I"${NATIVEMETAL_SRC}/amd/compiler/air_to_nir"
-    -I"${NATIVEMETAL_SRC}/amd/compiler/bitcode"
     -I"${NATIVEMETAL_SRC}/amd/compiler/gfx_bridge"
     -I"${NATIVEMETAL_SRC}/amd/compiler/meta_compute"
 )
 
 # Part of every shader cache key, so cached machine code never outlives the compiler that made it.
-AIR_COMPILER_DIGEST="$(cd "${NATIVEMETAL_SRC}/amd/compiler" &&
-    find . -type f \( -name '*.cpp' -o -name '*.h' \) -print0 | LC_ALL=C sort -z |
+AIR_COMPILER_DIGEST="$(cd "${NATIVEMETAL_SRC}" &&
+    find air/compiler amd/compiler -type f \( -name '*.cpp' -o -name '*.h' \) -print0 | LC_ALL=C sort -z |
     xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-16)"
 [ "${#AIR_COMPILER_DIGEST}" -eq 16 ] || fail "cannot digest the AIR compiler sources"
 
@@ -661,8 +664,8 @@ COMMON_CFLAGS=(
     -Wno-missing-field-initializers
     -Wno-c99-designator
     -DHAVE_AMDGPU_DARWIN=1
-    -DGM_AIR_HAS_MESA=1
-    -DGM_AIR_USE_MESA_ABI_FLAGS=1
+    -DNM_AIR_HAS_MESA=1
+    -DNM_AIR_USE_MESA_ABI_FLAGS=1
     -DGARNET_PURE_NATIVE_METAL=1
     -DGARNET_AIR_COMPILER_DIGEST='"'"${AIR_COMPILER_DIGEST}"'"'
     "${OPT_FLAGS[@]}"

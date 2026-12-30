@@ -6,7 +6,7 @@
  * linked-function deduplication, and kill-switch policy for pure-native
  * MTLVisibleFunctionTable / MTLLinkedFunctions / MTLFunctionHandle.
  *
- * Matches NativeMetal-AMD GmAirLoweringOptions::rt_vft_use_remap_table GVFT v2 ABI:
+ * Matches NativeMetal-AMD NmAirLoweringOptions::rt_vft_use_remap_table GVFT v2 ABI:
  *   +0:  uint32_t entry_count      (functionCount, 0..65536)
  *   +4:  uint32_t magic            (0x54465647u "GVFT" LE)
  *   +8:  uint32_t buf_table_offset (0 = none; else 8B-aligned >= 16 + entry_count*4)

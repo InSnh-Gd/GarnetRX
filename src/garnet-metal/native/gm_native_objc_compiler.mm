@@ -13,10 +13,10 @@
 #include "../garnet_msl_check.h"
 #include "gm_native_mtl_apps_state.h"
 
-#include "gm_air_metadata.h"
-#include "gm_air_to_nir.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_metadata.h"
+#include "nm_air_to_nir.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 
 #import <IOKit/IOKitLib.h>
 #import <objc/message.h>
@@ -256,7 +256,7 @@ static std::unordered_map<std::string, NSData *> g_mslCache;
 
 static bool extract_function_constants_from_obj(
     id constantValues,
-    const gm::air::AirModule &mod,
+    const nm::air::AirModule &mod,
     std::vector<gm::native::NativeFuncConstBinding> &outBindings,
     NSError * _Nullable * _Nullable error) {
     outBindings.clear();
@@ -627,11 +627,11 @@ BOOL compile_msl_source_to_mtlb(NSString *source,
     const uint8_t *rawBc = nullptr;
     size_t rawSize = 0u;
     std::string airErr;
-    gm::air::AirModule mod;
-    if (!gm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes),
+    nm::air::AirModule mod;
+    if (!nm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes),
                                  static_cast<size_t>(bc.length), rawBc, rawSize, airErr) ||
-        !gm::air::parse_air_bitcode(rawBc, rawSize, mod, airErr) ||
-        !gm::air::parse_air_metadata(mod, airErr)) {
+        !nm::air::parse_air_bitcode(rawBc, rawSize, mod, airErr) ||
+        !nm::air::parse_air_metadata(mod, airErr)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 3, [NSString stringWithFormat:@"AIR metadata parse failed: %s", airErr.c_str()]);

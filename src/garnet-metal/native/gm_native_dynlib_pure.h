@@ -4,7 +4,7 @@
  *
  * gm_native_dynlib_pure.h - Pure C++17 '.grdl' dynamic library container codec,
  * safe O_NOFOLLOW file I/O (zero mmap), cross-library symbol resolver, and
- * opt-in capability gate for pure-native MTLDynamicLibrary.
+ * default-ON capability gate (kill-switch GARNET_NATIVE_DYNLIB=0) for pure-native MTLDynamicLibrary.
  *
  * Wire format matches garnet_dynlib_vft.h ('GRDL' v1, ABI 1, 64B header,
  * whole-file and payload CRC32). Zero Objective-C / zero Vulkan / zero SPIR-V.

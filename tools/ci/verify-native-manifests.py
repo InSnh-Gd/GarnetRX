@@ -9,8 +9,8 @@
 #   2. Every non-live src/garnet-metal/tests/test_native_m3_*.cpp is registered
 #      in meson/tests/meson.build (*_live.cpp harnesses are reported as skipped).
 #   3. When --native-metal-dir is supplied, verifies 3-way parity across:
-#        - <native-metal-dir>/amd/compiler/**/*.{cpp,c}
-#        - <native-metal-dir>/amd/compiler/sources.mk
+#        - <native-metal-dir>/{air,amd}/compiler/**/*.{cpp,c}
+#        - <native-metal-dir>/amd/compiler/sources.mk (and included air/compiler/sources.mk)
 #        - tools/rdna4/build-native-metal.sh collect_nativemetal_sources()
 #      with zero missing, zero dead, and zero duplicate entries.
 #
@@ -81,13 +81,26 @@ def check_m3_meson_registration(repo_root: Path) -> tuple[list[str], list[str]]:
     return errors, skipped
 
 
-def parse_sources_mk(sources_mk: Path) -> list[str]:
+def parse_sources_mk(sources_mk: Path, native_metal_dir: Path | None = None) -> list[str]:
     text = sources_mk.read_text(encoding="utf-8")
     # Strip line continuations into logical assignments.
     joined = re.sub(r"\\\r?\n", " ", text)
     entries: list[str] = []
+
+    if native_metal_dir is not None and re.search(
+        r"^\s*include\s+\$\(AIR_COMPILER_DIR\)/sources\.mk\s*$",
+        joined,
+        re.MULTILINE,
+    ):
+        air_mk = native_metal_dir / "air" / "compiler" / "sources.mk"
+        if not air_mk.is_file():
+            raise ValueError(f"missing included NativeMetal-AMD air sources.mk: {air_mk}")
+        entries.extend(parse_sources_mk(air_mk))
+
+    for match in re.finditer(r"\$\(AIR_COMPILER_DIR\)/([A-Za-z0-9_./-]+\.(?:cpp|c))\b", joined):
+        entries.append(f"air/compiler/{match.group(1)}")
     for match in re.finditer(r"\$\(COMPILER_DIR\)/([A-Za-z0-9_./-]+\.(?:cpp|c))\b", joined):
-        entries.append(match.group(1))
+        entries.append(f"amd/compiler/{match.group(1)}")
     return entries
 
 
@@ -105,31 +118,39 @@ def parse_build_script_sources(build_script: Path) -> list[str]:
     if not arr_match:
         raise ValueError(f"NM_SRCS=(...) not found in collect_nativemetal_sources() of {build_script}")
     entries: list[str] = []
-    for match in re.finditer(r"\$\{cdir\}/([A-Za-z0-9_./-]+\.(?:cpp|c))\b", arr_match.group("arr")):
-        entries.append(match.group(1))
+    for match in re.finditer(r"\$\{(adir|cdir)\}/([A-Za-z0-9_./-]+\.(?:cpp|c))\b", arr_match.group("arr")):
+        prefix = "air/compiler" if match.group(1) == "adir" else "amd/compiler"
+        entries.append(f"{prefix}/{match.group(2)}")
     return entries
 
 
 def check_compiler_manifest_parity(repo_root: Path, native_metal_dir: Path) -> list[str]:
     errors: list[str] = []
-    compiler_dir = native_metal_dir / "amd" / "compiler"
-    sources_mk = compiler_dir / "sources.mk"
+    air_compiler_dir = native_metal_dir / "air" / "compiler"
+    amd_compiler_dir = native_metal_dir / "amd" / "compiler"
+    air_sources_mk = air_compiler_dir / "sources.mk"
+    amd_sources_mk = amd_compiler_dir / "sources.mk"
     build_script = repo_root / "tools" / "rdna4" / "build-native-metal.sh"
 
-    if not compiler_dir.is_dir():
-        return [f"missing NativeMetal-AMD compiler directory: {compiler_dir}"]
-    if not sources_mk.is_file():
-        return [f"missing NativeMetal-AMD sources.mk: {sources_mk}"]
+    if not air_compiler_dir.is_dir():
+        return [f"missing NativeMetal-AMD AIR compiler directory: {air_compiler_dir}"]
+    if not amd_compiler_dir.is_dir():
+        return [f"missing NativeMetal-AMD compiler directory: {amd_compiler_dir}"]
+    if not air_sources_mk.is_file():
+        return [f"missing NativeMetal-AMD air sources.mk: {air_sources_mk}"]
+    if not amd_sources_mk.is_file():
+        return [f"missing NativeMetal-AMD sources.mk: {amd_sources_mk}"]
     if not build_script.is_file():
         return [f"missing build script: {build_script}"]
 
     disk_files = sorted(
-        p.relative_to(compiler_dir).as_posix()
-        for p in compiler_dir.rglob("*")
+        p.relative_to(native_metal_dir).as_posix()
+        for root_dir in (air_compiler_dir, amd_compiler_dir)
+        for p in root_dir.rglob("*")
         if p.is_file() and p.suffix in (".cpp", ".c")
     )
-    mk_list = parse_sources_mk(sources_mk)
     try:
+        mk_list = parse_sources_mk(amd_sources_mk, native_metal_dir)
         sh_list = parse_build_script_sources(build_script)
     except ValueError as exc:
         return [str(exc)]
@@ -198,21 +219,29 @@ def run_self_test() -> int:
         (root / "src/garnet-metal/tests").mkdir(parents=True)
         (root / "meson/tests").mkdir(parents=True)
         (root / "tools/rdna4").mkdir(parents=True)
+        (nm / "air/compiler/bitcode").mkdir(parents=True)
         (nm / "amd/compiler/sub").mkdir(parents=True)
 
         (root / "src/garnet-metal/native/gm_native_ok.mm").write_text("int ok = 1;\n", encoding="utf-8")
         (root / "src/garnet-metal/tests/test_native_m3_alpha.cpp").write_text("int main(){}\n", encoding="utf-8")
         (root / "src/garnet-metal/tests/test_native_m3_alpha_live.cpp").write_text("int main(){}\n", encoding="utf-8")
         (root / "meson/tests/meson.build").write_text("files('../../src/garnet-metal/tests/test_native_m3_alpha.cpp')\n", encoding="utf-8")
+        (nm / "air/compiler/bitcode/fe.cpp").write_text("// fe\n", encoding="utf-8")
+        (nm / "air/compiler/sources.mk").write_text(
+            "AIR_FRONTEND_SRCS := \\\n\t$(AIR_COMPILER_DIR)/bitcode/fe.cpp\n",
+            encoding="utf-8",
+        )
         (nm / "amd/compiler/a.cpp").write_text("// a\n", encoding="utf-8")
         (nm / "amd/compiler/sub/b.cpp").write_text("// b\n", encoding="utf-8")
         (nm / "amd/compiler/sources.mk").write_text(
+            "include $(AIR_COMPILER_DIR)/sources.mk\n"
             "SRCS := \\\n\t$(COMPILER_DIR)/a.cpp \\\n\t$(COMPILER_DIR)/sub/b.cpp\n",
             encoding="utf-8",
         )
         (root / "tools/rdna4/build-native-metal.sh").write_text(
             'collect_nativemetal_sources() {\n'
             '    NM_SRCS=(\n'
+            '        "${adir}/bitcode/fe.cpp"\n'
             '        "${cdir}/a.cpp"\n'
             '        "${cdir}/sub/b.cpp"\n'
             '    )\n'
@@ -239,6 +268,12 @@ def run_self_test() -> int:
         assert m3_err, "unregistered M3 test unexpectedly passed"
         unreg.unlink()
 
+        # Negative: missing file from air/compiler.
+        extra_air = nm / "air/compiler/bitcode/fe2.cpp"
+        extra_air.write_text("// fe2\n", encoding="utf-8")
+        assert check_compiler_manifest_parity(root, nm), "missing air compiler file unexpectedly passed"
+        extra_air.unlink()
+
         # Negative: missing file from build-native-metal.sh.
         extra = nm / "amd/compiler/sub/c.cpp"
         extra.write_text("// c\n", encoding="utf-8")
@@ -258,6 +293,7 @@ def run_self_test() -> int:
         sh_path.write_text(
             'collect_nativemetal_sources() {\n'
             '    NM_SRCS=(\n'
+            '        "${adir}/bitcode/fe.cpp"\n'
             '        "${cdir}/a.cpp"\n'
             '        "${cdir}/sub/b.cpp"\n'
             '        "${cdir}/sub/ghost.cpp"\n'

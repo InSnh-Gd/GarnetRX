@@ -14,25 +14,25 @@ namespace gm::native::mtl {
 GarnetNativeFunction *function_with_stage_input(GarnetNativeFunction *function,
                                                 MTLStageInputOutputDescriptor *descriptor,
                                                 NSError **error) {
-    using Step = gm::air::GmAirStageInputStep;
+    using Step = nm::air::NmAirStageInputStep;
     auto refuse = [&](NSString *why) -> GarnetNativeFunction * {
         if (error) *error = make_native_objc_error(5, [@"stageInputDescriptor: " stringByAppendingString:why]);
         return nil;
     };
-    gm::air::GmAirStageInput input;
+    nm::air::NmAirStageInput input;
     uint32_t used = 0u;
     /* Metal creates an empty descriptor for every kernel that asks for one. */
     for (NSUInteger i = 0; descriptor && i < 31; ++i) {
         MTLAttributeDescriptor *a = descriptor.attributes[i];
         if (a.format == MTLAttributeFormatInvalid) continue;
-        gm::air::GmAirStageInput::Attribute out;
+        nm::air::NmAirStageInput::Attribute out;
         out.index = static_cast<uint32_t>(i);
         out.buffer_index = static_cast<uint32_t>(a.bufferIndex);
         out.offset = static_cast<uint32_t>(a.offset);
         /* MTLAttributeFormat and MTLVertexFormat share their values. */
-        out.format = static_cast<GmVertexFormat>(
+        out.format = static_cast<NmVertexFormat>(
             mtl_vertex_format_to_gm_vtx_fmt(static_cast<uint32_t>(a.format)));
-        if (a.bufferIndex >= 31 || out.format == GM_VTX_FMT_INVALID)
+        if (a.bufferIndex >= 31 || out.format == NM_VTX_FMT_INVALID)
             return refuse([NSString stringWithFormat:@"attribute %lu has an invalid buffer index or format",
                                                      static_cast<unsigned long>(i)]);
         used |= 1u << out.buffer_index;
@@ -45,7 +45,7 @@ GarnetNativeFunction *function_with_stage_input(GarnetNativeFunction *function,
     for (uint32_t i = 0; i < 31u; ++i) {
         if (!(used & (1u << i))) continue;
         MTLBufferLayoutDescriptor *l = descriptor.layouts[i];
-        gm::air::GmAirStageInput::Layout out;
+        nm::air::NmAirStageInput::Layout out;
         out.buffer_index = i;
         switch (l.stepFunction) {
         case MTLStepFunctionConstant:

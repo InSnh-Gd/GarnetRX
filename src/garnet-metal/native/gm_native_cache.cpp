@@ -1302,7 +1302,7 @@ std::string native_disk_cache_build_identity() {
             std::strncmp(*env, "GARNET_SKIP_SHADER_PREWARM=", 27) == 0) {
             continue;
         }
-        for (const char *prefix : {"GARNET_", "GM_AIR_", "ACO_", "NIR_", "AMD_"}) {
+        for (const char *prefix : {"GARNET_", "NM_AIR_", "ACO_", "NIR_", "AMD_"}) {
             if (std::strncmp(*env, prefix, std::strlen(prefix)) == 0) {
                 vars.emplace_back(*env);
                 break;

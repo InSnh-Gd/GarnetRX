@@ -12,7 +12,7 @@ namespace gm::native::render_detail {
 
 bool color_inputs_bindable(uint32_t mask, MTLRenderPipelineColorAttachmentDescriptorArray *targets,
                            std::string &err) {
-    static_assert(gm::air::kGmStageTableColorFetchBase + 8u * 32u <= kStageTableAllocBytes);
+    static_assert(nm::air::kNmStageTableColorFetchBase + 8u * 32u <= kStageTableAllocBytes);
     for (uint32_t i = 0u; i < 32u; ++i) {
         if (!((mask >> i) & 1u)) continue;
         if (i < 8u && targets[i].pixelFormat != MTLPixelFormatInvalid) continue;
@@ -33,7 +33,7 @@ bool write_color_inputs(uint8_t *stageTable, uint32_t mask,
         const RecordedColorTarget &ct = colors[attachment];
         const uint32_t slice = static_cast<uint32_t>(ct.slice);
         const uint32_t layers = color_fetch_layers(texture_total_slices(ct.texture), slice, layerOff);
-        uint32_t *desc = reinterpret_cast<uint32_t *>(stageTable + gm::air::kGmStageTableColorFetchBase + i * 32u);
+        uint32_t *desc = reinterpret_cast<uint32_t *>(stageTable + nm::air::kNmStageTableColorFetchBase + i * 32u);
         if (layers == 0u || ![ct.texture gmBuildAttachmentRsrc:desc level:static_cast<uint32_t>(ct.level)
                                                          slice:slice + layerOff layers:layers]) return false;
     }

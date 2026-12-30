@@ -10,7 +10,7 @@
 
 #import "gm_native_objc_render.h"
 
-#include "gm_air_to_nir.h"
+#include "nm_air_to_nir.h"
 #include "gm_mesa_gfx_bridge.h"
 
 #include <array>
@@ -25,7 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 namespace gm::native::render_detail {
 
 inline constexpr uint64_t kStageTableAllocBytes = 8192ull;
-static_assert(kStageTableAllocBytes == gm::air::kGmStageTableAllocBytes);
+static_assert(kStageTableAllocBytes == nm::air::kNmStageTableAllocBytes);
 inline constexpr uint32_t kStBufVaBase = 0u;
 inline constexpr uint32_t kStBufLenBase = 512u;
 inline constexpr uint32_t kStTexBase = 1024u;
@@ -139,9 +139,9 @@ __attribute__((visibility("hidden")))
 nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
                                              const struct nir_shader_compiler_options *nir_opts,
                                              const StageLinks &links,
-                                             gm::air::GmAirLoweringOptions lowOpts,
+                                             nm::air::NmAirLoweringOptions lowOpts,
                                              uint32_t default_wave_size,
-                                             gm::air::GmAirNirOutput &out,
+                                             nm::air::NmAirNirOutput &out,
                                              std::string &out_error);
 
 } // namespace gm::native::render_detail

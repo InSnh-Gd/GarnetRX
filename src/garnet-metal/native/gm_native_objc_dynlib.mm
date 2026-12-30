@@ -8,8 +8,8 @@
 #import "gm_native_objc_log.h"
 #import "gm_native_objc_dynlib.h"
 
-#include "gm_air_to_nir.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_to_nir.h"
+#include "nm_mtlb_parser.h"
 #include "gm_native_mtl_state.h"
 
 namespace {
@@ -233,10 +233,10 @@ NSInteger dynlib_error_code(gm::native::dynlib::DynlibStatus st) {
 - (BOOL)gmExportsSymbol:(NSString *)symbol {
     if (!symbol || symbol.length == 0 || !symbol.UTF8String) return NO;
     const std::string want(symbol.UTF8String);
-    const std::string wantBase = gm::air::extract_itanium_base_name(want);
+    const std::string wantBase = nm::air::extract_itanium_base_name(want);
     for (const auto &sym : _container.symbols) {
         if (sym == want ||
-            (!wantBase.empty() && gm::air::extract_itanium_base_name(sym) == wantBase)) {
+            (!wantBase.empty() && nm::air::extract_itanium_base_name(sym) == wantBase)) {
             return YES;
         }
     }
@@ -252,11 +252,11 @@ NSInteger dynlib_error_code(gm::native::dynlib::DynlibStatus st) {
         return NO;
     }
     const std::string want(symbol.UTF8String);
-    const std::string wantBase = gm::air::extract_itanium_base_name(want);
+    const std::string wantBase = nm::air::extract_itanium_base_name(want);
     std::string matched;
     for (const auto &sym : _container.symbols) {
         if (sym == want ||
-            (!wantBase.empty() && gm::air::extract_itanium_base_name(sym) == wantBase)) {
+            (!wantBase.empty() && nm::air::extract_itanium_base_name(sym) == wantBase)) {
             matched = sym;
             break;
         }
@@ -269,12 +269,12 @@ NSInteger dynlib_error_code(gm::native::dynlib::DynlibStatus st) {
         return YES;
     }
     if (mod.kind == gm::native::dynlib::kPayloadMetallib) {
-        gm::air::MtlbArchive archive;
+        nm::air::MtlbArchive archive;
         std::string err;
-        if (!gm::air::parse_mtlb(mod.data.data(), mod.data.size(), true, archive, err)) {
+        if (!nm::air::parse_mtlb(mod.data.data(), mod.data.size(), true, archive, err)) {
             return NO;
         }
-        const gm::air::MtlbFunctionEntry *fn = archive.find_function(matched);
+        const nm::air::MtlbFunctionEntry *fn = archive.find_function(matched);
         if (!fn || !fn->has_bitcode || !fn->bitcode_ptr || fn->bitcode_size == 0u) {
             return NO;
         }

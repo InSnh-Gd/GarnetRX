@@ -11,9 +11,9 @@
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_icb_render.h"
 
-#include "gm_air_metadata.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_metadata.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 #include "gm_native_icb.h"
 #include "gm_native_blit_pure.h"
 #include "gm_native_rt_accel_pure.h"
@@ -30,7 +30,7 @@
 
 namespace {
 
-using gm::air::AirArgKind;
+using nm::air::AirArgKind;
 using gm::native::NativeIcbComputeKind;
 using gm::native::NativeIcbComputeSlot;
 

@@ -128,10 +128,10 @@ enum class MtlStencilOp : uint64_t {
     DecrementWrap  = 7ull,
 };
 
-/* ---- Vertex format metadata (matches Apple MTLVertexFormat & GmVertexFormat) ---- */
+/* ---- Vertex format metadata (matches Apple MTLVertexFormat & NmVertexFormat) ---- */
 struct MtlVertexFormatTraits {
     uint32_t    mtl_format = 0u; /* Apple MTLVertexFormat numeric enum */
-    uint8_t     gm_vtx_fmt = 0u; /* GmVertexFormat in gm_mesa_gfx_bridge.h (0 = not yet lowered) */
+    uint8_t     gm_vtx_fmt = 0u; /* NmVertexFormat in gm_mesa_gfx_bridge.h (0 = not yet lowered) */
     uint8_t     components = 0u;
     uint8_t     byte_size  = 0u;
     bool        is_float   = false;
@@ -144,12 +144,12 @@ struct MtlVertexFormatTraits {
 };
 
 const MtlVertexFormatTraits *lookup_mtl_vertex_format(uint32_t mtl_vertex_format);
-/* Returns GmVertexFormat numeric value (0 = GM_VTX_FMT_INVALID). */
+/* Returns NmVertexFormat numeric value (0 = NM_VTX_FMT_INVALID). */
 uint8_t mtl_vertex_format_to_gm_vtx_fmt(uint32_t mtl_vertex_format);
 
 /* Validate MTLVertexDescriptor inputs: orphan layouts (non-zero stride with 0
  * active attributes, e.g. procedural/polyline vertex shaders) are valid; any
- * active attribute must map to a supported GmVertexFormat. */
+ * active attribute must map to a supported NmVertexFormat. */
 inline MtlStatus validate_vertex_descriptor_inputs(uint32_t layout_stride_mask,
                                                    const uint32_t *attrib_mtl_formats,
                                                    uint32_t attrib_count,
@@ -794,7 +794,7 @@ MtlStatus validate_tex_tex_copy(const ValidatedTexDesc &src,
 /* ---- Vertex Amplification gate & view-mapping validation ---- */
 inline constexpr uint32_t kMaxVertexAmpCount = 4u;
 inline constexpr uint32_t kMaxRenderViewports = 16u;
-/* Matches NativeMetal-AMD kGmStageTableAmplificationIdOffset / kGmStageTableAmplificationIdBase. */
+/* Matches NativeMetal-AMD kGmStageTableAmplificationIdOffset / kNmStageTableAmplificationIdBase. */
 inline constexpr uint32_t kStageTableAmplificationIdOffset = 464u;
 
 struct VertexAmpViewMapping {

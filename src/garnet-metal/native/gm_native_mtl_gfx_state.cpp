@@ -20,7 +20,7 @@ namespace gm::native::mtl {
 namespace {
 
 /* Standard Apple MTLVertexFormat metadata (Metal/MTLVertexDescriptor.h).
- * Keep bridge IDs in sync with GmVertexFormat in gm_mesa_gfx_bridge.h. */
+ * Keep bridge IDs in sync with NmVertexFormat in gm_mesa_gfx_bridge.h. */
 constexpr MtlVertexFormatTraits kVertexFormatTable[] = {
     {1u,  30u, 2, 2,  false, true,  false, false, false, false, "UChar2"},
     {2u,  31u, 3, 3,  false, true,  false, false, false, false, "UChar3"},

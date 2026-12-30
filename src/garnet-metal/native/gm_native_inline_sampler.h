@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include "gm_air_to_nir.h"
+#include "nm_air_to_nir.h"
 #include "gm_native_compute_descriptors.h"
 #include "gm_native_kernel_bindings.h"
 #include "gm_native_surface.h"
@@ -14,7 +14,7 @@ namespace gm::native {
 
 // AIR stores clamp-to-border (including transparent zero) at 0 and
 // clamp-to-edge at 1. These are not MTLSamplerAddressMode values.
-inline bool decode_inline_sampler(const gm::air::GmAirInlineSamplerInfo &s, NativeSamplerDesc &out) {
+inline bool decode_inline_sampler(const nm::air::NmAirInlineSamplerInfo &s, NativeSamplerDesc &out) {
     constexpr SamplerAddressMode addresses[] = {
         SamplerAddressMode::ClampToBorderColor, SamplerAddressMode::ClampToEdge,
         SamplerAddressMode::Repeat, SamplerAddressMode::MirrorRepeat,
@@ -54,10 +54,10 @@ inline bool decode_inline_sampler(const gm::air::GmAirInlineSamplerInfo &s, Nati
 inline bool write_inline_samplers(const NativeSurfaceContext &ctx, const NativeKernelBindings &bindings,
                                   uint8_t *table, size_t table_bytes, std::string &error) {
     constexpr size_t base = kNativeComputeSampDescBase +
-        (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * kNativeComputeSampDescStride;
+        (nm::air::kNmInlineSamplerSlotBase - nm::air::kNmSamplerSlotBase) * kNativeComputeSampDescStride;
     for (const auto &s : bindings.inline_samplers) {
-        gm::air::GmAirInlineSamplerInfo info;
-        gm::air::decode_air_sampler_state(s.state[0], s.state[1], info);
+        nm::air::NmAirInlineSamplerInfo info;
+        nm::air::decode_air_sampler_state(s.state[0], s.state[1], info);
         NativeSamplerDesc desc;
         uint32_t words[4] = {};
         const size_t offset = base + size_t{s.slot} * kNativeComputeSampDescStride;

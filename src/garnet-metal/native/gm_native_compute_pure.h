@@ -170,7 +170,7 @@ static inline uint32_t gm_native_gfx12_sh_reg_off(uint32_t byte_addr) {
      GM_NATIVE_GCR_GLV_INV | GM_NATIVE_GCR_GLK_INV | GM_NATIVE_GCR_GLK_WB | \
      GM_NATIVE_GCR_GLI_INV_ALL)
 
-/* ---- Stage Binding Table layout (matches NativeMetal-AMD gm_air_to_nir.h) ---- */
+/* ---- Stage Binding Table layout (matches NativeMetal-AMD nm_air_to_nir.h) ---- */
 #define GM_NATIVE_STAGE_TABLE_MAX_BUFFERS                  31u
 #define GM_NATIVE_STAGE_TABLE_DYN_TG_OFF_BASE              256u
 #define GM_NATIVE_STAGE_TABLE_IMAGEBLOCK_BASE              384u
@@ -758,7 +758,7 @@ static inline bool gm_native_derive_shader_rsrc(const gm_native_gpu_profile_t *p
 }
 
 /*
- * Populate a 448-byte Stage Binding Table for gm_air_to_nir compute shaders.
+ * Populate a 448-byte Stage Binding Table for nm_air_to_nir compute shaders.
  * Unbound slots are ALWAYS filled with zero_page_gpu_va (never 0x0 BDA).
  */
 #define GM_NATIVE_GFX12_MAX_LDS_BLOCKS (GM_NATIVE_GFX12_MAX_LDS_BYTES / 512u)

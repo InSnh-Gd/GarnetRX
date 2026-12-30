@@ -52,7 +52,7 @@ dep_load_lock() {
                 [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key"
                 glfw_count=$((glfw_count + 1)) ;;
             NATIVEMETAL_AMD_REPO)
-                [ "$value" = https://github.com/InSnh-Gd/NativeMetal-AMD.git ] || dep_fail "invalid lockfile URL: $key"
+                [ "$value" = https://github.com/MarklarLabs/NativeMetal-AMD.git ] || dep_fail "invalid lockfile URL: $key"
                 nm_count=$((nm_count + 1)) ;;
             NATIVEMETAL_AMD_COMMIT)
                 [[ "$value" =~ ^[0-9a-f]{40}$ ]] || dep_fail "invalid lockfile SHA: $key"

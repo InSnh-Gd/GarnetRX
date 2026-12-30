@@ -18,20 +18,20 @@
 #include <vector>
 
 #include "../garnet_logstate_pure.h"
-#include "gm_air_log.h"
-#include "gm_air_metadata.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_log.h"
+#include "nm_air_metadata.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 
-using gm::air::GmAirLogRecord;
-static_assert(gm::air::kGmAirLogHeaderBytes == RDNA4_LOGSTATE_HEADER_BYTES);
-static_assert(gm::air::kGmAirLogMaxArgs == RDNA4_LOGSTATE_MAX_ARGS);
-static_assert(offsetof(rdna4_logstate_ring_header_t, write_offset) == gm::air::kGmAirLogWriteOffset);
-static_assert(offsetof(rdna4_logstate_ring_header_t, capacity) == gm::air::kGmAirLogCapacity);
-static_assert(offsetof(rdna4_logstate_ring_header_t, dropped_count) == gm::air::kGmAirLogDropped);
-static_assert(offsetof(rdna4_logstate_ring_header_t, min_level) == gm::air::kGmAirLogMinLevel);
-static_assert(static_cast<uint32_t>(MTLLogLevelDebug) == gm::air::GM_AIR_LOG_DEBUG &&
-              static_cast<uint32_t>(MTLLogLevelFault) == gm::air::GM_AIR_LOG_FAULT);
+using nm::air::NmAirLogRecord;
+static_assert(nm::air::kNmAirLogHeaderBytes == RDNA4_LOGSTATE_HEADER_BYTES);
+static_assert(nm::air::kNmAirLogMaxArgs == RDNA4_LOGSTATE_MAX_ARGS);
+static_assert(offsetof(rdna4_logstate_ring_header_t, write_offset) == nm::air::kNmAirLogWriteOffset);
+static_assert(offsetof(rdna4_logstate_ring_header_t, capacity) == nm::air::kNmAirLogCapacity);
+static_assert(offsetof(rdna4_logstate_ring_header_t, dropped_count) == nm::air::kNmAirLogDropped);
+static_assert(offsetof(rdna4_logstate_ring_header_t, min_level) == nm::air::kNmAirLogMinLevel);
+static_assert(static_cast<uint32_t>(MTLLogLevelDebug) == nm::air::NM_AIR_LOG_DEBUG &&
+              static_cast<uint32_t>(MTLLogLevelFault) == nm::air::NM_AIR_LOG_FAULT);
 
 /* ---- Strings ---- */
 
@@ -53,19 +53,19 @@ void gm_register_log_strings(const void *code, size_t size) {
     if (!code || !memmem(code, size, intrinsic, sizeof(intrinsic) - 1u)) return;
     const auto *bytes = static_cast<const uint8_t *>(code);
     auto add = [](const uint8_t *bitcode, size_t length) {
-        gm::air::AirModule mod;
+        nm::air::AirModule mod;
         std::string err;
-        if (!gm::air::parse_air_bitcode(bitcode, length, mod, err)) return;
+        if (!nm::air::parse_air_bitcode(bitcode, length, mod, err)) return;
         std::lock_guard<std::mutex> lock(g_stringMutex);
-        for (std::string &s : gm::air::air_log_strings(mod)) {
-            const uint64_t key = gm::air::air_log_key(s.data(), s.size());
+        for (std::string &s : nm::air::air_log_strings(mod)) {
+            const uint64_t key = nm::air::air_log_key(s.data(), s.size());
             log_strings().emplace(key, std::move(s));
         }
     };
     if (size >= 4u && std::memcmp(bytes, "MTLB", 4u) == 0) {
-        gm::air::MtlbArchive archive;
+        nm::air::MtlbArchive archive;
         std::string err;
-        if (!gm::air::parse_mtlb(bytes, size, false, archive, err)) return;
+        if (!nm::air::parse_mtlb(bytes, size, false, archive, err)) return;
         for (const auto &fn : archive.functions)
             if (fn.has_bitcode) add(fn.bitcode_ptr, fn.bitcode_size);
     } else {
@@ -193,13 +193,13 @@ static NSError *log_error(MTLLogStateError code, NSString *message) {
         return s ? [NSString stringWithUTF8String:s] : nil;
     };
     std::vector<char> message(RDNA4_LOGSTATE_MAX_MESSAGE_BYTES);
-    for (size_t at = 0u; at + sizeof(GmAirLogRecord) <= used;) {
-        GmAirLogRecord r;
+    for (size_t at = 0u; at + sizeof(NmAirLogRecord) <= used;) {
+        NmAirLogRecord r;
         std::memcpy(&r, records.data() + at, sizeof(r));
-        if (r.magic != gm::air::kGmAirLogMagic || r.arg_count > gm::air::kGmAirLogMaxArgs ||
+        if (r.magic != nm::air::kNmAirLogMagic || r.arg_count > nm::air::kNmAirLogMaxArgs ||
             r.bytes != sizeof(r) + r.arg_count * 8u || at + r.bytes > used)
             break;
-        uint64_t args[gm::air::kGmAirLogMaxArgs] = {};
+        uint64_t args[nm::air::kNmAirLogMaxArgs] = {};
         std::memcpy(args, records.data() + at + sizeof(r), r.arg_count * 8u);
         const char *format = log_string(r.format);
         rdna4_logstate_format_message(format ?: "<unknown shader log format>", r.arg_count, r.types, args, nullptr,

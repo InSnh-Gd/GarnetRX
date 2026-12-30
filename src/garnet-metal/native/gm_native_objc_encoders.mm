@@ -21,8 +21,8 @@
 #include "gm_native_inline_sampler.h"
 #include "gm_native_threadgroup_shape.h"
 #include "gm_native_resource_sync_pure.h"
-#include "gm_air_metadata.h"
-#include "gm_air_to_nir.h"
+#include "nm_air_metadata.h"
+#include "nm_air_to_nir.h"
 #include "gm_native_icb.h"
 #include "gm_native_rt_accel_pure.h"
 

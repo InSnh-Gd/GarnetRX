@@ -196,7 +196,7 @@ std::vector<uint8_t> stage_template(GarnetNativeRenderPipelineState *pso, const 
             return {};
         }
         /* Unbound descriptors read as 0, so their zeros are part of the used prefix. */
-        keep = std::max<size_t>(keep, gm::air::kGmStageTableColorFetchBase +
+        keep = std::max<size_t>(keep, nm::air::kNmStageTableColorFetchBase +
                                           32u * static_cast<uint32_t>(32 - __builtin_clz(mask)));
     }
     size_t used = table.size();

@@ -15,9 +15,9 @@
 #define RDNA4_DNR(cls)
 #include "garnet_air_reflection.h"
 #undef RDNA4_DNR
-#include "gm_air_metadata.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_metadata.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 
 #include <algorithm>
 
@@ -147,7 +147,7 @@ void fix_bindings(NSArray<id<MTLBinding>> *bindings) {
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-MTLTextureType texture_type(const gm::air::AirArgMeta &arg) {
+MTLTextureType texture_type(const nm::air::AirArgMeta &arg) {
     switch (arg.tex_dim) {
     case 1: return arg.tex_array ? MTLTextureType1DArray : MTLTextureType1D;
     case 3: return MTLTextureType3D;
@@ -164,9 +164,9 @@ NSArray<MTLArgument *> *air_arguments(GarnetNativeFunction *function) {
     const uint8_t *raw = nullptr;
     size_t size = 0;
     std::string err;
-    gm::air::AirModule mod;
-    if (!bc.length || !gm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes), bc.length, raw, size, err) ||
-        !gm::air::parse_air_bitcode(raw, size, mod, err) || !gm::air::parse_air_metadata(mod, err))
+    nm::air::AirModule mod;
+    if (!bc.length || !nm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes), bc.length, raw, size, err) ||
+        !nm::air::parse_air_bitcode(raw, size, mod, err) || !nm::air::parse_air_metadata(mod, err))
         return nil;
     const std::string name = [function gmEntryName].UTF8String ?: "";
     for (const auto &entry : mod.entries) {
@@ -175,11 +175,11 @@ NSArray<MTLArgument *> *air_arguments(GarnetNativeFunction *function) {
         for (const auto &arg : entry.inputs) {
             MTLArgumentType type;
             switch (arg.kind) {
-            case gm::air::AirArgKind::Buffer:
+            case nm::air::AirArgKind::Buffer:
                 type = arg.address_space == 3u ? MTLArgumentTypeThreadgroupMemory : MTLArgumentTypeBuffer;
                 break;
-            case gm::air::AirArgKind::Texture: type = MTLArgumentTypeTexture; break;
-            case gm::air::AirArgKind::Sampler: type = MTLArgumentTypeSampler; break;
+            case nm::air::AirArgKind::Texture: type = MTLArgumentTypeTexture; break;
+            case nm::air::AirArgKind::Sampler: type = MTLArgumentTypeSampler; break;
             default: continue;
             }
             /* "texture2d<float, sample>" names the sampled type first. */

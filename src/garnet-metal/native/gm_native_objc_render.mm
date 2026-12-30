@@ -17,12 +17,12 @@
 #import "gm_native_objc_ift.h"
 #import "gm_native_objc_vft.h"
 
-#include "gm_air_metadata.h"
-#include "gm_air_to_nir.h"
-#include "gm_bitcode_reader.h"
+#include "nm_air_metadata.h"
+#include "nm_air_to_nir.h"
+#include "nm_bitcode_reader.h"
 #include "gm_mesa_aco_bridge.h"
 #include "gm_mesa_gfx_bridge.h"
-#include "gm_mtlb_parser.h"
+#include "nm_mtlb_parser.h"
 #include "gm_native_air_link.h"
 #include "gm_native_dynlib_pure.h"
 #include "gm_native_inline_sampler.h"
@@ -156,13 +156,13 @@ void populate_stage_table(uint8_t *cpu,
             clear(block, block + kTexBlock);
         }
         clear(kStSampBase, kStrideEnd);
-        clear(gm::air::kGmStageTableSamplePositionsBase, gm::air::kGmStageTableSamplePositionsBase + 64u);
-        clear(gm::air::kGmStageTableColorFetchBase,
-              gm::air::kGmStageTableColorFetchBase + gm::native::mtl::kGfx12MaxColorTargets * 32u);
+        clear(nm::air::kNmStageTableSamplePositionsBase, nm::air::kNmStageTableSamplePositionsBase + 64u);
+        clear(nm::air::kNmStageTableColorFetchBase,
+              nm::air::kNmStageTableColorFetchBase + gm::native::mtl::kGfx12MaxColorTargets * 32u);
     } else {
         std::memset(cpu, 0, static_cast<size_t>(kStageTableAllocBytes));
     }
-    std::memcpy(cpu + gm::air::kGmStageTableLogBase, &logVA, sizeof(logVA));
+    std::memcpy(cpu + nm::air::kNmStageTableLogBase, &logVA, sizeof(logVA));
     auto *vaTbl = reinterpret_cast<uint64_t *>(cpu + kStBufVaBase);
     auto *lenTbl = reinterpret_cast<uint32_t *>(cpu + kStBufLenBase);
     for (uint32_t i = 0u; i < 32u; ++i) {
@@ -398,9 +398,9 @@ const gm::native::NativeCompiledKernel * _Nullable get_occlusion_resolve_kernel(
 nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
                                              const struct nir_shader_compiler_options *nir_opts,
                                              const StageLinks &links,
-                                             gm::air::GmAirLoweringOptions lowOpts,
+                                             nm::air::NmAirLoweringOptions lowOpts,
                                              uint32_t default_wave_size,
-                                             gm::air::GmAirNirOutput &out,
+                                             nm::air::NmAirNirOutput &out,
                                              std::string &out_error) {
     NSData *bc = [fn gmBitcodeData];
     NSString *entryName = [fn gmEntryName];
@@ -411,24 +411,24 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
 
     const uint8_t *rawBc = nullptr;
     size_t rawSize = 0u;
-    if (!gm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes),
+    if (!nm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes),
                                  static_cast<size_t>(bc.length),
                                  rawBc, rawSize, out_error)) {
         return nullptr;
     }
 
-    auto mod = std::make_shared<gm::air::AirModule>();
-    if (!gm::air::parse_air_bitcode(rawBc, rawSize, *mod, out_error) ||
-        !gm::air::parse_air_metadata(*mod, out_error)) {
+    auto mod = std::make_shared<nm::air::AirModule>();
+    if (!nm::air::parse_air_bitcode(rawBc, rawSize, *mod, out_error) ||
+        !nm::air::parse_air_metadata(*mod, out_error)) {
         return nullptr;
     }
 
     const std::string want(entryName.UTF8String);
-    const std::string wantBase = gm::air::extract_itanium_base_name(want);
-    const gm::air::AirEntryPointMeta *entry = nullptr;
+    const std::string wantBase = nm::air::extract_itanium_base_name(want);
+    const nm::air::AirEntryPointMeta *entry = nullptr;
     for (const auto &ep : mod->entries) {
         if (ep.func_name == want ||
-            (!wantBase.empty() && gm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
+            (!wantBase.empty() && nm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
             entry = &ep;
             break;
         }
@@ -438,11 +438,10 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
         return nullptr;
     }
 
-    gm::air::GmAirCompilerOptions compOpts;
-    compOpts.nir_options = nir_opts;
+    nm::air::NmAirCompilerOptions compOpts =
+        gm_mesa_make_amd_air_compiler_options(nir_opts);
     compOpts.max_shared_memory_bytes = GM_NATIVE_GFX12_MAX_LDS_BYTES;
     compOpts.default_wave_size = default_wave_size;
-    compOpts.simdgroup_wave_size = 32u;
 
     /* Pure-native GFX12 compiles VS and FS separately with independent per-stage
      * Stage Binding Tables; keep desc_set = 0 so gm_mesa_aco_descriptors.cpp:201
@@ -460,8 +459,8 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
         return nullptr;
     }
 
-    out = gm::air::lower_air_to_nir(compOpts, *mod, *entry, lowOpts);
-    if (out.status != gm::air::GM_AIR_OK || !out.nir) {
+    out = nm::air::lower_air_to_nir(compOpts, *mod, *entry, lowOpts);
+    if (out.status != nm::air::NM_AIR_OK || !out.nir) {
         out_error = "lower_air_to_nir failed: " + out.error_detail;
         return nullptr;
     }
@@ -667,78 +666,78 @@ using gm::native::render_detail::kStSampBase;
 using gm::native::render_detail::kStVtxStrideBase;
 using gm::native::render_detail::status_code;
 
-/* Lock NativeMetal-AMD GmVertexFormat values against gm_native_mtl_gfx_state.cpp. */
-static_assert(GM_VTX_FMT_INVALID == 0u,            "GM_VTX_FMT_INVALID");
-static_assert(GM_VTX_FMT_FLOAT == 1u,              "GM_VTX_FMT_FLOAT");
-static_assert(GM_VTX_FMT_FLOAT2 == 2u,             "GM_VTX_FMT_FLOAT2");
-static_assert(GM_VTX_FMT_FLOAT3 == 3u,             "GM_VTX_FMT_FLOAT3");
-static_assert(GM_VTX_FMT_FLOAT4 == 4u,             "GM_VTX_FMT_FLOAT4");
-static_assert(GM_VTX_FMT_HALF2 == 5u,              "GM_VTX_FMT_HALF2");
-static_assert(GM_VTX_FMT_HALF4 == 6u,              "GM_VTX_FMT_HALF4");
-static_assert(GM_VTX_FMT_UCHAR4 == 7u,             "GM_VTX_FMT_UCHAR4");
-static_assert(GM_VTX_FMT_UCHAR4_NORM == 8u,        "GM_VTX_FMT_UCHAR4_NORM");
-static_assert(GM_VTX_FMT_CHAR4 == 9u,              "GM_VTX_FMT_CHAR4");
-static_assert(GM_VTX_FMT_CHAR4_NORM == 10u,        "GM_VTX_FMT_CHAR4_NORM");
-static_assert(GM_VTX_FMT_USHORT2 == 11u,           "GM_VTX_FMT_USHORT2");
-static_assert(GM_VTX_FMT_USHORT2_NORM == 12u,      "GM_VTX_FMT_USHORT2_NORM");
-static_assert(GM_VTX_FMT_USHORT4 == 13u,           "GM_VTX_FMT_USHORT4");
-static_assert(GM_VTX_FMT_USHORT4_NORM == 14u,      "GM_VTX_FMT_USHORT4_NORM");
-static_assert(GM_VTX_FMT_SHORT2 == 15u,            "GM_VTX_FMT_SHORT2");
-static_assert(GM_VTX_FMT_SHORT2_NORM == 16u,       "GM_VTX_FMT_SHORT2_NORM");
-static_assert(GM_VTX_FMT_SHORT4 == 17u,            "GM_VTX_FMT_SHORT4");
-static_assert(GM_VTX_FMT_SHORT4_NORM == 18u,       "GM_VTX_FMT_SHORT4_NORM");
-static_assert(GM_VTX_FMT_UINT == 19u,              "GM_VTX_FMT_UINT");
-static_assert(GM_VTX_FMT_UINT2 == 20u,             "GM_VTX_FMT_UINT2");
-static_assert(GM_VTX_FMT_UINT3 == 21u,             "GM_VTX_FMT_UINT3");
-static_assert(GM_VTX_FMT_UINT4 == 22u,             "GM_VTX_FMT_UINT4");
-static_assert(GM_VTX_FMT_INT == 23u,               "GM_VTX_FMT_INT");
-static_assert(GM_VTX_FMT_INT2 == 24u,              "GM_VTX_FMT_INT2");
-static_assert(GM_VTX_FMT_INT3 == 25u,              "GM_VTX_FMT_INT3");
-static_assert(GM_VTX_FMT_INT4 == 26u,              "GM_VTX_FMT_INT4");
-static_assert(GM_VTX_FMT_UINT1010102_NORM == 27u,  "GM_VTX_FMT_UINT1010102_NORM");
-static_assert(GM_VTX_FMT_INT1010102_NORM == 28u,   "GM_VTX_FMT_INT1010102_NORM");
-static_assert(GM_VTX_FMT_BGRA8_NORM == 29u,        "GM_VTX_FMT_BGRA8_NORM");
-static_assert(GM_VTX_FMT_UCHAR2 == 30u);
-static_assert(GM_VTX_FMT_UCHAR3 == 31u);
-static_assert(GM_VTX_FMT_CHAR2 == 32u);
-static_assert(GM_VTX_FMT_CHAR3 == 33u);
-static_assert(GM_VTX_FMT_UCHAR2_NORM == 34u);
-static_assert(GM_VTX_FMT_UCHAR3_NORM == 35u);
-static_assert(GM_VTX_FMT_CHAR2_NORM == 36u);
-static_assert(GM_VTX_FMT_CHAR3_NORM == 37u);
-static_assert(GM_VTX_FMT_USHORT3 == 38u);
-static_assert(GM_VTX_FMT_SHORT3 == 39u);
-static_assert(GM_VTX_FMT_USHORT3_NORM == 40u);
-static_assert(GM_VTX_FMT_SHORT3_NORM == 41u);
-static_assert(GM_VTX_FMT_HALF3 == 42u);
-static_assert(GM_VTX_FMT_UCHAR == 43u);
-static_assert(GM_VTX_FMT_CHAR == 44u);
-static_assert(GM_VTX_FMT_UCHAR_NORM == 45u);
-static_assert(GM_VTX_FMT_CHAR_NORM == 46u);
-static_assert(GM_VTX_FMT_USHORT == 47u);
-static_assert(GM_VTX_FMT_SHORT == 48u);
-static_assert(GM_VTX_FMT_USHORT_NORM == 49u);
-static_assert(GM_VTX_FMT_SHORT_NORM == 50u);
-static_assert(GM_VTX_FMT_HALF == 51u);
-static_assert(GM_VTX_FMT_FLOATRG11B10 == 52u);
-static_assert(GM_VTX_FMT_FLOATRGB9E5 == 53u);
+/* Lock NativeMetal-AMD NmVertexFormat values against gm_native_mtl_gfx_state.cpp. */
+static_assert(NM_VTX_FMT_INVALID == 0u,            "NM_VTX_FMT_INVALID");
+static_assert(NM_VTX_FMT_FLOAT == 1u,              "NM_VTX_FMT_FLOAT");
+static_assert(NM_VTX_FMT_FLOAT2 == 2u,             "NM_VTX_FMT_FLOAT2");
+static_assert(NM_VTX_FMT_FLOAT3 == 3u,             "NM_VTX_FMT_FLOAT3");
+static_assert(NM_VTX_FMT_FLOAT4 == 4u,             "NM_VTX_FMT_FLOAT4");
+static_assert(NM_VTX_FMT_HALF2 == 5u,              "NM_VTX_FMT_HALF2");
+static_assert(NM_VTX_FMT_HALF4 == 6u,              "NM_VTX_FMT_HALF4");
+static_assert(NM_VTX_FMT_UCHAR4 == 7u,             "NM_VTX_FMT_UCHAR4");
+static_assert(NM_VTX_FMT_UCHAR4_NORM == 8u,        "NM_VTX_FMT_UCHAR4_NORM");
+static_assert(NM_VTX_FMT_CHAR4 == 9u,              "NM_VTX_FMT_CHAR4");
+static_assert(NM_VTX_FMT_CHAR4_NORM == 10u,        "NM_VTX_FMT_CHAR4_NORM");
+static_assert(NM_VTX_FMT_USHORT2 == 11u,           "NM_VTX_FMT_USHORT2");
+static_assert(NM_VTX_FMT_USHORT2_NORM == 12u,      "NM_VTX_FMT_USHORT2_NORM");
+static_assert(NM_VTX_FMT_USHORT4 == 13u,           "NM_VTX_FMT_USHORT4");
+static_assert(NM_VTX_FMT_USHORT4_NORM == 14u,      "NM_VTX_FMT_USHORT4_NORM");
+static_assert(NM_VTX_FMT_SHORT2 == 15u,            "NM_VTX_FMT_SHORT2");
+static_assert(NM_VTX_FMT_SHORT2_NORM == 16u,       "NM_VTX_FMT_SHORT2_NORM");
+static_assert(NM_VTX_FMT_SHORT4 == 17u,            "NM_VTX_FMT_SHORT4");
+static_assert(NM_VTX_FMT_SHORT4_NORM == 18u,       "NM_VTX_FMT_SHORT4_NORM");
+static_assert(NM_VTX_FMT_UINT == 19u,              "NM_VTX_FMT_UINT");
+static_assert(NM_VTX_FMT_UINT2 == 20u,             "NM_VTX_FMT_UINT2");
+static_assert(NM_VTX_FMT_UINT3 == 21u,             "NM_VTX_FMT_UINT3");
+static_assert(NM_VTX_FMT_UINT4 == 22u,             "NM_VTX_FMT_UINT4");
+static_assert(NM_VTX_FMT_INT == 23u,               "NM_VTX_FMT_INT");
+static_assert(NM_VTX_FMT_INT2 == 24u,              "NM_VTX_FMT_INT2");
+static_assert(NM_VTX_FMT_INT3 == 25u,              "NM_VTX_FMT_INT3");
+static_assert(NM_VTX_FMT_INT4 == 26u,              "NM_VTX_FMT_INT4");
+static_assert(NM_VTX_FMT_UINT1010102_NORM == 27u,  "NM_VTX_FMT_UINT1010102_NORM");
+static_assert(NM_VTX_FMT_INT1010102_NORM == 28u,   "NM_VTX_FMT_INT1010102_NORM");
+static_assert(NM_VTX_FMT_BGRA8_NORM == 29u,        "NM_VTX_FMT_BGRA8_NORM");
+static_assert(NM_VTX_FMT_UCHAR2 == 30u);
+static_assert(NM_VTX_FMT_UCHAR3 == 31u);
+static_assert(NM_VTX_FMT_CHAR2 == 32u);
+static_assert(NM_VTX_FMT_CHAR3 == 33u);
+static_assert(NM_VTX_FMT_UCHAR2_NORM == 34u);
+static_assert(NM_VTX_FMT_UCHAR3_NORM == 35u);
+static_assert(NM_VTX_FMT_CHAR2_NORM == 36u);
+static_assert(NM_VTX_FMT_CHAR3_NORM == 37u);
+static_assert(NM_VTX_FMT_USHORT3 == 38u);
+static_assert(NM_VTX_FMT_SHORT3 == 39u);
+static_assert(NM_VTX_FMT_USHORT3_NORM == 40u);
+static_assert(NM_VTX_FMT_SHORT3_NORM == 41u);
+static_assert(NM_VTX_FMT_HALF3 == 42u);
+static_assert(NM_VTX_FMT_UCHAR == 43u);
+static_assert(NM_VTX_FMT_CHAR == 44u);
+static_assert(NM_VTX_FMT_UCHAR_NORM == 45u);
+static_assert(NM_VTX_FMT_CHAR_NORM == 46u);
+static_assert(NM_VTX_FMT_USHORT == 47u);
+static_assert(NM_VTX_FMT_SHORT == 48u);
+static_assert(NM_VTX_FMT_USHORT_NORM == 49u);
+static_assert(NM_VTX_FMT_SHORT_NORM == 50u);
+static_assert(NM_VTX_FMT_HALF == 51u);
+static_assert(NM_VTX_FMT_FLOATRG11B10 == 52u);
+static_assert(NM_VTX_FMT_FLOATRGB9E5 == 53u);
 
-static GmVertexFormat map_mtl_vertex_format(MTLVertexFormat fmt) {
-    return static_cast<GmVertexFormat>(
+static NmVertexFormat map_mtl_vertex_format(MTLVertexFormat fmt) {
+    return static_cast<NmVertexFormat>(
         gm::native::mtl::mtl_vertex_format_to_gm_vtx_fmt(static_cast<uint32_t>(fmt)));
 }
 
 using InlineSamplers = std::vector<std::array<uint32_t, 4>>;
 static constexpr size_t kInlineSamplerOffset = kStSampBase +
-    (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * 16;
+    (nm::air::kNmInlineSamplerSlotBase - nm::air::kNmSamplerSlotBase) * 16;
 static_assert(kInlineSamplerOffset + 16 * 16 <= kStVtxStrideBase);
 
 static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
-                                    const gm::air::GmAirReflectionMeta &meta,
+                                    const nm::air::NmAirReflectionMeta &meta,
                                     InlineSamplers &out, std::string &err) {
     for (const auto &sampler : meta.inline_samplers) {
         gm::native::NativeSamplerDesc desc;
-        if (sampler.desc_set != 0 || sampler.desc_slot != gm::air::kGmInlineSamplerSlotBase + out.size() ||
+        if (sampler.desc_set != 0 || sampler.desc_slot != nm::air::kNmInlineSamplerSlotBase + out.size() ||
             out.size() >= 16 || !gm::native::decode_inline_sampler(sampler, desc)) {
             err = "invalid AIR inline sampler or slot";
             return false;
@@ -1087,7 +1086,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _vsLinkedNames = vsLinks.names;
     _fsLinkedNames = fsLinks.names;
 
-    gm::air::GmAirNirOutput vsNirOut, fsNirOut;
+    nm::air::NmAirNirOutput vsNirOut, fsNirOut;
     nir_shader *vsNir = gm::native::render_detail::lower_air_func_to_nir(
         static_cast<GarnetNativeFunction *>(vsObj), &nirOpts, vsLinks, {}, 64u, vsNirOut, err);
     if (!vsNir) {
@@ -1100,7 +1099,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 
     nir_shader *fsNir = nullptr;
     if (fsObj) {
-        gm::air::GmAirLoweringOptions fsLowering;
+        nm::air::NmAirLoweringOptions fsLowering;
         fsLowering.raster_sample_count = in.sample_count; /* [[color(n)]] reads the sample of its own */
         fsNir = gm::native::render_detail::lower_air_func_to_nir(
         static_cast<GarnetNativeFunction *>(fsObj), &nirOpts, fsLinks, fsLowering, 64u, fsNirOut, err);
@@ -1198,15 +1197,15 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         for (uint32_t i = 0u; i < maxAttribs; ++i) {
             MTLVertexAttributeDescriptor *ad = vd.attributes[i];
             if (!ad || ad.format == MTLVertexFormatInvalid) continue;
-            const GmVertexFormat gvf = map_mtl_vertex_format(ad.format);
-            if (gvf == GM_VTX_FMT_INVALID) {
+            const NmVertexFormat gvf = map_mtl_vertex_format(ad.format);
+            if (gvf == NM_VTX_FMT_INVALID) {
                 ralloc_free(vsNir);
                 if (fsNir) ralloc_free(fsNir);
                 if (error) {
                     const uint32_t rawFmt = static_cast<uint32_t>(ad.format);
                     const auto *vt = gm::native::mtl::lookup_mtl_vertex_format(rawFmt);
                     const char *reason = vt
-                        ? "not yet lowered in NativeMetal-AMD GmVertexFormat"
+                        ? "not yet lowered in NativeMetal-AMD NmVertexFormat"
                         : "unknown/unsupported MTLVertexFormat";
                     *error = gm::native::mtl::make_native_objc_error(
                         1, [NSString stringWithFormat:
@@ -1226,7 +1225,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         }
     }
 
-    if (fsNir && !gm::air::link_fragment_inputs_by_name(vsNirOut.meta, fsNirOut)) {
+    if (fsNir && !nm::air::link_fragment_inputs_by_name(vsNirOut.meta, fsNirOut)) {
         ralloc_free(vsNir);
         ralloc_free(fsNir);
         if (error) {
@@ -1823,7 +1822,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     const auto &names = stage == MTLRenderStageFragment ? _fsLinkedNames : _vsLinkedNames;
     const std::string want(name.UTF8String);
     const auto it = std::find_if(names.begin(), names.end(), [&](const std::string &n) {
-        return n == want || gm::air::extract_itanium_base_name(n) == want; /* visible functions are mangled */
+        return n == want || nm::air::extract_itanium_base_name(n) == want; /* visible functions are mangled */
     });
     if (it == names.end()) return nil;
     return [[GarnetNativeFunctionHandle alloc] initWithDevice:_device

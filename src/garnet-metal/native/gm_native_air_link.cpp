@@ -6,9 +6,9 @@
  */
 #include "gm_native_air_link.h"
 
-#include "gm_air_metadata.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_metadata.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 #include "gm_native_dynlib_pure.h"
 
 #include <algorithm>
@@ -22,7 +22,7 @@ constexpr uint32_t kStageInputLayoutConstant = 0x10100u;
 constexpr uint32_t kStageInputIndexConstant = 0x10200u;
 } // namespace
 
-std::vector<NativeFuncConstBinding> stage_input_constants(const gm::air::GmAirStageInput &input) {
+std::vector<NativeFuncConstBinding> stage_input_constants(const nm::air::NmAirStageInput &input) {
     std::vector<NativeFuncConstBinding> out;
     auto add = [&](uint32_t index, std::initializer_list<uint32_t> words) {
         NativeFuncConstBinding b{};
@@ -41,8 +41,8 @@ std::vector<NativeFuncConstBinding> stage_input_constants(const gm::air::GmAirSt
     return out;
 }
 
-gm::air::GmAirStageInput stage_input_from_constants(const std::vector<NativeFuncConstBinding> &constants) {
-    gm::air::GmAirStageInput out;
+nm::air::NmAirStageInput stage_input_from_constants(const std::vector<NativeFuncConstBinding> &constants) {
+    nm::air::NmAirStageInput out;
     for (const auto &c : constants) {
         if (c.index < kFirstStageInputConstant) continue;
         uint32_t w[4] = {};
@@ -52,21 +52,21 @@ gm::air::GmAirStageInput stage_input_from_constants(const std::vector<NativeFunc
             out.index_u32 = w[1] != 0u;
         } else if (c.index >= kStageInputLayoutConstant) {
             out.layouts.push_back({c.index - kStageInputLayoutConstant, w[0], w[1],
-                                   static_cast<gm::air::GmAirStageInputStep>(w[2]), w[3] != 0u});
+                                   static_cast<nm::air::NmAirStageInputStep>(w[2]), w[3] != 0u});
         } else {
             out.attributes.push_back({c.index - kFirstStageInputConstant, w[0], w[1],
-                                      static_cast<GmVertexFormat>(w[2])});
+                                      static_cast<NmVertexFormat>(w[2])});
         }
     }
     return out;
 }
 
-std::unordered_map<uint32_t, gm::air::GmAirFuncConstBinding> lowering_constants(
+std::unordered_map<uint32_t, nm::air::NmAirFuncConstBinding> lowering_constants(
     const std::vector<NativeFuncConstBinding> &constants) {
-    std::unordered_map<uint32_t, gm::air::GmAirFuncConstBinding> out;
+    std::unordered_map<uint32_t, nm::air::NmAirFuncConstBinding> out;
     for (const auto &fc : constants) {
         if (fc.index >= kFirstStageInputConstant) continue;
-        gm::air::GmAirFuncConstBinding b{};
+        nm::air::NmAirFuncConstBinding b{};
         b.index = fc.index;
         b.type = fc.type;
         b.size = fc.size;
@@ -76,15 +76,15 @@ std::unordered_map<uint32_t, gm::air::GmAirFuncConstBinding> lowering_constants(
     return out;
 }
 
-bool link_air_functions(const std::shared_ptr<gm::air::AirModule> &mod,
+bool link_air_functions(const std::shared_ptr<nm::air::AirModule> &mod,
                         const std::vector<std::string> *linked_function_names,
                         const std::vector<NativeExternalLinkedTarget> *external_linked_targets,
                         const std::unordered_map<std::string, std::vector<std::string>> *linked_function_groups,
-                        gm::air::GmAirLoweringOptions &low_opts, std::string &out_error) {
+                        nm::air::NmAirLoweringOptions &low_opts, std::string &out_error) {
     if (external_linked_targets && !external_linked_targets->empty()) {
         struct ParsedExtMod {
             const std::vector<uint8_t> *bitcode = nullptr;
-            std::shared_ptr<gm::air::AirModule> mod;
+            std::shared_ptr<nm::air::AirModule> mod;
         };
         std::unordered_map<uint64_t, std::vector<ParsedExtMod>> parsed_mod_cache;
         for (const auto &ext : *external_linked_targets) {
@@ -93,7 +93,7 @@ bool link_air_functions(const std::shared_ptr<gm::air::AirModule> &mod,
                 return false;
             }
             const uint64_t bhash = dynlib::fnv1a_bitcode_hash(ext.bitcode.data(), ext.bitcode.size());
-            std::shared_ptr<gm::air::AirModule> emod;
+            std::shared_ptr<nm::air::AirModule> emod;
             auto &bucket = parsed_mod_cache[bhash];
             for (const auto &pm : bucket) {
                 if (pm.bitcode->size() == ext.bitcode.size() &&
@@ -105,23 +105,23 @@ bool link_air_functions(const std::shared_ptr<gm::air::AirModule> &mod,
             if (!emod) {
                 const uint8_t *ext_raw = nullptr;
                 size_t ext_size = 0u;
-                if (!gm::air::unwrap_bitcode(ext.bitcode.data(), ext.bitcode.size(),
+                if (!nm::air::unwrap_bitcode(ext.bitcode.data(), ext.bitcode.size(),
                                              ext_raw, ext_size, out_error)) {
                     return false;
                 }
-                emod = std::make_shared<gm::air::AirModule>();
-                if (!gm::air::parse_air_bitcode(ext_raw, ext_size, *emod, out_error) ||
-                    !gm::air::parse_air_metadata(*emod, out_error)) {
+                emod = std::make_shared<nm::air::AirModule>();
+                if (!nm::air::parse_air_bitcode(ext_raw, ext_size, *emod, out_error) ||
+                    !nm::air::parse_air_metadata(*emod, out_error)) {
                     return false;
                 }
                 bucket.push_back({&ext.bitcode, emod});
             }
-            const std::string wantBase = gm::air::extract_itanium_base_name(ext.entry_name);
+            const std::string wantBase = nm::air::extract_itanium_base_name(ext.entry_name);
             std::string matchedEntry;
             for (const auto &ep : emod->entries) {
                 if (ep.func_name == ext.entry_name ||
                     (!wantBase.empty() &&
-                     gm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
+                     nm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
                     matchedEntry = ep.func_name;
                     break;
                 }
@@ -131,14 +131,14 @@ bool link_air_functions(const std::shared_ptr<gm::air::AirModule> &mod,
                 if (!matchedEntry.empty()) break;
                 if (!fn.is_declaration &&
                     (fn.name == ext.entry_name ||
-                     (!wantBase.empty() && gm::air::extract_itanium_base_name(fn.name) == wantBase)))
+                     (!wantBase.empty() && nm::air::extract_itanium_base_name(fn.name) == wantBase)))
                     matchedEntry = fn.name;
             }
             if (matchedEntry.empty()) {
                 out_error = "external linked function not found in module: " + ext.entry_name;
                 return false;
             }
-            gm::air::GmAirLinkedFunctionTarget t{};
+            nm::air::NmAirLinkedFunctionTarget t{};
             t.module = emod;
             t.entry_name = matchedEntry;
             t.func_constants = lowering_constants(ext.func_constants);
@@ -155,14 +155,14 @@ bool link_air_functions(const std::shared_ptr<gm::air::AirModule> &mod,
     if (linked_function_names && !linked_function_names->empty()) {
         /* Enable GVFT runtime remap table ABI for dynamic slot swaps, nil, and OOB safety. */
         low_opts.rt_vft_use_remap_table = true;
-        std::vector<gm::air::GmAirLinkedFunctionTarget> targets;
+        std::vector<nm::air::NmAirLinkedFunctionTarget> targets;
         targets.reserve(linked_function_names->size());
         for (const auto &lname : *linked_function_names) {
             auto eit = low_opts.linked_functions.find(lname);
             if (eit != low_opts.linked_functions.end()) {
                 targets.push_back(eit->second);
             } else {
-                gm::air::GmAirLinkedFunctionTarget t{};
+                nm::air::NmAirLinkedFunctionTarget t{};
                 t.module = mod;
                 t.entry_name = lname;
                 targets.push_back(std::move(t));

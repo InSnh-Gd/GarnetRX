@@ -35,8 +35,8 @@ void write_stage_sample_positions(uint8_t *stageTable, const gm_native_gfx_sampl
         for (uint32_t c = 0u; c < 2u; ++c)
             xy[i][c] = positions.count ? static_cast<float>(positions.xy[i][c] + 8) / 16.0f : standard[i][c];
     }
-    static_assert(gm::air::kGmStageTableSamplePositionsBase + sizeof(xy) <= kStageTableAllocBytes);
-    std::memcpy(stageTable + gm::air::kGmStageTableSamplePositionsBase, xy, sizeof(xy));
+    static_assert(nm::air::kNmStageTableSamplePositionsBase + sizeof(xy) <= kStageTableAllocBytes);
+    std::memcpy(stageTable + nm::air::kNmStageTableSamplePositionsBase, xy, sizeof(xy));
 }
 
 } // namespace gm::native::render_detail

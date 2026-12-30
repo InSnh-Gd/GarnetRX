@@ -19,11 +19,11 @@
 #import "gm_native_objc_sparse.h"
 #import "gm_native_objc_vft.h"
 
-#include "gm_air_metadata.h"
-#include "gm_air_mpp.h"
-#include "gm_air_to_nir.h"
-#include "gm_bitcode_reader.h"
-#include "gm_mtlb_parser.h"
+#include "nm_air_metadata.h"
+#include "nm_air_mpp.h"
+#include "nm_air_to_nir.h"
+#include "nm_bitcode_reader.h"
+#include "nm_mtlb_parser.h"
 #include "gm_native_dynlib_pure.h"
 #include "gm_native_icb.h"
 #include "gm_native_rt_cm_pure.h"
@@ -758,27 +758,27 @@ NSError *make_native_objc_error(NSInteger code, NSString *detail) {
                            }];
 }
 
-static MTLFunctionType air_stage_to_mtl_type(gm::air::AirStage stage) {
+static MTLFunctionType air_stage_to_mtl_type(nm::air::AirStage stage) {
     switch (stage) {
-    case gm::air::AirStage::Vertex:       return MTLFunctionTypeVertex;
-    case gm::air::AirStage::Fragment:     return MTLFunctionTypeFragment;
-    case gm::air::AirStage::Compute:      return MTLFunctionTypeKernel;
-    case gm::air::AirStage::Visible:      return MTLFunctionTypeVisible;
-    case gm::air::AirStage::Intersection: return MTLFunctionTypeIntersection;
-    case gm::air::AirStage::Mesh:
+    case nm::air::AirStage::Vertex:       return MTLFunctionTypeVertex;
+    case nm::air::AirStage::Fragment:     return MTLFunctionTypeFragment;
+    case nm::air::AirStage::Compute:      return MTLFunctionTypeKernel;
+    case nm::air::AirStage::Visible:      return MTLFunctionTypeVisible;
+    case nm::air::AirStage::Intersection: return MTLFunctionTypeIntersection;
+    case nm::air::AirStage::Mesh:
         return static_cast<MTLFunctionType>(gm::native::mtl::MtlFunctionType::Mesh);
-    case gm::air::AirStage::Object:
+    case nm::air::AirStage::Object:
         return static_cast<MTLFunctionType>(gm::native::mtl::MtlFunctionType::Object);
     default:                              return MTLFunctionTypeKernel;
     }
 }
 
-static_assert(ComputeImageTable::logOffset == gm::air::kGmStageTableLogBase);
-static_assert(ComputeImageTable::numGroupsOffset == gm::air::kGmStageTableNumWorkgroupsBase);
-static_assert(ComputeImageTable::localSizeOffset == gm::air::kGmStageTableLocalSizeBase);
-static_assert(gm::air::kGmStageTableLocalSizeBase + 12u <=
+static_assert(ComputeImageTable::logOffset == nm::air::kNmStageTableLogBase);
+static_assert(ComputeImageTable::numGroupsOffset == nm::air::kNmStageTableNumWorkgroupsBase);
+static_assert(ComputeImageTable::localSizeOffset == nm::air::kNmStageTableLocalSizeBase);
+static_assert(nm::air::kNmStageTableLocalSizeBase + 12u <=
               gm::native::kNativeIcbStageTableStrideBytes);
-static_assert(gm::air::kGmStageTableTotalBytes <=
+static_assert(nm::air::kNmStageTableTotalBytes <=
               gm::native::kNativeIcbStageTableStrideBytes);
 
 static std::shared_ptr<const NativeKernelBindings> unpack_bindings(const ba::ArchiveComputePayload &payload) {
@@ -786,20 +786,20 @@ static std::shared_ptr<const NativeKernelBindings> unpack_bindings(const ba::Arc
     return NativeKernelBindings::from_words(payload.bindings, *out) ? out : nullptr;
 }
 
-static_assert(ComputeTensorBindings::kInt4 == gm::air::kGmAirTensorInt4 &&
-              ComputeTensorBindings::kUint4 == gm::air::kGmAirTensorUint4);
+static_assert(ComputeTensorBindings::kInt4 == nm::air::kNmAirTensorInt4 &&
+              ComputeTensorBindings::kUint4 == nm::air::kNmAirTensorUint4);
 
-static ComputeResources compute_resources(const gm::air::AirModule &mod,
-                                          const gm::air::AirEntryPointMeta &entry) {
-    using gm::air::AirArgKind;
+static ComputeResources compute_resources(const nm::air::AirModule &mod,
+                                          const nm::air::AirEntryPointMeta &entry) {
+    using nm::air::AirArgKind;
     ComputeResources r;
-    if (entry.stage != gm::air::AirStage::Compute) return r;
-    std::vector<gm::air::GmAirTensorSlotInfo> tensors;
-    if (!gm::air::classify_entry_tensor_slots(mod, entry, tensors, nullptr))
+    if (entry.stage != nm::air::AirStage::Compute) return r;
+    std::vector<nm::air::NmAirTensorSlotInfo> tensors;
+    if (!nm::air::classify_entry_tensor_slots(mod, entry, tensors, nullptr))
         r.unsupported = true;
     for (const auto &t : tensors) {
-        const bool descriptor = t.kind == gm::air::GM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272;
-        if ((!descriptor && t.kind != gm::air::GM_AIR_TENSOR_SLOT_DATA_VA) ||
+        const bool descriptor = t.kind == nm::air::NM_AIR_TENSOR_SLOT_GPU_DESCRIPTOR_272;
+        if ((!descriptor && t.kind != nm::air::NM_AIR_TENSOR_SLOT_DATA_VA) ||
             !r.tensors.add(t.metal_index, t.rank, t.element_type, t.element_bytes, descriptor))
             r.unsupported = true;
     }
@@ -2087,28 +2087,28 @@ static bool probe_host_range_readonly(const void *ptr,
  * GarnetNativeLibrary
  * ------------------------------------------------------------------------- */
 
-static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const gm::air::AirModule &mod,
-                                                const gm::air::AirEntryPointMeta &ep) {
-    gm::air::MppMatmul plan;
-    if (!gm::air::match_mpp_matmul(mod, ep, plan)) return {};
+static gm::native::mtl::Mtl4MatmulGrid mpp_grid(const nm::air::AirModule &mod,
+                                                const nm::air::AirEntryPointMeta &ep) {
+    nm::air::MppMatmul plan;
+    if (!nm::air::match_mpp_matmul(mod, ep, plan)) return {};
     return {plan.tile_m, plan.tile_n, plan.simdgroups, plan.dtype_tag, plan.output_fp32};
 }
 
-static MTLPatchType air_patch_type_to_mtl(gm::air::AirPatchType pt) {
+static MTLPatchType air_patch_type_to_mtl(nm::air::AirPatchType pt) {
     switch (pt) {
-    case gm::air::AirPatchType::Triangle:
+    case nm::air::AirPatchType::Triangle:
         return MTLPatchTypeTriangle;
-    case gm::air::AirPatchType::Quad:
+    case nm::air::AirPatchType::Quad:
         return MTLPatchTypeQuad;
-    case gm::air::AirPatchType::None:
+    case nm::air::AirPatchType::None:
     default:
         return MTLPatchTypeNone;
     }
 }
 
-static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
+static NSInteger air_patch_cp_count(const nm::air::AirEntryPointMeta &ep) {
     /* 0 is a declared count (a patch function without control points), -1 none. */
-    return ep.patch_type != gm::air::AirPatchType::None
+    return ep.patch_type != nm::air::AirPatchType::None
                ? static_cast<NSInteger>(ep.patch_control_points)
                : -1;
 }
@@ -2167,7 +2167,7 @@ static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
             _exactFunctions[nsRaw] = fn;
             [_functionNames addObject:nsRaw];
         }
-        const std::string base = gm::air::extract_itanium_base_name(rawName);
+        const std::string base = nm::air::extract_itanium_base_name(rawName);
         if (!base.empty() && base != rawName) {
             NSString *nsBase = [NSString stringWithUTF8String:base.c_str()];
             if (nsBase && !_aliasFunctions[nsBase]) {
@@ -2178,9 +2178,9 @@ static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
 
     if (kind == gm::native::mtl::LibraryContainerKind::Metallib ||
         kind == gm::native::mtl::LibraryContainerKind::FatMetallib) {
-        gm::air::MtlbArchive archive;
+        nm::air::MtlbArchive archive;
         std::string err;
-        if (!gm::air::parse_mtlb(bytes, size, true, archive, err)) {
+        if (!nm::air::parse_mtlb(bytes, size, true, archive, err)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     3, [NSString stringWithFormat:@"parse_mtlb failed: %s", err.c_str()]);
@@ -2205,7 +2205,7 @@ static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
             const uint64_t bcOff = static_cast<uint64_t>(entry.bitcode_ptr - bytes);
             gm::native::mtl::LazyLibraryEntryIndex idx{};
             idx.name = entry.name;
-            idx.alias_name = gm::air::extract_itanium_base_name(entry.name);
+            idx.alias_name = nm::air::extract_itanium_base_name(entry.name);
             idx.bitcode_offset = bcOff;
             idx.bitcode_size = entry.bitcode_size;
             idx.mtlb_type = entry.type;
@@ -2234,7 +2234,7 @@ static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
             }
             gm::native::mtl::LazyLibraryEntryIndex idx{};
             idx.name = entry.name;
-            idx.alias_name = gm::air::extract_itanium_base_name(entry.name);
+            idx.alias_name = nm::air::extract_itanium_base_name(entry.name);
             idx.bitcode_offset = entry.bitcode_offset;
             idx.bitcode_size = entry.bitcode_size;
             idx.mtlb_type = entry.mtlb_type;
@@ -2246,16 +2246,16 @@ static NSInteger air_patch_cp_count(const gm::air::AirEntryPointMeta &ep) {
         const uint8_t *rawBc = nullptr;
         size_t rawSize = 0u;
         std::string err;
-        if (!gm::air::unwrap_bitcode(bytes, size, rawBc, rawSize, err)) {
+        if (!nm::air::unwrap_bitcode(bytes, size, rawBc, rawSize, err)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     3, [NSString stringWithFormat:@"unwrap_bitcode failed: %s", err.c_str()]);
             }
             return nil;
         }
-        gm::air::AirModule mod;
-        if (!gm::air::parse_air_bitcode(rawBc, rawSize, mod, err) ||
-            !gm::air::parse_air_metadata(mod, err)) {
+        nm::air::AirModule mod;
+        if (!nm::air::parse_air_bitcode(rawBc, rawSize, mod, err) ||
+            !nm::air::parse_air_metadata(mod, err)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
                     3, [NSString stringWithFormat:@"AIR parse failed: %s", err.c_str()]);
@@ -2473,14 +2473,14 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                 const uint8_t *rawBc = nullptr;
                 size_t rawSize = 0u;
                 std::string airErr;
-                if (gm::air::unwrap_bitcode(bcPtr, bcLen, rawBc, rawSize, airErr)) {
-                    gm::air::AirModule mod;
-                    if (gm::air::parse_air_bitcode(rawBc, rawSize, mod, airErr) &&
-                        gm::air::parse_air_metadata(mod, airErr)) {
+                if (nm::air::unwrap_bitcode(bcPtr, bcLen, rawBc, rawSize, airErr)) {
+                    nm::air::AirModule mod;
+                    if (nm::air::parse_air_bitcode(rawBc, rawSize, mod, airErr) &&
+                        nm::air::parse_air_metadata(mod, airErr)) {
                         for (const auto &ep : mod.entries) {
                             if (ep.func_name == idx.name ||
                                 (!idx.alias_name.empty() &&
-                                 gm::air::extract_itanium_base_name(ep.func_name) == idx.alias_name)) {
+                                 nm::air::extract_itanium_base_name(ep.func_name) == idx.alias_name)) {
                                 if (ep.func_name == idx.name) grid = mpp_grid(mod, ep);
                                 resources = gm::native::mtl::compute_resources(mod, ep);
                                 wg[0] = ep.reqd_workgroup_size[0];
@@ -3395,7 +3395,7 @@ supportIndirectCommandBuffers:supportIcb
 - (nullable id)functionHandleWithName:(NSString *)name {
     const std::string want(name.UTF8String ?: "");
     const auto it = std::find_if(_linkedFunctionNames.begin(), _linkedFunctionNames.end(), [&](const std::string &n) {
-        return n == want || gm::air::extract_itanium_base_name(n) == want; /* visible functions are mangled */
+        return n == want || nm::air::extract_itanium_base_name(n) == want; /* visible functions are mangled */
     });
     if (!name.length || it == _linkedFunctionNames.end()) return nil;
     return [[GarnetNativeFunctionHandle alloc] initWithDevice:_device
@@ -3443,7 +3443,7 @@ supportIndirectCommandBuffers:supportIcb
     outMatch = {};
     if (!_function) return NO;
     std::string fnName = [_function gmEntryName].UTF8String ?: "";
-    const std::string base = gm::air::extract_itanium_base_name(fnName);
+    const std::string base = nm::air::extract_itanium_base_name(fnName);
     if (!base.empty()) fnName = base;
 
     gm::native::NativeWmmaFcFlags fcFlags{};

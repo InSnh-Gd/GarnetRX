@@ -147,9 +147,8 @@ enum class CacheStatus : uint8_t {
 };
 
 /*
- * Decision 4 opt-in gate for persistent runtime disk pipeline cache:
- * - Default OFF until live RX 9060 XT verification passes.
- * - Requires exact GARNET_NATIVE_DISK_CACHE="1".
+ * Persistent runtime disk pipeline cache gate:
+ * - Default ON (kill-switch: GARNET_NATIVE_DISK_CACHE="0").
  * - WindowServer is always disabled.
  */
 bool native_disk_cache_enabled(const char *env_override = nullptr);

@@ -887,7 +887,7 @@ struct PendingGpuTicket {
     uint64_t         comp_seqno = 0ull; /* Optional gang ACE compute ticket for Gfx */
 };
 
-/* Default-OFF opt-in gate for asynchronous render pass submission.
+/* Default-ON gate for asynchronous render pass submission (kill-switch: GARNET_NATIVE_ASYNC_RENDER="0").
  * WindowServer always returns false regardless of environment override. */
 bool native_async_render_ready(bool is_windowserver, const char *env_override = nullptr);
 

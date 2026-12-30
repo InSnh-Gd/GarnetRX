@@ -4,7 +4,7 @@
  *
  * gm_native_objc_tess.h - Hidden-visibility Objective-C++ Tessellation
  * descriptor validation and GarnetNativeRenderCommandEncoder category
- * (default-OFF via GARNET_NATIVE_TESS=1; WindowServer always disabled).
+ * (default-ON, kill-switch GARNET_NATIVE_TESS=0; WindowServer always disabled).
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_TESS_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_TESS_H

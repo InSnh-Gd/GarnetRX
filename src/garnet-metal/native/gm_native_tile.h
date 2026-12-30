@@ -145,9 +145,8 @@ struct TileDispatchResult {
 };
 
 /*
- * Decision 4 opt-in gate for pure-native Tile Shader / Imageblock runtime wiring:
- * - Default OFF until live RX 9060 XT verification passes.
- * - Requires exact GARNET_NATIVE_TILE="1".
+ * Pure-native Tile Shader / Imageblock runtime wiring gate:
+ * - Default ON (kill-switch: GARNET_NATIVE_TILE="0").
  * - WindowServer is always disabled.
  */
 bool native_tile_enabled(const char *env_override = nullptr);

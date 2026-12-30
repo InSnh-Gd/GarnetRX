@@ -54,13 +54,13 @@
 #include "gm_native_sync.h"
 #include "gm_native_tile.h"
 
-#include "gm_air_metadata.h"
-#include "gm_air_to_nir.h"
+#include "nm_air_metadata.h"
+#include "nm_air_to_nir.h"
 #include "../core/gm_gate_policy.h"
-#include "gm_bitcode_reader.h"
+#include "nm_bitcode_reader.h"
 #include "gm_mesa_aco_bridge.h"
 #include "gm_mesa_gfx_bridge.h"
-#include "gm_mtlb_parser.h"
+#include "nm_mtlb_parser.h"
 
 #include <atomic>
 #include <cmath>
@@ -138,7 +138,7 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
     size_t unwrapped_size = 0;
     std::string unwrap_err;
     const bool bc_unwrap_ok =
-        gm::air::unwrap_bitcode(probe_magic, sizeof(probe_magic), unwrapped_ptr, unwrapped_size, unwrap_err);
+        nm::air::unwrap_bitcode(probe_magic, sizeof(probe_magic), unwrapped_ptr, unwrapped_size, unwrap_err);
     const bool gmnirb_probe_zero_spv =
         !gm::native::gmnirb1_contains_spirv_magic(probe_magic, sizeof(probe_magic));
 

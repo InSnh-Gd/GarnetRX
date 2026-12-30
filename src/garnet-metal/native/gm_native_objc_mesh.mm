@@ -16,12 +16,12 @@
 #import "gm_native_objc_render_internal.h"
 #import <objc/message.h>
 
-#include "gm_air_metadata.h"
-#include "gm_air_to_nir.h"
-#include "gm_bitcode_reader.h"
+#include "nm_air_metadata.h"
+#include "nm_air_to_nir.h"
+#include "nm_bitcode_reader.h"
 #include "gm_mesa_aco_bridge.h"
 #include "gm_mesa_gfx_bridge.h"
-#include "gm_mtlb_parser.h"
+#include "nm_mtlb_parser.h"
 #include "gm_native_inline_sampler.h"
 
 #ifdef HAVE_AMDGPU_DARWIN
@@ -44,7 +44,7 @@ using MeshInlineSamplers = std::vector<std::array<uint32_t, 4>>;
 static constexpr uint32_t kMeshStSampBase = 5120u;
 static constexpr uint32_t kMeshStVtxStrideBase = 5632u;
 static constexpr size_t kMeshInlineSamplerOffset =
-    kMeshStSampBase + (gm::air::kGmInlineSamplerSlotBase - gm::air::kGmSamplerSlotBase) * 16u;
+    kMeshStSampBase + (nm::air::kNmInlineSamplerSlotBase - nm::air::kNmSamplerSlotBase) * 16u;
 static_assert(kMeshInlineSamplerOffset + 16u * 16u <= kMeshStVtxStrideBase,
               "inline sampler table must fit before vertex stride table");
 
@@ -99,7 +99,7 @@ uint32_t collect_footnote10_flags(id desc) {
     return flags;
 }
 
-uint32_t collect_meta_footnote10_flags(const gm::air::GmAirReflectionMeta &meta) {
+uint32_t collect_meta_footnote10_flags(const nm::air::NmAirReflectionMeta &meta) {
     uint32_t flags = 0u;
     if (meta.rt_uses_vft || meta.rt_uses_indirect_vft) {
         flags |= gm::native::mesh::kMeshFn10VftMetadata;
@@ -109,10 +109,10 @@ uint32_t collect_meta_footnote10_flags(const gm::air::GmAirReflectionMeta &meta)
         flags |= gm::native::mesh::kMeshFn10Raytracing;
     }
     for (const auto &b : meta.bindings) {
-        if (b.kind == gm::air::GM_AIR_BIND_VISIBLE_FN_TABLE) {
+        if (b.kind == nm::air::NM_AIR_BIND_VISIBLE_FN_TABLE) {
             flags |= gm::native::mesh::kMeshFn10VftMetadata;
-        } else if (b.kind == gm::air::GM_AIR_BIND_ACCEL_STRUCT ||
-                   b.kind == gm::air::GM_AIR_BIND_INTERSECTION_FN_TABLE) {
+        } else if (b.kind == nm::air::NM_AIR_BIND_ACCEL_STRUCT ||
+                   b.kind == nm::air::NM_AIR_BIND_INTERSECTION_FN_TABLE) {
             flags |= gm::native::mesh::kMeshFn10Raytracing;
         }
     }
@@ -120,14 +120,14 @@ uint32_t collect_meta_footnote10_flags(const gm::air::GmAirReflectionMeta &meta)
 }
 
 bool compile_mesh_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
-                                  const gm::air::GmAirReflectionMeta &meta,
+                                  const nm::air::NmAirReflectionMeta &meta,
                                   MeshInlineSamplers &out,
                                   std::string &err) {
     out.clear();
     for (const auto &sampler : meta.inline_samplers) {
         gm::native::NativeSamplerDesc desc;
         if (sampler.desc_set != 0u ||
-            sampler.desc_slot != gm::air::kGmInlineSamplerSlotBase + out.size() ||
+            sampler.desc_slot != nm::air::kNmInlineSamplerSlotBase + out.size() ||
             out.size() >= 16u || !gm::native::decode_inline_sampler(sampler, desc)) {
             err = "invalid AIR inline sampler or slot in mesh pipeline";
             return false;
@@ -943,8 +943,8 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     std::vector<uint32_t> cacheTaskCode, cacheMesh1Code, cacheFs1Code;
 
     auto lowerStage = [&](GarnetNativeFunction *fn, uint32_t passIndex, bool allowSplit,
-                          gm::air::GmAirNirOutput &outNir, std::string &outErr) -> bool {
-        gm::air::GmAirLoweringOptions lopts;
+                          nm::air::NmAirNirOutput &outNir, std::string &outErr) -> bool {
+        nm::air::NmAirLoweringOptions lopts;
         lopts.allow_mesh_prim_split = allowSplit;
         lopts.mesh_prim_pass_index = passIndex;
         if (fn == gMesh) {
@@ -960,7 +960,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
                                                                 outNir, outErr) != nullptr;
     };
 
-    gm::air::GmAirNirOutput objNir{};
+    nm::air::NmAirNirOutput objNir{};
     if (gObj) {
         if (!lowerStage(gObj, 0u, false, objNir, err)) {
             if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
@@ -980,7 +980,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         _objectThreads[2] = std::max<uint32_t>(1u, objNir.nir->info.workgroup_size[2]);
     }
 
-    gm::air::GmAirNirOutput meshNir0{};
+    nm::air::NmAirNirOutput meshNir0{};
     if (!lowerStage(gMesh, 0u, true, meshNir0, err)) {
         if (objNir.nir) ralloc_free(objNir.nir);
         if (error) *error = gm::native::mtl::make_native_objc_error(3, @(err.c_str()));
@@ -989,7 +989,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     const uint32_t splitPasses = std::max<uint32_t>(1u, meshNir0.meta.mesh_prim_split_passes);
 
     /* Lower pass 1 before finalizing total primitive count so 300-prim shaders don't inflate to 512. */
-    gm::air::GmAirNirOutput meshNir1{};
+    nm::air::NmAirNirOutput meshNir1{};
     if (splitPasses > 1u) {
         if (!lowerStage(gMesh, 1u, true, meshNir1, err)) {
             if (objNir.nir) ralloc_free(objNir.nir);
@@ -1005,7 +1005,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         gm::native::mesh::compute_split_mesh_total_prims(splitPasses, pass0Prims, pass1Prims);
     const uint32_t maxV = meshNir0.nir->info.mesh.max_vertices_out;
 
-    gm::air::GmAirNirOutput fragNir0{};
+    nm::air::NmAirNirOutput fragNir0{};
     if (gFrag) {
         if (!lowerStage(gFrag, 0u, false, fragNir0, err)) {
             if (objNir.nir) ralloc_free(objNir.nir);
@@ -1016,7 +1016,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
         }
     }
 
-    if (!gm::air::link_fragment_inputs_by_name(meshNir0.meta, fragNir0)) {
+    if (!nm::air::link_fragment_inputs_by_name(meshNir0.meta, fragNir0)) {
         if (objNir.nir) ralloc_free(objNir.nir);
         ralloc_free(meshNir0.nir);
         if (meshNir1.nir) ralloc_free(meshNir1.nir);
@@ -1221,7 +1221,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
     _maxThreadsPerMeshTG = objIn.max_threads_per_mesh_tg;
 
     if (splitPasses > 1u) {
-        gm::air::GmAirNirOutput fragNir1{};
+        nm::air::NmAirNirOutput fragNir1{};
         if (gFrag) {
             if (!lowerStage(gFrag, 0u, false, fragNir1, err)) {
                 ralloc_free(meshNir1.nir);
@@ -1230,7 +1230,7 @@ void fill_gfx_pso_from_mesh(const GmMeshCompiledPipeline &compiled,
             }
         }
         /* Same names as pass 0, which already linked. */
-        (void)gm::air::link_fragment_inputs_by_name(meshNir1.meta, fragNir1);
+        (void)nm::air::link_fragment_inputs_by_name(meshNir1.meta, fragNir1);
         GmMeshCompiledPipeline comp1 =
             gm_mesa_compile_mesh_gfx12(meshNir1.nir, fragNir1.nir, radInfo, mopts);
         ralloc_free(meshNir1.nir);
