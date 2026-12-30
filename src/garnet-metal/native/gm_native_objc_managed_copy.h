@@ -182,8 +182,8 @@ inline NSError * _Nullable for_each_managed_buffer(const ComputeDispatchItem &d,
 /* Uploads what is still pending, marks GPU writes (with exact dirty ranges when known)
  * and consumes the readbacks of one batch, in order. */
 inline NSError * _Nullable sync_managed_buffers_for_batch(
-    const std::vector<id> &retainList, size_t &retainListSynced, const ExecBatch &b,
-    bool consumeGl2Inv, ManagedCopyGuard &guard, bool &outNeedsGl2Inv) {
+    const std::vector<id> &retainList, size_t retainListCount, size_t &retainListSynced,
+    const ExecBatch &b, bool consumeGl2Inv, ManagedCopyGuard &guard, bool &outNeedsGl2Inv) {
     const auto sync = [&](GarnetNativeBuffer * _Nullable buf, bool mayWrite,
                           const NativeManagedBufferState::DirtyRange * _Nullable ranges,
                           uint32_t rangeCount) -> NSError * {
@@ -205,11 +205,14 @@ inline NSError * _Nullable sync_managed_buffers_for_batch(
     const auto readback = [&](GarnetNativeBuffer *buf) {
         if ([buf gmConsumeManagedReadback]) guard.opened(buf, ManagedCopyKind::Readback);
     };
-    for (size_t i = retainListSynced; i < retainList.size(); ++i) {
+    /* Only scan pre-submit retained resources (pointer/BDA/useResource:); ARC
+     * retention appended by earlier batches during submission was already synced. */
+    const size_t retainedEnd = std::min(retainListCount, retainList.size());
+    for (size_t i = retainListSynced; i < retainedEnd; ++i) {
         if (GarnetNativeBuffer *buf = managed_buffer(retainList[i]))
             if (NSError *e = syncFull(buf, true)) return e;
     }
-    if (consumeGl2Inv) retainListSynced = retainList.size();
+    if (consumeGl2Inv) retainListSynced = retainedEnd;
     ManagedUseMemo memo;
     for (const auto &d : b.dispatches) {
         if (d.managedCopy == ManagedCopyKind::Readback) {

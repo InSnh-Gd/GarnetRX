@@ -1888,6 +1888,7 @@ static const void *gm_resource_root(id obj) {
         return nil;
     };
 
+    const size_t initialRetainListCount = retainList.size();
     size_t retainListSyncedCount = 0u;
     gm::native::mtl::ManagedCopyGuard managedCopies;
     if (NSError *failure = _core ? gm::native::mtl::resolve_managed_copies(
@@ -1991,7 +1992,7 @@ static const void *gm_resource_root(id obj) {
                                      batch.kind == gm::native::mtl::ExecBatchKind::RenderPass);
             const bool managed = _core && _core->managedDualCopyCount.load(std::memory_order_relaxed) != 0u;
             if (NSError *merr = !managed ? nil : gm::native::mtl::sync_managed_buffers_for_batch(
-                    retainList, retainListSyncedCount, batch, consumeGl2, managedCopies,
+                    retainList, initialRetainListCount, retainListSyncedCount, batch, consumeGl2, managedCopies,
                     batchManagedNeedsGl2Inv)) {
                 poisonAllRemaining(batchIdx, merr);
                 return merr;

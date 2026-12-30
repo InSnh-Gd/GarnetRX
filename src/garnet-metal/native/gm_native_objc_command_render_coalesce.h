@@ -205,6 +205,7 @@ inline ComputeDispatchItem blit_item(const NativeCompiledKernel &kernel, uint64_
     ComputeDispatchItem item;
     item.hasPrebuiltKernel = true;
     item.prebuiltKernel = kernel;
+    item.exactWriteRanges = true;
     item.local[0] = 64u;
     item.groups[0] = gm_native_compute_blit_groups_x(size);
     return item;
