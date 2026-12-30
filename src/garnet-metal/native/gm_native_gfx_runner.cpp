@@ -1339,6 +1339,11 @@ bool NativeGfxRunner::init([[maybe_unused]] uint64_t border_color_va, std::strin
 
     if (!gm_native_gfx_derive_ge_rings(&gpu_profile_, &ge_rings_)) {
         out_error = "gm_native_gfx_derive_ge_rings failed";
+    /* Signalled by submits that wait but have nothing to signal, so that a submit the kernel
+     * defers can still be confirmed. */
+    NativeTimelineEvent wait_only_signal;
+    uint64_t wait_only_value = 0ull;
+    bool last_submit_used_umq = false;
         shutdown();
         return false;
     }
@@ -1546,6 +1551,7 @@ void NativeGfxRunner::shutdown() {
     ib_chunks_.clear();
     task_ring_bo_ = {};
     task_ring_layout_ = {};
+        impl_->wait_only_signal.destroy();
     tess_ring_bo_ = {};
     tess_ring_layout_ = {};
     scratch_bo_ = {};
@@ -2526,7 +2532,20 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         /* Without signal events, drain unsatisfied waits on CPU before submit so the kext
          * cannot return DEFERRED (seqno==0) with no completion handle to wait on. */
         std::vector<NativeTimelineSubmitWait> eff_waits = spec.waits;
-        if (spec.signals.empty() && !eff_waits.empty()) {
+        std::vector<NativeTimelineSubmitSignal> eff_signals = spec.signals;
+        /* The kernel ring lets the GPU wait. A user queue would have to drain first to change
+         * rings, so there the CPU keeps waiting. */
+        const bool must_wait = std::any_of(eff_waits.begin(), eff_waits.end(), [](const auto &w) {
+            return w.event && w.event->completed_seq() < w.value;
+        });
+        if (eff_signals.empty() && must_wait && !impl_->last_submit_used_umq) {
+            std::string serr;
+            if (impl_->wait_only_signal.is_valid() ||
+                impl_->wait_only_signal.create(impl_->timeline_ops, 0ull, false, serr)) {
+                eff_signals.push_back({&impl_->wait_only_signal, ++impl_->wait_only_value, 0u});
+            }
+        }
+        if (eff_signals.empty() && !eff_waits.empty()) {
             for (const auto &w : eff_waits) {
                 if (!w.event || !w.event->is_valid() || w.event->is_poisoned()) {
                     impl_->ib_ring.abort(ring_slot);
@@ -2549,7 +2568,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         std::vector<NativeTimelineDep> pw, ps;
         uint32_t elided = 0u;
         std::string tl_err;
-        if (!prepare_timeline_deps(eff_waits, spec.signals, pw, ps, &elided, tl_err)) {
+        if (!prepare_timeline_deps(eff_waits, eff_signals, pw, ps, &elided, tl_err)) {
             impl_->ib_ring.abort(ring_slot);
             res.ok = false;
             res.error = tl_err;
@@ -2586,7 +2605,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
         if (submit_out.seqno == 0ull) {
             /* Kernel deferred submission (RDNA4N_CS_TL_OUT_DEFERRED): confirm completion via
              * signal events before returning seqno==0; otherwise pin ring_slot and fail closed. */
-            if (!timeline_signals_reached(spec.signals, spec.timeout_ns)) {
+            if (!timeline_signals_reached(eff_signals, spec.timeout_ns)) {
                 impl_->ib_ring.quarantine(ring_slot);
                 res.ok = false;
                 res.retirement_unconfirmed = true;
@@ -2640,7 +2659,7 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     const auto sub_t1 = std::chrono::steady_clock::now();
     res.submit_wait_us =
         std::chrono::duration<double, std::micro>(sub_t1 - sub_t0).count();
-    res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    res.used_umq = impl_->last_submit_used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
     res.seqno = submit_out.seqno;
     res.comp_seqno = comp_seqno;
     return res;
