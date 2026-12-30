@@ -132,7 +132,7 @@ void test_soft_gfxclk_and_idle_governor_preservation() {
     gov.init(true, false, 1000ULL * kMs, kIdleDpmTimeoutNs, 0ULL);
     gov.commit(gov.on_tick(5000ULL * kMs, false), true);
     check(gov.is_low(), "governor enters Low after 4 s idle");
-    const UmqWatchHint hint = idle_dpm_umq_watch(UmqActivity::Compute, true, 0u);
+    const UmqWatchHint hint = idle_dpm_umq_watch(UmqActivity::Compute, true);
     check(hint.note && hint.heavy && hint.compute, "UMQ compute watch triggers wake");
     const IdleDpmAction act = gov.on_activity((5000ULL + kIdleDpmUmqWatchMs + kIdleDpmUmqConfirmMs) * kMs);
     check(act == IdleDpmAction::SetAuto, "UMQ watch lifts Low -> Auto");
