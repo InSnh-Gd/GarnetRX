@@ -4353,7 +4353,12 @@ static VkImageAspectFlags gm_tex_single_copy_aspect(RDNA4Texture *tex, const RDN
     if (!stg || stg->_buf == VK_NULL_HANDLE || !stg->_ptr) return;
     /* Pack rows tightly so Vulkan never reads past tightRow on caller's last row or misaligns odd strides. */
     if (srcRowStride == tightRow && (depth == 1u || srcImgStride == tightImg)) {
-        memcpy(stg->_ptr, pixelBytes, packedTotal);
+        if (stg->_mem.devLocal &&
+            gm_vk_mem_type_is_wc_bar0(&RDNA4R.coreDev.mem_props, stg->_mem.mt)) {
+            gm_wc_memcpy(stg->_ptr, pixelBytes, packedTotal);
+        } else {
+            memcpy(stg->_ptr, pixelBytes, packedTotal);
+        }
     } else {
         const uint8_t *src = (const uint8_t *)pixelBytes;
         uint8_t *dst = (uint8_t *)stg->_ptr;

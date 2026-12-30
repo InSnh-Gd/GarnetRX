@@ -2241,12 +2241,29 @@ GARNET_INTERNAL BOOL rdna4x_v5_translate_render_pair_variant(id descriptor, NSDa
                 .buffer_index = (uint32_t)ad.bufferIndex,
             };
         }
+        BOOL vsDefinitelyHasNoStageIn = NO;
+        if (vdesc.attribute_count == 0u && vs) {
+            id vaObj = rdna4x_prop(vs, "vertexAttributes");
+            if ([vaObj isKindOfClass:[NSArray class]] && [(NSArray *)vaObj count] == 0u) {
+                vsDefinitelyHasNoStageIn = YES;
+            }
+        }
         for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_LAYOUTS; ++i) {
             MTLVertexBufferLayoutDescriptor *ld = mvd.layouts[i];
             if (!ld) continue;
             BOOL needed = ((usedBufMask >> i) & 1u) != 0u;
             if (!needed && ld.stride == 0u && ld.stepFunction == MTLVertexStepFunctionPerVertex && ld.stepRate == 1u) {
                 continue;
+            }
+            if (vsDefinitelyHasNoStageIn) {
+                const BOOL validStep =
+                    (ld.stepFunction == MTLVertexStepFunctionConstant && ld.stepRate == 0u) ||
+                    (ld.stepFunction == MTLVertexStepFunctionPerVertex && ld.stepRate == 1u) ||
+                    ((ld.stepFunction == MTLVertexStepFunctionPerInstance ||
+                      ld.stepFunction == MTLVertexStepFunctionPerPatch ||
+                      ld.stepFunction == MTLVertexStepFunctionPerPatchControlPoint) &&
+                     ld.stepRate >= 1u);
+                if (validStep) continue;
             }
             uint32_t stride = (ld.stride == MTLBufferLayoutStrideDynamic)
                 ? RDNA4X_V4_STRIDE_DYNAMIC : (uint32_t)ld.stride;

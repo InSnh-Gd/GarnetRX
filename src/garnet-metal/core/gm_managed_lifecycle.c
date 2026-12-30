@@ -275,8 +275,14 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
     out->vram_single_copy = bar0_single_copy;
     out->contents = out->shadow_mem.mapped;
     if (has_init_bytes && init_data && out->contents) {
-        memcpy(out->contents, init_data, (size_t)length);
-        if (bar0_single_copy) gm_wc_sfence();
+        if (bar0_single_copy &&
+            gm_vk_mem_type_is_wc_bar0(&mgr->vkd->mem_props, (uint32_t)mgr->vram_primary_mt)) {
+            gm_wc_memcpy(out->contents, init_data, (size_t)length);
+            gm_wc_sfence();
+        } else {
+            memcpy(out->contents, init_data, (size_t)length);
+            if (bar0_single_copy) gm_wc_sfence();
+        }
     }
 
     out->active_buf = out->shadow_buf;

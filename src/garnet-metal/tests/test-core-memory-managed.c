@@ -2100,6 +2100,76 @@ static void test_encode_cb_retire_serial_abandoned_reap_and_bar0_flush(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_wc_bar0_mem_type_classification_and_chunked_memcpy(void) {
+    VkPhysicalDeviceMemoryProperties mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.memoryTypeCount = 6u;
+    mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    mp.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    mp.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    mp.memoryTypes[4].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    mp.memoryTypes[5].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    assert(!gm_vk_mem_type_is_wc_bar0(&mp, 0u));
+    assert(gm_vk_mem_type_is_wc_bar0(&mp, 1u));
+    assert(!gm_vk_mem_type_is_wc_bar0(&mp, 2u));
+    assert(!gm_vk_mem_type_is_wc_bar0(&mp, 3u));
+    assert(!gm_vk_mem_type_is_wc_bar0(&mp, 4u));
+    assert(gm_vk_mem_type_is_wc_bar0(&mp, 5u));
+    assert(!gm_vk_mem_type_is_wc_bar0(&mp, 6u));
+    assert(!gm_vk_mem_type_is_wc_bar0(&mp, UINT32_MAX));
+    assert(!gm_vk_mem_type_is_wc_bar0(NULL, 1u));
+
+    const size_t sizes[] = {
+        0u, 1u, 7u, 64u, 4096u,
+        GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES - 1u,
+        GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES,
+        GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES + 1u,
+        GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES * 2u - 1u,
+        GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES * 2u,
+        GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES * 2u + 13u,
+    };
+    const size_t max_len = GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES * 2u + 64u;
+    uint8_t *src = (uint8_t *)malloc(max_len);
+    uint8_t *dst = (uint8_t *)malloc(max_len);
+    assert(src && dst);
+    for (size_t i = 0u; i < max_len; ++i) src[i] = (uint8_t)((i * 131u + 17u) & 0xffu);
+    const size_t offs[] = { 0u, 1u, 7u };
+    for (size_t si = 0u; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
+        const size_t sz = sizes[si];
+        for (size_t oi = 0u; oi < 3u; ++oi) {
+            const size_t src_off = offs[oi];
+            const size_t dst_off = 16u + offs[oi];
+            memset(dst + dst_off - 16u, 0xAA, 16u);
+            memset(dst + dst_off, 0x00, sz);
+            memset(dst + dst_off + sz, 0x55, 16u);
+            void *ret = gm_wc_memcpy(dst + dst_off, src + src_off, sz);
+            assert(ret == dst + dst_off);
+            for (size_t g = 0u; g < 16u; ++g) assert(dst[dst_off - 16u + g] == 0xAA);
+            for (size_t g = 0u; g < 16u; ++g) assert(dst[dst_off + sz + g] == 0x55);
+            if (sz > 0u) assert(memcmp(dst + dst_off, src + src_off, sz) == 0);
+
+            memset(dst + dst_off, 0x00, sz);
+            ret = gm_wc_memcpy_chunked(dst + dst_off, src + src_off, sz,
+                                       GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES);
+            assert(ret == dst + dst_off);
+            for (size_t g = 0u; g < 16u; ++g) assert(dst[dst_off - 16u + g] == 0xAA);
+            for (size_t g = 0u; g < 16u; ++g) assert(dst[dst_off + sz + g] == 0x55);
+            if (sz > 0u) assert(memcmp(dst + dst_off, src + src_off, sz) == 0);
+        }
+    }
+    free(src);
+    free(dst);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_defaults_ws_and_killswitch();
@@ -2121,6 +2191,7 @@ int main(void) {
     test_oom_wait_idle_bounded_fence_drain();
     test_mlx_fullbar_vram_residency_policy();
     test_encode_cb_retire_serial_abandoned_reap_and_bar0_flush();
+    test_wc_bar0_mem_type_classification_and_chunked_memcpy();
     puts("PASS test-core-memory-managed");
     return 0;
 }

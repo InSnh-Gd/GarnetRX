@@ -1050,8 +1050,14 @@ static BOOL gm_nocopy_tile_pool_enabled(void) {
                                                            heap:nil];
         if (pbuf) {
             if (pbuf->_ptr) {
-                if (bounds.copy_bytes > 0u)
-                    memcpy(pbuf->_ptr, ptr, bounds.copy_bytes);
+                if (bounds.copy_bytes > 0u) {
+                    if (pbuf->_mem.devLocal &&
+                        gm_vk_mem_type_is_wc_bar0(&RDNA4R.coreDev.mem_props, pbuf->_mem.mt)) {
+                        gm_wc_memcpy(pbuf->_ptr, ptr, bounds.copy_bytes);
+                    } else {
+                        memcpy(pbuf->_ptr, ptr, bounds.copy_bytes);
+                    }
+                }
                 if (bounds.zero_tail_bytes > 0u)
                     memset((uint8_t *)pbuf->_ptr + bounds.copy_bytes, 0, bounds.zero_tail_bytes);
                 if (pbuf->_mem.devLocal) gm_wc_sfence();

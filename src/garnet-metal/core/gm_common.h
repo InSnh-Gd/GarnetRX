@@ -55,6 +55,58 @@ static inline void gm_wc_sfence(void) {
 #endif
 }
 
+/* Chunk threshold strictly below macOS libsystem_platform's 512 KiB ERMS/NT threshold. */
+#define GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES (256u * 1024u)
+
+static inline void *gm_wc_memcpy_chunked(void *dst, const void *src, size_t len,
+                                         size_t chunk_bytes) {
+    if (len == 0u) return dst;
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t off = 0u;
+    while (off < len) {
+        const size_t rem = len - off;
+        const size_t n = (chunk_bytes > 0u && rem > chunk_bytes) ? chunk_bytes : rem;
+        memcpy(d + off, s + off, n);
+        off += n;
+    }
+    return dst;
+}
+
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__amd64__))
+static inline bool gm_is_amd_x86_64_cpu(void) {
+    /* 0 = uninitialized, 1 = non-AMD (Intel/other), 2 = AuthenticAMD. */
+    static _Atomic int s_vendor = 0;
+    int v = atomic_load_explicit(&s_vendor, memory_order_relaxed);
+    if (v == 0) {
+        uint32_t eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+        __asm__ volatile("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0u), "c"(0u));
+        /* "AuthenticAMD": ebx='Auth', edx='enti', ecx='cAMD'. */
+        int detected = (ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u) ? 2 : 1;
+        atomic_store_explicit(&s_vendor, detected, memory_order_relaxed);
+        v = detected;
+    }
+    return v == 2;
+}
+
+/* On macOS x86_64 AMD CPUs, libsystem_platform's >=512 KiB ERMS/NT memcpy path
+ * stalls on uncached Write-Combining (WC) PCIe BAR0 VRAM writes. Slicing WC writes
+ * >256 KiB into 256 KiB chunks stays below that threshold without affecting cached
+ * RAM copies, Intel Macs, or non-Darwin platforms. */
+static inline void *gm_wc_memcpy(void *dst, const void *src, size_t len) {
+    if (len > GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES && gm_is_amd_x86_64_cpu()) {
+        return gm_wc_memcpy_chunked(dst, src, len, GM_AMD_DARWIN_MEMCPY_CHUNK_BYTES);
+    }
+    return memcpy(dst, src, len);
+}
+#else
+static inline void *gm_wc_memcpy(void *dst, const void *src, size_t len) {
+    return memcpy(dst, src, len);
+}
+#endif
+
 /* Rate-limit predicate for default-visible failure/fallback diagnostics:
  * returns true for the first 8 hits (1..8) and every power-of-two hit thereafter
  * (16, 32, 64, ...). Thread-safe via relaxed atomic increment. */
@@ -455,6 +507,17 @@ typedef struct gm_vk_dispatch {
     gm_radv_cmd_begin_dispatch_overflow_v1_fn radv_cmd_begin_dispatch_overflow_v1;
     gm_radv_cmd_end_dispatch_overflow_v1_fn   radv_cmd_end_dispatch_overflow_v1;
 } gm_vk_dispatch_t;
+
+/* Return true iff Vulkan memory type index `mem_type` represents an uncached
+ * Write-Combining (WC) PCIe BAR0 mapping: DEVICE_LOCAL | HOST_VISIBLE without HOST_CACHED. */
+static inline bool gm_vk_mem_type_is_wc_bar0(const VkPhysicalDeviceMemoryProperties *mp,
+                                             uint32_t mem_type) {
+    if (!mp || mem_type >= mp->memoryTypeCount) return false;
+    const VkMemoryPropertyFlags f = mp->memoryTypes[mem_type].propertyFlags;
+    const VkMemoryPropertyFlags req =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    return ((f & req) == req) && ((f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0u);
+}
 #endif /* GM_HAS_VULKAN */
 
 /* Platform callbacks injected by Darwin ObjC shell or Linux test harness. */
