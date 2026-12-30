@@ -299,6 +299,7 @@ typedef struct gm_native_gfx_pipeline_state {
     uint32_t raster_samples;
     bool     fs_uses_point_coord;
     bool     vs_writes_point_size;
+    bool     geom_writes_memory;    /* The vertex, tessellation or mesh stage stores to memory */
     bool     uses_dual_source_blend;
     bool     ps_uses_discard;
     bool     ps_exports_depth;
@@ -315,6 +316,11 @@ typedef struct gm_native_gfx_pipeline_state {
     bool     ngg_culling;           /* The vertex shader culls: not a passthrough subgroup */
     uint32_t db_shader_control;     /* Compiler DB_SHADER_CONTROL (for CONSERVATIVE_Z_EXPORT bits 13:14) */
 } gm_native_gfx_pipeline_state_t;
+
+/* Attachments do not show these writes, so no hazard key covers them. */
+static inline bool gm_native_gfx_pipeline_writes_memory(const gm_native_gfx_pipeline_state_t *pso) {
+    return pso->ps_writes_memory || pso->geom_writes_memory;
+}
 
 /* Sample positions chosen by a render pass, on the hardware's 1/16 pixel grid around the center. */
 typedef struct gm_native_gfx_sample_positions {

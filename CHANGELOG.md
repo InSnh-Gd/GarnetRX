@@ -4,6 +4,10 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.4.0-alpha` pure-native `NativeMetal-AMD` track).
 
+## [Unreleased — `cutting-edge`]
+
+- Fixed passes that read a buffer getting old data when the vertex, mesh or tile shader of the pass before had just written it.
+
 ## [0.4.0-alpha] - 2026-12-30
 
 Pre-release of GarnetRX `0.4.0-alpha` (`cutting-edge` branch). Compared against `main` (`0.3.2`, `1587784c`), replaces `metal2vulkan` and bundled RADV inside `GarnetMetal.bundle` with the pure-native `AIR -> NIR -> ACO -> PM4` Metal compiler and runtime backed by [MarklarLabs/NativeMetal-AMD](https://github.com/MarklarLabs/NativeMetal-AMD) and pinned Mesa `garnet-native-metal-amd` (zero `metal2vulkan` and zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone in `/Library/GPUBundles/GarnetVulkan.bundle` for native Vulkan 1.4, Zink OpenGL 4.6, OpenCL 1.2, and VideoToolbox/MediaExtension).

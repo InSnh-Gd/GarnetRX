@@ -148,6 +148,14 @@ uint32_t render_icb_color_fetch_mask(GarnetDeviceCore &core) {
     return mask;
 }
 
+bool render_icb_writes_memory(GarnetDeviceCore &core) {
+    std::lock_guard<std::mutex> lock(core.renderIcb.mutex);
+    for (GarnetNativeRenderPipelineState *pso : core.renderIcb.pipelines) {
+        if (pso && gm_native_gfx_pipeline_writes_memory(&[pso gmGfxPipelineState])) return true;
+    }
+    return false;
+}
+
 } // namespace gm::native::mtl
 
 namespace {

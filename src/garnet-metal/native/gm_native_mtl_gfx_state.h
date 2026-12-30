@@ -640,14 +640,15 @@ struct Gfx12StageRsrcRegs {
 
 void encode_gfx12_stage_rsrc(const Gfx12StageRsrcInput &in, Gfx12StageRsrcRegs &out);
 
-/* Takes what the compiler found out about the pixel shader over into the pipeline. */
+/* Takes what the compiler found out about the shaders over into the pipeline. */
 template <class IoLink>
-inline void set_pixel_shader_flags(gm_native_gfx_pipeline_state_t &pso, const IoLink &link) {
+inline void set_shader_flags(gm_native_gfx_pipeline_state_t &pso, const IoLink &link) {
     pso.ps_uses_discard = link.fs_uses_discard;
     pso.ps_exports_depth = link.fs_writes_depth;
     pso.ps_exports_stencil = link.fs_writes_stencil;
     pso.ps_exports_sample_mask = link.fs_writes_sample_mask;
     pso.ps_writes_memory = link.fs_writes_memory;
+    pso.geom_writes_memory = link.geom_writes_memory;
     pso.ps_early_fragment_tests = link.fs_early_z;
     pso.ps_ordered = link.fs_ordered;
     pso.ps_ordered_per_sample = link.fs_ordered_per_sample;

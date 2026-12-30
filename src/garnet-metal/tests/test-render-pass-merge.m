@@ -1,4 +1,4 @@
-/* Render passes that repeat, read and overwrite shared surfaces must give the same pixels whether
+/* Render passes that repeat, read and overwrite shared surfaces and buffers must give the same pixels whether
  * they are encoded into one command buffer or run one at a time. */
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
@@ -16,10 +16,16 @@ static NSString *const kSource = @"#include <metal_stdlib>\n"
     "vertex V vs(uint v [[vertex_id]], uint i [[instance_id]], constant Draw *d [[buffer(0)]]) {\n"
     "  float2 c = float2(v & 1, v >> 1); V o;\n"
     "  o.p = float4(mix(d[i].rect.xy, d[i].rect.zw, c), 0, 1); o.c = d[i].color; return o; }\n"
+    "vertex V vsStore(uint v [[vertex_id]], uint i [[instance_id]], constant Draw *d [[buffer(0)]],\n"
+    "                 device float4 *tints [[buffer(1)]]) {\n"
+    "  if (i == 0) tints[v] = d[0].color * (0.5 + 0.125 * float(v));\n"
+    "  return vs(v, i, d); }\n"
     "fragment float4 plain(V in [[stage_in]]) { return in.c; }\n"
     "fragment float4 sampled(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
     "  uint2 p = (uint2(in.p.xy) + 3) % uint2(t.get_width(), t.get_height());\n"
     "  return float4(t.read(p).rgb * 0.75 + in.c.rgb * 0.25, in.c.a); }\n"
+    "fragment float4 tinted(V in [[stage_in]], constant float4 *tints [[buffer(0)]]) {\n"
+    "  return float4(tints[uint(in.p.x) & 3].rgb, in.c.a); }\n"
     "fragment float4 self(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
     "  return float4(1.0 - t.read(uint2(in.p.xy)).gbr, 1); }\n"
     "fragment float4 fetched(V in [[stage_in]], float4 d [[color(0)]]) { return float4(1.0 - d.brg, 1); }\n";
@@ -27,7 +33,8 @@ static NSString *const kSource = @"#include <metal_stdlib>\n"
 typedef struct { float rect[4], color[4]; } Draw;
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
-static id<MTLRenderPipelineState> plainPso, sampledPso, selfPso, fetchedPso;
+static id<MTLRenderPipelineState> plainPso, sampledPso, selfPso, fetchedPso, storePso, tintedPso;
+static id<MTLBuffer> tints; /* written by vertex shaders, read by later passes */
 static uint32_t rngState;
 static uint32_t rnd(uint32_t n) {
     rngState ^= rngState << 13; rngState ^= rngState >> 17; rngState ^= rngState << 5;
@@ -35,9 +42,9 @@ static uint32_t rnd(uint32_t n) {
 }
 static float unit(void) { return (float)rnd(256) / 255.0f; }
 
-static id<MTLRenderPipelineState> pipeline(id<MTLLibrary> lib, NSString *fragment) {
+static id<MTLRenderPipelineState> pipeline(id<MTLLibrary> lib, NSString *vertex, NSString *fragment) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [lib newFunctionWithName:@"vs"];
+    d.vertexFunction = [lib newFunctionWithName:vertex];
     d.fragmentFunction = [lib newFunctionWithName:fragment];
     MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
     c.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -60,9 +67,14 @@ static void encodePass(id<MTLCommandBuffer> cb, NSArray<id<MTLTexture>> *targets
     rp.colorAttachments[0].clearColor = MTLClearColorMake(unit(), unit(), unit(), 1);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-    const uint32_t mode = rnd(6); /* 0: reads its own target behind barriers, 1: framebuffer fetch */
+    /* 0: reads its own target behind barriers, 1: framebuffer fetch,
+     * 2: the vertex shader writes the tints, 3: the fragment shader reads them */
+    const uint32_t mode = rnd(8);
     if (mode == 0) source = target;
-    [e setRenderPipelineState:mode == 0 ? selfPso : mode == 1 ? fetchedPso : source < kTargets ? sampledPso : plainPso];
+    [e setRenderPipelineState:mode == 0 ? selfPso : mode == 1 ? fetchedPso : mode == 2 ? storePso :
+        mode == 3 ? tintedPso : source < kTargets ? sampledPso : plainPso];
+    if (mode == 2) [e setVertexBuffer:tints offset:0 atIndex:1];
+    if (mode == 3) [e setFragmentBuffer:tints offset:0 atIndex:0];
     if (source < kTargets) [e setFragmentTexture:targets[source] atIndex:0];
     Draw draws[12];
     const uint32_t count = 1 + rnd(12);
@@ -81,6 +93,7 @@ static void encodePass(id<MTLCommandBuffer> cb, NSArray<id<MTLTexture>> *targets
 
 static NSData *run(NSArray<id<MTLTexture>> *targets, uint32_t seed, BOOL merged) {
     rngState = seed;
+    memset(tints.contents, 0, tints.length);
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     for (id<MTLTexture> t in targets) {
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -122,10 +135,14 @@ int main(int argc, const char **argv) {
         NSError *error = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:kSource options:nil error:&error];
         CHECK(lib, "library");
-        plainPso = pipeline(lib, @"plain");
-        sampledPso = pipeline(lib, @"sampled");
-        selfPso = pipeline(lib, @"self");
-        fetchedPso = pipeline(lib, @"fetched");
+        plainPso = pipeline(lib, @"vs", @"plain");
+        sampledPso = pipeline(lib, @"vs", @"sampled");
+        selfPso = pipeline(lib, @"vs", @"self");
+        fetchedPso = pipeline(lib, @"vs", @"fetched");
+        storePso = pipeline(lib, @"vsStore", @"plain");
+        tintedPso = pipeline(lib, @"vs", @"tinted");
+        tints = [dev newBufferWithLength:4 * 16 options:MTLResourceStorageModeShared];
+        CHECK(tints, "buffer");
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                     width:kWidth height:kHeight mipmapped:NO];
         d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;

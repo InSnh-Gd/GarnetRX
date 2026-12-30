@@ -2584,8 +2584,13 @@ NSError *begin_render_occlusion(
         const auto &draws = enc->pools->draws;
         for (const auto &rd : draws) {
             if (rd.call.has_task_shader) meta.hasTaskDraws = true;
-            if ((rd.pipeline && [rd.pipeline gmGfxPipelineState].ps_writes_memory) ||
-                (rd.meshPipeline && [rd.meshPipeline gmGfxPipelineState].ps_writes_memory)) {
+            if ((rd.pipeline &&
+                 gm_native_gfx_pipeline_writes_memory(&[rd.pipeline gmGfxPipelineState])) ||
+                (rd.meshPipeline &&
+                 gm_native_gfx_pipeline_writes_memory(&[rd.meshPipeline gmGfxPipelineState])) ||
+                (rd.icb && ![rd.icb->icb gmInheritPipelineState] &&
+                 gm::native::mtl::render_icb_writes_memory(*enc->core)) ||
+                rd.call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
                 meta.hasShaderWrites = true;
             }
             if (rd.call.kind == gm::native::NativeGfxDrawKind::Barrier) {

@@ -1041,8 +1041,33 @@ int test_orphan_vertex_layout_acceptance() {
     return 0;
 }
 
+namespace {
+struct ShaderFacts {
+    bool fs_uses_discard = false, fs_writes_depth = false, fs_writes_stencil = false;
+    bool fs_writes_sample_mask = false, fs_writes_memory = false, fs_early_z = false;
+    bool fs_ordered = false, fs_ordered_per_sample = false, geom_writes_memory = false;
+};
+} // namespace
+
+/* A pass whose shaders store to memory in any stage must not share a submission. */
+static int test_pipeline_writes_memory() {
+    for (int fs = 0; fs < 2; ++fs) {
+        for (int geom = 0; geom < 2; ++geom) {
+            ShaderFacts facts;
+            facts.fs_writes_memory = fs != 0;
+            facts.geom_writes_memory = geom != 0;
+            gm_native_gfx_pipeline_state_t pso = {};
+            set_shader_flags(pso, facts);
+            CHECK(gm_native_gfx_pipeline_writes_memory(&pso) == (fs != 0 || geom != 0));
+            CHECK(pso.ps_writes_memory == (fs != 0)); /* only the pixel shader changes the depth order */
+        }
+    }
+    return 0;
+}
+
 int main() {
     int rc = 0;
+    rc |= test_pipeline_writes_memory();
     rc |= test_hw_linear_mip_layout();
     rc |= test_private_texture_dcc_policy();
     rc |= test_host_texture_prefer_tiled_and_dcc_policy();

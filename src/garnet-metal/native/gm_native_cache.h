@@ -322,7 +322,7 @@ struct MeshCachePsoRegs {
     uint8_t  sample_shading = 0u;
     uint8_t  fs_uses_point_coord = 0u;
     uint8_t  vs_writes_point_size = 0u;
-    uint8_t  prim_out_topology = 0u;
+    uint8_t  geom_writes_memory = 0u;
     uint16_t ps_flags = 0u; /* gm_native_gfx_pack_ps_flags */
     std::vector<uint32_t> mesh_code_dwords;
     std::vector<uint32_t> fs_code_dwords;

@@ -1670,7 +1670,7 @@ void push_mesh_pso(std::vector<uint8_t> &out, const MeshCachePsoRegs &p) {
     push_u32(out, p.ge_cntl); push_u32(out, p.ge_ngg_subgrp_cntl);
     push_u32(out, p.ge_max_output_per_subgroup); push_u32(out, p.raster_samples);
     push_u8(out, p.sample_shading); push_u8(out, p.fs_uses_point_coord);
-    push_u8(out, p.vs_writes_point_size); push_u8(out, p.prim_out_topology);
+    push_u8(out, p.vs_writes_point_size); push_u8(out, p.geom_writes_memory);
     push_u8(out, static_cast<uint8_t>(p.ps_flags));
     push_u8(out, static_cast<uint8_t>(p.ps_flags >> 8));
     push_u32_vec(out, p.mesh_code_dwords);
@@ -1732,7 +1732,7 @@ struct Cursor {
             !u32(r.ge_cntl) || !u32(r.ge_ngg_subgrp_cntl) ||
             !u32(r.ge_max_output_per_subgroup) || !u32(r.raster_samples) ||
             !u8(r.sample_shading) || !u8(r.fs_uses_point_coord) ||
-            !u8(r.vs_writes_point_size) || !u8(r.prim_out_topology)) {
+            !u8(r.vs_writes_point_size) || !u8(r.geom_writes_memory)) {
             return false;
         }
         uint8_t lo = 0u, hi = 0u;

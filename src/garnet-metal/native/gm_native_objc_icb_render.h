@@ -43,6 +43,7 @@ using GfxColorTargetList = std::array<gm_native_gfx_color_target_t, kGfx12MaxCol
 
 /* [[color(n)]] mask of every registered pipeline together. */
 uint32_t render_icb_color_fetch_mask(GarnetDeviceCore &core);
+bool render_icb_writes_memory(GarnetDeviceCore &core);
 
 /* Fills call.icb_prepare for an ExecuteIcb draw. keep receives the buffers the
  * GPU reads and must live until the pass completes. */

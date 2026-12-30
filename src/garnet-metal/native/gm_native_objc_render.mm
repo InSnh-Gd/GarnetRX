@@ -1382,7 +1382,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.raster_samples = in.sample_count;
     _gfxPso.fs_uses_point_coord = compiled.io_link.fs_uses_point_coord;
     _gfxPso.vs_writes_point_size = compiled.io_link.vs_writes_point_size;
-    gm::native::mtl::set_pixel_shader_flags(_gfxPso, compiled.io_link);
+    gm::native::mtl::set_shader_flags(_gfxPso, compiled.io_link);
     _gfxPso.ps_color_fetch_mask = static_cast<uint8_t>(fsObj ? fsNirOut.meta.fb_fetch_mask : 0u);
     _gfxPso.num_ps_inputs = std::min<uint32_t>(compiled.io_link.num_ps_inputs, 32u);
     for (uint32_t i = 0u; i < _gfxPso.num_ps_inputs; ++i) {
@@ -1487,6 +1487,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
             (copts.sample_shading ? (1u << 7) : 0u) |
             (in.alpha_to_coverage ? (1u << 8) : 0u) |
             (in.alpha_to_one ? (1u << 9) : 0u) |
+            (_gfxPso.geom_writes_memory ? (1u << 10) : 0u) |
             (static_cast<uint32_t>(gm_native_gfx_pack_ps_flags(&_gfxPso)) << 16);
         p.sample_count = in.sample_count;
         for (uint32_t i = 0u; i < gm::native::ba::kMaxColorTargets; ++i) {
@@ -1698,6 +1699,7 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _gfxPso.raster_samples = payload.sample_count;
     _gfxPso.fs_uses_point_coord = (payload.io_flags & (1u << 2)) != 0u;
     _gfxPso.vs_writes_point_size = (payload.io_flags & (1u << 0)) != 0u;
+    _gfxPso.geom_writes_memory = (payload.io_flags & (1u << 10)) != 0u;
     gm_native_gfx_unpack_ps_flags(&_gfxPso, static_cast<uint16_t>(payload.io_flags >> 16));
     _gfxPso.ps_color_fetch_mask = payload.ps_color_fetch_mask;
     _gfxPso.num_ps_inputs = std::min<uint32_t>(payload.num_ps_inputs, 32u);
