@@ -314,6 +314,21 @@ Diagnosing MES UMQ contention, tombstoned zombie slots, and unmap-unconfirmed qu
 
 ---
 
+## 14. Keep Waiting for the GPU Under the Session Lock When Memory Is Released
+
+- **Status**: Rejected alternative
+- **Date**: 2026-12-30
+
+### Context
+`n1c_bo_free()` and the unmap operations of `n1c_gem_va()` wait for the session's kernel-ring work while they hold the session lock. Other threads of the process cannot submit or allocate meanwhile. Waiting with the lock released first, and only then checking again under the lock, was tried.
+
+### Decision
+- Keep the wait under the lock. Clients use user queues by default, and there the release does not wait at all: results were the same with and without the change.
+- With user queues turned off, a compute load and one 300 MiB release every 100 ms, the 99th percentile of an allocation was 3.5 ms before and 2.7 to 2.9 ms after. That does not justify a second path through the code that keeps the GPU away from freed memory.
+- The stalls seen in applications came from clearing recycled Private buffers in the Metal driver (see `metal-and-surfaces.md`).
+
+---
+
 ## Change Log
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
@@ -323,6 +338,7 @@ Diagnosing MES UMQ contention, tombstoned zombie slots, and unmap-unconfirmed qu
 - `2026-12-23`: Added Decision 11 documenting why S5 shutdown keeps MMHUB/GFXHUB hardware GART contexts and DMCUB resident before `pci_s5_quiesce_device()`, including the VFIO bus-reset trade-off.
 - `2026-12-30`: Added Decision 12 on the MES gang quantum of user queues.
 - `2026-12-30`: Added Decision 13 documenting selector 30 `'GRTM'` read-only paginated MES UMQ snapshot diagnostics.
+- `2026-12-30`: Added Decision 14 on the wait for the GPU when memory is released.
 
 ## Sparse mapping publication and rollback
 
