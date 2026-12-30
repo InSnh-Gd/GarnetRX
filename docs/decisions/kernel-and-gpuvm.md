@@ -293,6 +293,27 @@ Two, four and eight programs with only long jobs reach 436, 457 and 460 jobs/s i
 
 ---
 
+## 13. Read-Only Paginated MES UMQ Snapshot Diagnostics (`kGarnetUcGetUmqSnapshot = 30`)
+
+- **Status**: Accepted and Implemented (`feat/040-umq-diag`, offline tested; live RX 9060 XT verification **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2026-12-30
+- **Repos**: `Garnet` (`src/garnet/src/{GarnetUserClientABI.h,GarnetUserClient.cpp,garnet_uc_readonly_pure.h}`, `src/garnet/src/amd/{mes_umq.{hpp,cpp},garnet_session_vm.cpp,native_s1c.h}`, `src/garnet-app/Sources/GarnetCore/GarnetOdV2Control.swift`, `src/garnet-app/Sources/GarnetCLI/{OdV2CLI.swift,main.swift}`, `tools/rdna4/native/garnettest.c`)
+
+### Context
+Diagnosing MES UMQ contention, tombstoned zombie slots, and unmap-unconfirmed queues during live compute and desktop testing required per-queue visibility (`rptr`, `wptr`, `lastObservedWptr`, `lastObservedComputeWptr`, owning PID, flags, and `gang_quantum_us`) without root privileges or MMIO access.
+
+### Decision
+- Add read-only selector `kGarnetUcGetUmqSnapshot = 30u` (`RDNA4_UC_ABI_MINOR = 2`, `kGarnetUcSelectorCount = 31u`) and allowlist it on `RDNA4_UC_TYPE_TELEMETRY` (`'GRTM'`, now exact 10 selectors; selector 31+ remains refused fail-closed).
+- Pack `RDNA4UmqSnapshot` at exactly `3904 B` (`64 B` header + `60 * 64 B` entries, fitting within `RDNA4_UC_MAX_XFER = 4096 B`) with pagination (`start_index` -> `next_start_index`, `0xFFFFFFFFu` sentinel).
+- Heap-allocate the snapshot via `IOMalloc`/`IOFree` in `GarnetUserClient::externalMethod` so the kernel stack frame stays `<= 1536 B`.
+- Keep `MesUmqManager::snapshotQueues()` strictly read-only under `MesUmqManager::lock_` (zero MMIO, zero GART/VRAM hooks, zero `gSessionTableLock`), and resolve owning PIDs in `n1c_umq_snapshot()` under `gSessionTableLock` only after `MesUmqManager::lock_` is released.
+- Expose the paginated snapshot via `garnettest umqstat` and `garnetctl umq-status [--json]`, opening `'GRTM'` first with root type-0 fallback.
+
+### Consequences
+- Unprivileged diagnostics can inspect live, tombstoned, and unmap-unconfirmed UMQ slots safely without introducing lock nesting, MMIO traffic, or ABI breaks for older clients (major ABI stays `8`).
+
+---
+
 ## Change Log
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
@@ -301,6 +322,7 @@ Two, four and eight programs with only long jobs reach 436, 457 and 460 jobs/s i
 - `2026-12-23`: Added Decision 7 on preferred 2 MiB placement for large VRAM buffers and Decisions 8–10 for `0.3.1` queue/reset/watchdog/S3 behavior.
 - `2026-12-23`: Added Decision 11 documenting why S5 shutdown keeps MMHUB/GFXHUB hardware GART contexts and DMCUB resident before `pci_s5_quiesce_device()`, including the VFIO bus-reset trade-off.
 - `2026-12-30`: Added Decision 12 on the MES gang quantum of user queues.
+- `2026-12-30`: Added Decision 13 documenting selector 30 `'GRTM'` read-only paginated MES UMQ snapshot diagnostics.
 
 ## Sparse mapping publication and rollback
 

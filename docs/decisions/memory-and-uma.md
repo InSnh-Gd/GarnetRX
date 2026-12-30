@@ -38,5 +38,30 @@ One run of `run-uma-sampling.sh baseline` on macOS 26 with the default settings.
 - A Shared buffer in VRAM is slow to read for the CPU, because every load goes over PCIe uncached. A program that reads GPU results from a large Shared buffer is over 400 times slower than from system memory. Putting all Shared buffers in system memory is no answer: the GPU then reads them at 17 instead of 305 GB/s.
 - `synchronizeResource:` copies the whole buffer, also when the GPU wrote only a small part of it.
 
+---
+
+## 2. Dirty-Range Managed Readbacks, `<= 2 MiB` Inline Compute-Copy Fusion, Conservative Shared GTT Migration, and 256 KiB WC BAR0 Chunking (`0.4.0-alpha`)
+
+- **Status**: Implemented offline and unit-tested (`feat/040-uma-wc`); live RX 9060 XT before/after throughput measurements remain **`UNTESTED / RELEASE-BLOCKING`**
+- **Date**: 2026-12-30
+- **Repos**: `Garnet` (`src/garnet-metal/native/{gm_native_managed_lifecycle.{h,cpp},gm_native_objc_managed_copy.h,gm_native_objc_command_render_coalesce.h,gm_native_blit_pure.h,gm_native_mem.h,gm_native_objc_objects.mm,gm_native_objc_blit_copy.mm,gm_native_objc_image_copy.mm,gm_native_objc_encoders.mm}`)
+
+### Context
+1. **1 MiB Compute+Readback UMQ Split**: The default inline compute-copy threshold (`< 1 MiB`) missed exact `1 MiB` Managed dual-copy readbacks by 1 byte, splitting the readback into a separate BlitCopy IB and emitting an unused queue timeline signal that forced the preceding Compute batch off Same-VMID UMQ onto kernel `SUBMIT_TIMELINE`.
+2. **Full-Buffer Managed `synchronizeResource:` Readbacks**: A `4 KiB` GPU write inside a `64 MiB` Managed buffer forced a full `64 MiB` VRAM-to-GTT readback (`2645 us` vs `27 us` for the dirty slice).
+3. **Large Shared VRAM Readback Destinations**: `>= 1.5 MiB` `MTLStorageModeShared` buffers allocated in Full-BAR VRAM and used solely as blit readback destinations from Private/Managed/Texture sources forced uncached PCIe BAR0 CPU reads (`18 MB/s`).
+4. **AuthenticAMD macOS x86_64 WC BAR0 Transfers**: Unchunked `libplatform` `memcpy` over WC BAR0 degrades upload throughput on AuthenticAMD x86_64 CPUs, and emergency CPU BAR0 readbacks without streaming loads stall per cache line.
+
+### Decision
+- **Inline `<= 2 MiB` Managed compute-copy fusion (`gm_native_blit_use_compute_copy_managed`)**: Keep Managed dual-copy uploads/readbacks up to `2 MiB` inline in the adjacent Compute UMQ IB when compute blits are enabled at the default threshold, eliminating the split IB and unused timeline signal without altering non-Managed blit thresholds. Honors `GARNET_NATIVE_COMPUTE_BLIT=0` and explicit downward `GARNET_NATIVE_COMPUTE_BLIT_MIN_BYTES` overrides.
+- **Per-buffer GPU dirty-range tracking (`NativeManagedBufferState`)**: Track up to 16 sorted coalesced GPU dirty ranges per Managed buffer (`record_gpu_dirty_range`, `consume_readback_ranges`, `restore_readback_ranges`, `plan_readback_ranges`) and emit only written slices in `synchronizeResource:`. Fail closed to `gpu_dirty_full` on render passes, indirect writes, `retainList` pointer exposure, texture views, `External`/`AsyncWork` batches, `writes_pointers`, `uses_heap`, `unknownWrites`, VA/offset mismatch, zero-length/full-span writes, and `ManagedCopyGuard` submit-failure unwind. Keep `ManagedUseMemo` at `Use::Read` for exact partial writes so disjoint writes across multiple dispatches are never dropped, and close `ManagedCopyGuard` only on `managedCopyLast`.
+- **Conservative `>= 1.5 MiB` Shared readback GTT migration (`plan_shared_readback_gtt_migration`)**: Default-ON for non-WindowServer processes (`GARNET_SHARED_READBACK_GTT=0` kill-switch). Migrates a Shared VRAM destination buffer to `HOST_CACHED` GTT on Private/Managed/Texture blit-readback encoding strictly when `!contents_exposed`, `!gpu_va_bound`, `!is_bda_pinned`, `!is_heap_backed`, `!is_nocopy`, `!is_write_combined`, and `!has_cpu_init_bytes || full_overwrite`, re-checked under `runnerMutex -> _managedMu -> bufferMutex`. `newTextureWithDescriptor:` marks both `_sharedGpuVaBound` and `_contentsExposed`. The old VRAM BO is freed immediately only because its VA and CPU pointer were never exposed.
+- **256 KiB WC BAR0 chunking and SSE4.1 `MOVNTDQA` read fallback (`gm_native_mem.h`)**: Route all 4 WC BAR0 upload sites in `gm_native_objc_objects.mm` through `wc_bar0_memcpy` (256 KiB chunks on AuthenticAMD macOS x86_64 via CPUID check) followed by `flush_write_combined_store_fence()`, and route the emergency SDMA-failure readback fallback through `wc_bar0_read_memcpy` (SSE4.1 `MOVNTDQA` with `mfence` bracketing and plain `memcpy` head/tail).
+
+### Consequences
+- Non-Managed blit thresholds, WindowServer Shared placement, and already-exposed Shared buffers remain unchanged.
+- Live RX 9060 XT verification of all four optimizations (bandwidth, latency, `IRQFaults = 0`, `AutoDisarmCause = "none"`) is required before cutting `0.4.0-alpha`.
+
 ## Change Log
 - `2026-12-30`: Added the first baseline.
+- `2026-12-30`: Added Decision 2 documenting Managed dirty-range readbacks, `<= 2 MiB` inline compute-copy fusion, conservative `>= 1.5 MiB` Shared readback GTT migration, and 256 KiB AMD x86_64 WC BAR0 chunking.
