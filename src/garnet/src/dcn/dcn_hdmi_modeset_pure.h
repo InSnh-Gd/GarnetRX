@@ -91,10 +91,10 @@ constexpr uint32_t kSeg2Dig0HdmiVbiPktCtrl  = 0x20a2u; // DIG0_HDMI_VBI_PACKET_C
 constexpr uint32_t kSeg2Dig0HdmiInfoCtrl0   = 0x20a3u; // DIG0_HDMI_INFOFRAME_CONTROL0
 constexpr uint32_t kSeg2Dig0HdmiInfoCtrl1   = 0x20a4u; // DIG0_HDMI_INFOFRAME_CONTROL1
 constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl0 = 0x20a5u; // DIG0_HDMI_GENERIC_PACKET_CONTROL0 (slots 0..3)
-constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl1 = 0x20a6u; // DIG0_HDMI_GENERIC_PACKET_CONTROL1 (lines 0..1)
-constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl2 = 0x20a7u; // DIG0_HDMI_GENERIC_PACKET_CONTROL2 (lines 2..3)
-constexpr uint32_t kSeg2Dig0HdmiGc          = 0x20b0u; // DIG0_HDMI_GC (AVMUTE[0])
-constexpr uint32_t kSeg2Dig0HdmiDbCtrl      = 0x20b9u; // DIG0_HDMI_DB_CONTROL
+constexpr uint32_t kSeg2Dig0HdmiGc          = 0x20a8u; // DIG0_HDMI_GC (AVMUTE[0])
+constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl1 = 0x20a9u; // DIG0_HDMI_GENERIC_PACKET_CONTROL1 (lines 0..1)
+constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl2 = 0x20aau; // DIG0_HDMI_GENERIC_PACKET_CONTROL2 (lines 2..3)
+constexpr uint32_t kSeg2Dig0HdmiDbCtrl      = 0x20b1u; // DIG0_HDMI_DB_CONTROL
 
 // DIG_HDMI_CONTROL field bits (verified against DCN 4.01 dcn_4_1_0_sh_mask.h)
 constexpr uint32_t kHdmiCtrlKeepoutModeBit  = (1u << 0);   // HDMI_KEEPOUT_MODE
