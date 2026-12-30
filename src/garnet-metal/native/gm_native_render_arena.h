@@ -25,6 +25,32 @@
 
 namespace gm::native {
 
+/* Memory that a recycled pool keeps between uses. One large pass touches megabytes, the pools are
+ * handed out in no fixed order, and so in time every one of them would hold that much. */
+struct PoolHighWater {
+    static constexpr uint32_t kWindow = 64u;
+    static constexpr size_t kKeepBytes = 256u << 10;
+
+    size_t touched = 0u;
+
+    /* Call after a use that wrote `bytes` from the start of the pool. True: return the memory now,
+     * because no use of the last window needed a quarter of what is resident. */
+    bool note(size_t bytes) {
+        touched = std::max(touched, bytes);
+        recent_ = std::max(recent_, bytes);
+        if (++uses_ < kWindow) return false;
+        const bool shrink = touched > kKeepBytes && recent_ < touched / 4u;
+        if (shrink) touched = 0u;
+        uses_ = 0u;
+        recent_ = 0u;
+        return shrink;
+    }
+
+private:
+    size_t recent_ = 0u;
+    uint32_t uses_ = 0u;
+};
+
 /* -------------------------------------------------------------------------
  * SmallInlineVec: zero-heap inline vector for <= N trivial elements, falling
  * back to std::vector while retaining capacity across clear().

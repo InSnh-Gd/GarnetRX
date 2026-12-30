@@ -183,14 +183,18 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
     std::vector<gm::native::NativeGfxDrawCall> scratchMainDraws;
     gm::native::NativeGfxRenderPassSpec batchSpec;
 
-    RenderEncoderPools() {
+    void reserve_draws() {
         draws.reserve(1024u);
+        scratchMainDraws.reserve(1024u);
+    }
+
+    RenderEncoderPools() {
+        reserve_draws();
         texPool.reserve(2048u);
         sampPool.reserve(2048u);
         bufPool.reserve(4096u);
         vpPool.reserve(64u);
         scPool.reserve(64u);
-        scratchMainDraws.reserve(1024u);
         batchSpec.subpasses.reserve(8u);
         usedIoSurfaceTextures.reserve(16u);
         usedBuffers.reserve(16u);
@@ -203,7 +207,7 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
     bool usesResourceWrites = false;     /* useResource: with write access */
 
     void clear_keep_capacity() {
-        touchedBytes = std::max(touchedBytes, draws.size() * (sizeof(RecordedDraw) + sizeof(gm::native::NativeGfxDrawCall)));
+        const size_t used = draws.size() * (sizeof(RecordedDraw) + sizeof(gm::native::NativeGfxDrawCall));
         draws.clear();
         vsBound.clear();
         fsBound.clear();
@@ -214,6 +218,11 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         vpPool.clear();
         scPool.clear();
         scratchMainDraws.clear();
+        if (used != 0u && drawBytes.note(used)) {
+            std::vector<RecordedDraw>().swap(draws);
+            std::vector<gm::native::NativeGfxDrawCall>().swap(scratchMainDraws);
+            reserve_draws();
+        }
         usedIoSurfaceTextures.clear();
         usedBuffers.clear();
         usesUndeclaredTextures = usesResourceWrites = false;

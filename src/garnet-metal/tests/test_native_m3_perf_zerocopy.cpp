@@ -3088,7 +3088,37 @@ static void test_shared_readback_gtt_migration_policy() {
     }
 }
 
+static void test_pool_high_water() {
+    PoolHighWater once;
+    CHECK(!once.note(4u << 20), "a pool keeps the memory of the use that needed it");
+    uint32_t shrinks = 0u;
+    for (uint32_t i = 0u; i < 4u * PoolHighWater::kWindow; ++i) shrinks += once.note(9000u) ? 1u : 0u;
+    CHECK(shrinks == 1u && once.touched == 9000u, "memory that a full window did not need is returned once");
+
+    PoolHighWater steady, small;
+    bool returned = false;
+    for (uint32_t i = 0u; i < 10u * PoolHighWater::kWindow; ++i) {
+        returned |= steady.note(i % 50u == 0u ? 4u << 20 : 9000u);
+        returned |= small.note(i == 0u ? PoolHighWater::kKeepBytes : 1u);
+    }
+    CHECK(!returned, "a pool that keeps getting large passes, or is small, keeps its memory");
+
+    /* A compositor frame: 400 passes, one of them large and at a changing place, over 128 pools. */
+    std::vector<PoolHighWater> pools(128u);
+    uint64_t pass = 0u, peak = 0u;
+    for (uint32_t frame = 0u; frame < 2000u; ++frame) {
+        const uint32_t large = (frame * 137u) % 400u;
+        for (uint32_t i = 0u; i < 400u; ++i, ++pass)
+            (void)pools[(pass * 53u + frame) % pools.size()].note(i == large ? 2u << 20 : 9000u);
+        uint64_t held = 0u;
+        for (const auto &pool : pools) held += pool.touched;
+        if (frame > 100u) peak = std::max(peak, held);
+    }
+    CHECK(peak < 100ull << 20, "a rare large pass does not leave every pool at its size");
+}
+
 int main() {
+    test_pool_high_water();
     test_wc_bar0_memcpy_helpers();
     test_managed_gpu_dirty_range_readback();
     test_shared_readback_gtt_migration_policy();
