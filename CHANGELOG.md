@@ -26,6 +26,8 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Command buffers with many dispatches on the same Managed buffers are submitted faster: each buffer is checked once per batch instead of once per dispatch.
 - Fixed compute work staying at 600 MHz after the GPU had been idle for 4 seconds, up to 5x slower: the driver did not notice work sent through direct GPU queues.
 - Shaders with many dependent integer operations run faster, up to 1.5x in a multiply-only test: the compiler placed one of its timing hints on the wrong instruction.
+- Power: Lower the WindowServer idle-DPM animation threshold from 24 to 18 submits per 250 ms so interactive 60 Hz desktop animations wake and hold full clocks faster without disturbing 30 FPS idle power savings, and lift the idle clock limit directly once sustained GFX user-queue work is confirmed across two checks instead of waiting on the stale idle activity probe.
+- Metal: Reduce desktop compositor lock contention and per-frame CPU overhead by destroying recycled BOs outside `PureVramRecyclePool::mu_` with a 15 s idle reap window, running selector-60 `IOSurface` sync/publish ioctls outside `runnerMutex` via a teardown-safe device session reference, configuring `ioAccelVramCache` once per device, deduplicating coalesced render `retained_objects` and read-only `ioaccel_vram` `SYNC_SEED` calls, and clearing retired cross-engine queue timeline watermarks from the lock-free RO timeline page so queues return to Same-VMID UMQ.
 
 ## [0.3.2] - 2026-12-29
 
