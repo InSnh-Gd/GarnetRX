@@ -1220,6 +1220,24 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     heldC.reset();
     CHECK(lruCache.flush_idle() == 2u);
 
+    /* Small surfaces reach the idle limit long before the byte limit. Ones in use do not count. */
+    NativeIoAccelVramCache iconCache(1ull << 30);
+    iconCache.set_idle_limit(surface_cache_idle_limit(false));
+    auto iconKey = [&keyA](uint32_t id) { auto k = keyA; k.iosurface_id = id; return k; };
+    std::vector<std::shared_ptr<NativeIoAccelVramEntry>> usedIcons;
+    for (uint32_t i = 0u; i < 40u; ++i)
+        usedIcons.push_back(iconCache.insert(iconKey(1000u + i), make_entry(iconKey(1000u + i)), 1u));
+    for (uint32_t i = 0u; i < 500u; ++i)
+        CHECK(iconCache.insert(iconKey(2000u + i), make_entry(iconKey(2000u + i)), 2u + i));
+    CHECK(iconCache.active_count() <= 40u + kSurfaceCacheIdleApp + 1u);
+    CHECK(iconCache.lookup(iconKey(2499u), 600u) && !iconCache.lookup(iconKey(2000u), 600u));
+    CHECK(iconCache.lookup(iconKey(1000u), 600u) == usedIcons[0]);
+    CHECK(iconCache.used_bytes() == static_cast<uint64_t>(iconCache.active_count()) << 20);
+    /* Idle surfaces also leave after the time limit. */
+    CHECK(iconCache.insert(iconKey(3000u), make_entry(iconKey(3000u)), 10ull + 2ull * kSurfaceCacheIdleTtlNs));
+    CHECK(iconCache.active_count() == 41u);
+    usedIcons.clear();
+
     /* Cache caps keep the app/WindowServer churn floors while scaling with VRAM. */
     CHECK(native_ioaccel_vram_cache_byte_cap_for_vram(1ull, false) == (64ull << 20));
     CHECK(native_ioaccel_vram_cache_byte_cap_for_vram(1ull, true) == (128ull << 20));

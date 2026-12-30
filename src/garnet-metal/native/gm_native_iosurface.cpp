@@ -202,6 +202,7 @@ std::shared_ptr<NativeHostImportEntry> NativeHostImportCache::insert(
             if (!result) {
                 const uint64_t target = cap_bytes_ - byte_size;
                 detach_idle_until_locked(target, dead);
+                detach_surplus_idle(entries_, used_bytes_, idle_limit_, lru_epoch, dead);
                 if (used_bytes_ <= cap_bytes_ && byte_size <= cap_bytes_ - used_bytes_) {
                     entry->key = key;
                     entry->byte_size = byte_size;

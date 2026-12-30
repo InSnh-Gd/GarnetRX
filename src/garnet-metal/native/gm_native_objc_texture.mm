@@ -637,6 +637,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             const bool cacheEnabled = ioaccel_vram_cache_enabled_for_process();
             std::call_once(core->ioAccelVramCacheInitOnce, [&]() {
                 core->ioAccelVramCache.set_enabled(cacheEnabled);
+                core->ioAccelVramCache.set_idle_limit(gm::native::surface_cache_idle_limit(isWs));
                 core->ioAccelVramCache.set_cap_bytes(
                     gm::native::native_ioaccel_vram_cache_byte_cap_for_vram(
                         core->memoryLimits.dedicated, isWs));
@@ -821,7 +822,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 const uintptr_t surfBase =
                     reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(_iosurface));
                 const uintptr_t planeBase = reinterpret_cast<uintptr_t>(base);
-                bool useHostImport = _iosPlan.path == gm::native::IoSurfaceBackingPath::HostImport;
+                /* Also taken when the kernel refused the shared VRAM import above: without it the CPU
+                 * copies the whole surface after every GPU write. */
+                bool useHostImport = _iosPlan.path != gm::native::IoSurfaceBackingPath::CpuMirror;
                 if (gm::native::is_planar_ycbcr_fourcc(iosDesc.fourcc)) {
                     const size_t planarCount = IOSurfaceGetPlaneCount(_iosurface);
                     const uintptr_t uvBase = planarCount > 1u
@@ -909,6 +912,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                     cacheEnabled = gm::native::native_host_import_cache_env_enabled(
                         std::getenv("GARNET_NO_HOST_IMPORT_CACHE"));
                     core->hostImportCache.set_enabled(cacheEnabled);
+                    core->hostImportCache.set_idle_limit(gm::native::surface_cache_idle_limit(isWs));
                     core->hostImportCache.set_cap_bytes(
                         gm::native::native_host_import_cache_byte_cap(isWs));
 #if defined(__APPLE__)

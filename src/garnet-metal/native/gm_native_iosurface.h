@@ -506,6 +506,45 @@ inline constexpr uint64_t kIoAccelVramCacheMinWsBytes  = 128ull * 1024ull * 1024
 inline constexpr uint64_t kIoAccelVramCacheCapAppBytes = 256ull * 1024ull * 1024ull;
 inline constexpr uint64_t kIoAccelVramCacheCapWsBytes  = 512ull * 1024ull * 1024ull;
 
+/* Every cached surface also takes entries in kernel tables that all processes share, so the number of
+ * idle surfaces is limited too: icons are far too small to reach a byte limit. */
+inline constexpr size_t   kSurfaceCacheIdleApp   = 32u;
+inline constexpr size_t   kSurfaceCacheIdleWs    = 64u;
+inline constexpr uint64_t kSurfaceCacheIdleTtlNs = 2000000000ull; /* 2.0 s */
+
+inline constexpr size_t surface_cache_idle_limit(bool is_windowserver) {
+    return is_windowserver ? kSurfaceCacheIdleWs : kSurfaceCacheIdleApp;
+}
+
+/* Moves idle entries (held by the cache alone) to `dead`: those not used for the TTL, then the oldest
+ * ones above the limit. */
+template <typename Entry>
+inline void detach_surplus_idle(std::vector<std::shared_ptr<Entry>> &entries, uint64_t &used_bytes,
+                                size_t idle_limit, uint64_t now, std::vector<std::shared_ptr<Entry>> &dead) {
+    std::vector<uint64_t> idle;
+    for (const auto &e : entries)
+        if (e.use_count() == 1) idle.push_back(e->lru_epoch);
+    if (idle.empty()) return;
+    std::sort(idle.begin(), idle.end());
+    size_t surplus = idle.size() > idle_limit ? idle.size() - idle_limit : 0u;
+    const uint64_t newest_surplus = surplus ? idle[surplus - 1u] : 0ull;
+    auto keep = entries.begin();
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        const uint64_t epoch = (*it)->lru_epoch;
+        const bool isIdle = it->use_count() == 1;
+        const bool over = isIdle && surplus && epoch <= newest_surplus;
+        if (over) --surplus;
+        if (over || (isIdle && now > epoch && now - epoch > kSurfaceCacheIdleTtlNs)) {
+            used_bytes -= std::min<uint64_t>(used_bytes, (*it)->byte_size);
+            dead.push_back(std::move(*it));
+        } else {
+            if (keep != it) *keep = std::move(*it);
+            ++keep;
+        }
+    }
+    entries.erase(keep, entries.end());
+}
+
 inline bool native_ioaccel_vram_cache_env_enabled(const char *env_value) {
     return !(env_value && env_value[0] == '1' && env_value[1] == '\0');
 }
@@ -619,6 +658,11 @@ public:
         dead.clear();
     }
 
+    inline void set_idle_limit(size_t limit) {
+        std::lock_guard<std::mutex> lock(mu_);
+        idle_limit_ = limit;
+    }
+
     inline uint64_t cap_bytes() const {
         std::lock_guard<std::mutex> lock(mu_);
         return cap_bytes_;
@@ -699,6 +743,7 @@ public:
             /* The cap limits idle entries only. Refusing a surface that is in use saves nothing, since the
              * surface already owns the memory, and costs a CPU copy of it on every use. */
             detach_idle_until_locked(cap_bytes_ - byte_size, dead);
+            detach_surplus_idle(entries_, used_bytes_, idle_limit_, lru_epoch, dead);
             entry->key = key;
             entry->byte_size = byte_size;
             entry->lru_epoch = lru_epoch;
@@ -843,6 +888,7 @@ private:
     mutable std::mutex mu_;
     uint64_t cap_bytes_ = kIoAccelVramCacheCapAppBytes;
     uint64_t used_bytes_ = 0ull;
+    size_t idle_limit_ = kSurfaceCacheIdleApp;
     bool enabled_ = true;
     std::vector<std::shared_ptr<NativeIoAccelVramEntry>> entries_;
 };
@@ -953,6 +999,10 @@ public:
                                    bool enabled = true);
 
     void set_cap_bytes(uint64_t cap_bytes);
+    void set_idle_limit(size_t limit) {
+        std::lock_guard<std::mutex> lock(mu_);
+        idle_limit_ = limit;
+    }
     uint64_t cap_bytes() const;
     bool enabled() const;
     void set_enabled(bool enabled);
@@ -984,6 +1034,7 @@ private:
     mutable std::mutex mu_;
     uint64_t cap_bytes_ = kHostImportCacheCapAppBytes;
     uint64_t used_bytes_ = 0ull;
+    size_t idle_limit_ = kSurfaceCacheIdleApp;
     bool enabled_ = true;
     std::vector<std::shared_ptr<NativeHostImportEntry>> entries_;
 };
