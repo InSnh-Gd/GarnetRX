@@ -3,7 +3,7 @@
 //
 // native_metal_pure.h: Pure IOAccelConfig population/validation, vhook
 // dispatch/rate-limiting, buffer-cap scaling, AppleGVA publication policy,
-// and GarnetMetalOps ABI 6 link verdicts.
+// and GarnetMetalOps ABI 8 link verdicts.
 
 #pragma once
 
@@ -30,7 +30,8 @@ constexpr uint32_t kOpsCaps  = GARNET_CAP_VHOOK |
                                GARNET_CAP_TELEMETRY |
                                GARNET_CAP_TELEMETRY_V2 |
                                GARNET_CAP_TELEMETRY_V3 |
-                               GARNET_CAP_IOACCEL_RES;
+                               GARNET_CAP_IOACCEL_RES |
+                               GARNET_CAP_ACCEL_LIFECYCLE;
 
 constexpr uint64_t kKernelMin = 0xFFFFFF8000000000ull;
 

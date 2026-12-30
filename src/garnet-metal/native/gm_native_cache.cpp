@@ -1061,10 +1061,18 @@ bool PrewarmPsoDiskCache::init_writable(const std::string &root_dir,
         out_error = "refused symlink or invalid grba-v4 prewarm parent directory";
         return false;
     }
+    if (::chmod(v4_dir.c_str(), 0755) != 0) {
+        out_error = "failed to set 0755 permissions on grba-v4 prewarm parent directory";
+        return false;
+    }
     const std::string part_hex = compute_prewarm_partition_hex(identity, build_identity);
     const std::string dir = v4_dir + "/" + part_hex;
     if (!ensure_dir_no_symlink(dir, 0755)) {
         out_error = "refused symlink or invalid grba-v4 prewarm partition directory";
+        return false;
+    }
+    if (::chmod(dir.c_str(), 0755) != 0) {
+        out_error = "failed to set 0755 permissions on grba-v4 prewarm partition directory";
         return false;
     }
 
@@ -1183,6 +1191,15 @@ CacheStatus PrewarmPsoDiskCache::put(const IsaCacheEntry &entry, std::string *ou
         return CacheStatus::IoError;
     }
 
+    if (::fchmod(fd, 0644) != 0) {
+        ::close(fd);
+        ::unlinkat(dirfd, tmp_name.c_str(), 0);
+        ::close(dirfd);
+        if (out_error)
+            *out_error = "fchmod() failed for GRBA v4 prewarm entry";
+        return CacheStatus::IoError;
+    }
+
     const int fsync_rc = fsync_fn_ ? fsync_fn_(fd) : ::fsync(fd);
     if (fsync_rc != 0 && !is_seatbelt_nonfatal_fsync_errno(errno)) {
         ::close(fd);
@@ -1297,11 +1314,23 @@ std::string native_disk_cache_build_identity() {
 
     std::vector<std::string> vars;
     for (; env && *env; ++env) {
-        /* Prewarm location/mode env vars do not affect generated machine code. */
-        if (std::strncmp(*env, "GARNET_PSO_PREWARM_", 19) == 0 ||
-            std::strncmp(*env, "GARNET_SKIP_SHADER_PREWARM=", 27) == 0) {
-            continue;
+        /* Runtime/cache-control and prewarm env vars do not affect generated machine code. */
+        bool skip = false;
+        for (const char *ignored : {
+                 "GARNET_ALLOW=",
+                 "GARNET_NATIVE_DISK_CACHE=",
+                 "GARNET_NATIVE_DISK_CACHE_DIR=",
+                 "GARNET_PSO_PREWARM_",
+                 "GARNET_SKIP_SHADER_PREWARM=",
+                 "GARNET_SHADER_PREWARM_BIN=",
+             }) {
+            if (std::strncmp(*env, ignored, std::strlen(ignored)) == 0) {
+                skip = true;
+                break;
+            }
         }
+        if (skip)
+            continue;
         for (const char *prefix : {"GARNET_", "NM_AIR_", "ACO_", "NIR_", "AMD_"}) {
             if (std::strncmp(*env, prefix, std::strlen(prefix)) == 0) {
                 vars.emplace_back(*env);

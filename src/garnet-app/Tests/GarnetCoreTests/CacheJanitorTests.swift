@@ -90,8 +90,13 @@ func runCacheJanitorTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
             sharedPipeCacheDir: fakeVarTmp.path
         )
     )
-    check("resolveManagedTiers includes only user caches, Darwin user cache, and shared pipecache (zero Containers)",
-          resolvedTiers.count == 3
+    let resolvedPaths = resolvedTiers.map(\.path)
+    check("resolveManagedTiers includes user caches, NativeMetal caches, Darwin user caches, and shared pipecache (zero Containers)",
+          resolvedTiers.count == 5
+          && resolvedPaths.contains(fakeHome.appendingPathComponent(GarnetPaths.userPersistentCacheRelPath).path)
+          && resolvedPaths.contains(fakeHome.appendingPathComponent(GarnetPaths.userNativeMetalCacheRelPath).path)
+          && resolvedPaths.contains(fakeDarwinCache.appendingPathComponent("org.garnet").path)
+          && resolvedPaths.contains(fakeDarwinCache.appendingPathComponent("org.garnet.metal.native").path)
           && resolvedTiers.allSatisfy { !CacheJanitor.isForbiddenTCCContainerPath($0.path) }
           && resolvedTiers.allSatisfy { !$0.path.contains("/Library/Containers") })
 
@@ -398,4 +403,59 @@ func runCacheJanitorTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
           && !uninstallRes.status.installed
           && !uninstallRes.status.loaded
           && !fm.fileExists(atPath: expectedPlist))
+
+    // 7. NativeMetal disk cache (org.garnet.metal.native / grba-v3): status, tmp/active protection, TTL, LRU, atomic clear.
+    let nativeHome = workDir.appendingPathComponent("native-metal-home")
+    let nativeGrbaDir = nativeHome.appendingPathComponent(GarnetPaths.userNativeMetalCacheRelPath + "/grba-v3")
+    let grbaFreshTmp = nativeGrbaDir.appendingPathComponent("shader.tmp.1234")
+    let grbaStaleTmp = nativeGrbaDir.appendingPathComponent("stale.tmp.5678")
+    let grbaActive = nativeGrbaDir.appendingPathComponent("active.grba")
+    let grbaOldTTL = nativeGrbaDir.appendingPathComponent("expired.grba")
+    let grbaOldLRU = nativeGrbaDir.appendingPathComponent("old-lru.grba")
+    let grbaNewLRU = nativeGrbaDir.appendingPathComponent("new-lru.grba")
+    try writeFileWithMtime(at: grbaFreshTmp.path, byteCount: 256, mtimeEpoch: nowSec - 600)
+    try writeFileWithMtime(at: grbaStaleTmp.path, byteCount: 256, mtimeEpoch: nowSec - 7_200)
+    try writeFileWithMtime(at: grbaActive.path, byteCount: 512, mtimeEpoch: nowSec - 15)
+    try writeFileWithMtime(at: grbaOldTTL.path, byteCount: 512, mtimeEpoch: nowSec - 90 * 86_400)
+    try writeFileWithMtime(at: grbaOldLRU.path, byteCount: 1_024, mtimeEpoch: nowSec - 10 * 86_400)
+    try writeFileWithMtime(at: grbaNewLRU.path, byteCount: 1_024, mtimeEpoch: nowSec - 2 * 86_400)
+
+    let nativeOpts = CacheJanitorOptions(
+        homeDirectory: nativeHome.path,
+        darwinUserCacheDir: "",
+        sharedPipeCacheDir: workDir.appendingPathComponent("empty-shared").path,
+        budgetBytes: 2_600,
+        ttlDays: 60,
+        dryRun: false,
+        nowEpochSeconds: nowSec,
+        freeDiskBytesOverride: freeOK
+    )
+    let nativeStatus = try CacheJanitor.collectStatus(options: nativeOpts, env: sandboxEnv)
+    let nativeTierStatus = nativeStatus.tiers.first(where: { $0.path.hasSuffix("/org.garnet.metal.native") })
+    check("CacheJanitor status accounts for org.garnet.metal.native grba-v3 bytes",
+          nativeTierStatus != nil
+          && nativeTierStatus?.exists == true
+          && nativeTierStatus?.pipecacheBytes == 3_584
+          && nativeTierStatus?.totalBytes == 3_584)
+
+    let nativePrune = try CacheJanitor.prune(options: nativeOpts, env: sandboxEnv)
+    let nativeTierPrune = nativePrune.tiers.first(where: { $0.path.hasSuffix("/org.garnet.metal.native") })
+    check("CacheJanitor prune preserves young .tmp.* and <60s active grba-v3 files while evicting stale tmp, TTL, and oldest LRU",
+          nativeTierPrune != nil
+          && nativeTierPrune?.reapedTmpFiles == 1
+          && nativeTierPrune?.ttlEvictedFiles == 1
+          && nativeTierPrune?.lruEvictedFiles == 1
+          && nativeTierPrune?.skippedActiveFiles == 1
+          && fm.fileExists(atPath: grbaFreshTmp.path)
+          && !fm.fileExists(atPath: grbaStaleTmp.path)
+          && fm.fileExists(atPath: grbaActive.path)
+          && !fm.fileExists(atPath: grbaOldTTL.path)
+          && !fm.fileExists(atPath: grbaOldLRU.path)
+          && fm.fileExists(atPath: grbaNewLRU.path))
+
+    let nativeClear = try CacheJanitor.clear(options: nativeOpts, env: sandboxEnv)
+    let nativeTierClear = nativeClear.tiers.first(where: { $0.path.hasSuffix("/org.garnet.metal.native") })
+    check("CacheJanitor clear atomically removes org.garnet.metal.native tier",
+          nativeTierClear?.cleared == true
+          && !fm.fileExists(atPath: nativeHome.appendingPathComponent(GarnetPaths.userNativeMetalCacheRelPath).path))
 }

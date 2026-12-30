@@ -54,6 +54,7 @@ public enum GarnetPaths {
     public static let cacheJanitorAgentLabel = "org.garnet.cache-janitor"
     public static let userCacheJanitorAgentRelPath = "Library/LaunchAgents/org.garnet.cache-janitor.plist"
     public static let userPersistentCacheRelPath = "Library/Caches/org.garnet"
+    public static let userNativeMetalCacheRelPath = "Library/Caches/org.garnet.metal.native"
     public static let sharedPipeCacheDir = "/private/var/tmp"
     public static let sharedPipeCachePrefix = "garnet-pipecache.bin"
 

@@ -1927,4 +1927,114 @@ grep -Fq 'sudo garnetctl watchdog reset' "$WORK/err58.log" || fail "Case 58 park
 [ ! -e "$LOGS58" ] || fail "Case 58 parked boot should exit before preparing logs"
 [ ! -s "$WORK/reboot58.log" ] || fail "Case 58 parked boot unexpectedly rebooted"
 
-printf 'PASS recover-uninstall-test (58/58 cases)\n'
+# Case 59: Unlocked recovery uninstall removes residual GarnetVulkan.bundle (no CFBundleExecutable),
+# cache/pso-prewarm, and native/garnet-shader-prewarm with backups.
+STATE59="$WORK/state59"
+LOGS59="$WORK/logs59"
+SYS59="$WORK/sysroot59"
+mkdir -p "$SYS59/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources" \
+         "$SYS59/Library/Application Support/Garnet/cache/pso-prewarm/grba-v4/part0" \
+         "$SYS59/Library/Application Support/Garnet/native"
+cat > "$SYS59/Library/GPUBundles/GarnetVulkan.bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.garnet.vulkan</string>
+  <key>CFBundleName</key><string>GarnetVulkan</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+</dict></plist>
+PLIST
+printf 'radv-bin' > "$SYS59/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib"
+printf 'GRBA' > "$SYS59/Library/Application Support/Garnet/cache/pso-prewarm/grba-v4/part0/a.grba"
+printf 'prewarm-tool' > "$SYS59/Library/Application Support/Garnet/native/garnet-shader-prewarm"
+seed "$STATE59" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'restored'
+: > "$WORK/nvram59.log"
+: > "$WORK/ctl59.log"
+printf 'com.apple.kpi.bsd\n' > "$WORK/km59.out"
+: > "$WORK/ioreg59.out"
+MOCK_NVRAM_STATE="$STATE59" MOCK_NVRAM_LOG="$WORK/nvram59.log" \
+MOCK_KMUTIL_OUT="$WORK/km59.out" MOCK_IOREG_OUT="$WORK/ioreg59.out" MOCK_CTL_LOG="$WORK/ctl59.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_PLISTBUDDY_BIN="$WORK/mock-plistbuddy" \
+GARNET_LOGS_DIR="$LOGS59" GARNET_SYSROOT="$SYS59" \
+    bash "$SCRIPT"
+[ ! -e "$SYS59/Library/GPUBundles/GarnetVulkan.bundle" ] || fail "Case 59 did not remove GarnetVulkan.bundle"
+[ ! -e "$SYS59/Library/Application Support/Garnet/cache/pso-prewarm" ] || fail "Case 59 did not remove cache/pso-prewarm"
+[ ! -e "$SYS59/Library/Application Support/Garnet/native/garnet-shader-prewarm" ] || fail "Case 59 did not remove native/garnet-shader-prewarm"
+ls "$SYS59/Library/Application Support/Garnet/backups"/recovery-vulkan.*/GarnetVulkan.bundle >/dev/null 2>&1 \
+    || fail "Case 59 missing GarnetVulkan.bundle backup"
+ls "$SYS59/Library/Application Support/Garnet/backups"/recovery-pso-prewarm.*/pso-prewarm >/dev/null 2>&1 \
+    || fail "Case 59 missing pso-prewarm backup"
+ls "$SYS59/Library/Application Support/Garnet/backups"/recovery-shader-prewarm.*/garnet-shader-prewarm >/dev/null 2>&1 \
+    || fail "Case 59 missing garnet-shader-prewarm backup"
+grep -Fqx 'status=UNINSTALLED' "$LOGS59/recovery-complete.txt" || fail "Case 59 missing UNINSTALLED status"
+
+# Case 60: Full-SIP degraded uninstall reports restricted GarnetVulkan.bundle as residual and exits 3,
+# while still removing non-restricted cache/pso-prewarm and native/garnet-shader-prewarm.
+STATE60="$WORK/state60"
+LOGS60="$WORK/logs60"
+SYS60="$WORK/sysroot60"
+mkdir -p "$SYS60/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources" \
+         "$SYS60/Library/Application Support/Garnet/cache/pso-prewarm" \
+         "$SYS60/Library/Application Support/Garnet/native"
+cat > "$SYS60/Library/GPUBundles/GarnetVulkan.bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.garnet.vulkan</string>
+  <key>CFBundleName</key><string>GarnetVulkan</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+</dict></plist>
+PLIST
+printf 'radv-bin' > "$SYS60/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib"
+printf 'prewarm-tool' > "$SYS60/Library/Application Support/Garnet/native/garnet-shader-prewarm"
+seed "$STATE60" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'skipped-no-backup'
+: > "$WORK/nvram60.log"
+: > "$WORK/ctl60.log"
+rc60=0
+out60=$(
+MOCK_NVRAM_STATE="$STATE60" MOCK_NVRAM_LOG="$WORK/nvram60.log" \
+MOCK_KMUTIL_OUT="$WORK/km59.out" MOCK_IOREG_OUT="$WORK/ioreg59.out" MOCK_CTL_LOG="$WORK/ctl60.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_CSRUTIL_BIN="$WORK/mock-csrutil-full" GARNET_LS_BIN="$WORK/mock-ls-restricted" \
+GARNET_PLISTBUDDY_BIN="$WORK/mock-plistbuddy" \
+GARNET_LOGS_DIR="$LOGS60" GARNET_SYSROOT="$SYS60" \
+    bash "$SCRIPT"
+) || rc60=$?
+[ "$rc60" -eq 3 ] || fail "Case 60 expected exit 3 under Full SIP, got $rc60"
+printf '%s\n' "$out60" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS60/Library/GPUBundles/GarnetVulkan.bundle" \
+    || fail "Case 60 missing RESIDUAL_RESTRICTED_PATH for GarnetVulkan.bundle"
+[ -f "$SYS60/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib" ] \
+    || fail "Case 60 must not touch restricted GarnetVulkan.bundle subtree"
+[ ! -e "$SYS60/Library/Application Support/Garnet/cache/pso-prewarm" ] \
+    || fail "Case 60 did not remove non-restricted cache/pso-prewarm"
+[ ! -e "$SYS60/Library/Application Support/Garnet/native/garnet-shader-prewarm" ] \
+    || fail "Case 60 did not remove non-restricted garnet-shader-prewarm"
+
+# Case 61: Symlinked cache/pso-prewarm is refused fail-closed during recovery uninstall.
+STATE61="$WORK/state61"
+LOGS61="$WORK/logs61"
+SYS61="$WORK/sysroot61"
+mkdir -p "$SYS61/Library/Application Support/Garnet/cache" "$WORK/outside61"
+ln -s "$WORK/outside61" "$SYS61/Library/Application Support/Garnet/cache/pso-prewarm"
+seed "$STATE61" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'restored'
+: > "$WORK/nvram61.log"
+: > "$WORK/ctl61.log"
+rc61=0
+MOCK_NVRAM_STATE="$STATE61" MOCK_NVRAM_LOG="$WORK/nvram61.log" \
+MOCK_KMUTIL_OUT="$WORK/km59.out" MOCK_IOREG_OUT="$WORK/ioreg59.out" MOCK_CTL_LOG="$WORK/ctl61.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_PLISTBUDDY_BIN="$WORK/mock-plistbuddy" \
+GARNET_LOGS_DIR="$LOGS61" GARNET_SYSROOT="$SYS61" \
+    bash "$SCRIPT" || rc61=$?
+[ "$rc61" -ne 0 ] || fail "Case 61 should fail on symlinked cache/pso-prewarm"
+[ -d "$WORK/outside61" ] || fail "Case 61 touched symlink target"
+grep -Fq 'Refusing symbolic-link' "$LOGS61/recovery.log" || fail "Case 61 missing symlink refusal log"
+
+printf 'PASS recover-uninstall-test (61/61 cases)\n'

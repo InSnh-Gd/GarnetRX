@@ -908,6 +908,21 @@ extension L10nKey {
         case .hudHideMenuBar: return "隐藏状态栏监控"
         case .appsMpsFP32Exact: return "精确 FP32 MPS 着色器"
         case .appsMpsFP32ExactNote: return "为此应用设置 GARNET_MPS_FP32_MODE=exact，回退纯 FP32 着色器而不使用三项拆分 WMMA。"
+        case .msgAdminAuthCancelled: return "已取消管理员授权。"
+        case .msgInstallPreviewing: return "正在预览安装变更…"
+        case .msgInstallingDriver: return "正在安装驱动，请稍候…"
+        case .msgInstallPreviewDone: return "预览完成，可查看操作日志。"
+        case .msgInstallComplete: return "安装完成，请重启 Mac 以生效。"
+        case .instInstallFailedTitle: return "安装失败"
+        case .msgUninstallPreviewing: return "正在预览卸载变更…"
+        case .msgUninstallingDriver: return "正在卸载 Garnet，请稍候…"
+        case .msgUninstallPreviewDone: return "卸载预览完成，可查看操作日志。"
+        case .msgUninstallComplete: return "卸载完成，请重启 Mac 以完成清理。"
+        case .instUninstallFailedTitle: return "卸载失败"
+        case .msgRebuildAuxPreviewing: return "正在预览 AuxKC 重建…"
+        case .msgRebuildingAux: return "正在重建 AuxKC，请稍候…"
+        case .msgRebuildAuxPreviewDone: return "AuxKC 重建预览完成，可查看操作日志。"
+        case .msgRebuildAuxComplete: return "AuxKC 重建完成，请重启 Mac 以生效。"
         }
     }
 }

@@ -91,6 +91,9 @@ using TaskInitFn           = bool (*)(void *self, void *accel, uint32_t kind, IO
 using FbHandleEventFn      = IOReturn (*)(void *self, int event, void *info);
 using StatsAddChannelFn    = void (*)(void *self, const char *name, uint64_t chId);
 using StatsSetChannelValFn = void (*)(void *self, uint64_t chId, uint64_t value);
+using ReportGpuRestartFn   = void (*)(void *self, void *submitter, const char *reason, uint32_t flags, uint64_t extra);
+using AllocDeclareSysMemFn = void (*)(void *allocInfo, uint64_t bytes, int32_t pid, const char *desc);
+using PipeReportVrrFn      = void (*)(void *pipe, const garnetaccel::VrrStampWire *info);
 
 constexpr size_t kHdrReadCap = 256u * 1024u;
 constexpr size_t kSubHdrReadLen = 16384u;
@@ -144,15 +147,16 @@ bool read_exact_vnode(vnode_t vp, vfs_context_t ctx, off_t offset, void *buf, si
 struct AccelResolvedSlots {
     uint16_t accelFree, accelProbe, accelStart, accelStop;
     uint16_t accelNewUC5, accelNewUC4;
+    uint16_t accelSubmitSwapCopy, accelWillSleep, accelDidWake, accelDescribeAllocs;
     uint16_t accelNewSharedUC, accelNewDisplayPipe, accelNewStatistics, accelNewCommandQueue;
     uint16_t emInit, emSetStampBase, emEventTimeout, emEnableStampIrq, emDisableStampIrq;
     uint16_t mmFree;
-    uint16_t vmFree;
+    uint16_t vmFree, vmSetPurgeable;
     uint16_t resFree, resInitialize, resPrepare, resComplete, resPageon, resPageoff;
     uint16_t sharedUcExtMethod;
     uint16_t cmdqGetOwningTask, cmdqGetGPUTask, cmdqGetOwningTaskPid, cmdqAffectedByReset, cmdqShouldNoop;
     uint16_t cmdqStart, cmdqProcSegCmd, cmdqParseSegList, cmdqCanSubmit, cmdqPauseSubmit;
-    uint16_t pipeInitFbRes, pipePerformTxn, pipeIsTxnComplete, pipeSubmitTxn;
+    uint16_t pipeInitFbRes, pipeValidateTxn, pipePerformTxn, pipeIsTxnComplete, pipeSubmitTxn, pipeTriage;
     uint16_t statsWritePerf, statsSetupChannels, statsConfigureReport, statsUpdateReport;
     bool     ioreportAvailable;
     uint16_t subFree, subSerializeProps, subStart, subStop;
@@ -198,7 +202,11 @@ struct AccelLateBindRuntime {
     FbHandleEventFn      fbHandleEventFn      { nullptr };
     StatsAddChannelFn    statsAddChannelFn    { nullptr };
     StatsSetChannelValFn statsSetChannelValFn { nullptr };
+    ReportGpuRestartFn   reportGpuRestartFn   { nullptr };
+    AllocDeclareSysMemFn allocDeclareSysMemFn { nullptr };
+    PipeReportVrrFn      pipeReportVrrFn      { nullptr };
     bool                 ioreportAvailable    { false };
+    garnetaccel::DisplayMachineLifecycleState dmLifecycle {};
     AccelResolvedSlots   slots            {};
     LateClassSlot        classes[kAccelClassCount] {};
 };
@@ -591,6 +599,15 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
     const bool statsSymsOk = ioreportBootOn &&
         resolve_symtab_queries(accNl, accDiskMeta.nsyms, accStr, accDiskMeta.strsize, statsOptQ, 2u);
 
+    // Optional native diagnostic/accounting/VRR non-virtual helpers: resolve independently
+    // and check prologues so absent symbols degrade cleanly without failing BootKC bind.
+    SymbolQuery optRestartQ[1] = { { kSymIOGraphicsAccelReportRestart, 0ULL, false } };
+    SymbolQuery optAllocQ[1]   = { { kSymIOAccelAllocInfoDeclareSysMem, 0ULL, false } };
+    SymbolQuery optVrrQ[1]     = { { kSymIOAccelDisplayPipeReportVRR, 0ULL, false } };
+    const bool restartSymOk = resolve_symtab_queries(accNl, accDiskMeta.nsyms, accStr, accDiskMeta.strsize, optRestartQ, 1u);
+    const bool allocSymOk   = resolve_symtab_queries(accNl, accDiskMeta.nsyms, accStr, accDiskMeta.strsize, optAllocQ, 1u);
+    const bool vrrSymOk     = resolve_symtab_queries(accNl, accDiskMeta.nsyms, accStr, accDiskMeta.strsize, optVrrQ, 1u);
+
     // Gate 1A: Dual-anchor KASLR slide proof across IOAcceleratorFamily2 and IOGraphicsFamily.
     const uint64_t liveAccAnchor = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gLate.classes[0].parentMeta));
     const uint64_t liveGfxAnchor = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gLate.classes[kAccelClassCount - 1u].parentMeta));
@@ -623,6 +640,9 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
     NonVirtualFnCheck taskInitFn {};
     NonVirtualFnCheck statsAddFn {};
     NonVirtualFnCheck statsSetFn {};
+    NonVirtualFnCheck reportRestartFn {};
+    NonVirtualFnCheck allocDeclareFn {};
+    NonVirtualFnCheck pipeVrrFn {};
     NonVirtualFnCheck fbHandleEvFn {};
     if (slideOk && uuidOk) {
         initCfgFn.liveAddr    = accQ[initCfgIdx].diskAddr + slide;
@@ -642,6 +662,24 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
             }
             if (statsSetFn.liveAddr >= accTextLo && statsSetFn.liveAddr + 8ULL <= accTextHi) {
                 memcpy(statsSetFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(statsSetFn.liveAddr)), 8u);
+            }
+        }
+        if (restartSymOk) {
+            reportRestartFn.liveAddr = optRestartQ[0].diskAddr + slide;
+            if (reportRestartFn.liveAddr >= accTextLo && reportRestartFn.liveAddr + 8ULL <= accTextHi) {
+                memcpy(reportRestartFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(reportRestartFn.liveAddr)), 8u);
+            }
+        }
+        if (allocSymOk) {
+            allocDeclareFn.liveAddr = optAllocQ[0].diskAddr + slide;
+            if (allocDeclareFn.liveAddr >= accTextLo && allocDeclareFn.liveAddr + 8ULL <= accTextHi) {
+                memcpy(allocDeclareFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(allocDeclareFn.liveAddr)), 8u);
+            }
+        }
+        if (vrrSymOk) {
+            pipeVrrFn.liveAddr = optVrrQ[0].diskAddr + slide;
+            if (pipeVrrFn.liveAddr >= accTextLo && pipeVrrFn.liveAddr + 8ULL <= accTextHi) {
+                memcpy(pipeVrrFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(pipeVrrFn.liveAddr)), 8u);
             }
         }
         if (fbHandleEvFn.liveAddr >= gfxTextLo && fbHandleEvFn.liveAddr + 8ULL <= gfxTextHi) {
@@ -785,6 +823,15 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
                                      : nullptr;
     gLate.statsSetChannelValFn = gLate.ioreportAvailable
                                      ? reinterpret_cast<StatsSetChannelValFn>(static_cast<uintptr_t>(statsSetFn.liveAddr))
+                                     : nullptr;
+    gLate.reportGpuRestartFn   = (restartSymOk && valid_prologue(reportRestartFn.prologue, reportRestartFn.liveAddr, accTextLo, accTextHi))
+                                     ? reinterpret_cast<ReportGpuRestartFn>(static_cast<uintptr_t>(reportRestartFn.liveAddr))
+                                     : nullptr;
+    gLate.allocDeclareSysMemFn = (allocSymOk && valid_prologue(allocDeclareFn.prologue, allocDeclareFn.liveAddr, accTextLo, accTextHi))
+                                     ? reinterpret_cast<AllocDeclareSysMemFn>(static_cast<uintptr_t>(allocDeclareFn.liveAddr))
+                                     : nullptr;
+    gLate.pipeReportVrrFn      = (vrrSymOk && valid_prologue(pipeVrrFn.prologue, pipeVrrFn.liveAddr, accTextLo, accTextHi))
+                                     ? reinterpret_cast<PipeReportVrrFn>(static_cast<uintptr_t>(pipeVrrFn.liveAddr))
                                      : nullptr;
     gLate.slots           = sc->resolvedSlots;
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {

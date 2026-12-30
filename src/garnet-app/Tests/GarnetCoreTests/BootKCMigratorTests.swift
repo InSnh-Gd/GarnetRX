@@ -989,4 +989,95 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
           && verifiedNames.contains("GarnetAccel.kext")
           && verifiedNames.contains("AMFIAnchor.kext")
           && fm.fileExists(atPath: rootPinEFIRoot.appendingPathComponent("Kexts/GarnetAnchorInjector.kext/Contents/Info.plist").path))
+
+    // 10. stageBootKC stages optional SMCGarnetGPU.kext (when Lilu + VirtualSMC enabled), emits cross-version
+    //     GarnetMetal.bundle warning, and verifyAndPurgeLegacy checks GarnetVulkan.bundle when referenced by ICD.
+    let smcStageWork = workDir.appendingPathComponent("smc-crossver-stage")
+    try fm.createDirectory(at: smcStageWork, withIntermediateDirectories: true)
+    let smcStagePayload = smcStageWork.appendingPathComponent("payload")
+    try fm.copyItem(at: rootPinPayload, to: smcStagePayload)
+    try Data("GARNET_VERSION=0.4.0-alpha\nBUILD_UTC=2026-12-30T12:00:00Z\n".utf8)
+        .write(to: smcStagePayload.appendingPathComponent("MANIFEST.txt"))
+    let smcKextDir = smcStagePayload.appendingPathComponent("optional/SMCGarnetGPU.kext/Contents")
+    try fm.createDirectory(at: smcKextDir.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+    let smcInfo: [String: Any] = [
+        "CFBundleIdentifier": "org.garnet.smc",
+        "CFBundleExecutable": "SMCGarnetGPU",
+        "OSBundleLibraries": [
+            "as.vit9696.Lilu": "1.7.2",
+            "as.vit9696.VirtualSMC": "1.3.8"
+        ]
+    ]
+    try PropertyListSerialization.data(fromPropertyList: smcInfo, format: .xml, options: 0)
+        .write(to: smcKextDir.appendingPathComponent("Info.plist"))
+    try Data("smc-exec".utf8).write(to: smcKextDir.appendingPathComponent("MacOS/SMCGarnetGPU"))
+
+    let smcStageEFI = smcStageWork.appendingPathComponent("EFI/OC")
+    try fm.createDirectory(at: smcStageEFI.appendingPathComponent("Kexts"), withIntermediateDirectories: true)
+    let smcStageConfig = smcStageEFI.appendingPathComponent("config.plist")
+    try makeMigrationFixturePlist().write(to: smcStageConfig)
+
+    let smcStageSysRoot = smcStageWork.appendingPathComponent("sysroot")
+    try fm.createDirectory(at: smcStageSysRoot, withIntermediateDirectories: true)
+    let smcStageEnv = HostEnvironment(sysRoot: smcStageSysRoot, runner: runnerMock, effectiveUID: 501)
+    // Simulate older 0.3.5 GarnetMetal.bundle installed on host.
+    try fm.createDirectory(at: smcStageEnv.url(forSystemPath: GarnetPaths.gpuBundlesDir + "/GarnetMetal.bundle"), withIntermediateDirectories: true)
+    let oldManifestURL = smcStageEnv.url(forSystemPath: GarnetPaths.manifestPath)
+    try fm.createDirectory(at: oldManifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("GARNET_VERSION=0.3.5\nBUILD_UTC=2026-12-01T00:00:00Z\n".utf8).write(to: oldManifestURL)
+
+    let smcStageRes = try BootKCMigrationRunner.stageBootKC(
+        configURL: smcStageConfig,
+        payloadURL: smcStagePayload,
+        useAMFIAnchor: true,
+        includeOptionalHDAUKext: false,
+        dryRun: false,
+        verifyCodeSignatures: true,
+        allowNonRootSandbox: true,
+        expectedRootAnchor: rootPin,
+        signerChainVerifier: { _, _ in },
+        recoverEFISignerVerifier: { _, _, _ in },
+        env: smcStageEnv
+    )
+    let patchedDict = try PropertyListSerialization.propertyList(
+        from: Data(contentsOf: smcStageConfig),
+        options: [],
+        format: nil
+    ) as? [String: Any]
+    let patchedAdd = ((patchedDict?["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+    let smcEntryInPlist = patchedAdd.first(where: { ($0["BundlePath"] as? String) == "SMCGarnetGPU.kext" })
+    check("BootKCMigrationRunner.stageBootKC stages SMCGarnetGPU.kext and emits cross-version GarnetMetal.bundle warning",
+          smcStageRes.executed
+          && smcStageRes.bootKCKextsToStage.contains("SMCGarnetGPU.kext")
+          && fm.fileExists(atPath: smcStageEFI.appendingPathComponent("Kexts/SMCGarnetGPU.kext/Contents/Info.plist").path)
+          && (smcEntryInPlist?["Enabled"] as? Bool) == true
+          && smcStageRes.message.contains("WARNING: installed userspace GPU bundles")
+          && smcStageRes.message.contains("0.3.5")
+          && smcStageRes.message.contains("0.4.0-alpha"))
+
+    // verifyAndPurgeLegacy (without --payload) fails closed if radeon_icd.x86_64.json references GarnetVulkan.bundle
+    // but GarnetVulkan.bundle is missing.
+    let vkIcdURL = smcStageEnv.url(forSystemPath: GarnetPaths.vulkanICDPath)
+    try fm.createDirectory(at: vkIcdURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("{\"ICD\":{\"library_path\":\"/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib\"}}".utf8)
+        .write(to: vkIcdURL)
+    let armedMock = BootKCRunnerTestMock()
+    armedMock.driverIoreg = "\"Garnet,BootKCLateBind\" = \"armed\""
+    armedMock.pciIoreg = "+-o GFX0@0\n  \"Garnet,AccelLink\" = Yes\n  \"Garnet,Tier\" = \"full\"\n"
+    armedMock.accelIoreg = "+-o GarnetAccelerator"
+    armedMock.loadedKexts = "org.garnet.driver\norg.garnet.accel\n"
+    let armedEnv = HostEnvironment(sysRoot: smcStageSysRoot, runner: armedMock, effectiveUID: 501)
+    var rejectedMissingVkBundle = false
+    do {
+        _ = try BootKCMigrationRunner.verifyAndPurgeLegacy(
+            payloadURL: nil,
+            dryRun: false,
+            allowNonRootSandbox: true,
+            env: armedEnv
+        )
+    } catch BootKCMigrationError.liveVerificationFailed(let detail, _) {
+        rejectedMissingVkBundle = detail.contains("GarnetVulkan.bundle")
+    }
+    check("BootKCMigrationRunner.verifyAndPurgeLegacy verifies GarnetVulkan.bundle presence when referenced by radeon_icd.x86_64.json",
+          rejectedMissingVkBundle)
 }

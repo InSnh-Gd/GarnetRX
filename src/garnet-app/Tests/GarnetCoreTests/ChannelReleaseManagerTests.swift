@@ -414,12 +414,19 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     let requiredNames = [
         "Garnet.app",
         "garnetctl",
+        "garnet-shader-prewarm",
         "GarnetDisplayAudio.driver",
+        "GarnetVulkan.bundle",
+        "GarnetZinkGLDriver.bundle",
         "libgarnetopencl.dylib",
         "clspv",
         "libgarnet_afmf_layer.dylib"
     ]
     let allRequiredPresent = requiredNames.allSatisfy { targetNames.contains($0) }
+    let afmfTarget = caPlan.signableTargets.first(where: { $0.name == "libgarnet_afmf_layer.dylib" })
+    let prewarmTarget = caPlan.signableTargets.first(where: { $0.name == "garnet-shader-prewarm" })
+    let vkBundleTarget = caPlan.signableTargets.first(where: { $0.name == "GarnetVulkan.bundle" })
+    let zinkBundleTarget = caPlan.signableTargets.first(where: { $0.name == "GarnetZinkGLDriver.bundle" })
     let afmfIdx = targetNames.firstIndex(of: "libgarnet_afmf_layer.dylib") ?? Int.max
     let metalIdx = targetNames.firstIndex(of: "GarnetMetal.bundle") ?? -1
     let cliIdx = targetNames.firstIndex(of: "garnetctl") ?? Int.max
@@ -433,6 +440,11 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
           && caPlan.certificatePaths.count == 3
           && caPlan.anchorInjectorPath.hasSuffix("/GarnetAnchorInjector.kext")
           && allRequiredPresent
+          && ChannelReleaseManager.afmfLayerDylibPath == SystemDiskInstaller.afmfDylibPath
+          && afmfTarget?.installPath == "/usr/local/lib/libgarnet_afmf_layer.dylib"
+          && prewarmTarget?.installPath == GarnetPaths.shaderPrewarmBinPath
+          && vkBundleTarget?.installPath == GarnetPaths.vulkanBundlePath
+          && zinkBundleTarget?.installPath == GarnetPaths.zinkGLBundlePath
           && afmfIdx < metalIdx
           && cliIdx < appIdx)
 

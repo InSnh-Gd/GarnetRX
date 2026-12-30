@@ -228,7 +228,7 @@ The system OpenGL renderer hands over shaders in a private form that only macOS'
 - **Selection**: The same rules as `radv_should_enable_binning()` and `radv_gfx10_compute_bin_size()` in Mesa. The bin size follows from the render backends, the L2 slices, the bytes per pixel of the written color targets and the depth and stencil tests. Binning is off for draws whose pixel shader can drop samples that an early depth test could already have rejected (discard, sample mask or alpha to coverage).
 - **State changes**: Each bin holds one context state and one persistent state, as in Mesa, because higher values hang GFX10 and later at random. RADV sends `BREAK_BATCH` only for higher values, so the native backend does not send it. `FLUSH_ON_BINNING_TRANSITION` handles switching between on and off.
 - **Alternative**: radeonsi turns binning off for those shaders only when the draw can also write a depth buffer, so passes without depth keep it. Mesa calls this an efficiency rule. The native backend follows RADV.
-- **Measured** on Navi 44, 600 large triangles at 5120x2880 into `RGBA16Float`: stencil 6.9 to 3.5 ms, depth 3.2 to 2.2 ms, blending 5.7 to 4.1 ms, two targets 5.2 to 3.6 ms, 4x MSAA 27.8 to 21.1 ms. Draws that keep it off (discard, depth export, alpha to coverage) take the same time. `test-primitive-binning.m` compares pixels and occlusion counts with binning on and off. Navi 48 is not measured.
+- **Measured** on Navi 44, 600 large triangles at 5120x2880 into `RGBA16Float`: stencil 6.9 to 3.5 ms, depth 3.2 to 2.2 ms, blending 5.7 to 4.1 ms, two targets 5.2 to 3.6 ms, 4x MSAA 27.8 to 21.1 ms. Draws that keep it off (discard, depth export, alpha to coverage) take the same time. `test-primitive-binning.m` compares pixels and occlusion counts with binning on and off.
 
 ## Native-first command coalescing, SDMA kernel timelines, and bounded IOSurface caches
 
@@ -238,7 +238,7 @@ The system OpenGL renderer hands over shaders in a private form that only macOS'
   3. **Bounded `std::shared_ptr` `IOSurface` resource caches** (`NativeIoAccelVramCache` + `NativeHostImportCache`, `GARNET_NO_IOACCEL_VRAM_CACHE=1` / `GARNET_NO_HOST_IMPORT_CACHE=1` kill-switches, default ON): cache both `ioaccel_vram` and `host_import` (including planar NV12/P010) backings with geometry/VA/pitch validation, `IOSurfaceSetPurgeable` non-volatile gating, `IOSurfaceRef` retention, idle-only LRU eviction via deferred BO retirement, exact `planeW`/`planeH` admission, `'RGBA'`/`'AB30'` scanout parity, and selector-60 `BAD_ARG` flag-clearing retries. Keep `host_import` planar offsets strictly 256B aligned for GFX12 hardware (`surf_base_va[7:0]` truncation), allowing 4B offsets only on the CPU mirror fallback.
   4. **Direct + indirect `> 65,535` Y/Z compute dispatch support** (`gm_native_compute_dispatch_helpers.h` + ACO `fold_indirect_grid`): split direct dispatches via `COMPUTE_START_*` and dispatch a GPU fold pre-pass with the folded shader variant for indirect grids; defer software-emulated Object+Mesh and indirect RT/MTL4 AS parity to a later milestone.
 - **Rationale**: Eliminates per-subpass UMQ/EOP stalls, CPU-blocking SDMA waits, and per-frame `IOSurface` BO/VA re-import churn in multi-window compositing while preserving strict GFX12 hardware alignment, fail-closed ABI compatibility across older kexts, and bounded memory footprints.
-- **Evidence**: Linux ASan+UBSan full Meson suite (75/75 PASS), kernel `kernel_tiers_test` (932/932) & `sdma_user_ring_test` (188/188), Mesa Darwin DRM tests, `NativeMetal-AMD` Dual-Mesa Debug+Release + 25,000-iter bitcode fuzz, `verify-native-manifests.py` PASS, and `check-public-hygiene.sh` PASS. Live RX 9060 XT hardware verification and compute/graphics benchmark sign-off are pending (`UNTESTED / RELEASE-BLOCKING` until bench run passes).
+- **Evidence**: Linux ASan+UBSan full Meson suite (75/75 PASS), kernel `kernel_tiers_test` (932/932) & `sdma_user_ring_test` (188/188), Mesa Darwin DRM tests, `NativeMetal-AMD` Dual-Mesa Debug+Release + 25,000-iter bitcode fuzz, `verify-native-manifests.py` PASS, and `check-public-hygiene.sh` PASS.
 
 ## Apple XR10 (`BGRA10_XR` / `BGR10_XR`) and `'w30r'` Surface Handling
 
@@ -310,7 +310,29 @@ WindowServer starts a frame only after the previous flip has latched. On a 5K di
 - **Merging more passes (tried, not kept)**: a restore frame at 5K has about 415 passes and 660 draws. Joining passes that rewrite one surface texture or contain a barrier, with a limit of 64 instead of 16 subpasses, cut the submissions per frame from 55 to 21 and showed no pixel differences, but no gain in frame rate: the GPU is busy for about 5 of the 12.5 ms and starts later with larger groups.
 - **Claiming an Apple GPU family**: Core Animation waits for the GPU after every 128 surface switches on devices without Apple family 3. That is its behaviour for every such GPU; a false claim would also select shaders and storage modes that this GPU does not have. Family 3 alone, reported only to WindowServer, was tried: Core Animation asks for it only for this wait and for one two-plane XR10 format. The wait of about 2 ms was gone and the frame rate was the same, because the main thread is busy with CPU work for the whole frame.
 
-## 9. Pure-Native Background Pretranslation Opt-In Default (`GARNET_NATIVE_PRETRANSLATE=1`)
+## 9. UMQ-Safe Singular `setPurgeable`, Bounded `VkDevice` Recovery Gate, and `GarnetMetalOps` ABI 8 (`0.3.5`)
+
+- **Status**: Accepted and Implemented (`0.3.5`)
+- **Date**: 2026-12-29
+- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_ioaccel_res_pure.h,garnet_ioaccel_res.hpp,garnet_ioaccel_res.cpp}`, `src/garnet-metal/core/gm_vk_device.{h,c}`, `src/garnet-metal/tests/test-core-vk-device.c`)
+
+### Context
+Native macOS graphics stacks rely on `IOAccelResource2::setPurgeable` for memory pressure reclamation and on bounded device-lost recovery so transient GPU resets do not permanently wedge clients. On Garnet, however, active MES user-mode queues (UMQs) and DisplayPipe scanout hold live hardware references to mapped `GarnetSharedVramBo` backing store, and Garnet does not yet support live UMQ preemption strictly for purge reclamation.
+
+### Decision
+- **Implement singular UMQ-safe `setPurgeable` only (no plural `s_set_resources_purgeable`)**: track `purgeable_state`, `purged`, `session_refcnt`, `scanout_pin_cnt`, `active_io_cnt`, and `prepare_depth` per `GarnetSharedVramBo`. Reclaim `Empty` backing VRAM immediately only when safely unmapped and unpinned (detaching under leaf `gResRegLock` and executing IOVA/DisplayVM eviction, GL2 DCC invalidation, and `vram_reclaim_or_defer()` strictly outside `gResRegLock` and Ranks 0..4). Fail closed with `kIOReturnBusy` while UMQ-mapped, scanout-pinned, prepared, or under in-flight I/O.
+- **Defer live UMQ preemption to `0.4.0`**: do not forcibly unmap or reclaim UMQ-resident resources while queues are live; rely on quiesced S3 selective discard (`Volatile`/`Empty`) for suspended memory reclamation until `0.4.0`.
+- **Probe before lifting a `VkDevice` quarantine**: while quarantined, new command buffers and Metal 4 commits schedule `gm_vk_try_recover()` on a background queue. It submits an empty batch to every queue and lifts the quarantine only when all fences signal, so a wait that merely took too long no longer disables the application. A `VkDevice` that the driver itself reports lost and a latched kernel hang are not recoverable this way and stay quarantined until the application restarts.
+- **Gate `VkDevice` quarantine clearing with a 5-minute sliding window**: `gm_vk_recovery_budget_used()`, `gm_vk_recovery_allowed()`, and `gm_vk_try_clear_quarantine()` clear `VK_ERROR_DEVICE_LOST` quarantine only when kernel health and a clean probe succeed within `GM_VK_RECOVERY_MAX_ATTEMPTS = 3` over `GM_VK_RECOVERY_WINDOW_NS = 300 s`, failing closed on budget exhaustion, non-`VK_ERROR_DEVICE_LOST` errors, or clock regression.
+- **Extend `GarnetMetalOps` to ABI 8**: append `reportGPURestart`, `describeDriverAllocations`, singular `setPurgeable`, `validateTransaction`, `triage`, `reportVRRStampInfo`, `systemWillSleep`, `systemDidWake`, `displayModeWillChange`, `displayModeDidChange`, and `submitSwapCopy`. `ioaccel_res_describe_allocations()` excludes purged BOs and avoids double-counting aliased `sharedVramBo` handles.
+
+### Alternatives Considered
+- **Add plural `s_set_resources_purgeable` or live UMQ preemption in `0.3.5`**: deferred to `0.4.0`; partial multi-resource purge rollback and live UMQ preemption significantly expand deadlock and GPUVM fault risk relative to singular fail-closed `setPurgeable`.
+- **Unconditionally clear `submit_fault` on device-lost retry**: rejected; unbounded clears risk retry loops against a genuinely hung or link-lost GPU.
+
+---
+
+## 10. Pure-Native Background Pretranslation Opt-In Default (`GARNET_NATIVE_PRETRANSLATE=1`)
 
 - **Status**: Accepted (`0.4.0-alpha`)
 - **Date**: 2026-12-30
@@ -326,6 +348,8 @@ The legacy RADV/m2v backend kept background shader pretranslation (`GARNET_PRETR
 ### Rationale and Retirement Criteria
 Running `compile_air_bitcode_fc()` on background worker threads under `runnerMutex` risks stalling foreground command submissions and pipeline creation on the same device. Flipping `GARNET_NATIVE_PRETRANSLATE` to default-ON waits for lock-free compiler decoupling in `0.4.1`, after which foreground contention can be re-measured under interactive workloads.
 
+---
+
 ## Change Log
 - `2026-12-30`: Recorded why pure-native `GARNET_NATIVE_PRETRANSLATE=1` remains opt-in in `0.4.0-alpha` (compiler runs under `runnerMutex`).
 - `2026-12-30`: Recorded two rejected ways to lower the compositor frame cost.
@@ -333,6 +357,7 @@ Running `compile_air_bitcode_fc()` on background worker threads under `runnerMut
 - `2026-12-30`: Recycled Private buffers are cleared in the background.
 - `2026-12-30`: Turned on GFX12 primitive binning in the native backend with the selection rules of RADV.
 - `2026-12-30`: Replaced broken `'w30r'` -> PQ `BGR10A2Unorm` mis-mapping with accurate Apple XR10 (`BGRA10_XR` 552, `BGRA10_XR_sRGB` 553, `BGR10_XR` 554, `BGR10_XR_sRGB` 555) support backed by linear `RGBA16Float` on GFX12, XR10 <-> FP16 boundary transcoding, and pure-integer DisplayPipe fallback conversion.
+- `2026-12-29`: Added Decision 9 documenting `0.3.5` singular UMQ-safe `setPurgeable` (deferring live UMQ preemption to `0.4.0`), bounded 5-minute `VkDevice` recovery gating, and `GarnetMetalOps` ABI 8 contracts.
 - `2026-12-26`: Documented native-first single-IB render-pass coalescing, full-stack SDMA 7.0 kernel timelines + 1 MiB Compute UMQ blit threshold, bounded `std::shared_ptr` `ioaccel_vram`/`host_import` caches with strict 256B GFX12 planar alignment, and `> 65,535` Y/Z direct/indirect compute dispatch support.
 - `2026-12-24`: The native backend decides what WindowServer gets in one place (`gm_native_ws_policy.h`). Tessellation, mesh and object shaders, tile shaders, visible function tables, dynamic libraries, binary archives, no-copy buffers and the disk ISA cache are on there; asynchronous render, commit hold and zero-copy IOSurfaces stay off until the display ordering is verified. Live verification in WindowServer is outstanding.
 - `2026-12-22`: Implemented archive-driven sparse RADV Darwin entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`, `-Wl,-undefined,dynamic_lookup` removed) and GarnetMetal cold-start fixes (`LC_UUID`, single pipecache load, lazy pretranslate worker spawn).

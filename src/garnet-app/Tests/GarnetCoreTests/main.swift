@@ -5812,14 +5812,36 @@ struct GarnetCoreTestsRunner {
               && !stateOutdated.matchesCurrentPayload
               && OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateOutdated, sip: fs0002Info))
 
-        // Matching version installed -> clears self-lockout warning
+        // Matching version installed, but missing GarnetVulkan.bundle (present in payload) -> still not current
         try fm.removeItem(at: installedManifest)
         try fm.copyItem(at: fix.payloadDir.appendingPathComponent("MANIFEST.txt"), to: installedManifest)
+        let stateMissingVulkan = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
+        check("inspectInstalledGPUBundleState requires GarnetVulkan.bundle to match payload standalone RADV",
+              stateMissingVulkan.metalBundlePresent
+              && !stateMissingVulkan.vulkanBundlePresent
+              && !stateMissingVulkan.matchesCurrentPayload)
+
+        // Matching GarnetVulkan.bundle installed -> clears self-lockout warning
+        let installedRadvURL = bundleCheckEnv.url(forSystemPath: GarnetPaths.sharedRadvDylibPath)
+        try fm.createDirectory(at: installedRadvURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: fix.payloadDir.appendingPathComponent("optional/vulkan/libvulkan_radeon.dylib"), to: installedRadvURL)
         let stateCurrent = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
-        check("Self-lockout warning clears once installed GarnetMetal.bundle matches current payload",
+        check("Self-lockout warning clears once installed GarnetMetal.bundle and GarnetVulkan.bundle match current payload",
               stateCurrent.metalBundlePresent
+              && stateCurrent.vulkanBundlePresent
               && stateCurrent.matchesCurrentPayload
               && !OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateCurrent, sip: fs0002Info))
+
+        // Standalone GarnetVulkan.bundle or GarnetZinkGLDriver.bundle counts in anyProtectedBundlePresent
+        let zinkOnlyRoot = root.appendingPathComponent("bundle-state-zink-only")
+        try fm.createDirectory(at: zinkOnlyRoot, withIntermediateDirectories: true)
+        let zinkOnlyEnv = HostEnvironment(sysRoot: zinkOnlyRoot, runner: mock, effectiveUID: 501)
+        try fm.createDirectory(at: zinkOnlyEnv.url(forSystemPath: GarnetPaths.zinkGLBundlePath), withIntermediateDirectories: true)
+        let zinkOnlyState = DiagnosticsManager.inspectInstalledGPUBundleState(env: zinkOnlyEnv)
+        check("inspectInstalledGPUBundleState counts GarnetZinkGLDriver.bundle in anyProtectedBundlePresent",
+              !zinkOnlyState.metalBundlePresent
+              && zinkOnlyState.zinkGLBundlePresent
+              && zinkOnlyState.anyProtectedBundlePresent)
     }
 
     static func runAMFIGuardAndWatchdogArmingTests(tempRoot: URL) throws {
@@ -7214,6 +7236,36 @@ struct GarnetCoreTestsRunner {
         try writeKextExec(baseDir: efiKextsDir, bundle: "Garnet.kext", exec: "Garnet", uuidBytes: currentUUIDBytes)
         check("efiBootKCKextsMatchPayload returns true when all 3 BootKC EFI kexts match payload UUIDs",
               DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == true)
+
+        // 3b. efiBootKCKextsMatchPayload detects stale or missing GarnetAnchorInjector.kext / AMFIAnchor.kext
+        let payloadAnchorPlist = fix.payloadDir.appendingPathComponent("optional/GarnetAnchorInjector.kext/Contents/Info.plist")
+        let efiAnchorPlist = efiKextsDir.appendingPathComponent("GarnetAnchorInjector.kext/Contents/Info.plist")
+        try fm.createDirectory(at: payloadAnchorPlist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "<plist>new-ca-skid</plist>".write(to: payloadAnchorPlist, atomically: true, encoding: .utf8)
+        check("efiBootKCKextsMatchPayload returns false when payload has GarnetAnchorInjector.kext missing from EFI",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try fm.createDirectory(at: efiAnchorPlist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "<plist>old-ca-skid</plist>".write(to: efiAnchorPlist, atomically: true, encoding: .utf8)
+        check("efiBootKCKextsMatchPayload returns false when EFI GarnetAnchorInjector.kext differs from payload",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try "<plist>new-ca-skid</plist>".write(to: efiAnchorPlist, atomically: true, encoding: .utf8)
+        check("efiBootKCKextsMatchPayload returns true when EFI GarnetAnchorInjector.kext matches payload",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == true)
+
+        let amfiUUIDBytes: [UInt8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xAB, 0xCD]
+        let staleAmfiUUIDBytes: [UInt8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xAB, 0xCE]
+        try writeKextExec(baseDir: fix.payloadDir.appendingPathComponent("optional"), bundle: "AMFIAnchor.kext", exec: "AMFIAnchor", uuidBytes: amfiUUIDBytes)
+        try writeKextExec(baseDir: efiKextsDir, bundle: "AMFIAnchor.kext", exec: "AMFIAnchor", uuidBytes: staleAmfiUUIDBytes)
+        check("efiBootKCKextsMatchPayload returns false when EFI AMFIAnchor.kext UUID is stale",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try writeKextExec(baseDir: efiKextsDir, bundle: "AMFIAnchor.kext", exec: "AMFIAnchor", uuidBytes: amfiUUIDBytes)
+        check("efiBootKCKextsMatchPayload returns true when EFI AMFIAnchor.kext UUID matches payload",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == true)
+        try fm.removeItem(at: fix.payloadDir.appendingPathComponent("optional/GarnetAnchorInjector.kext"))
+        try fm.removeItem(at: fix.payloadDir.appendingPathComponent("optional/AMFIAnchor.kext"))
 
         // 4. PreflightChecker BootKC warnings: legacy /L/E residue + stale loaded Garnet.kext UUID
         let mock = MockCommandRunner()
@@ -8776,9 +8828,32 @@ struct GarnetCoreTestsRunner {
               installError.contains("com.example.gone") && installError.contains("/Library/Extensions/Gone.kext")
               && installError.contains("Reinstall"))
 
+        // BootKC install with zero /Library/Extensions/Garnet*.kext and zero Garnet in AuxKC must NOT abort
+        // on a broken/missing third-party AuxKC kext because AuxKC is never touched.
+        var bootKCError = ""
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: fix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+                env: env)
+        } catch { bootKCError = "\(error)" }
+        check("BootKC install skips missing third-party AuxKC kexts when AuxKC has no Garnet kexts",
+              bootKCError.isEmpty)
+
         let garnetKext = sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext/Contents")
         try fm.createDirectory(at: garnetKext, withIntermediateDirectories: true)
         try Data("k".utf8).write(to: garnetKext.appendingPathComponent("Info.plist"))
+
+        // BootKC install WITH legacy /Library/Extensions/Garnet.kext present must still fail closed on missing foreign AuxKC kext.
+        var bootKCLegacyError = ""
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: fix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+                env: env)
+        } catch { bootKCLegacyError = "\(error)" }
+        check("BootKC install still fails closed on missing foreign AuxKC kext when legacy Garnet.kext exists in /Library/Extensions",
+              bootKCLegacyError.contains("com.example.gone"))
         var message = ""
         do {
             message = try SystemDiskInstaller.uninstall(
@@ -8836,6 +8911,17 @@ struct GarnetCoreTestsRunner {
         try Data("#!/bin/sh\necho \"ran $0 [$1] [$2]\"\nexit 7\n".utf8).write(to: cli)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         let digest = try PayloadVerifier.sha256Hex(fileURL: cli)
+        let cmd = ElevatedCLI.shellCommand(
+            cliPath: cli.path, expectedSHA256: digest,
+            arguments: ["it's", "$(echo no)"], stagingParent: staging.path)
+        let cpRange = cmd.range(of: "cp ")
+        let xattrRange = cmd.range(of: "xattr -d com.apple.quarantine \"$d/garnetctl\" 2>/dev/null || true")
+        let chmodRange = cmd.range(of: "chmod 500 \"$d/garnetctl\"")
+        check("elevated CLI strips com.apple.quarantine between cp and chmod 500",
+              cpRange != nil && xattrRange != nil && chmodRange != nil
+              && cpRange!.upperBound < xattrRange!.lowerBound
+              && xattrRange!.upperBound < chmodRange!.lowerBound)
+
         func run(_ expected: String) -> CommandResult {
             ProcessCommandRunner().run("/bin/sh", arguments: ["-c", ElevatedCLI.shellCommand(
                 cliPath: cli.path, expectedSHA256: expected,
@@ -8848,11 +8934,153 @@ struct GarnetCoreTestsRunner {
               ok.exitCode == 7 && ok.stdout.contains("ran \(staging.path)/garnetctl.")
               && ok.stdout.contains("[it's] [$(echo no)]") && leftovers() == 0)
 
+        if fm.isExecutableFile(atPath: "/usr/bin/xattr") {
+            let qCli = dir.appendingPathComponent("garnetctl-quarantined")
+            try Data("#!/bin/sh\nif /usr/bin/xattr -p com.apple.quarantine \"$0\" >/dev/null 2>&1; then echo STILL_QUARANTINED; exit 9; fi\necho CLEAN_COPY\n".utf8).write(to: qCli)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: qCli.path)
+            _ = ProcessCommandRunner().run("/usr/bin/xattr", arguments: ["-w", "com.apple.quarantine", "0081;00000000;Safari;", qCli.path])
+            let qDigest = try PayloadVerifier.sha256Hex(fileURL: qCli)
+            let qRes = ProcessCommandRunner().run("/bin/sh", arguments: ["-c", ElevatedCLI.shellCommand(
+                cliPath: qCli.path, expectedSHA256: qDigest,
+                arguments: [], stagingParent: staging.path)])
+            check("elevated CLI removes com.apple.quarantine from the staged root copy",
+                  qRes.exitCode == 0 && qRes.stdout.contains("CLEAN_COPY") && !qRes.stdout.contains("STILL_QUARANTINED") && leftovers() == 0)
+        }
+
         try Data("#!/bin/sh\necho swapped\n".utf8).write(to: cli)
         let swapped = run(digest)
         check("elevated CLI refuses a garnetctl that no longer matches its digest",
               swapped.exitCode != 0 && !swapped.stdout.contains("swapped")
               && swapped.stderr.contains("changed since") && leftovers() == 0)
+    }
+
+    static func runInstallerHardeningAndPrewarmTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("inst-hardening-prewarm")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1. GarnetVulkan.bundle chmod + uninstall removes pso-prewarm cache dir
+        let sysRoot = root.appendingPathComponent("sysroot")
+        try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
+        let mock = MockCommandRunner()
+        let env = HostEnvironment(
+            sysRoot: sysRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+        let instRes = try SystemDiskInstaller.install(
+            payloadURL: fix.payloadDir,
+            options: InstallOptions(
+                installVulkanICD: true,
+                dryRun: false,
+                verifyCodeSignatures: false,
+                allowNonRootSandbox: true,
+                installMode: .bootkc
+            ),
+            env: env
+        )
+        let vkBundlePath = env.url(forSystemPath: GarnetPaths.vulkanBundlePath).path
+        let ranVkChmod = mock.calls.contains {
+            $0.exe == "/bin/chmod" && $0.args == ["-R", "go-w,a+rX", vkBundlePath]
+        }
+        check("SystemDiskInstaller install runs chmod -R go-w,a+rX on GarnetVulkan.bundle",
+              instRes.executed && ranVkChmod && fm.fileExists(atPath: vkBundlePath))
+
+        let prewarmCacheURL = env.url(forSystemPath: GarnetPaths.psoPrewarmCacheDir)
+        try fm.createDirectory(at: prewarmCacheURL, withIntermediateDirectories: true)
+        try Data("prewarm-entry".utf8).write(to: prewarmCacheURL.appendingPathComponent("entry.grba"))
+        let uninstRes = try SystemDiskInstaller.uninstall(
+            options: UninstallOptions(dryRun: false, allowNonRootSandbox: true),
+            env: env
+        )
+        check("SystemDiskInstaller uninstall removes pso-prewarm cache directory",
+              uninstRes.executed
+              && uninstRes.removedPaths.contains(GarnetPaths.psoPrewarmCacheDir)
+              && !fm.fileExists(atPath: prewarmCacheURL.path))
+
+        // 2. runShaderPrewarmBestEffort passes timeoutSeconds=(maxSeconds ?? 120)+30 and reports timed-out cleanly
+        let prewarmBin = env.url(forSystemPath: GarnetPaths.shaderPrewarmBinPath)
+        try fm.createDirectory(at: prewarmBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: prewarmBin)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: prewarmBin.path)
+        let prewarmMock = MockCommandRunner()
+        prewarmMock.timeoutPredicate = { exe, _ in exe == prewarmBin.path }
+        let prewarmEnv = HostEnvironment(sysRoot: sysRoot, runner: prewarmMock, effectiveUID: 501)
+        let prewarmRes = SystemDiskInstaller.runShaderPrewarmBestEffort(
+            env: prewarmEnv,
+            cacheDir: prewarmCacheURL.path,
+            maxSeconds: 45,
+            dryRun: true
+        )
+        let recordedPrewarmTimeout = prewarmMock.recordedTimeouts.first(where: { $0.exe == prewarmBin.path })?.timeout
+        check("runShaderPrewarmBestEffort passes (maxSeconds+30) timeout and returns status=timed-out on timeout",
+              prewarmRes.status == "timed-out"
+              && recordedPrewarmTimeout == 75)
+
+        // 3. OpenCoreValidator.configure uses injected expectedRootAnchor, commandRunner, and signerChainVerifier for SMCGarnetGPU.kext
+        let ocDir = root.appendingPathComponent("smc-anchor-efi/EFI/OC")
+        let kextsDir = ocDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+        let cfgURL = ocDir.appendingPathComponent("config.plist")
+        let smcPayload = root.appendingPathComponent("smc-anchor-payload")
+        try fm.createDirectory(at: smcPayload, withIntermediateDirectories: true)
+        let smcKextContents = smcPayload.appendingPathComponent("optional/SMCGarnetGPU.kext/Contents")
+        try fm.createDirectory(at: smcKextContents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+        let smcPlist: [String: Any] = [
+            "CFBundleIdentifier": "org.garnet.smc",
+            "CFBundleExecutable": "SMCGarnetGPU",
+            "OSBundleLibraries": [
+                "as.vit9696.Lilu": "1.7.2",
+                "as.vit9696.VirtualSMC": "1.3.8"
+            ]
+        ]
+        try PropertyListSerialization.data(fromPropertyList: smcPlist, format: .xml, options: 0)
+            .write(to: smcKextContents.appendingPathComponent("Info.plist"))
+        try Data("smc-bin".utf8).write(to: smcKextContents.appendingPathComponent("MacOS/SMCGarnetGPU"))
+
+        // Write config.plist with Lilu.kext and VirtualSMC.kext enabled (legacy AMFI + auxkc so only SMCGarnetGPU.kext is signed-verified).
+        let ocPlistDict = makeOCPlist(
+            exts: [("Lilu.kext", true), ("VirtualSMC.kext", true)],
+            resizeApple: 0,
+            resizeUefi: 0,
+            secureBoot: "Disabled",
+            csrHex: "03000000",
+            bootArgs: "-v keepsyms=1 amfi=0x80"
+        )
+        try writePlist(ocPlistDict, to: cfgURL)
+
+        let injectedAnchor = GarnetPinnedRootAnchor(
+            rootCertDER: Data(repeating: 0x30, count: 128),
+            rootSPKIDER: Data(repeating: 0x55, count: 294),
+            rootSKIDHex: "0102030405060708090a0b0c0d0e0f1011121314"
+        )
+        let smcMock = MockCommandRunner()
+        var verifiedSMCBundle: String?
+        var verifiedAnchorSKID: String?
+        let smcCfgRes = try OpenCoreValidator.configure(
+            targetURL: cfgURL,
+            mode: .modeSmall,
+            amfiMode: .legacy,
+            payloadURL: smcPayload,
+            installMode: .auxkc,
+            expectedRootAnchor: injectedAnchor,
+            signerChainVerifier: { url, anchor in
+                verifiedSMCBundle = url.lastPathComponent
+                verifiedAnchorSKID = anchor.rootSKIDHex
+            },
+            commandRunner: smcMock
+        )
+        check("OpenCoreValidator.configure uses injected expectedRootAnchor, commandRunner, and signerChainVerifier for SMCGarnetGPU.kext",
+              smcCfgRes.smcGarnetInstalledPath != nil
+              && verifiedSMCBundle == "SMCGarnetGPU.kext"
+              && verifiedAnchorSKID == injectedAnchor.rootSKIDHex
+              && smcMock.calls.contains(where: { $0.exe == "/usr/bin/codesign" }))
     }
 
     static func main() {
@@ -8873,6 +9101,7 @@ struct GarnetCoreTestsRunner {
             try runVaultRefusalTests(tempRoot: tempRoot)
             try runRecoveryUninstallSIPTests(tempRoot: tempRoot)
             try runMissingForeignKextTests(tempRoot: tempRoot)
+            try runInstallerHardeningAndPrewarmTests(tempRoot: tempRoot)
             try runIncompleteRollbackTests(tempRoot: tempRoot)
             try runElevatedCLITests(tempRoot: tempRoot)
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)

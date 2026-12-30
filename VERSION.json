@@ -10,7 +10,7 @@
   "bundle_build": 40000,
   "abi": {
     "native_grnt": "2.2",
-    "metal_ops": 7,
+    "metal_ops": 8,
     "display_ops": 3,
     "m2vrt_abi": 2,
     "fx_plugin": 1

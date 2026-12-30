@@ -1710,6 +1710,23 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
         return true;
     };
 
+    // Discard Volatile/Empty purgeable shared VRAM BOs first during quiesced S3
+    // (after MES UMQs and rings have stopped) and collect every NonVolatile live
+    // GarnetSharedVramBo (including orphaned shared BOs) before session scan.
+    uint64_t s3PurgedBytes = 0ull;
+    uint32_t s3PurgedBos   = 0u;
+    auto pushSharedCb = [](void *pCtx, uint64_t mc, uint64_t sz, bool hi,
+                           bool dcc, uint8_t dccMaxBlock) -> bool {
+        auto *fn = static_cast<decltype(pushRange) *>(pCtx);
+        return (*fn)(mc, sz, hi, dcc, dccMaxBlock);
+    };
+    if (!pageTablesOnly &&
+        !ioaccel_res::s3_collect_vram_ranges(pushSharedCb, &pushRange,
+                                             &s3PurgedBytes, &s3PurgedBos)) {
+        freeRanges();
+        return kIOReturnNoMemory;
+    }
+
     // Snapshot session slots under gSessionTableLock, then collect each session's live VRAM
     // BO ranges under s->lock (Rank 1) before taking gVramPoolLock (Rank 2) so concurrent
     // n1c_close() cannot free s->bo / s->boUsed mid-scan. Heap-allocate the 256-slot
@@ -1750,16 +1767,6 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
         }
     }
     IOFree(slots, kSlotsBytes);
-
-    auto pushSharedCb = [](void *pCtx, uint64_t mc, uint64_t sz, bool hi,
-                           bool dcc, uint8_t dccMaxBlock) -> bool {
-        auto *fn = static_cast<decltype(pushRange) *>(pCtx);
-        return (*fn)(mc, sz, hi, dcc, dccMaxBlock);
-    };
-    if (!pageTablesOnly && !ioaccel_res::s3_collect_vram_ranges(pushSharedCb, &pushRange)) {
-        freeRanges();
-        return kIOReturnNoMemory;
-    }
 
     // Snapshot global parked-root + PT arena reserve blocks and discard any prior
     // eviction buffer under gVramPoolLock, then drop gVramPoolLock BEFORE running
@@ -1834,6 +1841,10 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
     }
 
     if (totalChunks == 0u) {
+        if (s3PurgedBos > 0u) {
+            RDNA4LOG("n1c_s3_evict_vram: 0 MiB evicted (purged=%llu MiB/%u bos)",
+                     (unsigned long long)(s3PurgedBytes >> 20), s3PurgedBos);
+        }
         freeRanges();
         return kIOReturnSuccess;
     }
@@ -1935,11 +1946,12 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
     }
 
     const uint64_t evictMs = (n1c_now_ns() - evictStartNs) / 1000000ull;
-    RDNA4LOG("n1c_s3_evict_vram: %llu MiB in %llu ms (sdma=%llu MiB/%u chunks, dcc=%llu MiB/%u chunks, bar0=%llu KiB/%u chunks)",
+    RDNA4LOG("n1c_s3_evict_vram: %llu MiB in %llu ms (sdma=%llu MiB/%u chunks, dcc=%llu MiB/%u chunks, bar0=%llu KiB/%u chunks, purged=%llu MiB/%u bos)",
              (unsigned long long)(localBytes >> 20), (unsigned long long)evictMs,
              (unsigned long long)(sdmaBytes >> 20), sdmaChunks,
              (unsigned long long)(dccBytes >> 20), dccChunks,
-             (unsigned long long)(bar0Bytes >> 10), bar0Chunks);
+             (unsigned long long)(bar0Bytes >> 10), bar0Chunks,
+             (unsigned long long)(s3PurgedBytes >> 20), s3PurgedBos);
 
     {
         ScopedLock vp(gVramPoolLock);
@@ -2069,5 +2081,83 @@ IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes) {
     if (outBytes) *outBytes = restored;
     return kIOReturnSuccess;
 }
+
+namespace ioaccel_res {
+
+IOReturn ioaccel_res_describe_allocations(
+    GarnetPidAllocEntry *outEntries,
+    uint32_t maxEntries,
+    uint32_t *outCount,
+    uint64_t *outDriverVramBytes,
+    uint64_t *outDriverGttBytes,
+    GarnetDriverAllocSummary *outSummary) {
+    if (outCount) *outCount = 0u;
+    if (outDriverVramBytes) *outDriverVramBytes = 0ull;
+    if (outDriverGttBytes) *outDriverGttBytes = 0ull;
+    if (outSummary) *outSummary = GarnetDriverAllocSummary {};
+    if (maxEntries > 0u && !outEntries) return kIOReturnBadArgument;
+
+    garnet_ioaccel::DriverAllocAccumulator acc {};
+    acc.init(outEntries, maxEntries);
+
+    if (gSessionTableLock) {
+        constexpr size_t kSlotsBytes = static_cast<size_t>(kMaxSessions) * sizeof(Session *);
+        auto **slots = static_cast<Session **>(IOMalloc(kSlotsBytes));
+        if (!slots) return kIOReturnNoMemory;
+        bzero(slots, kSlotsBytes);
+        {
+            ScopedLock tbl(gSessionTableLock);
+            for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+                slots[i] = gSlot[i];
+            }
+        }
+        for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+            Session *s = slots[i];
+            if (!s || !s->lock) continue;
+            ScopedLock sl(s->lock);
+            if (!s->open || !s->boUsed || !s->bo) continue;
+            if (s->bufIbVram.size != 0ull) {
+                acc.add_session_bo(s->ownerPid, s->bufIbVram.size,
+                                   /*isVram=*/true, /*isGtt=*/false, /*hasSharedAlias=*/false);
+            }
+            for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
+                if (!s->boUsed[h]) continue;
+                const Bo &b = s->bo[h];
+                const bool isVram = (b.kind == kBoVis || b.kind == kBoHi);
+                const bool isGtt  = (b.kind == kBoGtt || b.kind == kBoHost);
+                acc.add_session_bo(s->ownerPid, b.size, isVram, isGtt,
+                                   b.sharedVramBo != nullptr);
+            }
+        }
+        IOFree(slots, kSlotsBytes);
+    }
+
+    if (gVramPoolLock) {
+        ScopedLock vp(gVramPoolLock);
+        if (gParkRootVram.size != 0ull) {
+            acc.add_driver_vram(gParkRootVram.size);
+        }
+        for (uint32_t i = 0u; i < gPtN; ++i) {
+            if (gPt[i].size != 0ull) {
+                acc.add_driver_vram(gPt[i].size);
+            }
+        }
+        for (uint32_t i = 0u; i < gDeferredFreeCount; ++i) {
+            if (gDeferredFrees[i].a.size != 0ull) {
+                acc.add_driver_vram(gDeferredFrees[i].a.size);
+            }
+        }
+    }
+
+    collect_shared_allocations(&acc);
+
+    if (outCount) *outCount = acc.summary.pidCount;
+    if (outDriverVramBytes) *outDriverVramBytes = acc.summary.driverVramBytes;
+    if (outDriverGttBytes) *outDriverGttBytes = acc.summary.driverGttBytes;
+    if (outSummary) *outSummary = acc.summary;
+    return kIOReturnSuccess;
+}
+
+} // namespace ioaccel_res
 
 } // namespace amdgpu

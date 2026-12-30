@@ -341,10 +341,16 @@ cleanup_residual_gpubundle() {  # $1 bundle_name, $2 expected_bid, $3 expected_e
         return 1
     fi
     bid=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleIdentifier' "$plist_path" 2>/dev/null || true)
-    exec_name=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleExecutable' "$plist_path" 2>/dev/null || true)
-    if [ "$bid" != "$exp_bid" ] || [ "$exec_name" != "$exp_exec" ]; then
-        log_line "ERROR: Refusing foreign bundle at $bpath (CFBundleIdentifier=${bid:-<none>}, CFBundleExecutable=${exec_name:-<none>})"
+    if [ "$bid" != "$exp_bid" ]; then
+        log_line "ERROR: Refusing foreign bundle at $bpath (CFBundleIdentifier=${bid:-<none>})"
         return 1
+    fi
+    if [ -n "$exp_exec" ]; then
+        exec_name=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleExecutable' "$plist_path" 2>/dev/null || true)
+        if [ "$exec_name" != "$exp_exec" ]; then
+            log_line "ERROR: Refusing foreign bundle at $bpath (CFBundleIdentifier=${bid:-<none>}, CFBundleExecutable=${exec_name:-<none>})"
+            return 1
+        fi
     fi
 
     if full_sip_protects_gpubundles; then
@@ -427,6 +433,64 @@ cleanup_residual_zink_gl_bundle() {
 
 cleanup_residual_metal_bundle() {
     cleanup_residual_gpubundle "GarnetMetal.bundle" "org.garnet.metal" "GarnetMetal" "recovery-metal"
+}
+
+cleanup_residual_vulkan_bundle() {
+    cleanup_residual_gpubundle "GarnetVulkan.bundle" "org.garnet.vulkan" "" "recovery-vulkan"
+}
+
+cleanup_residual_path() {  # $1 path, $2 backup_prefix
+    local path=$1 bak_prefix=$2
+    local sys_prefix="" backups_root bak_dir
+    if [ "$SYSROOT" != "/" ]; then
+        sys_prefix="${SYSROOT%/}"
+    fi
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        return 0
+    fi
+    if [ -L "$path" ]; then
+        log_line "ERROR: Refusing symbolic-link $path during recovery uninstall"
+        return 1
+    fi
+    backups_root="${sys_prefix}/Library/Application Support/Garnet/backups"
+    if [ -L "${sys_prefix}/Library/Application Support/Garnet" ] || [ -L "$backups_root" ]; then
+        log_line "ERROR: Refusing symbolic-link backups directory: $backups_root"
+        return 1
+    fi
+    mkdir -p "$backups_root"
+    bak_dir=$(mktemp -d "$backups_root/${bak_prefix}.XXXXXXXX") || return 1
+    mv "$path" "$bak_dir/$(basename "$path")" || return 1
+    log_line "Backed up and removed residual $path -> $bak_dir/$(basename "$path")"
+    return 0
+}
+
+cleanup_residual_prewarm_artifacts() {
+    local sys_prefix=""
+    if [ "$SYSROOT" != "/" ]; then
+        sys_prefix="${SYSROOT%/}"
+    fi
+    local support_root="${sys_prefix}/Library/Application Support/Garnet"
+    local cache_parent="$support_root/cache"
+    local native_parent="$support_root/native"
+    if [ -L "$support_root" ]; then
+        log_line "ERROR: Refusing symbolic-link $support_root during recovery uninstall"
+        return 1
+    fi
+    if [ -e "$cache_parent/pso-prewarm" ] || [ -L "$cache_parent/pso-prewarm" ]; then
+        if [ -L "$cache_parent" ]; then
+            log_line "ERROR: Refusing symbolic-link $cache_parent during recovery uninstall"
+            return 1
+        fi
+        cleanup_residual_path "$cache_parent/pso-prewarm" "recovery-pso-prewarm" || return 1
+    fi
+    if [ -e "$native_parent/garnet-shader-prewarm" ] || [ -L "$native_parent/garnet-shader-prewarm" ]; then
+        if [ -L "$native_parent" ]; then
+            log_line "ERROR: Refusing symbolic-link $native_parent during recovery uninstall"
+            return 1
+        fi
+        cleanup_residual_path "$native_parent/garnet-shader-prewarm" "recovery-shader-prewarm" || return 1
+    fi
+    return 0
 }
 
 uninstall_attempts_file() {
@@ -593,8 +657,16 @@ run_uninstall_phase() {
         log_line "ERROR: residual GarnetZinkGLDriver.bundle cleanup failed"
         exit 1
     fi
+    if ! cleanup_residual_vulkan_bundle; then
+        log_line "ERROR: residual GarnetVulkan.bundle cleanup failed"
+        exit 1
+    fi
     if ! cleanup_residual_hdau_and_smc; then
         log_line "ERROR: residual GarnetHDAU/SMCGarnetGPU cleanup failed"
+        exit 1
+    fi
+    if ! cleanup_residual_prewarm_artifacts; then
+        log_line "ERROR: residual shader prewarm artifact cleanup failed"
         exit 1
     fi
 

@@ -129,6 +129,7 @@ current_paths() {
         "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" "$support/MANIFEST.txt" \
         "$support/garnetctl" \
         "$support/garnet-shader-prewarm" \
+        "$GARNET_PSO_PREWARM_CACHE_DIR" \
         "$R/Library/LaunchDaemons/com.garnet.recovery.plist" \
         "$R/Library/LaunchDaemons/org.garnet.cache-janitor.plist" \
         "$R/Library/LaunchAgents/org.garnet.cache-janitor.plist" \

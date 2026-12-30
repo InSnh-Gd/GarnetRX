@@ -20,7 +20,7 @@
 #define GARNET_METAL_FN_SYMBOL       "garnet.metal.ops"
 #define GARNET_METAL_DRIVER_CATEGORY "GarnetDriver"
 #define GARNET_METAL_LINK_PROPERTY   "Garnet,AccelLink"
-#define GARNET_METAL_ABI             7u
+#define GARNET_METAL_ABI             8u
 #define GARNET_METAL_UC_GARNETN      0x47524E54u /* 'GRNT' */
 #define GARNET_METAL_ABI_MIN         1u
 #define GARNET_METAL_OPS_MAGIC       0x4F4E5247u /* 'GRNO' */
@@ -34,6 +34,7 @@
 #define GARNET_CAP_TELEMETRY_V2      (1ull << 4)
 #define GARNET_CAP_TELEMETRY_V3      (1ull << 5)
 #define GARNET_CAP_IOACCEL_RES       (1ull << 6)
+#define GARNET_CAP_ACCEL_LIFECYCLE   (1ull << 7)
 
 /* ---- Telemetry v1 and v2 validity masks ---- */
 #define GARNET_TELEM_TEMP            (1u << 0)
@@ -108,6 +109,61 @@ struct GarnetTelemetryV3 {
     uint32_t reserved1;
 };
 
+/* ---- Driver allocation accounting, purgeable, restart & VRR types (ABI 8) ---- */
+#define GARNET_RESTART_RING_GFX      0u
+#define GARNET_RESTART_RING_KCQ      1u
+#define GARNET_RESTART_RING_LATCH    2u
+
+#define GARNET_PURGE_NONVOLATILE     0u
+#define GARNET_PURGE_VOLATILE        1u
+#define GARNET_PURGE_EMPTY           2u
+#define GARNET_PURGE_KEEP_CURRENT    3u
+
+#define GARNET_LIFECYCLE_WILL_SLEEP    1u
+#define GARNET_LIFECYCLE_DID_WAKE      2u
+#define GARNET_LIFECYCLE_MODE_WILL_CHG 3u
+#define GARNET_LIFECYCLE_MODE_DID_CHG  4u
+
+#define GARNET_VRR_STAMP_VERSION       1u
+#define GARNET_VRR_FLAG_SUPPORTED      (1u << 0)
+#define GARNET_VRR_FLAG_OS_ENABLED     (1u << 1)
+#define GARNET_VRR_FLAG_ACTIVE         (1u << 2)
+#define GARNET_VRR_FLAG_VBL_ARMED      (1u << 3)
+
+typedef void (*GarnetGpuRestartCallback)(void *cb_ctx, uint32_t ring_kind,
+                                         uint32_t guilty_pid, const char *reason);
+
+struct GarnetAllocEntry {
+    int32_t  pid;
+    uint32_t bo_count;
+    uint64_t vram_bytes;
+    uint64_t gtt_bytes;
+    uint64_t shared_bytes;
+};
+
+struct GarnetAllocSummary {
+    uint64_t driver_vram_bytes;
+    uint64_t driver_gtt_bytes;
+    uint64_t total_vram_bytes;
+    uint64_t total_gtt_bytes;
+    uint32_t pid_count;
+    uint32_t overflow_count;
+};
+
+struct GarnetVrrStampSnapshot {
+    uint32_t version;
+    uint32_t active_otg;
+    uint32_t flags;
+    uint32_t min_hz;
+    uint32_t max_hz;
+    uint32_t nominal_hz;
+    uint32_t vbl_period_us;
+    uint32_t reserved0;
+    uint64_t vbl_count;
+    uint64_t last_vbl_ns;
+    uint64_t mode_generation;
+};
+
 /* ---- Accelerator factory mask, hook classes, MM ops, and trace IDs ---- */
 #define GARNET_FACT_SYSMEMORY  (1u << 0)
 #define GARNET_FACT_MEMORYMAP  (1u << 1)
@@ -150,7 +206,7 @@ struct GarnetTelemetryV3 {
 
 #define GARNET_DISP_F_ON       (1u << 0)
 
-/* ---- Append-only accelerator operations table (ABI 1..7) ---- */
+/* ---- Append-only accelerator operations table (ABI 1..8) ---- */
 struct GarnetMetalOps {
     uint32_t magic;
     uint32_t abi;
@@ -200,6 +256,18 @@ struct GarnetMetalOps {
                                        uint32_t *options, void **memory_out);
     /* ABI 7: extended SMU sensor telemetry and largest contiguous VRAM free block */
     int32_t (*get_telemetry_v3)(void *ctx, struct GarnetTelemetryV3 *out);
+    /* ABI 8: GPU restart reporting, allocation accounting, purgeable, triage/VRR, lifecycle */
+    void    (*set_gpu_restart_callback)(void *ctx, GarnetGpuRestartCallback cb, void *cb_ctx);
+    int32_t (*describe_allocations)(void *ctx, struct GarnetAllocEntry *entries,
+                                    uint32_t max_entries, uint32_t *out_count,
+                                    struct GarnetAllocSummary *out_summary);
+    int32_t (*set_resource_purgeable)(void *ctx, void *res_self, uint32_t requested_state,
+                                      uint32_t *out_old_state);
+    int32_t (*get_display_triage)(void *ctx, void *pipe, char *out_text,
+                                  uint32_t out_cap, uint32_t *out_len);
+    int32_t (*get_vrr_stamp_info)(void *ctx, void *pipe, struct GarnetVrrStampSnapshot *out_info);
+    void    (*notify_lifecycle)(void *ctx, uint32_t event, uint64_t arg0, uint64_t arg1);
+    int32_t (*submit_swap_copy)(void *ctx, void *accel, void *event, void *src_res, void *dst_res);
 };
 
 #define GARNET_METAL_OPS_MIN 120u
@@ -209,6 +277,7 @@ struct GarnetMetalOps {
 #define GARNET_METAL_OPS_V5  168u
 #define GARNET_METAL_OPS_V6  216u
 #define GARNET_METAL_OPS_V7  224u
+#define GARNET_METAL_OPS_V8  280u
 
 #ifdef __cplusplus
 #define GARNET_METAL_STATIC_ASSERT(c, m) static_assert(c, m)
@@ -218,7 +287,10 @@ struct GarnetMetalOps {
 
 GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetTelemetryV2) == 64u, "GarnetTelemetryV2 size");
 GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetTelemetryV3) == 80u, "GarnetTelemetryV3 size");
-GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetMetalOps) == GARNET_METAL_OPS_V7, "GarnetMetalOps ABI 7 size");
+GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetAllocEntry) == 32u, "GarnetAllocEntry size");
+GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetAllocSummary) == 40u, "GarnetAllocSummary size");
+GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetVrrStampSnapshot) == 56u, "GarnetVrrStampSnapshot size");
+GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetMetalOps) == GARNET_METAL_OPS_V8, "GarnetMetalOps ABI 8 size");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, disp_flags) == GARNET_METAL_OPS_MIN, "ABI 2 offset");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, native_open) == GARNET_METAL_OPS_V2, "ABI 3 offset");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, pre_register) == GARNET_METAL_OPS_V3, "ABI 4 offset");
@@ -230,5 +302,12 @@ GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, submitter_c
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, submitter_external_method) == 200u, "submitter_external_method offset");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, submitter_client_memory) == 208u, "submitter_client_memory offset");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, get_telemetry_v3) == GARNET_METAL_OPS_V6, "ABI 7 offset");
+GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, set_gpu_restart_callback) == GARNET_METAL_OPS_V7, "ABI 8 offset");
+GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, describe_allocations) == 232u, "describe_allocations offset");
+GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, set_resource_purgeable) == 240u, "set_resource_purgeable offset");
+GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, get_display_triage) == 248u, "get_display_triage offset");
+GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, get_vrr_stamp_info) == 256u, "get_vrr_stamp_info offset");
+GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, notify_lifecycle) == 264u, "notify_lifecycle offset");
+GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, submit_swap_copy) == 272u, "submit_swap_copy offset");
 
 #endif /* GARNET_METAL_OPS_H */

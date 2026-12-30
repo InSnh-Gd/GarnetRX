@@ -841,7 +841,6 @@ public enum SystemDiskInstaller {
             }
         }
 
-        let auxState = try inspectAuxKCState(env: env, allowUnreadableInDryRun: options.dryRun)
         let fmForPlan = FileManager.default
         let legacyAuxKextCandidates = [
             "\(extensionsDir)/Garnet.kext",
@@ -851,7 +850,30 @@ public enum SystemDiskInstaller {
         let legacyAuxKextPathsPresent = isBootKC
             ? legacyAuxKextCandidates.filter { fmForPlan.fileExists(atPath: env.url(forSystemPath: $0).path) }
             : []
+        let auxState: (hasGarnetOrRetired: Bool, foreignKexts: [AuxKCForeignKext], missingForeign: [AuxKCForeignKext])
+        do {
+            auxState = try inspectAuxKCState(
+                env: env,
+                allowUnreadableInDryRun: options.dryRun,
+                skipMissingForeign: isBootKC
+            )
+        } catch let err as SystemInstallError {
+            // In BootKC mode, when zero legacy /Library/Extensions/Garnet*.kext exist,
+            // an unreadable/corrupt foreign AuxKC must not block userspace-only BootKC install
+            // because AuxKC is never modified unless Garnet kexts exist. Keep fail-closed
+            // whenever any /Library/Extensions/Garnet*.kext exists, in AuxKC mode, or on symlinkRefused.
+            if case .kmutilFailed = err, isBootKC, legacyAuxKextPathsPresent.isEmpty {
+                auxState = (false, [], [])
+            } else {
+                throw err
+            }
+        }
         let legacyAuxKCKextsDetected = isBootKC && (!legacyAuxKextPathsPresent.isEmpty || auxState.hasGarnetOrRetired)
+        if (!isBootKC || legacyAuxKCKextsDetected), let firstMissing = auxState.missingForeign.first {
+            throw SystemInstallError.kmutilFailed(
+                "Foreign AuxKC kext missing or not a directory: \(firstMissing.bundleID) at \(firstMissing.bundlePath). Reinstall that kext at this path, then try again; uninstalling Garnet works without it."
+            )
+        }
         let foreignKexts = (!isBootKC || legacyAuxKCKextsDetected) ? auxState.foreignKexts : []
         let denylistURL = env.url(forSystemPath: DenylistManager.denylistPath)
         let legacyDenylistURL = env.url(forSystemPath: GarnetPaths.legacyDenylistPath)
@@ -1662,7 +1684,7 @@ public enum SystemDiskInstaller {
             let stagedHasBundledRadv = fm.fileExists(atPath: stagedMetal.appendingPathComponent("Contents/Resources/libvulkan_radeon.dylib").path)
             let metalDst = env.url(forSystemPath: "\(gpuBundlesDir)/GarnetMetal.bundle")
             try recordAndBackup(target: metalDst)
-            try replaceItem(from: stagedMetal, to: metalDst)
+            try replaceDirectoryPreferringSwap(from: stagedMetal, to: metalDst, isSandbox: isSandbox, env: env)
             if !stagedHasBundledRadv {
                 for staleRel in [
                     "Contents/Resources/libvulkan_radeon.dylib",
@@ -1711,14 +1733,14 @@ public enum SystemDiskInstaller {
                 let vaSrc = payloadRoot.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath)
                 try PayloadVerifier.verifyVADriverBundle(at: vaSrc)
                 try recordAndBackup(target: vaDriverDstURL)
-                try replaceItem(from: vaSrc, to: vaDriverDstURL)
+                try replaceDirectoryPreferringSwap(from: vaSrc, to: vaDriverDstURL, isSandbox: isSandbox, env: env)
             } else if fm.fileExists(atPath: vaDriverDstURL.path) {
                 try recordAndBackup(target: vaDriverDstURL)
                 try fm.removeItem(at: vaDriverDstURL)
             }
             if hasZinkGLBundle {
                 try recordAndBackup(target: zinkBundleDstURL)
-                try replaceItem(from: zinkBundleSrcURL, to: zinkBundleDstURL)
+                try replaceDirectoryPreferringSwap(from: zinkBundleSrcURL, to: zinkBundleDstURL, isSandbox: isSandbox, env: env)
             }
             if hasDisplayAudio {
                 try recordAndBackup(target: displayAudioDstURL)
@@ -2049,6 +2071,9 @@ public enum SystemDiskInstaller {
                                   env.url(forSystemPath: GarnetPaths.recoveryDaemonPath).path,
                                   env.url(forSystemPath: GarnetPaths.supportRoot).path,
                                   env.url(forSystemPath: GarnetPaths.xlateDumpDir).path]
+                if hasPayloadStandaloneRadv {
+                    chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanBundlePath).path)
+                }
                 if hasVADriver {
                     chownPaths.append(vaDriverDstURL.path)
                 }
@@ -2098,6 +2123,14 @@ public enum SystemDiskInstaller {
             let cm = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", metalDst.path])
             if cm.exitCode != 0 {
                 throw SystemInstallError.transactionFailed("chmod go-w,a+rX failed: \(cm.stderr)")
+            }
+            if hasPayloadStandaloneRadv {
+                let vkBundleURL = env.url(forSystemPath: GarnetPaths.vulkanBundlePath)
+                let vkChmod = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", vkBundleURL.path])
+                if vkChmod.exitCode != 0 {
+                    throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(vkBundleURL.path) failed: \(vkChmod.stderr)")
+                }
+                stripQuarantineXattr(at: vkBundleURL)
             }
             if hasVADriver {
                 // Enforce root-owned, non-group/world-writable 0755/0644 modes for kernel MACF checks.
@@ -2281,6 +2314,7 @@ public enum SystemDiskInstaller {
             GarnetPaths.openglRoutingConfigPath,
             GarnetPaths.selfContainedCLIPath,
             GarnetPaths.shaderPrewarmBinPath,
+            GarnetPaths.psoPrewarmCacheDir,
             // Other Vulkan software may keep files in these two directories: only ours go.
             GarnetPaths.vulkanICDPath,
             GarnetPaths.vulkanLoaderDylibPath,
@@ -3074,9 +3108,18 @@ public enum SystemDiskInstaller {
         if let category, !category.isEmpty { args += ["--category", category] }
         if dryRun { args.append("--dry-run") }
 
-        let res = env.runner.run(binPath, args)
+        let timeoutSec = TimeInterval((maxSeconds ?? 120) + 30)
+        let res = env.runner.run(binPath, args, timeoutSeconds: timeoutSec)
         let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if res.timedOut {
+            return ShaderPrewarmResult(
+                status: "timed-out",
+                cacheDir: targetDir,
+                detail: "garnet-shader-prewarm timed out after \(Int(timeoutSec))s",
+                exitCode: res.exitCode
+            )
+        }
         if res.exitCode == 0 {
             let status: String
             if out.contains("status=deferred") {
@@ -3403,6 +3446,63 @@ public enum SystemDiskInstaller {
         }
     }
 
+    /// Replaces a `.bundle` directory under `/Library/GPUBundles/`, preferring an atomic
+    /// `renamex_np(RENAME_SWAP)` of `Contents/` <-> `Contents.new/` when running on live `/`
+    /// against an existing unrestricted bundle (matching `install-native.sh`'s Full-SIP in-place
+    /// upgrade pattern, where `/Library/GPUBundles` itself carries `SF_RESTRICTED` so sibling
+    /// temp files/renames in `/Library/GPUBundles` are denied with EPERM).
+    /// Falls back to `replaceItem(from:to:)` in sandboxes, on fresh installs, or when the
+    /// target bundle lacks a regular `Contents/` directory.
+    private static func replaceDirectoryPreferringSwap(
+        from src: URL,
+        to dst: URL,
+        isSandbox: Bool,
+        env: HostEnvironment
+    ) throws {
+        let fm = FileManager.default
+        if !isSandbox && !bundleSubtreeIsRestricted(at: dst.path) {
+            let srcContents = src.appendingPathComponent("Contents")
+            let dstContents = dst.appendingPathComponent("Contents")
+            var srcSt = stat()
+            var dstSt = stat()
+            if lstat(srcContents.path, &srcSt) == 0,
+               (srcSt.st_mode & S_IFMT) == S_IFDIR,
+               lstat(dstContents.path, &dstSt) == 0,
+               (dstSt.st_mode & S_IFMT) == S_IFDIR {
+                let stagedContents = dst.appendingPathComponent("Contents.new")
+                try assertNotSymlink(url: stagedContents)
+                if fm.fileExists(atPath: stagedContents.path) {
+                    try fm.removeItem(at: stagedContents)
+                }
+                do {
+                    try fm.copyItem(at: srcContents, to: stagedContents)
+                    stripQuarantineXattr(at: stagedContents)
+                    // Normalize ownership and permissions BEFORE swapping live so WindowServer
+                    // never observes restrictive tarball modes or build-host uid/gid.
+                    if env.effectiveUID == 0 {
+                        let ch = env.runner.run("/usr/sbin/chown", ["-R", "root:wheel", stagedContents.path])
+                        if ch.exitCode != 0 {
+                            throw SystemInstallError.transactionFailed("chown root:wheel \(stagedContents.path) failed: \(ch.stderr)")
+                        }
+                    }
+                    let cm = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", stagedContents.path])
+                    if cm.exitCode != 0 {
+                        throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(stagedContents.path) failed: \(cm.stderr)")
+                    }
+                    try swapDirectories(at: dstContents.path, with: stagedContents.path)
+                    try? fm.removeItem(at: stagedContents)
+                    return
+                } catch {
+                    if fm.fileExists(atPath: stagedContents.path) {
+                        try? fm.removeItem(at: stagedContents)
+                    }
+                    throw error
+                }
+            }
+        }
+        try replaceItem(from: src, to: dst)
+    }
+
     private static func replaceItem(from src: URL, to dst: URL) throws {
         let fm = FileManager.default
         var srcSt = stat()
@@ -3472,7 +3572,11 @@ public enum SystemDiskInstaller {
             var bakSt = stat()
             guard lstat(bak.path, &bakSt) == 0 else { return "\(target.path) (its backup is gone)" }
             do {
-                try replaceItem(from: bak, to: target)
+                if !isSandbox && target.path.hasPrefix("\(gpuBundlesDir)/") && target.path.hasSuffix(".bundle") {
+                    try replaceDirectoryPreferringSwap(from: bak, to: target, isSandbox: isSandbox, env: env)
+                } else {
+                    try replaceItem(from: bak, to: target)
+                }
             } catch {
                 return "\(target.path) (\(error.localizedDescription))"
             }

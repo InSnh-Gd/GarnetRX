@@ -257,6 +257,25 @@ typedef struct VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR {
 #define GM_BAR_FULL_MIN_BYTES     (512ull << 20)
 #define GM_BAR_FULL_MAX_BYTES     (2048ull << 20)
 
+#define GM_VK_RECOVERY_MAX_ATTEMPTS 3u
+#define GM_VK_RECOVERY_WINDOW_NS    UINT64_C(300000000000) /* 5 min sliding window */
+
+typedef struct {
+    uint64_t stamps[GM_VK_RECOVERY_MAX_ATTEMPTS];
+    uint32_t count;
+} gm_vk_recovery_budget_t;
+
+#define GM_VK_RECOVERY_PROBE_INTERVAL_NS UINT64_C(250000000) /* 250 ms between probes */
+
+/* One fence per distinct queue. Only the holder of recovery_probe_busy touches this. */
+typedef struct {
+    VkFence  fence[3];
+    uint32_t pending;    /* Bit i: fence[i] is submitted and not yet seen signaled. */
+    uint32_t generation; /* quarantine_gen when the fences were submitted. */
+    bool     complete;   /* Every distinct queue of that generation took its submission. */
+    uint64_t last_ns;
+} gm_vk_recovery_probe_t;
+
 #define GM_T1_BUCKETS 8u
 
 typedef struct {
@@ -518,8 +537,13 @@ typedef struct {
     _Atomic uint64_t     hic_host_write_gen;
     _Atomic uint64_t     hic_host_synced_gen[2];
 
-    /* Device-lost quarantine latch (Rank infinity: atomic only). */
-    _Atomic int          submit_fault; /* VkResult stored as int */
+    /* Device-lost quarantine latch & bounded 5-minute sliding-window recovery gate (Rank infinity: atomic only). */
+    _Atomic int             submit_fault; /* VkResult stored as int */
+    _Atomic uint32_t        recovery_lock;
+    gm_vk_recovery_budget_t recovery_budget;
+    _Atomic uint32_t        quarantine_gen; /* Counts gm_vk_quarantine() calls. */
+    _Atomic uint32_t        recovery_probe_busy;
+    gm_vk_recovery_probe_t  recovery_probe;
 
     /* Async VkPipelineCache save coalescing state. */
     _Atomic int          save_pending;
@@ -585,6 +609,26 @@ void gm_vk_device_close(gm_vk_device_t *d);
 GM_COLD void gm_vk_quarantine(gm_vk_device_t *d, VkResult fault);
 bool gm_vk_is_quarantined(const gm_vk_device_t *d);
 VkResult gm_vk_fault_code(const gm_vk_device_t *d);
+
+/* Bounded non-sticky VK_ERROR_DEVICE_LOST recovery gate (5-minute sliding window).
+ * Fails closed whenever kernel_healthy or clean_probe_ok is false, when the sliding-window
+ * budget is exhausted, or on clock regression (now_ns < any recorded stamp). */
+uint32_t gm_vk_recovery_budget_used(gm_vk_device_t *d, uint64_t now_ns);
+bool gm_vk_recovery_allowed(gm_vk_device_t *d,
+                            bool kernel_healthy,
+                            bool clean_probe_ok,
+                            uint64_t now_ns);
+bool gm_vk_try_clear_quarantine(gm_vk_device_t *d,
+                                bool kernel_healthy,
+                                bool clean_probe_ok,
+                                uint64_t now_ns);
+
+/* Lift a DEVICE_LOST quarantine once the GPU has provably finished: an empty submission on every
+ * queue must signal its fence, so nothing submitted before still runs. A VkDevice that the driver
+ * itself reports lost fails the probe and stays quarantined, as does an unhealthy kernel. Waits up
+ * to wait_ns, so call it off the render thread; a fence that times out is kept and polled again by
+ * the next call. Returns true when the device accepts work again. */
+bool gm_vk_try_recover(gm_vk_device_t *d, bool kernel_healthy, uint64_t now_ns, uint64_t wait_ns);
 
 /* Pipeline cache framing: load/validate and Seatbelt-safe atomic save (non-fatal fsync). */
 int gm_pipecache_load_blob(const gm_vk_device_t *d,
