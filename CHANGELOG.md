@@ -4,54 +4,62 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.4.0-alpha` pure-native `NativeMetal-AMD` track).
 
-## [Unreleased — `cutting-edge` (`0.4.0-alpha`)]
+## [0.4.0-alpha] - 2026-12-30
 
-Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development backed by [MarklarLabs/NativeMetal-AMD](https://github.com/MarklarLabs/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone for native Vulkan 1.4 and Zink OpenGL 4.6). On RX 9060 XT (Navi 44), pure-native full-Metal desktop + WindowServer, Metal compute benchmark (`144,090`), offline `GMNIRB1` WMMA (FP8 E4M3 `102.15 TFLOP/s`, FP8 E5M2 `101.58 TFLOP/s`, UINT8 `99.02 TOPS`, FP16 `31.90 TFLOP/s` FP32-acc), and the Blender `opt_phi_web_single_val` compiler hang fix are verified. Full SIP (`0x0000`) release-signed DMG sign-off, live Navi 48 (RX 9070 XT) hardware verification, and live OpenCL 1.2 hardware suite execution remain `UNTESTED / RELEASE-BLOCKING`.
+Pre-release of GarnetRX `0.4.0-alpha` (`cutting-edge` branch), introducing the pure-native `AIR -> NIR -> ACO -> PM4` Metal compiler and runtime backed by [MarklarLabs/NativeMetal-AMD](https://github.com/MarklarLabs/NativeMetal-AMD) and pinned Mesa `garnet-native-metal-amd` (zero `metal2vulkan` and zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone in `/Library/GPUBundles/GarnetVulkan.bundle` for native Vulkan 1.4, Zink OpenGL 4.6, OpenCL 1.2, and VideoToolbox/MediaExtension). Consolidates every `main` change through `0.3.2`.
 
-- Version is now `0.4.0-alpha`. Includes every `main` change up to and including `0.3.2`.
-- Moved the shared RADV library to `/Library/GPUBundles/GarnetVulkan.bundle` so Safari's sandboxed GPU process can load it for hardware video decode.
-- Fixed long chains of large GPU copies stalling for seconds and then failing: the kernel driver now enables SDMA completion interrupts and keeps its queue of waiting jobs moving.
-- Fixed most programs losing SDMA copies on Navi 44: the first two programs kept both hardware queues until they quit. An idle queue now moves to the program that needs it.
-- Copies of Managed buffers between system memory and VRAM now run inside the command buffer that needs them, so commits no longer wait for them.
-- Fixed two command queues that share a Managed buffer: one of them could read the buffer before the other had finished uploading it.
-- `-enqueue` now fixes the order in which command buffers run, also when other threads commit them in a different order.
-- Long GPU work no longer fails after 10 s while the GPU still makes progress. `GARNET_GPU_WAIT_TIMEOUT_MS` changes the limit.
-- Memory of a command buffer that timed out is now released once the GPU has finished with it.
-- Fixed slow window dragging and dropped frames around HDR video: surfaces in use no longer fall back to CPU copies when the surface cache is full.
-- A GPU write to a surface that the process may only read now fails its command buffer instead of faulting the GPU.
-- Fixed every new program losing its direct GPU queue until reboot after one program quit with long GPU work still running.
-- Compute work on large Metal buffers is faster, up to 1.7x for kernels that read memory in scattered order: these buffers now use 2 MiB pages.
-- Video memory at a GPU address that was used for system memory before gets 2 MiB pages again. It stayed on 4 KiB pages until the process ended, which made random access up to 73 % slower.
-- `GPUStartTime` now covers the whole command buffer. With a readback at the end it reported only the time of the readback.
-- Command buffers with many dispatches on the same Managed buffers are submitted faster: each buffer is checked once per batch instead of once per dispatch.
-- Fixed compute work staying at 600 MHz after the GPU had been idle for 4 seconds, up to 5x slower: the driver did not notice work sent through direct GPU queues.
-- Fixed GPU compute losing up to half of its speed while about seven or more other programs also sent small GPU jobs, and those small jobs waiting for up to 26 ms.
-- Many image filters run faster, up to 1.6x: kernels whose result does not depend on the threadgroup size now use one that suits the GPU. `GARNET_THREADGROUP_SHAPE=0` keeps the size that the program chose.
-- Shaders with many dependent integer operations run faster, up to 1.5x in a multiply-only test: the compiler placed one of its timing hints on the wrong instruction.
-- Power: Lower the WindowServer idle-DPM animation threshold from 24 to 18 submits per 250 ms so interactive 60 Hz desktop animations wake and hold full clocks faster without disturbing 30 FPS idle power savings, and lift the idle clock limit directly once sustained GFX user-queue work is confirmed across two checks instead of waiting on the stale idle activity probe.
-- Metal: Reduce desktop compositor lock contention and per-frame CPU overhead by destroying recycled BOs outside `PureVramRecyclePool::mu_` with a 15 s idle reap window, running selector-60 `IOSurface` sync/publish ioctls outside `runnerMutex` via a teardown-safe device session reference, configuring `ioAccelVramCache` once per device, deduplicating coalesced render `retained_objects` and read-only `ioaccel_vram` `SYNC_SEED` calls, and clearing retired cross-engine queue timeline watermarks from the lock-free RO timeline page so queues return to Same-VMID UMQ.
-- Added OverDrive V2 undervolt-only GFX VF tuning (clamped to `-120 mV..0 mV` within board limits), GFXCLK offset, soft GFXCLK bounds preserved across idle transitions, Smart Busy Boost gating, and dual anti-brick rollback (two unclean boots or GPU reset reverts to stock; `garnet-od=0` kill-switch).
-- Added an unprivileged read-only telemetry user client (`'GRTM'`), versioned `libgarnetctl` C ABI + `SMAppService` privileged XPC helper daemon, a hideable menu bar HUD with foreground-app SMU profile switching, `garnet://` URL routing, `garnetctl telemetry --json`, and a per-app `GARNET_MPS_FP32_MODE=exact` toggle.
-- Added unprivileged read-only per-queue MES UMQ snapshot diagnostics (`kGarnetUcGetUmqSnapshot = 30`, `RDNA4_UC_ABI_MINOR = 2`, `'GRTM'` allowlist) exposed via `garnettest umqstat` and `garnetctl umq-status [--json]`.
-- Tracked per-buffer GPU dirty ranges for Managed `synchronizeResource:` readbacks (failing closed to full readback for render, indirect, pointer/heap, texture-view, and unknown-write paths) and fused `<= 2 MiB` Managed dual-copy uploads/readbacks inline into adjacent Compute UMQ command buffers (honoring `GARNET_NATIVE_COMPUTE_BLIT=0` and explicit threshold overrides).
-- Migrated unexposed `>= 64 KiB` `MTLStorageModeShared` VRAM readback destinations (from Private/Managed/Texture blits) to `HOST_CACHED` GTT before their CPU pointer or GPU address is ever exposed (`GARNET_SHARED_READBACK_GTT=0` disables).
-- Fixed the CPU reading old data from a Managed buffer when another command queue had committed a synchronize that was still waiting for an event.
-- Window animations use less CPU: WindowServer no longer allocates and frees several megabytes for each render pass once a frame has more than 32 of them.
-- Window animations send about a third as many GPU submissions: WindowServer now joins render passes that draw into the same private texture again.
-- Restoring windows after Show Desktop is somewhat smoother, about 80 instead of 73 frames per second with many windows at 5K and 160 Hz: WindowServer no longer blocks on long chains of GPU work, and submits on a second thread where no other program can notice.
-- Fixed shaders that read the color already on screen (framebuffer fetch) getting old pixels when the pass before had just drawn there.
-- WindowServer reuses the memory of its compressed layer textures instead of allocating it in the kernel in every animation frame.
-- Fixed render passes that write memory from a pixel shader, or read textures through a heap or argument buffer, possibly running before the pass they depend on had finished.
-- Closing Show Desktop runs smoother on a 5K display, about 74 instead of 58 frames per second: WindowServer submits its work without changing threads, and copies, clears and frees less for each pass.
-- Fixed a texture made from a buffer with unaligned rows losing what the GPU wrote to it when a later pass of the same command buffer read it. Each such read also stalled for 0.2 seconds.
-- Creating a Private buffer while the GPU is busy no longer waits for the GPU. It took about 6 ms and held up every other thread of the program that used Metal; now it takes a few microseconds.
-- `garnetctl telemetry` reports video memory again instead of 0.
-- `garnet-shader-prewarm` now works when the installer runs it as root, and writes its cache.
-- Wired `garnet-shader-prewarm` end-to-end into payload packaging, CA signing, signature verification, `Garnet.app` installation, and uninstall cleanup.
-- Fixed a Blender compute compiler hang caused by a self-cycle in `opt_phi_web_single_val`.
-- Switched the pure-native compiler dependency to `MarklarLabs/NativeMetal-AMD` (`nm::air`).
-- Split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD macOS x86_64 CPUs and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.
-- Rendering with much overdraw is faster at high resolutions, by up to half in a stencil test at 5K: Metal now uses the primitive binning hardware of the GPU. `GARNET_NATIVE_HW_BINNING=0` turns it off.
+### Upgrade notes
+- Install the user-space payload and kexts together, update OpenCore `EFI/OC/Kexts/`, and reboot. `'GRNT'` ABI remains `2.2`, `metal_ops` is ABI `7`, `display_ops` is ABI `3`, bundle build is `40000`, and Apple kext version is `0.4.0d220`.
+- `GarnetMetal.bundle` no longer embeds `libvulkan_radeon.dylib` or `libgarnet_m2vrt.dylib`. Standalone RADV installs to `/Library/GPUBundles/GarnetVulkan.bundle` so sandboxed processes (including Safari's `WebKit.GPU`) can load it for hardware video decode.
+- Both installers place CA-signed `garnet-shader-prewarm` in `/Library/Application Support/Garnet/native/` and `clspv` in `/Library/Application Support/Garnet/bin/`, and verify detached `optional/GarnetRecover.efi.p7s` CMS signatures when Root CA pinning is active.
+- Pure-native background `.metallib` pretranslation remains opt-in (`GARNET_NATIVE_PRETRANSLATE=1`) in `0.4.0-alpha` until compiler execution is decoupled from `runnerMutex`.
+
+### Added
+- **Pure-native Metal compiler and runtime (`GarnetMetal.bundle`)**
+  - Direct `AIR -> NIR -> ACO -> PM4` pipeline via `MarklarLabs/NativeMetal-AMD` (`nm::air`) over MES 12.1 user-mode queues (UMQ) and SDMA 7.0: Metal 2/3/4 compute and 3D rendering, hardware ray tracing (BVH8, curves, motion), mesh/object shaders, tessellation, tile shaders, dynamic libraries, visible function tables, ICBs, `GRBA` v3 disk shader cache + root-safe `garnet-shader-prewarm`, MetalFX / FidelityFX FSR 3 (`GMNIRB1`), XR10 (`w30r`) / HDR, and offline `GMNIRB1` AI/WMMA kernels (FP8 E4M3 `102.15 TFLOP/s`, FP8 E5M2 `101.58 TFLOP/s`, UINT8 `99.02 TOPS`, FP16 `31.90 TFLOP/s` FP32-acc on RX 9060 XT).
+- **OverDrive V2, telemetry, and `Garnet.app` controls**
+  - Added OverDrive V2 undervolt-only GFX VF tuning (clamped to `-120 mV..0 mV` within board limits), GFXCLK offset, soft GFXCLK bounds preserved across idle transitions, Smart Busy Boost gating, and dual anti-brick rollback (two unclean boots or GPU reset reverts to stock; `garnet-od=0` kill-switch).
+  - Added an unprivileged read-only telemetry user client (`'GRTM'`), versioned `libgarnetctl` C ABI + `SMAppService` privileged XPC helper daemon, a hideable menu bar HUD with foreground-app SMU profile switching, `garnet://` URL routing, `garnetctl telemetry --json`, and a per-app `GARNET_MPS_FP32_MODE=exact` toggle.
+  - Added unprivileged read-only per-queue MES UMQ snapshot diagnostics (`kGarnetUcGetUmqSnapshot = 30`, `RDNA4_UC_ABI_MINOR = 2`, `'GRTM'` allowlist) exposed via `garnettest umqstat` and `garnetctl umq-status [--json]`, plus per-kernel GPU execution timing.
+- **Packaging, signing, and dependency tooling**
+  - Wired `garnet-shader-prewarm` end-to-end into payload packaging, CA signing, signature verification, `Garnet.app` installation, and uninstall cleanup.
+  - Added detached CMS `GarnetRecover.efi.p7s` signing/verification under Root CA builds and `NativeMetal-AMD` fetching in `tools/rdna4/fetch-deps.sh`.
+
+### Changed
+- **Compute, memory, and compiler performance**
+  - Mapped large Metal buffers with 2 MiB GPUVM pages (up to 1.7x faster scattered memory reads) and restored 2 MiB pages at GPU virtual addresses previously used for 4 KiB system-memory mappings (recovering up to 73% random-access loss).
+  - Selected GPU-friendly threadgroup shapes automatically for kernels whose output does not depend on threadgroup dimensions (up to 1.6x faster image filters; `GARNET_THREADGROUP_SHAPE=0` disables).
+  - Ran Managed buffer uploads/readbacks inline inside command buffers, tracked per-buffer GPU dirty ranges for Managed `synchronizeResource:` readbacks (failing closed to full readback on render/indirect/pointer/heap/texture-view/unknown writes), fused `<= 2 MiB` Managed dual-copy transfers into adjacent Compute UMQ command buffers (`GARNET_NATIVE_COMPUTE_BLIT=0` disables), and checked each Managed buffer once per batch instead of once per dispatch.
+  - Migrated unexposed `>= 64 KiB` `MTLStorageModeShared` VRAM readback targets to `HOST_CACHED` GTT before exposing CPU or GPU pointers (`GARNET_SHARED_READBACK_GTT=0` disables).
+  - Cleared recycled Private buffers asynchronously (reducing busy-GPU Private buffer allocation from ~6 ms to microseconds), split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD x86_64 CPUs, and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.
+  - Enabled GFX12 hardware primitive binning by default (up to 2x faster high-overdraw 5K rendering; `GARNET_NATIVE_HW_BINNING=0` disables).
+- **WindowServer smoothness, scheduling, and power**
+  - Lowered the WindowServer idle-DPM animation threshold (`24 -> 18` submits per 250 ms) and lifted the idle clock cap directly once sustained GFX user-queue work is confirmed across two checks.
+  - Reduced compositor lock contention and per-frame CPU work: destroyed recycled BOs outside `PureVramRecyclePool::mu_` (15 s idle reap), moved selector-60 `IOSurface` sync/publish ioctls outside `runnerMutex`, merged repeated private-target render passes (~1/3 fewer GPU submissions), recycled encoder pools (>32 passes) and binding slots, reused compressed layer textures, cleared only used stage-table slots, and kept WindowServer's main thread out of submissions (improving 5K 160 Hz Show Desktop restore smoothness from ~58–73 FPS to ~74–80 FPS).
+  - Shortened MES user-queue gang quantum and kept background fence polls short with kqueue critical timers so multi-process contention no longer halves compute throughput or adds ~26 ms latency to small jobs.
+- **Standalone Vulkan**
+  - Moved the shared RADV library (`libvulkan_radeon.dylib`) to `/Library/GPUBundles/GarnetVulkan.bundle`.
+
+### Fixed
+- **Compiler (`MarklarLabs/NativeMetal-AMD` and Mesa)**
+  - Fixed a Blender compute shader infinite hang caused by a non-strict block dominance self-cycle in `opt_phi_web_single_val`.
+  - Fixed GFX12 `s_delay_alu` merging across `s_wait_alu` (up to 1.5x faster dependent integer kernels) and preserved ray-query scratch lowering across `nir_shader_gather_info`.
+- **Metal runtime and synchronization**
+  - Fixed two command queues racing on a shared Managed buffer upload or reading stale data after another queue committed a synchronize waiting on an event; preserved `-enqueue` execution order across threads.
+  - Fixed framebuffer-fetch passes reading stale pixels, pixel-shader memory writes and heap/argument-buffer texture hazards, and textures over unaligned buffer rows losing GPU writes and stalling 0.2 s.
+  - Fixed `GPUStartTime` covering the whole command buffer instead of only the trailing readback.
+  - Stopped long GPU work from failing at 10 s while making progress (`GARNET_GPU_WAIT_TIMEOUT_MS`), deferred freeing timed-out command buffer memory until GPU completion, failed closed on GPU writes to read-only surfaces, and prevented active surfaces from falling back to CPU copies when the surface cache is full.
+- **Kernel, SDMA, UMQ, video, and tools**
+  - Enabled SDMA completion interrupts and idle SDMA queue migration on Navi 44 so long chains of large copies and multi-process workloads no longer stall or drop SDMA queues.
+  - Stopped processes exiting with in-flight GPU work from leaking direct GPU queues until reboot, and fixed compute staying stuck at 600 MHz after 4 s of idle time.
+  - Started the JPEG 5.0 engine with the right hardware registers.
+  - Fixed `garnetctl telemetry` reporting 0 VRAM (requesting all 6 scalars and clamping `free_bytes` to `total_bytes`) and fixed `garnet-shader-prewarm` writing its shared cache when invoked as root.
+
+### Known limitations and unverified scope
+- `0.4.0-alpha` is an early `cutting-edge` pre-release; keep a working USB recovery drive, an untouched OpenCore `config.plist` backup, and `GarnetRecover.efi` installed before testing.
+- Full SIP (`0x00000000`) clean-install sign-off on the CA-signed `0.4.0-alpha` DMG, live Navi 48 (RX 9070 XT / RX 9070 / RX 9070 GRE) hardware verification, live OpenCL 1.2 hardware suite execution, bare-metal Intel VT-d (`AppleVTD`), live monitor HDCP encryption, DP 2.x UHBR MST, and passive DP++ / HDMI TMDS YCbCr 4:2:0 remain pending.
+- Pure-native background `.metallib` pretranslation (`GARNET_NATIVE_PRETRANSLATE=1`) remains opt-in pending lock-free compiler decoupling.
+- Live hot-unplugging of a secondary DisplayPort display while the primary HDMI display switches back from 60 Hz to 120 Hz can still trigger PCIe link-loss on RX 9060 XT.
 
 ## [0.3.2] - 2026-12-29
 
