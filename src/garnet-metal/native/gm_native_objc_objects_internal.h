@@ -98,6 +98,8 @@ struct ComputeDispatchItem {
     uint32_t imageblockSize[2] = {0u, 0u}; /* 0 = the threadgroup size */
     uint32_t imageblockBase = 0u;
     ManagedCopyKind managedCopy = ManagedCopyKind::None;
+    bool managedCopyLast = true;
+    bool exactWriteRanges = false;
     GarnetNativeBuffer *managedBuf = nil;
 };
 
@@ -121,6 +123,7 @@ struct BlitCopyItem {
     bool sparse = false;
     /* srcBuf and dstBuf are the same buffer; a readback gets its addresses at submit. */
     ManagedCopyKind managedCopy = ManagedCopyKind::None;
+    bool managedCopyLast = true;
 };
 
 struct BlitFillItem {
@@ -249,8 +252,11 @@ struct ManagedUploadGpuWait {
                              gpuWait:(gm::native::mtl::ManagedUploadGpuWait * _Nullable)gpuWait
                            timeoutNS:(uint64_t)timeoutNS
                                error:(NSError * _Nullable * _Nullable)error;
-/* Fills in the copy back to the CPU side. NO when the GPU has not written the buffer. */
-- (BOOL)gmResolveManagedReadback:(gm::native::mtl::BlitCopyItem *)item force:(BOOL)force;
+/* Emits 1..N coalesced dirty-range readback copies back to the CPU side. NO when nothing was written. */
+- (BOOL)gmResolveManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
+                           forceFull:(BOOL)forceFull
+                         extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
+                          extraCount:(uint32_t)extraCount;
 - (BOOL)gmConsumeManagedReadback;
 @end
 

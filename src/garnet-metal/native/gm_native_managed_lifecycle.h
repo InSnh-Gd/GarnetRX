@@ -119,6 +119,9 @@ struct NativeManagedBufferState {
     uint32_t gpu_read_count            = 0u;
     std::array<DirtyRange, kManagedMaxDirtyRanges> dirty_ranges = {};
     uint32_t dirty_range_count         = 0u;
+    std::array<DirtyRange, kManagedMaxDirtyRanges> gpu_dirty_ranges = {};
+    uint32_t gpu_dirty_range_count     = 0u;
+    bool     gpu_dirty_full            = false;
     bool     dual_copy_enabled         = false;
     bool     full_bar                  = false;
     bool     vram_resident             = false;
@@ -209,9 +212,27 @@ struct NativeManagedBufferState {
     /* Track GPU read heat; returns true when Small-BAR adaptive promotion should trigger. */
     bool record_gpu_read(bool has_vram_headroom);
 
+    /* Insert [offset, offset + length) into a sorted coalesced range array (clamped to logical_length). */
+    static void insert_range(std::array<DirtyRange, kManagedMaxDirtyRanges> &ranges,
+                             uint32_t &range_count,
+                             uint64_t logical_length,
+                             uint64_t offset,
+                             uint64_t length);
+
     /* Mark GPU write so synchronizeResource: triggers VRAM->GTT readback. */
+    void record_gpu_dirty_range(uint64_t offset, uint64_t length);
     void mark_gpu_written();
     bool consume_readback_needed();
+    bool consume_readback_ranges(DirtyRange *out_ranges,
+                                 uint32_t out_capacity,
+                                 uint32_t &out_count);
+    void restore_readback_ranges(const DirtyRange *ranges, uint32_t range_count);
+    bool plan_readback_ranges(bool force_full,
+                              const DirtyRange *extra_ranges,
+                              uint32_t extra_count,
+                              DirtyRange *out_ranges,
+                              uint32_t out_capacity,
+                              uint32_t &out_count) const;
 
     /* Hysteresis-guarded demotion check (ALWAYS false when BDA-pinned, even at 99% VRAM). */
     bool should_demote_vram(uint32_t vram_used_pct, bool in_demotion_wave) const;

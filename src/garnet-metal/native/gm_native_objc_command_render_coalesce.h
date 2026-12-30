@@ -279,6 +279,7 @@ inline NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineSt
                     item.bufferRanges = {range(c.srcBuf, c.srcVA, c.size, GM_NATIVE_HAZARD_ACCESS_READ),
                                          range(c.dstBuf, c.dstVA, c.size, GM_NATIVE_HAZARD_ACCESS_WRITE)};
                     item.managedCopy = c.managedCopy;
+                    item.managedCopyLast = c.managedCopyLast;
                     item.managedBuf = c.managedCopy != ManagedCopyKind::None ? c.srcBuf : nil;
                     if (c.srcBuf) item.retainedBuffers.push_back(c.srcBuf);
                     if (c.dstBuf) item.retainedBuffers.push_back(c.dstBuf);

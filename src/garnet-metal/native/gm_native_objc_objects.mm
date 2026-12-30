@@ -1642,42 +1642,51 @@ static bool probe_host_range_readonly(const void *ptr,
     }
 }
 
+- (void)gmRecordManagedGpuDirtyOffset:(uint64_t)offset length:(uint64_t)length {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    if (_managedState.dual_copy_enabled) {
+        _managedState.record_gpu_dirty_range(offset, length);
+    }
+}
+
 - (BOOL)gmSyncManagedReadbackIfNeeded:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
-    uint64_t srcBase = 0ull, dstBase = 0ull, len = 0ull;
+    gm::native::NativeManagedBufferState::DirtyRange ranges[gm::native::kManagedMaxDirtyRanges] = {};
+    uint32_t rangeCount = 0u;
+    uint64_t srcBase = 0ull, dstBase = 0ull;
     {
         std::lock_guard<std::mutex> lock(_managedMu);
-        if (!_managedState.consume_readback_needed()) {
+        if (!_managedState.consume_readback_ranges(ranges, gm::native::kManagedMaxDirtyRanges, rangeCount)) {
             return YES;
         }
         srcBase = _vramBo.gpu_va;
         dstBase = _bo.gpu_va;
-        len = _managedState.logical_length;
     }
-    if (!_core || srcBase == 0ull || dstBase == 0ull || len == 0ull) {
+    if (!_core || srcBase == 0ull || dstBase == 0ull || rangeCount == 0u) {
         std::lock_guard<std::mutex> lock(_managedMu);
-        _managedState.mark_gpu_written();
+        _managedState.restore_readback_ranges(ranges, rangeCount);
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(4, @"Managed SDMA readback invalid backing");
         }
         return NO;
     }
-    gm::native::NativeComputeRunner::NativeSdmaCopySpec cp{};
-    cp.src_va = srcBase;
-    cp.dst_va = dstBase;
-    cp.byte_count = len;
+    std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> copies;
+    copies.reserve(rangeCount);
+    for (uint32_t i = 0u; i < rangeCount; ++i) {
+        copies.push_back({srcBase + ranges[i].offset, dstBase + ranges[i].offset, ranges[i].length});
+    }
     gm::native::NativeSubmitResult sr{};
     {
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (!_core->runner || !_core->runner->is_initialized()) {
             std::lock_guard<std::mutex> lock(_managedMu);
-            _managedState.mark_gpu_written();
+            _managedState.restore_readback_ranges(ranges, rangeCount);
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(2, @"Managed SDMA readback runner unavailable");
             }
             return NO;
         }
-        sr = _core->runner->run_sdma_copies({cp});
+        sr = _core->runner->run_sdma_copies(copies);
         if (sr.ok && _core) {
             _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
             gm::native::mtl::NativeResProfileCounters::instance().managed_sync_readbacks.fetch_add(
@@ -1685,12 +1694,17 @@ static bool probe_host_range_readonly(const void *ptr,
         }
     }
     if (!sr.ok && _bo.cpu && _vramBo.cpu) {
-        gm::native::wc_bar0_read_memcpy(_bo.cpu, _vramBo.cpu, static_cast<size_t>(len));
+        for (uint32_t i = 0u; i < rangeCount; ++i) {
+            gm::native::wc_bar0_read_memcpy(
+                static_cast<uint8_t *>(_bo.cpu) + ranges[i].offset,
+                static_cast<const uint8_t *>(_vramBo.cpu) + ranges[i].offset,
+                static_cast<size_t>(ranges[i].length));
+        }
         sr.ok = true;
     }
     if (!sr.ok) {
         std::lock_guard<std::mutex> lock(_managedMu);
-        _managedState.mark_gpu_written();
+        _managedState.restore_readback_ranges(ranges, rangeCount);
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithFormat:@"Managed SDMA readback failed: %s", sr.error.c_str()]);
@@ -1730,6 +1744,7 @@ static bool probe_host_range_readonly(const void *ptr,
         item.dstVA = _vramBo.gpu_va + ranges[i].offset;
         item.size = ranges[i].length;
         item.managedCopy = gm::native::mtl::ManagedCopyKind::Upload;
+        item.managedCopyLast = (i + 1u == count);
         copies->push_back(item);
     }
     /* The CPU wrote the source and the copy writes the destination: neither may be read from a stale line. */
@@ -1808,14 +1823,29 @@ static bool probe_host_range_readonly(const void *ptr,
     return YES;
 }
 
-- (BOOL)gmResolveManagedReadback:(gm::native::mtl::BlitCopyItem *)item force:(BOOL)force {
+- (BOOL)gmResolveManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
+                           forceFull:(BOOL)forceFull
+                         extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
+                          extraCount:(uint32_t)extraCount {
     std::lock_guard<std::mutex> lock(_managedMu);
-    if (!item || !_managedState.vram_resident || _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull ||
-        (!force && !_managedState.gpu_written))
+    if (!outCopies || !_managedState.vram_resident || _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull)
         return NO;
-    item->srcVA = _vramBo.gpu_va;
-    item->dstVA = _bo.gpu_va;
-    item->size = _managedState.logical_length;
+    gm::native::NativeManagedBufferState::DirtyRange ranges[gm::native::kManagedMaxDirtyRanges] = {};
+    uint32_t count = 0u;
+    if (!_managedState.plan_readback_ranges(forceFull ? true : false, extraRanges, extraCount,
+                                            ranges, gm::native::kManagedMaxDirtyRanges, count))
+        return NO;
+    for (uint32_t i = 0u; i < count; ++i) {
+        gm::native::mtl::BlitCopyItem item;
+        item.srcBuf = self;
+        item.dstBuf = self;
+        item.srcVA = _vramBo.gpu_va + ranges[i].offset;
+        item.dstVA = _bo.gpu_va + ranges[i].offset;
+        item.size = ranges[i].length;
+        item.managedCopy = gm::native::mtl::ManagedCopyKind::Readback;
+        item.managedCopyLast = (i + 1u == count);
+        outCopies->push_back(item);
+    }
     gm::native::mtl::NativeResProfileCounters::instance().managed_gpu_readbacks.fetch_add(
         1ull, std::memory_order_relaxed);
     return YES;

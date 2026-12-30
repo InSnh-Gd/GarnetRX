@@ -2793,8 +2793,97 @@ static void test_wc_bar0_memcpy_helpers() {
     CHECK(all_ok, "WcBar0Memcpy: chunked write, wc_bar0_memcpy, and MOVNTDQA read preserve bytes and guards");
 }
 
+static void test_managed_gpu_dirty_range_readback() {
+    constexpr uint64_t kBufLen = 64ull * 1024ull * 1024ull; /* 64 MiB */
+    NativeManagedBufferState st{};
+    st.init(kBufLen, 0x1000000ull, true, true);
+    CHECK(st.attach_vram(0x2000000ull), "GpuDirtyRange: attach VRAM");
+
+    NativeManagedBufferState::DirtyRange out[kManagedMaxDirtyRanges] = {};
+    uint32_t cnt = 99u;
+
+    /* Untouched buffer emits 0 readback ranges. */
+    CHECK(!st.plan_readback_ranges(false, nullptr, 0u, out, kManagedMaxDirtyRanges, cnt) && cnt == 0u,
+          "GpuDirtyRange: untouched buffer plans 0 readback ranges");
+    CHECK(!st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) && cnt == 0u,
+          "GpuDirtyRange: untouched buffer consumes 0 readback ranges");
+
+    /* Single 4 KiB write in a 64 MiB buffer -> readback copies ONLY 4 KiB. */
+    st.record_gpu_dirty_range(16384ull, 4096ull);
+    CHECK(st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == 1u,
+          "GpuDirtyRange: single 4 KiB write stays partial");
+    CHECK(st.plan_readback_ranges(false, nullptr, 0u, out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 16384ull && out[0].length == 4096ull,
+          "GpuDirtyRange: plan returns exact 4 KiB range");
+
+    /* Disjoint + overlapping + adjacent writes coalesce cleanly in sorted order. */
+    st.record_gpu_dirty_range(32ull << 20, 4096ull);
+    st.record_gpu_dirty_range(18432ull, 4096ull); /* overlaps [16384, 20480) -> [16384, 22528) */
+    st.record_gpu_dirty_range(22528ull, 1024ull); /* adjacent -> [16384, 23552) */
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 2u &&
+              out[0].offset == 16384ull && out[0].length == 7168ull &&
+              out[1].offset == (32ull << 20) && out[1].length == 4096ull,
+          "GpuDirtyRange: overlapping/adjacent/disjoint ranges coalesce sorted and consume");
+    CHECK(!st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == 0u,
+          "GpuDirtyRange: consume clears dirty state");
+
+    /* restore_readback_ranges puts consumed ranges back (and fails closed if count > cap). */
+    st.restore_readback_ranges(out, cnt);
+    CHECK(st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == 2u,
+          "GpuDirtyRange: restore preserves exact partial ranges");
+    /* Merging with same-CB extra range in plan_readback_ranges without mutating state. */
+    const NativeManagedBufferState::DirtyRange extra{8ull << 20, 2048ull};
+    CHECK(st.plan_readback_ranges(false, &extra, 1u, out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 3u &&
+              out[0].offset == 16384ull &&
+              out[1].offset == (8ull << 20) && out[1].length == 2048ull &&
+              out[2].offset == (32ull << 20),
+          "GpuDirtyRange: plan merges prior-CB and same-CB ranges in sorted order");
+    CHECK(st.gpu_dirty_range_count == 2u, "GpuDirtyRange: plan does not mutate buffer state");
+
+    /* Overflow (> kManagedMaxDirtyRanges) coalesces nearest-gap pairs while covering all written bytes. */
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt), "GpuDirtyRange: clear before overflow test");
+    for (uint32_t i = 0u; i < kManagedMaxDirtyRanges + 4u; ++i)
+        st.record_gpu_dirty_range(static_cast<uint64_t>(i) * 65536ull, 1024ull);
+    CHECK(st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == kManagedMaxDirtyRanges,
+          "GpuDirtyRange: >16 disjoint ranges coalesce to capacity 16");
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) && cnt == kManagedMaxDirtyRanges,
+          "GpuDirtyRange: overflow-coalesced ranges consume cleanly");
+    uint64_t covered_bytes = 0ull;
+    for (uint32_t i = 0u; i < cnt; ++i) covered_bytes += out[i].length;
+    CHECK(covered_bytes < kBufLen && out[0].offset == 0ull &&
+              out[cnt - 1u].offset + out[cnt - 1u].length == (kManagedMaxDirtyRanges + 3u) * 65536ull + 1024ull,
+          "GpuDirtyRange: coalesced ranges cover full written span without full-buffer copy");
+
+    /* Fail-closed: mark_gpu_written() -> full [0, logical_length), even after partial ranges. */
+    st.record_gpu_dirty_range(4096ull, 4096ull);
+    st.mark_gpu_written();
+    CHECK(st.gpu_written && st.gpu_dirty_full && st.gpu_dirty_range_count == 0u,
+          "GpuDirtyRange: mark_gpu_written fails closed to gpu_dirty_full");
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 0ull && out[0].length == kBufLen,
+          "GpuDirtyRange: gpu_dirty_full returns full buffer range");
+
+    /* Fail-closed: OOB / overflowing GPU range or force_full -> full buffer. */
+    st.record_gpu_dirty_range(kBufLen - 16ull, 64ull);
+    CHECK(st.gpu_written && st.gpu_dirty_full, "GpuDirtyRange: OOB range fails closed to full");
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 0ull && out[0].length == kBufLen,
+          "GpuDirtyRange: OOB range consumes as full buffer");
+    CHECK(st.plan_readback_ranges(true, nullptr, 0u, out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 0ull && out[0].length == kBufLen,
+          "GpuDirtyRange: force_full plans full buffer even when gpu_written is false");
+    /* restore_readback_ranges with > kManagedMaxDirtyRanges fails closed to full. */
+    const NativeManagedBufferState::DirtyRange dummy{0ull, 64ull};
+    st.restore_readback_ranges(&dummy, kManagedMaxDirtyRanges + 1u);
+    CHECK(st.gpu_written && st.gpu_dirty_full,
+          "GpuDirtyRange: restore overflow fails closed to full buffer");
+}
+
 int main() {
     test_wc_bar0_memcpy_helpers();
+    test_managed_gpu_dirty_range_readback();
     test_managed_use_memo();
     test_enqueue_order();
     test_gpu_wait_progress();

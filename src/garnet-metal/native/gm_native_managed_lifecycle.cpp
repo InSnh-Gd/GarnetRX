@@ -13,16 +13,21 @@ namespace gm::native {
 
 namespace {
 
-void insert_dirty_range(NativeManagedBufferState &state, uint64_t offset, uint64_t length) {
-    if (length == 0ull || offset >= state.logical_length)
+void insert_dirty_range_into(std::array<NativeManagedBufferState::DirtyRange, kManagedMaxDirtyRanges> &ranges,
+                             uint32_t &range_count,
+                             uint64_t logical_length,
+                             uint64_t offset,
+                             uint64_t length) {
+    if (length == 0ull || offset >= logical_length)
         return;
-    const uint64_t clamped_len = std::min<uint64_t>(length, state.logical_length - offset);
+    const uint64_t clamped_len = std::min<uint64_t>(length, logical_length - offset);
     uint64_t end = offset + clamped_len;
     NativeManagedBufferState::DirtyRange pending[kManagedMaxDirtyRanges + 1u] = {};
     uint32_t count = 0u;
     bool inserted = false;
-    for (uint32_t i = 0u; i < state.dirty_range_count; ++i) {
-        const auto current = state.dirty_ranges[i];
+    const uint32_t existing = std::min<uint32_t>(range_count, kManagedMaxDirtyRanges);
+    for (uint32_t i = 0u; i < existing; ++i) {
+        const auto current = ranges[i];
         const uint64_t current_end = current.offset + current.length;
         if (!inserted && end < current.offset) {
             pending[count++] = {offset, end - offset};
@@ -56,9 +61,14 @@ void insert_dirty_range(NativeManagedBufferState &state, uint64_t offset, uint64
         --count;
     }
     for (uint32_t i = 0u; i < count; ++i)
-        state.dirty_ranges[i] = pending[i];
-    state.dirty_range_count = count;
-    state.has_cpu_dirty = count != 0u;
+        ranges[i] = pending[i];
+    range_count = count;
+}
+
+void insert_dirty_range(NativeManagedBufferState &state, uint64_t offset, uint64_t length) {
+    insert_dirty_range_into(state.dirty_ranges, state.dirty_range_count,
+                            state.logical_length, offset, length);
+    state.has_cpu_dirty = state.dirty_range_count != 0u;
 }
 
 } // namespace
@@ -202,16 +212,135 @@ bool NativeManagedBufferState::record_gpu_read(bool has_vram_headroom) {
            gpu_read_count >= kManagedAdaptivePromoteReads;
 }
 
+void NativeManagedBufferState::insert_range(
+    std::array<DirtyRange, kManagedMaxDirtyRanges> &ranges,
+    uint32_t &range_count,
+    uint64_t logical_length,
+    uint64_t offset,
+    uint64_t length) {
+    insert_dirty_range_into(ranges, range_count, logical_length, offset, length);
+}
+
+void NativeManagedBufferState::record_gpu_dirty_range(uint64_t offset, uint64_t length) {
+    if (length == 0ull || logical_length == 0ull)
+        return;
+    gpu_written = true;
+    if (gpu_dirty_full)
+        return;
+    if (offset >= logical_length || length > logical_length - offset ||
+        (offset == 0ull && length == logical_length)) {
+        gpu_dirty_full = true;
+        gpu_dirty_range_count = 0u;
+        return;
+    }
+    insert_dirty_range_into(gpu_dirty_ranges, gpu_dirty_range_count, logical_length, offset, length);
+    if (gpu_dirty_range_count == 1u &&
+        gpu_dirty_ranges[0].offset == 0ull &&
+        gpu_dirty_ranges[0].length == logical_length) {
+        gpu_dirty_full = true;
+        gpu_dirty_range_count = 0u;
+    }
+}
+
 void NativeManagedBufferState::mark_gpu_written() {
     gpu_written = true;
+    gpu_dirty_full = true;
+    gpu_dirty_range_count = 0u;
 }
 
 bool NativeManagedBufferState::consume_readback_needed() {
-    if (!vram_resident || !gpu_written) {
+    const bool needed = vram_resident && gpu_written;
+    gpu_written = false;
+    gpu_dirty_full = false;
+    gpu_dirty_range_count = 0u;
+    return needed;
+}
+
+bool NativeManagedBufferState::consume_readback_ranges(DirtyRange *out_ranges,
+                                                       uint32_t out_capacity,
+                                                       uint32_t &out_count) {
+    out_count = 0u;
+    if (!vram_resident || !gpu_written || logical_length == 0ull) {
         gpu_written = false;
+        gpu_dirty_full = false;
+        gpu_dirty_range_count = 0u;
         return false;
     }
+    if (!out_ranges || out_capacity == 0u)
+        return false;
+    if (gpu_dirty_full || gpu_dirty_range_count == 0u || gpu_dirty_range_count > out_capacity) {
+        out_ranges[0] = {0ull, logical_length};
+        out_count = 1u;
+    } else {
+        for (uint32_t i = 0u; i < gpu_dirty_range_count; ++i)
+            out_ranges[i] = gpu_dirty_ranges[i];
+        out_count = gpu_dirty_range_count;
+    }
     gpu_written = false;
+    gpu_dirty_full = false;
+    gpu_dirty_range_count = 0u;
+    return out_count != 0u;
+}
+
+void NativeManagedBufferState::restore_readback_ranges(const DirtyRange *ranges, uint32_t range_count) {
+    if (!ranges || range_count == 0u)
+        return;
+    if (range_count > kManagedMaxDirtyRanges) {
+        mark_gpu_written();
+        return;
+    }
+    for (uint32_t i = 0u; i < range_count; ++i)
+        record_gpu_dirty_range(ranges[i].offset, ranges[i].length);
+}
+
+bool NativeManagedBufferState::plan_readback_ranges(bool force_full,
+                                                    const DirtyRange *extra_ranges,
+                                                    uint32_t extra_count,
+                                                    DirtyRange *out_ranges,
+                                                    uint32_t out_capacity,
+                                                    uint32_t &out_count) const {
+    out_count = 0u;
+    if (!vram_resident || logical_length == 0ull || !out_ranges || out_capacity == 0u)
+        return false;
+    const bool has_extra = (extra_ranges != nullptr && extra_count > 0u);
+    if (!force_full && !gpu_written && !has_extra)
+        return false;
+    if (force_full || gpu_dirty_full || (gpu_written && gpu_dirty_range_count == 0u)) {
+        out_ranges[0] = {0ull, logical_length};
+        out_count = 1u;
+        return true;
+    }
+    std::array<DirtyRange, kManagedMaxDirtyRanges> merged = {};
+    uint32_t count = 0u;
+    if (gpu_written) {
+        count = std::min<uint32_t>(gpu_dirty_range_count, kManagedMaxDirtyRanges);
+        for (uint32_t i = 0u; i < count; ++i)
+            merged[i] = gpu_dirty_ranges[i];
+    }
+    if (has_extra) {
+        for (uint32_t i = 0u; i < extra_count; ++i) {
+            const uint64_t off = extra_ranges[i].offset;
+            const uint64_t len = extra_ranges[i].length;
+            if (len == 0ull) continue;
+            if (off >= logical_length || len > logical_length - off ||
+                (off == 0ull && len == logical_length)) {
+                out_ranges[0] = {0ull, logical_length};
+                out_count = 1u;
+                return true;
+            }
+            insert_dirty_range_into(merged, count, logical_length, off, len);
+        }
+    }
+    if (count == 0u)
+        return false;
+    if (count > out_capacity) {
+        out_ranges[0] = {0ull, logical_length};
+        out_count = 1u;
+        return true;
+    }
+    for (uint32_t i = 0u; i < count; ++i)
+        out_ranges[i] = merged[i];
+    out_count = count;
     return true;
 }
 
@@ -238,6 +367,8 @@ bool NativeManagedBufferState::demote_vram() {
     vram_resident = false;
     vram_gpu_va = 0ull;
     gpu_written = false;
+    gpu_dirty_full = false;
+    gpu_dirty_range_count = 0u;
     return true;
 }
 

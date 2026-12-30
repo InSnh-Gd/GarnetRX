@@ -58,8 +58,9 @@ static bool linear_memory(GarnetNativeTexture *tex, NSUInteger level, NSUInteger
 
 static void append_image_copy(GarnetNativeCommandBuffer *cmd, const CopyEnd &src, const CopyEnd &dst,
                               const copy::Extent &extent, uint32_t bpe, GarnetNativeTexture *syncDst,
-                              const std::vector<id> &used) {
-    if (NSError *failure = append_image_copy_dispatch(cmd, src, dst, extent, bpe, syncDst, used))
+                              const std::vector<id> &used,
+                              const gm_native_bo_access_t * _Nullable bufAccess = nullptr) {
+    if (NSError *failure = append_image_copy_dispatch(cmd, src, dst, extent, bpe, syncDst, used, bufAccess))
         [cmd gmRecordEncodeError:failure];
 }
 
@@ -122,7 +123,11 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
     const uint32_t x = static_cast<uint32_t>(origin.x) / td.blk_w;
     const uint32_t y = static_cast<uint32_t>(origin.y) / td.blk_h;
     const uint32_t z = static_cast<uint32_t>(origin.z);
-    const copy::MemRegion memory{[buf gmBaseGpuVA] + v.buf_start_offset, v.buf_row_stride, v.buf_img_stride};
+    const uint64_t bufBaseVA = [buf gmBaseGpuVA];
+    const copy::MemRegion memory{bufBaseVA + v.buf_start_offset, v.buf_row_stride, v.buf_img_stride};
+    const gm_native_bo_access_t bufAccess{
+        bufBaseVA, v.buf_start_offset, v.min_buf_bytes,
+        upload ? GM_NATIVE_HAZARD_ACCESS_READ : GM_NATIVE_HAZARD_ACCESS_WRITE};
 
     CopyEnd linear;
     linear.mem = memory;
@@ -133,7 +138,7 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
             return;
         }
         append_image_copy(cmdBuf, upload ? linear : texels, upload ? texels : linear, extent, td.bpe, syncDst,
-                          {buf, tex});
+                          {buf, tex}, &bufAccess);
         return;
     }
     CopyEnd image;
@@ -144,7 +149,7 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
     image.y = y;
     image.z = z;
     append_image_copy(cmdBuf, upload ? linear : image, upload ? image : linear, extent, td.bpe, syncDst,
-                      {buf, tex});
+                      {buf, tex}, &bufAccess);
 }
 
 } // namespace
