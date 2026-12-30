@@ -8833,6 +8833,17 @@ struct GarnetCoreTestsRunner {
         try Data("#!/bin/sh\necho \"ran $0 [$1] [$2]\"\nexit 7\n".utf8).write(to: cli)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         let digest = try PayloadVerifier.sha256Hex(fileURL: cli)
+        let cmd = ElevatedCLI.shellCommand(
+            cliPath: cli.path, expectedSHA256: digest,
+            arguments: ["it's", "$(echo no)"], stagingParent: staging.path)
+        let cpRange = cmd.range(of: "cp ")
+        let xattrRange = cmd.range(of: "xattr -d com.apple.quarantine \"$d/garnetctl\" 2>/dev/null || true")
+        let chmodRange = cmd.range(of: "chmod 500 \"$d/garnetctl\"")
+        check("elevated CLI strips com.apple.quarantine between cp and chmod 500",
+              cpRange != nil && xattrRange != nil && chmodRange != nil
+              && cpRange!.upperBound < xattrRange!.lowerBound
+              && xattrRange!.upperBound < chmodRange!.lowerBound)
+
         func run(_ expected: String) -> CommandResult {
             ProcessCommandRunner().run("/bin/sh", arguments: ["-c", ElevatedCLI.shellCommand(
                 cliPath: cli.path, expectedSHA256: expected,
@@ -8844,6 +8855,19 @@ struct GarnetCoreTestsRunner {
         check("elevated CLI runs a private copy with its arguments intact and removes it",
               ok.exitCode == 7 && ok.stdout.contains("ran \(staging.path)/garnetctl.")
               && ok.stdout.contains("[it's] [$(echo no)]") && leftovers() == 0)
+
+        if fm.isExecutableFile(atPath: "/usr/bin/xattr") {
+            let qCli = dir.appendingPathComponent("garnetctl-quarantined")
+            try Data("#!/bin/sh\nif /usr/bin/xattr -p com.apple.quarantine \"$0\" >/dev/null 2>&1; then echo STILL_QUARANTINED; exit 9; fi\necho CLEAN_COPY\n".utf8).write(to: qCli)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: qCli.path)
+            _ = ProcessCommandRunner().run("/usr/bin/xattr", arguments: ["-w", "com.apple.quarantine", "0081;00000000;Safari;", qCli.path])
+            let qDigest = try PayloadVerifier.sha256Hex(fileURL: qCli)
+            let qRes = ProcessCommandRunner().run("/bin/sh", arguments: ["-c", ElevatedCLI.shellCommand(
+                cliPath: qCli.path, expectedSHA256: qDigest,
+                arguments: [], stagingParent: staging.path)])
+            check("elevated CLI removes com.apple.quarantine from the staged root copy",
+                  qRes.exitCode == 0 && qRes.stdout.contains("CLEAN_COPY") && !qRes.stdout.contains("STILL_QUARANTINED") && leftovers() == 0)
+        }
 
         try Data("#!/bin/sh\necho swapped\n".utf8).write(to: cli)
         let swapped = run(digest)

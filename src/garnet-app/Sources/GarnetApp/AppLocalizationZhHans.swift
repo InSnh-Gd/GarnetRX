@@ -895,6 +895,21 @@ extension L10nKey {
         case .techGroupDisplay: return "显示与传感器"
         case .techGroupVideo: return "Vulkan 与视频"
         case .techGroupSecurity: return "安全与恢复"
+        case .msgAdminAuthCancelled: return "已取消管理员授权。"
+        case .msgInstallPreviewing: return "正在预览安装变更…"
+        case .msgInstallingDriver: return "正在安装驱动，请稍候…"
+        case .msgInstallPreviewDone: return "预览完成，可查看操作日志。"
+        case .msgInstallComplete: return "安装完成，请重启 Mac 以生效。"
+        case .instInstallFailedTitle: return "安装失败"
+        case .msgUninstallPreviewing: return "正在预览卸载变更…"
+        case .msgUninstallingDriver: return "正在卸载 Garnet，请稍候…"
+        case .msgUninstallPreviewDone: return "卸载预览完成，可查看操作日志。"
+        case .msgUninstallComplete: return "卸载完成，请重启 Mac 以完成清理。"
+        case .instUninstallFailedTitle: return "卸载失败"
+        case .msgRebuildAuxPreviewing: return "正在预览 AuxKC 重建…"
+        case .msgRebuildingAux: return "正在重建 AuxKC，请稍候…"
+        case .msgRebuildAuxPreviewDone: return "AuxKC 重建预览完成，可查看操作日志。"
+        case .msgRebuildAuxComplete: return "AuxKC 重建完成，请重启 Mac 以生效。"
         }
     }
 }

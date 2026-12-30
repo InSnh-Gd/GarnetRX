@@ -335,7 +335,33 @@ struct InstallView: View {
                 relockFullSIPCard
             }
 
+            if model.installActionFailed && !model.installActionMessage.isEmpty {
+                GarnetCallout(
+                    kind: .blocking,
+                    title: L10n.text(.instInstallFailedTitle, lang),
+                    message: model.installActionMessage
+                ) {
+                    Button(L10n.text(.instShowActivityLog, lang)) {
+                        showActivityLog = true
+                    }
+                    .controlSize(.small)
+                }
+            }
+
             HStack(spacing: 10) {
+                if !model.installActionFailed {
+                    if model.installActionCancelled && !model.installActionMessage.isEmpty && !model.isInstalling {
+                        Label(model.installActionMessage, systemImage: "info.circle")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        StatusMessage(
+                            text: model.installActionMessage,
+                            failed: false,
+                            inProgress: model.isInstalling
+                        )
+                    }
+                }
                 Spacer()
                 Button {
                     model.runInstall(dryRun: true)
@@ -412,7 +438,33 @@ struct InstallView: View {
                 bootKCSIPMaintenanceCard
             }
 
+            if model.uninstallActionFailed && !model.uninstallActionMessage.isEmpty {
+                GarnetCallout(
+                    kind: .blocking,
+                    title: L10n.text(.instUninstallFailedTitle, lang),
+                    message: model.uninstallActionMessage
+                ) {
+                    Button(L10n.text(.instShowActivityLog, lang)) {
+                        showActivityLog = true
+                    }
+                    .controlSize(.small)
+                }
+            }
+
             HStack(spacing: 10) {
+                if !model.uninstallActionFailed {
+                    if model.uninstallActionCancelled && !model.uninstallActionMessage.isEmpty && !model.isUninstalling {
+                        Label(model.uninstallActionMessage, systemImage: "info.circle")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        StatusMessage(
+                            text: model.uninstallActionMessage,
+                            failed: false,
+                            inProgress: model.isUninstalling
+                        )
+                    }
+                }
                 Spacer()
                 Button(L10n.text(.instPreviewUninstall, lang)) {
                     model.runUninstall(dryRun: true)
