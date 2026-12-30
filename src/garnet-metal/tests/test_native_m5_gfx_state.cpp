@@ -1013,14 +1013,6 @@ static int test_host_texture_prefer_tiled_and_dcc_policy() {
 int test_orphan_vertex_layout_acceptance() {
     ++g_tests_run;
     std::string err;
-    /* Blender polyline pattern: non-zero layouts[0].stride with 0 active vertex attributes. */
-    uint32_t empty_attribs[4] = {0u, 0u, 0u, 0u};
-    uint32_t active = 99u;
-    CHECK(validate_vertex_descriptor_inputs(0x1u, empty_attribs, 4u, active, err) == MtlStatus::Ok);
-    CHECK(active == 0u);
-    CHECK(validate_vertex_descriptor_inputs(0x1u, nullptr, 0u, active, err) == MtlStatus::Ok);
-    CHECK(active == 0u);
-
     /* Render pipeline descriptor with no stage_in attributes remains valid. */
     RenderPipelineDescInput rpd{};
     rpd.has_vertex_function = true;
@@ -1031,13 +1023,6 @@ int test_orphan_vertex_layout_acceptance() {
     rpd.colors[0].pixel_format = 80u; /* BGRA8Unorm */
     gm_native_gfx_blend_state_t blends[kGfx12MaxColorTargets] = {};
     CHECK(validate_render_pipeline_desc(rpd, blends, err) == MtlStatus::Ok);
-
-    /* Valid active attribute (MTLVertexFormatFloat3 = 30) succeeds; unknown format fails closed. */
-    uint32_t valid_attribs[2] = {30u, 0u};
-    CHECK(validate_vertex_descriptor_inputs(0x1u, valid_attribs, 2u, active, err) == MtlStatus::Ok);
-    CHECK(active == 1u);
-    uint32_t bad_attribs[1] = {99999u};
-    CHECK(validate_vertex_descriptor_inputs(0x1u, bad_attribs, 1u, active, err) == MtlStatus::Unsupported);
     return 0;
 }
 

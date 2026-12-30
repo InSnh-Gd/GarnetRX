@@ -147,32 +147,6 @@ const MtlVertexFormatTraits *lookup_mtl_vertex_format(uint32_t mtl_vertex_format
 /* Returns NmVertexFormat numeric value (0 = NM_VTX_FMT_INVALID). */
 uint8_t mtl_vertex_format_to_gm_vtx_fmt(uint32_t mtl_vertex_format);
 
-/* Validate MTLVertexDescriptor inputs: orphan layouts (non-zero stride with 0
- * active attributes, e.g. procedural/polyline vertex shaders) are valid; any
- * active attribute must map to a supported NmVertexFormat. */
-inline MtlStatus validate_vertex_descriptor_inputs(uint32_t layout_stride_mask,
-                                                   const uint32_t *attrib_mtl_formats,
-                                                   uint32_t attrib_count,
-                                                   uint32_t &out_active_attribs,
-                                                   std::string &out_error) {
-    (void)layout_stride_mask;
-    out_active_attribs = 0u;
-    if (attrib_count > kGfx12MaxVertexAttribs) {
-        out_error = "vertex attribute count exceeds GFX12 limit";
-        return MtlStatus::InvalidArgument;
-    }
-    for (uint32_t i = 0u; i < attrib_count; ++i) {
-        const uint32_t fmt = attrib_mtl_formats ? attrib_mtl_formats[i] : 0u;
-        if (fmt == 0u) continue; /* MTLVertexFormatInvalid = inactive slot */
-        if (mtl_vertex_format_to_gm_vtx_fmt(fmt) == 0u) {
-            out_error = "unsupported MTLVertexFormat in vertex descriptor";
-            return MtlStatus::Unsupported;
-        }
-        ++out_active_attribs;
-    }
-    return MtlStatus::Ok;
-}
-
 /* ---- Pixel format metadata (no Mesa header dependency) ---- */
 struct MtlFormatTraits {
     uint32_t mtl_format    = 0u;
