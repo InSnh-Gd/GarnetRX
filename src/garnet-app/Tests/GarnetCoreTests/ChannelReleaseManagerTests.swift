@@ -343,7 +343,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     check("GitHub release feed parses v0.3.2b3 compact beta tags cleanly",
           bestBetaTag.tagName == "v0.3.2b3"
           && bestBetaTag.descriptor.version == v032b3
-          && bestBetaTag.descriptor.channel == .cuttingEdge)
+          && bestBetaTag.descriptor.channel == .beta)
 
     // Downgrade warning behavior for 0.3.2b2 / 0.3.2b3 <-> 0.3.2 using beta/stable manifests.
     let dgSysRoot = workDir.appendingPathComponent("downgrade-sysroot")

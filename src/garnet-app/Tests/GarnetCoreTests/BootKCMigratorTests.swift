@@ -954,7 +954,10 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
         && !fm.fileExists(atPath: rootPinEFIRoot.appendingPathComponent("Kexts/AMFIAnchor.kext").path)
 
     // Valid injector + passing signer chain (same Root CA as 0.3.2b3 -> 0.3.2 upgrade) -> succeeds and verifies all staged BootKC kexts!
+    try Data("synthetic-recover-p7s".utf8)
+        .write(to: rootPinPayload.appendingPathComponent("optional/GarnetRecover.efi.p7s"))
     let bootKCRecorder = BootKCRootPinRecorder()
+    var verifiedRecoverEFI = false
     let stagedPinned = try BootKCMigrationRunner.stageBootKC(
         configURL: rootPinConfig,
         payloadURL: rootPinPayload,
@@ -967,6 +970,9 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
         signerChainVerifier: { url, _ in
             bootKCRecorder.names.append(url.lastPathComponent)
         },
+        recoverEFISignerVerifier: { _, _, _ in
+            verifiedRecoverEFI = true
+        },
         env: rootPinEnv
     )
     let verifiedNames = bootKCRecorder.names
@@ -977,6 +983,7 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
           && rejectedBadAMFISigner
           && nothingCopiedBeforePass
           && stagedPinned.executed
+          && verifiedRecoverEFI
           && verifiedNames.contains("GarnetPCIBarCompat.kext")
           && verifiedNames.contains("Garnet.kext")
           && verifiedNames.contains("GarnetAccel.kext")
