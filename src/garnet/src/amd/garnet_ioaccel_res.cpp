@@ -6248,9 +6248,17 @@ void flush_recycle_pool_pressure_locked(uint64_t *outWaitGfx, uint64_t *outWaitK
     if (outWaitKcq) *outWaitKcq = waitKcq;
 }
 
-void flush_recycle_pool_pid(int32_t pid) {
-    if (pid <= 0 || !gVramPoolLock) return;
-    PurePooledVram flushed[kVramRecyclePoolCap] {};
+namespace {
+struct DeferredPooledReclaim {
+    VRAMAllocation vram {};
+    uint64_t       retireGfxSeq { 0ull };
+    uint64_t       retireKcqSeq { 0ull };
+    bool           vis { false };
+};
+
+void flush_recycle_pool_impl(int32_t pid, bool matchAll) {
+    if ((!matchAll && pid <= 0) || !gVramPoolLock) return;
+    DeferredPooledReclaim deferred[kVramRecyclePoolCap] {};
     uint32_t nDefer = 0u;
     {
         ScopedLock vp(gVramPoolLock);
@@ -6258,50 +6266,46 @@ void flush_recycle_pool_pid(int32_t pid) {
             gRecyclePool.discard_on_hang();
             return;
         }
-        const uint32_t n = gRecyclePool.flush_pid(pid, flushed, kVramRecyclePoolCap);
         const uint64_t gfxR = gfx_seq_read();
         const uint64_t kcqR = kcq_seq_read();
         bool freedAny = false;
-        for (uint32_t i = 0u; i < n; ++i) {
-            if (gfxR >= flushed[i].retireGfxSeq && kcqR >= flushed[i].retireKcqSeq) {
-                free_retired_pooled_locked(flushed[i]);
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            PurePooledVram &e = gRecyclePool.entries[i];
+            if (!e.inUse) continue;
+            if (!matchAll && e.ownerPid != pid) continue;
+            if (gfxR >= e.retireGfxSeq && kcqR >= e.retireKcqSeq) {
+                free_retired_pooled_locked(e);
                 freedAny = true;
-            } else {
-                if (nDefer != i) flushed[nDefer] = flushed[i];
-                ++nDefer;
+            } else if (nDefer < kVramRecyclePoolCap) {
+                deferred[nDefer++] = { to_vram_alloc(e), e.retireGfxSeq, e.retireKcqSeq, e.vis };
             }
+            gRecyclePool.totalBytes = (gRecyclePool.totalBytes >= e.size)
+                                          ? (gRecyclePool.totalBytes - e.size) : 0ull;
+            e = PurePooledVram {};
+            if (gRecyclePool.count > 0u) --gRecyclePool.count;
+        }
+        if (matchAll) {
+            gRecyclePool.count = 0u;
+            gRecyclePool.totalBytes = 0ull;
         }
         if (freedAny && gCtx) telemetry_v2_sync_vram(gCtx);
     }
-    defer_pooled_list_unlocked(flushed, nDefer);
+    if (nDefer > 0u && !n1c_hung() && gCtx) {
+        for (uint32_t i = 0u; i < nDefer; ++i) {
+            if (deferred[i].vram.size == 0ull) continue;
+            vram_reclaim_or_defer(deferred[i].vram, !deferred[i].vis,
+                                  deferred[i].retireGfxSeq, deferred[i].retireKcqSeq, false);
+        }
+    }
+}
+} // namespace
+
+void flush_recycle_pool_pid(int32_t pid) {
+    flush_recycle_pool_impl(pid, false);
 }
 
 void flush_recycle_pool_all() {
-    if (!gVramPoolLock) return;
-    PurePooledVram flushed[kVramRecyclePoolCap] {};
-    uint32_t nDefer = 0u;
-    {
-        ScopedLock vp(gVramPoolLock);
-        if (n1c_hung()) {
-            gRecyclePool.discard_on_hang();
-            return;
-        }
-        const uint32_t n = gRecyclePool.flush_all(flushed, kVramRecyclePoolCap);
-        const uint64_t gfxR = gfx_seq_read();
-        const uint64_t kcqR = kcq_seq_read();
-        bool freedAny = false;
-        for (uint32_t i = 0u; i < n; ++i) {
-            if (gfxR >= flushed[i].retireGfxSeq && kcqR >= flushed[i].retireKcqSeq) {
-                free_retired_pooled_locked(flushed[i]);
-                freedAny = true;
-            } else {
-                if (nDefer != i) flushed[nDefer] = flushed[i];
-                ++nDefer;
-            }
-        }
-        if (freedAny && gCtx) telemetry_v2_sync_vram(gCtx);
-    }
-    defer_pooled_list_unlocked(flushed, nDefer);
+    flush_recycle_pool_impl(0, true);
 }
 
 } // namespace ioaccel_res
