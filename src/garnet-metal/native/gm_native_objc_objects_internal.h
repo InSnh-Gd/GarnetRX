@@ -252,9 +252,11 @@ struct ManagedUploadGpuWait {
                              gpuWait:(gm::native::mtl::ManagedUploadGpuWait * _Nullable)gpuWait
                            timeoutNS:(uint64_t)timeoutNS
                                error:(NSError * _Nullable * _Nullable)error;
-/* Atomically takes 1..N coalesced dirty-range readback copies back to the CPU side. NO when nothing was written. */
+/* Atomically takes 1..N coalesced dirty-range readback copies back to the CPU side. NO when nothing was written.
+ * `keepRecords`: another queue that syncs before these copies run still has to copy the ranges itself. */
 - (BOOL)gmTakeManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
                         forceFull:(BOOL)forceFull
+                      keepRecords:(BOOL)keepRecords
                       extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
                        extraCount:(uint32_t)extraCount
                         outRanges:(gm::native::NativeManagedBufferState::DirtyRange *)outRanges

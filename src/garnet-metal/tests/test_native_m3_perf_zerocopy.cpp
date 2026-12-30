@@ -2924,6 +2924,14 @@ static void test_managed_gpu_dirty_range_readback() {
     CHECK(st.take_readback_ranges(true, nullptr, 0u, q1_taken, kManagedMaxDirtyRanges, q1_cnt) &&
               q1_cnt == 1u && q1_taken[0].offset == 0ull && q1_taken[0].length == kBufLen,
           "GpuDirtyRange: cross-queue wait force_full takes full buffer even when clean");
+    /* Q1 {wait, sync} is committed first and cannot run yet: a sync on Q2 must still find Q2's write. */
+    st.record_gpu_dirty_range(16384ull, 4096ull);
+    CHECK(st.take_readback_ranges(true, nullptr, 0u, q1_taken, kManagedMaxDirtyRanges, q1_cnt, true) &&
+              q1_cnt == 1u && q1_taken[0].length == kBufLen && st.gpu_written,
+          "GpuDirtyRange: a readback behind a wait copies everything and keeps the records");
+    CHECK(st.take_readback_ranges(false, nullptr, 0u, out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 16384ull && out[0].length == 4096ull && !st.gpu_written,
+          "GpuDirtyRange: the queue that syncs first takes the range");
 }
 
 static void test_shared_readback_gtt_migration_policy() {

@@ -349,11 +349,14 @@ bool NativeManagedBufferState::take_readback_ranges(bool force_full,
                                                     uint32_t extra_count,
                                                     DirtyRange *out_ranges,
                                                     uint32_t out_capacity,
-                                                    uint32_t &out_count) {
+                                                    uint32_t &out_count,
+                                                    bool keep_records) {
     if (!plan_readback_ranges(force_full, extra_ranges, extra_count,
                               out_ranges, out_capacity, out_count)) {
         return false;
     }
+    if (keep_records)
+        return true;
     gpu_written = false;
     gpu_dirty_full = false;
     gpu_dirty_range_count = 0u;

@@ -239,6 +239,32 @@ static void test_event_between_queues(void) {
     }
 }
 
+/* q1 has committed its synchronizeResource: but waits, so the one on q2 is what the CPU reads first. */
+static void test_sync_behind_wait(void) {
+    const NSUInteger n = 262144;
+    id<MTLSharedEvent> ev = [dev newSharedEvent];
+    id<MTLBuffer> src = buffer(n * 4, MTLResourceStorageModeManaged), dst = buffer(n * 4, MTLResourceStorageModeManaged);
+    for (uint32_t round = 1; round < 40; ++round) {
+        fill(src, 0, n, round * 100);
+        id<MTLCommandBuffer> w = [q2 commandBuffer];
+        dispatch_add(w, src, dst, 1, n);
+        [w commit];
+        [w waitUntilScheduled];
+        id<MTLCommandBuffer> a = [q1 commandBuffer];
+        [a encodeWaitForEvent:ev value:round];
+        sync_to_cpu(a, dst);
+        [a commit];
+        usleep(2000);
+        id<MTLCommandBuffer> b = [q2 commandBuffer];
+        sync_to_cpu(b, dst);
+        [b commit];
+        const BOOL ok = finish(b) && finish(w);
+        const NSUInteger at = mismatch(dst, 0, n, round * 100 + 1);
+        ev.signaledValue = round;
+        CHECK(ok && at == n && finish(a), "sync behind a wait round=%u ok=%d first bad=%lu", round, ok, (unsigned long)at);
+    }
+}
+
 /* q1 owns the upload but cannot run before q2, which reads the same buffer. */
 static void test_queues_wait_for_each_other(void) {
     const NSUInteger n = 262144;
@@ -360,7 +386,7 @@ int main(int argc, char **argv) {
         const struct { const char *name; void (*run)(void); } tests[] = {
             {"compute", test_compute}, {"order", test_order_in_command_buffer}, {"partial", test_partial_upload},
             {"unwritten", test_sync_without_gpu_writes}, {"render", test_render}, {"queues", test_two_queues},
-            {"event", test_event_between_queues}, {"mutual", test_queues_wait_for_each_other},
+            {"event", test_event_between_queues}, {"mutual", test_queues_wait_for_each_other}, {"behind", test_sync_behind_wait},
             {"newer", test_newer_upload_from_other_queue}, {"chain", test_long_chain}, {"bench", bench},
         };
         for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {

@@ -1834,6 +1834,7 @@ static bool probe_host_range_readonly(const void *ptr,
 
 - (BOOL)gmTakeManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
                         forceFull:(BOOL)forceFull
+                      keepRecords:(BOOL)keepRecords
                       extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
                        extraCount:(uint32_t)extraCount
                         outRanges:(gm::native::NativeManagedBufferState::DirtyRange *)outRanges
@@ -1845,7 +1846,7 @@ static bool probe_host_range_readonly(const void *ptr,
         return NO;
     uint32_t count = 0u;
     if (!_managedState.take_readback_ranges(forceFull ? true : false, extraRanges, extraCount,
-                                            outRanges, gm::native::kManagedMaxDirtyRanges, count))
+                                            outRanges, gm::native::kManagedMaxDirtyRanges, count, keepRecords))
         return NO;
     for (uint32_t i = 0u; i < count; ++i) {
         gm::native::mtl::BlitCopyItem item;

@@ -469,6 +469,7 @@ inline NSError * _Nullable resolve_managed_copies(
                 std::array<NativeManagedBufferState::DirtyRange, kManagedMaxDirtyRanges> taken = {};
                 uint32_t takenCnt = 0u;
                 if ([buf gmTakeManagedReadbackInto:&kept forceFull:(forceFull ? YES : NO)
+                                       keepRecords:(unknownWrites ? YES : NO)
                                        extraRanges:extraPtr extraCount:extraCnt
                                          outRanges:taken.data() outCount:&takenCnt] &&
                     takenCnt > 0u) {
@@ -478,7 +479,8 @@ inline NSError * _Nullable resolve_managed_copies(
             }
             batch.copies = std::move(kept);
             /* Cross-queue waits may synchronize writes from another queue not yet recorded
-             * in this buffer's dirty list; fail closed to full-buffer readback after them. */
+             * in this buffer's dirty list; fail closed to full-buffer readback after them. That
+             * readback runs only when the wait is over, so it must not clear the dirty list now. */
             if (batch.kind == ExecBatchKind::External || batch.kind == ExecBatchKind::AsyncWork ||
                 batch.kind == ExecBatchKind::WaitEvent || batch.kind == ExecBatchKind::WaitFence)
                 unknownWrites = true;
