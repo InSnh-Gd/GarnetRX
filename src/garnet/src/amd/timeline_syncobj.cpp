@@ -446,11 +446,15 @@ bool TimelineSyncobjManager::recordDispatchedSignalLocked(uint32_t objIdx, uint3
         o.pending_gpu_seqno = rawSeqno;
         o.pending_ring_kind = (ringKind < 2u) ? ringKind : 0u;
         if (nextDepth > o.dag_depth) o.dag_depth = nextDepth;
+        o.inflight_rings |= 1u << ringKind;
     }
     if (ringKind < 2u && rawSeqno != 0ull && rawSeqno <= lastResetSeqno_[ringKind] &&
         !o.poisoned && sigVal > o.signaled_value) {
         o.signaled_value = sigVal;
-        if (o.signaled_value >= o.pending_gpu_value) o.dag_depth = 0u;
+        if (o.signaled_value >= o.pending_gpu_value) {
+            o.dag_depth      = 0u;
+            o.inflight_rings = 0u;
+        }
         writeWbSlotLocked(objIdx, o.signaled_value);
         publishObjValueToRoPagesLocked(objIdx, o.signaled_value);
         return true;
@@ -979,6 +983,8 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
             memcpy(&firstIb, raw + view.ibs_offset, sizeof(firstIb));
         }
         const bool sdmaBatch = (view.num_ibs > 0u && firstIb.ip_type == RDNA4N_HW_IP_SDMA);
+        const uint32_t submitRing = (view.num_ibs > 0u)
+            ? garnet_timeline_ring_kind_for_ip(firstIb.ip_type) : GARNET_TL_RING_NONE;
 
         for (uint32_t i = 0u; i < view.num_waits; ++i) {
             const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, waits[i].handle);
@@ -992,7 +998,7 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
             const bool hasWb = wbGpuAddrOfSlot(oi) != 0ull;
             const uint32_t route = sdmaBatch
                 ? garnet_timeline_classify_sdma_wait(&slab_.objs[oi], waits[i].value, hasWb)
-                : garnet_timeline_classify_wait(&slab_.objs[oi], waits[i].value, hasWb);
+                : garnet_timeline_classify_wait(&slab_.objs[oi], waits[i].value, hasWb, submitRing);
             if (route == GARNET_TL_WAIT_ABORTED) {
                 IOLockUnlock(lock_);
                 return kTlKrAborted;
@@ -1001,9 +1007,8 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
             if (route == GARNET_TL_WAIT_DEFER_SW) {
                 deferToSw = true;
             } else if (route == GARNET_TL_WAIT_GPU_BOUNDED) {
-                if (slab_.objs[oi].dag_depth > maxWaitDagDepth) {
-                    maxWaitDagDepth = slab_.objs[oi].dag_depth;
-                }
+                const uint32_t depth = garnet_timeline_wait_depth(&slab_.objs[oi], submitRing);
+                if (depth > maxWaitDagDepth) maxWaitDagDepth = depth;
             }
         }
 
@@ -1406,12 +1411,14 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
 
             bool ready = true;
             const bool sdmaBatch = (d.num_ibs > 0u && d.ibs[0].ip_type == RDNA4N_HW_IP_SDMA);
+            const uint32_t submitRing = (d.num_ibs > 0u)
+                ? garnet_timeline_ring_kind_for_ip(d.ibs[0].ip_type) : GARNET_TL_RING_NONE;
             for (uint32_t w = 0u; w < d.num_waits; ++w) {
                 const uint32_t oi = d.waits[w].obj_idx;
                 const bool hasWb = wbGpuAddrOfSlot(oi) != 0ull;
                 const uint32_t route = sdmaBatch
                     ? garnet_timeline_classify_sdma_wait(&slab_.objs[oi], d.waits[w].value, hasWb)
-                    : garnet_timeline_classify_wait(&slab_.objs[oi], d.waits[w].value, hasWb);
+                    : garnet_timeline_classify_wait(&slab_.objs[oi], d.waits[w].value, hasWb, submitRing);
                 if (route != GARNET_TL_WAIT_SATISFIED && route != GARNET_TL_WAIT_GPU_BOUNDED) {
                     ready = false;
                     break;
@@ -1465,21 +1472,22 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
         uint32_t sigReservedSlots[RDNA4N_TIMELINE_MAX_DEPS] {};
         uint32_t sigReservedCount = 0u;
         const bool sdmaBatch = (chosen.num_ibs > 0u && chosen.ibs[0].ip_type == RDNA4N_HW_IP_SDMA);
+        const uint32_t submitRing = (chosen.num_ibs > 0u)
+            ? garnet_timeline_ring_kind_for_ip(chosen.ibs[0].ip_type) : GARNET_TL_RING_NONE;
         for (uint32_t w = 0u; w < chosen.num_waits; ++w) {
             const uint32_t oi = chosen.waits[w].obj_idx;
             const bool hasWb = wbGpuAddrOfSlot(oi) != 0ull;
             const uint32_t route = sdmaBatch
                 ? garnet_timeline_classify_sdma_wait(&slab_.objs[oi], chosen.waits[w].value, hasWb)
-                : garnet_timeline_classify_wait(&slab_.objs[oi], chosen.waits[w].value, hasWb);
+                : garnet_timeline_classify_wait(&slab_.objs[oi], chosen.waits[w].value, hasWb, submitRing);
             if (route == GARNET_TL_WAIT_GPU_BOUNDED) {
                 hwJob->gpu_waits[promotedGpuWaits].wb_gpu_addr = wbGpuAddrOfSlot(oi);
                 hwJob->gpu_waits[promotedGpuWaits].value       = chosen.waits[w].value;
                 ++promotedGpuWaits;
                 slab_.objs[oi].dispatch_pins++;
                 pinnedSlots[pinnedCount++] = oi;
-                if (slab_.objs[oi].dag_depth > promotedMaxDepth) {
-                    promotedMaxDepth = slab_.objs[oi].dag_depth;
-                }
+                const uint32_t depth = garnet_timeline_wait_depth(&slab_.objs[oi], submitRing);
+                if (depth > promotedMaxDepth) promotedMaxDepth = depth;
             }
         }
         hwJob->num_gpu_waits = promotedGpuWaits;
@@ -1794,6 +1802,7 @@ void TimelineSyncobjManager::completeOnRingReset(uint32_t ringKind, uint64_t res
         if (o.pending_gpu_seqno != 0ull && o.pending_gpu_seqno > resetSeqno) continue;
         o.signaled_value = o.pending_gpu_value;
         o.dag_depth = 0u;
+        o.inflight_rings = 0u;
         writeWbSlotLocked(i, o.signaled_value);
         publishObjValueToRoPagesLocked(i, o.signaled_value);
         anyAdvanced = true;

@@ -325,7 +325,8 @@ struct TimelineTestHarness {
     std::vector<uint8_t> buildSubmitPayload(uint32_t ctxId,
                                             const std::vector<rdna4n_timeline_dep> &waits,
                                             const std::vector<rdna4n_timeline_dep> &sigs,
-                                            uint32_t numIbs = 1u) {
+                                            uint32_t numIbs = 1u,
+                                            uint32_t ipType = RDNA4N_HW_IP_GFX) {
         rdna4n_cs_timeline_in hdr{};
         hdr.abi = RDNA4N_ABI_VERSION;
         hdr.ctx_id = ctxId;
@@ -350,7 +351,7 @@ struct TimelineTestHarness {
             rdna4n_cs_ib ib{};
             ib.va_start = 0x10000000ull + i * 0x1000ull;
             ib.ib_bytes = 64u;
-            ib.ip_type = RDNA4N_HW_IP_GFX;
+            ib.ip_type = ipType;
             std::memcpy(buf.data() + off, &ib, sizeof(ib));
             off += sizeof(ib);
         }
@@ -610,27 +611,36 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           h.jobs[2].waits[0].value == 1ull,
           "already-submitted GPU signal emits bounded-DAG GPU WAIT_REG_MEM64 directly");
 
-    // Exceeding GARNET_TIMELINE_MAX_GPU_DAG_DEPTH (8) must defer instead of extending GPU wait chain.
+    // The graphics ring drains every earlier graphics submission, so a chain inside it never defers.
     uint32_t prevH = coutChain.handle;
-    bool hitDagCapDefer = false;
-    for (uint32_t depth = 2u; depth <= GARNET_TIMELINE_MAX_GPU_DAG_DEPTH + 2u; ++depth) {
+    const auto chainLink = [&](uint32_t ipType, bool &deferred) {
         rdna4n_timeline_create_out nextOut{};
         check(h.mgr.create(kSessB, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &nextOut) == kIOReturnSuccess,
               "create DAG chain link");
         auto buf = h.buildSubmitPayload(
             3u,
             { rdna4n_timeline_dep{ prevH, 0u, 1ull } },
-            { rdna4n_timeline_dep{ nextOut.handle, 0u, 1ull } });
+            { rdna4n_timeline_dep{ nextOut.handle, 0u, 1ull } }, 1u, ipType);
         rdna4n_cs_timeline_out out{};
         check(h.mgr.submitTimeline(kSessB, buf.data(), static_cast<uint32_t>(buf.size()), &out) == kIOReturnSuccess,
               "DAG chain submit accepted");
-        if ((out.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u) {
-            hitDagCapDefer = true;
-            break;
-        }
+        deferred = (out.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u;
         prevH = nextOut.handle;
+    };
+    bool deferred = false;
+    for (uint32_t link = 0u; link < 3u * GARNET_TIMELINE_MAX_GPU_DAG_DEPTH && !deferred; ++link)
+        chainLink(RDNA4N_HW_IP_GFX, deferred);
+    check(!deferred, "a graphics-only chain keeps waiting on the GPU at any length");
+
+    // Hops between rings can hold a shared ring: past the depth limit they must defer.
+    bool hitDagCapDefer = false;
+    uint32_t hops = 0u;
+    while (hops < GARNET_TIMELINE_MAX_GPU_DAG_DEPTH + 2u && !hitDagCapDefer) {
+        chainLink((hops & 1u) != 0u ? RDNA4N_HW_IP_GFX : RDNA4N_HW_IP_COMPUTE, hitDagCapDefer);
+        ++hops;
     }
-    check(hitDagCapDefer, "DAG depth exceeding max bound safely falls back to SW deferred queue");
+    check(hitDagCapDefer && hops > 2u,
+          "DAG depth exceeding max bound safely falls back to SW deferred queue");
 
     // 5. SW queue deadline expiry poisons dependent timeline cleanly without wedging queue.
     rdna4n_timeline_create_out coutWaitExp{}, coutSigExp{};
@@ -1068,6 +1078,22 @@ static void test_sdma_timeline_deferral_mask_and_retry() {
     obj.dag_depth = 0u;
     check(garnet_timeline_classify_sdma_wait(&obj, 20ull, true) == GARNET_TL_WAIT_SATISFIED,
           "satisfied SDMA wait emits nothing");
+
+    GarnetTimelineObj deep {};
+    deep.occupied = true;
+    deep.pending_gpu_value = 20ull;
+    deep.dag_depth = GARNET_TIMELINE_MAX_GPU_DAG_DEPTH;
+    deep.inflight_rings = 1u << 0u;
+    check(garnet_timeline_classify_wait(&deep, 20ull, true, 0u) == GARNET_TL_WAIT_GPU_BOUNDED &&
+          garnet_timeline_wait_depth(&deep, 0u) == GARNET_TIMELINE_MAX_GPU_DAG_DEPTH - 1u,
+          "graphics wait on a graphics-only signal ignores the depth limit and adds no hop");
+    check(garnet_timeline_classify_wait(&deep, 20ull, true, 1u) == GARNET_TL_WAIT_DEFER_SW,
+          "compute wait on the same signal keeps the depth limit");
+    check(garnet_timeline_classify_wait(&deep, 21ull, true, 0u) == GARNET_TL_WAIT_DEFER_SW,
+          "a value nobody submitted still defers");
+    deep.inflight_rings |= 1u << 2u;
+    check(garnet_timeline_classify_wait(&deep, 20ull, true, 0u) == GARNET_TL_WAIT_DEFER_SW,
+          "a signal another ring may still produce keeps the depth limit");
 
     TimelineTestHarness h;
     h.setup();

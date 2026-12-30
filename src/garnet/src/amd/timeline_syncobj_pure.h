@@ -285,6 +285,7 @@ struct GarnetTimelineObj {
     uint64_t pending_gpu_value;
     uint64_t pending_gpu_seqno;
     uint32_t pending_ring_kind; /* 0 = GFX (KGQ), 1 = Compute (KCQ) */
+    uint32_t inflight_rings;    /* Bit per ring kind that signalled since the object was last idle */
     uint64_t export_token;
 };
 
@@ -337,6 +338,7 @@ static inline void garnet_timeline_slab_init(struct GarnetTimelineSlab *s, uint6
         s->objs[i].dispatch_pins     = 0u;
         s->objs[i].owner_uid         = 0u;
         s->objs[i].dag_depth         = 0u;
+        s->objs[i].inflight_rings    = 0u;
         s->objs[i].owner_session     = 0ull;
         s->objs[i].signaled_value    = 0ull;
         s->objs[i].pending_gpu_value = 0ull;
@@ -448,6 +450,7 @@ static inline uint32_t garnet_timeline_create(struct GarnetTimelineSlab *s,
     o->dispatch_pins     = 0u;
     o->owner_uid         = owner_uid;
     o->dag_depth         = 0u;
+    o->inflight_rings    = 0u;
     o->owner_session     = session_token;
     o->signaled_value    = initial_value;
     o->pending_gpu_value = initial_value;
@@ -479,6 +482,7 @@ static inline void garnet_timeline_clear_obj(struct GarnetTimelineSlab *s, uint3
     o->dispatch_pins     = 0u;
     o->owner_uid         = 0u;
     o->dag_depth         = 0u;
+    o->inflight_rings    = 0u;
     o->owner_session     = 0ull;
     o->signaled_value    = 0ull;
     o->pending_gpu_value = 0ull;
@@ -585,6 +589,7 @@ static inline uint32_t garnet_timeline_signal_cpu(struct GarnetTimelineSlab *s,
         if (value > o->pending_gpu_value) {
             o->pending_gpu_value = value;
             o->dag_depth = 0u;
+            o->inflight_rings = 0u;
         }
     }
     if (out_obj_idx) *out_obj_idx = obj_idx;
@@ -599,6 +604,7 @@ static inline bool garnet_timeline_sync_hw_value(struct GarnetTimelineObj *o, ui
         if (o->signaled_value >= o->pending_gpu_value) {
             o->pending_gpu_value = o->signaled_value;
             o->dag_depth = 0u;
+            o->inflight_rings = 0u;
         }
         return true;
     }
@@ -708,17 +714,38 @@ static inline uint32_t garnet_timeline_classify_producer_fence(const struct Garn
  *     and `dag_depth < MAX_GPU_DAG_DEPTH`): safe for GPU WAIT_REG_MEM64.
  *   - CPU-signaled or future unsubmitted value (`target > pending_gpu`), or DAG
  *     depth exceeded: MUST defer to per-session software dependency queue.
+ * A KGQ submission drains every earlier KGQ submission first, so waiting there for a signal
+ * that only the KGQ produced blocks nothing new and has no depth limit.
  */
+#define GARNET_TL_RING_GFX   0u
+#define GARNET_TL_RING_NONE  0xFFFFFFFFu
+
+static inline bool garnet_timeline_wait_is_kgq_ordered(const struct GarnetTimelineObj *o,
+                                                       uint32_t submit_ring) {
+    return submit_ring == GARNET_TL_RING_GFX &&
+           o->inflight_rings == (1u << GARNET_TL_RING_GFX);
+}
+
+/* Depth a GPU wait hands to the submission that performs it. */
+static inline uint32_t garnet_timeline_wait_depth(const struct GarnetTimelineObj *o,
+                                                  uint32_t submit_ring) {
+    if (o->dag_depth > 0u && garnet_timeline_wait_is_kgq_ordered(o, submit_ring))
+        return o->dag_depth - 1u;
+    return o->dag_depth;
+}
+
 static inline uint32_t garnet_timeline_classify_wait(const struct GarnetTimelineObj *o,
                                                      uint64_t target_value,
-                                                     bool has_gpu_wb_addr) {
+                                                     bool has_gpu_wb_addr,
+                                                     uint32_t submit_ring) {
     if (!o || !o->occupied) return GARNET_TL_WAIT_ABORTED;
     if (o->poisoned) return GARNET_TL_WAIT_ABORTED;
     if (o->signaled_value >= target_value) return GARNET_TL_WAIT_SATISFIED;
     if (garnet_timeline_is_unresolvable_orphan(o, target_value)) return GARNET_TL_WAIT_ABORTED;
     if (has_gpu_wb_addr &&
         o->pending_gpu_value >= target_value &&
-        o->dag_depth < GARNET_TIMELINE_MAX_GPU_DAG_DEPTH) {
+        (o->dag_depth < GARNET_TIMELINE_MAX_GPU_DAG_DEPTH ||
+         garnet_timeline_wait_is_kgq_ordered(o, submit_ring))) {
         return GARNET_TL_WAIT_GPU_BOUNDED;
     }
     return GARNET_TL_WAIT_DEFER_SW;
