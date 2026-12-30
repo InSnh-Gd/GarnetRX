@@ -2646,28 +2646,38 @@ GARNET_INTERNAL BOOL rdna4x_v5_translate_render_pair_variant(id descriptor, NSDa
                 .buffer_index = (uint32_t)ad.bufferIndex,
             };
         }
-        int vsHasStageIn = 0;
-        if (vdesc.attribute_count == 0u && vs && [vs respondsToSelector:@selector(vertexAttributes)]) {
-            NSArray *va = [vs vertexAttributes];
-            vsHasStageIn = (va && va.count > 0u) ? 1 : 0;
-        }
-        if (rdna4x_v4_should_forward_vertex_layouts(vdesc.attribute_count, vsHasStageIn)) {
-            for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_LAYOUTS; ++i) {
-                MTLVertexBufferLayoutDescriptor *ld = mvd.layouts[i];
-                if (!ld) continue;
-                BOOL needed = ((usedBufMask >> i) & 1u) != 0u;
-                if (!needed && ld.stride == 0u && ld.stepFunction == MTLVertexStepFunctionPerVertex && ld.stepRate == 1u) {
-                    continue;
-                }
-                uint32_t stride = (ld.stride == MTLBufferLayoutStrideDynamic)
-                    ? RDNA4X_V4_STRIDE_DYNAMIC : (uint32_t)ld.stride;
-                vlayouts[vdesc.layout_count++] = (rdna4x_v4_vertex_buffer_layout_t){
-                    .buffer_index = i,
-                    .stride = stride,
-                    .step_function = (uint32_t)ld.stepFunction,
-                    .step_rate = (uint32_t)ld.stepRate,
-                };
+        BOOL vsDefinitelyHasNoStageIn = NO;
+        if (vdesc.attribute_count == 0u && vs) {
+            id vaObj = rdna4x_prop(vs, "vertexAttributes");
+            if ([vaObj isKindOfClass:[NSArray class]] && [(NSArray *)vaObj count] == 0u) {
+                vsDefinitelyHasNoStageIn = YES;
             }
+        }
+        for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_LAYOUTS; ++i) {
+            MTLVertexBufferLayoutDescriptor *ld = mvd.layouts[i];
+            if (!ld) continue;
+            BOOL needed = ((usedBufMask >> i) & 1u) != 0u;
+            if (!needed && ld.stride == 0u && ld.stepFunction == MTLVertexStepFunctionPerVertex && ld.stepRate == 1u) {
+                continue;
+            }
+            if (vsDefinitelyHasNoStageIn) {
+                const BOOL validStep =
+                    (ld.stepFunction == MTLVertexStepFunctionConstant && ld.stepRate == 0u) ||
+                    (ld.stepFunction == MTLVertexStepFunctionPerVertex && ld.stepRate == 1u) ||
+                    ((ld.stepFunction == MTLVertexStepFunctionPerInstance ||
+                      ld.stepFunction == MTLVertexStepFunctionPerPatch ||
+                      ld.stepFunction == MTLVertexStepFunctionPerPatchControlPoint) &&
+                     ld.stepRate >= 1u);
+                if (validStep) continue;
+            }
+            uint32_t stride = (ld.stride == MTLBufferLayoutStrideDynamic)
+                ? RDNA4X_V4_STRIDE_DYNAMIC : (uint32_t)ld.stride;
+            vlayouts[vdesc.layout_count++] = (rdna4x_v4_vertex_buffer_layout_t){
+                .buffer_index = i,
+                .stride = stride,
+                .step_function = (uint32_t)ld.stepFunction,
+                .step_rate = (uint32_t)ld.stepRate,
+            };
         }
         if (vdesc.layout_count) vdesc.layouts = vlayouts;
         if (vdesc.attribute_count) vdesc.attributes = vattrs;

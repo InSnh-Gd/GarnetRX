@@ -143,6 +143,22 @@ static void test_unified_bind_helpers_and_runtime_facts(void) {
     rdna4x_v5_pipeline_cache_sha(sha1, "m2vrt-base", j.buf, j.len);
     rdna4x_v5_pipeline_cache_sha(sha2, "m2vrt-base", j.buf, j.len);
     assert(strcmp(sha1, sha2) == 0 && strlen(sha1) == 64u);
+
+    /* Empty vertex descriptor (vertex-pulling shader after omitting valid orphan layouts)
+     * validates cleanly, while out-of-range layout indices fail closed. */
+    rdna4x_v4_vertex_descriptor_t empty_vd;
+    memset(&empty_vd, 0, sizeof(empty_vd));
+    empty_vd.struct_size = (uint32_t)sizeof(empty_vd);
+    assert(rdna4x_v4_vertex_descriptor_validate(&empty_vd, 0) == 0);
+    rdna4x_v4_vertex_buffer_layout_t bad_lay = {
+        .buffer_index = RDNA4X_V4_MAX_VERTEX_LAYOUTS,
+        .stride = 16u,
+        .step_function = 1u,
+        .step_rate = 1u,
+    };
+    empty_vd.layout_count = 1u;
+    empty_vd.layouts = &bad_lay;
+    assert(rdna4x_v4_vertex_descriptor_validate(&empty_vd, 0) != 0);
 }
 
 static void test_big_bang_retirement_source_pins(void) {
