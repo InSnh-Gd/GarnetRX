@@ -1751,7 +1751,10 @@ static int test_ro_nocopy_vram_promotion_plan() {
     CHECK(!buffer_texture_needs_shadow_repitch(false, 0x100040ull, 192ull, 256ull));
     CHECK(buffer_texture_needs_shadow_repitch(false, 0x100040ull, 0ull, 256ull));
     CHECK(buffer_texture_needs_shadow_repitch(false, 0x100000ull, 64ull, 256ull));
-    CHECK(buffer_texture_needs_shadow_repitch(false, 0x100000ull, 0ull, 128ull));
+    CHECK(!buffer_texture_needs_shadow_repitch(false, 0x100000ull, 0ull, 128ull));
+    CHECK(!buffer_texture_needs_shadow_repitch(false, 0x100000ull, 0ull, 640ull));
+    CHECK(buffer_texture_needs_shadow_repitch(false, 0x100000ull, 0ull, 64ull));
+    CHECK(buffer_texture_needs_shadow_repitch(false, 0x100000ull, 0ull, 320ull));
     CHECK(buffer_texture_needs_shadow_repitch(false, UINT64_MAX - 16ull, 32ull, 256ull));
     CHECK(!buffer_texture_needs_shadow_repitch(true, 0x100040ull, 4ull, 128ull));
 

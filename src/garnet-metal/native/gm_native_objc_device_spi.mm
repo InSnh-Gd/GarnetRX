@@ -23,6 +23,7 @@
 #import "gm_native_objc_mtl4.h"
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_shell.h"
+#import "gm_native_objc_texture.h"
 
 /* MTLArchitecture has no public initializer; callers only read -name. */
 __attribute__((visibility("hidden")))
@@ -392,8 +393,8 @@ MemoryLimits device_memory_limits(uint64_t vramBytes) {
                           descriptor:(MTLTextureDescriptor *)descriptor
                               offset:(NSUInteger)offset
                          bytesPerRow:(NSUInteger)bytesPerRow {
-    return [self gmNoCopyTexture:pointer length:length deallocator:nil descriptor:descriptor
-                          offset:offset bytesPerRow:bytesPerRow];
+    return [self newTiledTextureWithBytesNoCopy:pointer length:length deallocator:nil descriptor:descriptor
+                                         offset:offset bytesPerRow:bytesPerRow];
 }
 - (id)newTiledTextureWithBytesNoCopy:(void *)pointer
                               length:(NSUInteger)length
@@ -401,8 +402,10 @@ MemoryLimits device_memory_limits(uint64_t vramBytes) {
                           descriptor:(MTLTextureDescriptor *)descriptor
                               offset:(NSUInteger)offset
                          bytesPerRow:(NSUInteger)bytesPerRow {
-    return [self gmNoCopyTexture:pointer length:length deallocator:deallocator descriptor:descriptor
-                          offset:offset bytesPerRow:bytesPerRow];
+    id texture = [self gmNoCopyTexture:pointer length:length deallocator:deallocator descriptor:descriptor
+                                offset:offset bytesPerRow:bytesPerRow];
+    [(GarnetNativeTexture *)texture gmExpectParentChangeNotices];
+    return texture;
 }
 
 @end

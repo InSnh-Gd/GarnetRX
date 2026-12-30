@@ -118,7 +118,10 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
 }
 
 /* The CPU wrote the backing store directly; drain write-combined stores before GPU reads. */
-- (void)didModifyData { gm::native::flush_write_combined_store_fence(); }
+- (void)didModifyData {
+    gm::native::flush_write_combined_store_fence();
+    [self gmNoteParentChanged];
+}
 
 - (id)newTextureViewWithDescriptor:(id)descriptor API_AVAILABLE(macos(26.0)) {
     MTLTextureViewDescriptor *d = static_cast<MTLTextureViewDescriptor *>(descriptor);

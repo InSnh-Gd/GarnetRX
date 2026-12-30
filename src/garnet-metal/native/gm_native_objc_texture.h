@@ -215,6 +215,8 @@ __attribute__((visibility("hidden")))
 /* Private color memory that only this device's GPU queues can see. */
 - (BOOL)gmIsPlainPrivateColor;
 - (void)gmSyncFromParentBuffer;
+- (void)gmExpectParentChangeNotices;
+- (void)gmNoteParentChanged;
 - (void)gmBeginRepitchWrite:(BOOL)overwrite;
 - (void)gmAbandonRepitchWrite;
 - (void)gmSyncToParentBuffer;

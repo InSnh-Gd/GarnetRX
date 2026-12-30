@@ -480,9 +480,10 @@ inline bool plan_ro_nocopy_vram_promotion(const RoNoCopyVramPlanInput &in) {
     return in.length_bytes <= (in.free_vram_bytes - in.headroom_bytes);
 }
 
-/* GFX12 linear SQ_IMG_RSRC shifts base_va by 8 bits (truncating [7:0]). Require a
- * 4 KiB-aligned shadow repitch whenever bytes_per_row or (base_gpu_va + offset)
- * is not 256-byte aligned for non-texel-buffer 2D buffer-backed textures. */
+/* GFX12 linear SQ_IMG_RSRC shifts base_va by 8 bits (truncating [7:0]) and takes any row pitch
+ * that is a multiple of 128 bytes. Everything else needs a 4 KiB-aligned shadow repitch, for
+ * non-texel-buffer 2D buffer-backed textures. */
+inline constexpr uint64_t kLinearPitchAlignBytes = 128ull;
 inline bool buffer_texture_needs_shadow_repitch(bool is_texel_buffer,
                                                 uint64_t base_gpu_va,
                                                 uint64_t offset,
@@ -490,7 +491,7 @@ inline bool buffer_texture_needs_shadow_repitch(bool is_texel_buffer,
     if (is_texel_buffer) {
         return false;
     }
-    if ((bytes_per_row % kLinearAlignBytes) != 0ull) {
+    if ((bytes_per_row % kLinearPitchAlignBytes) != 0ull) {
         return true;
     }
     if (base_gpu_va > UINT64_MAX - offset) {

@@ -185,6 +185,8 @@ void begin_parent_copy_run() {
     uint64_t _boOffset;
     BOOL _ownsBO;
     BOOL _isRepitchedShadow;
+    BOOL _parentChangesAnnounced;            /* see gmExpectParentChangeNotices */
+    std::atomic<bool> _parentChanged;
     std::mutex _repitchMu;
     std::condition_variable _repitchCV;
     uint32_t _repitchWrites;
@@ -1830,12 +1832,17 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     GarnetNativeTexture *root = [self gmRootTexture];
     return root->_isRepitchedShadow;
 }
+/* The creator calls didModifyData after every CPU write to the parent, so the copy made at
+ * creation stays valid until then. */
+- (void)gmExpectParentChangeNotices { [self gmRootTexture]->_parentChangesAnnounced = YES; }
+- (void)gmNoteParentChanged { [self gmRootTexture]->_parentChanged.store(true, std::memory_order_release); }
 - (void)gmSyncFromParentBuffer {
     GarnetNativeTexture *root = [self gmRootTexture];
     if (!root->_isRepitchedShadow || !root->_parentBuffer || !root->_bo.cpu ||
         root->_linearLayout.mips.empty()) {
         return;
     }
+    if (root->_parentChangesAnnounced && !root->_parentChanged.load(std::memory_order_acquire)) return;
     /* A Managed parent buffer may have a newer VRAM copy after a GPU write. Pull
      * that copy back before reading its CPU mapping into the repitched texture. */
     if ([root->_parentBuffer gmIsManagedDualCopy]) {
@@ -1850,6 +1857,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (root->_repitchWrites != 0u) return;
     if (tParentCopyRun != 0ull && root->_parentCopyRun == tParentCopyRun) return;
     root->_parentCopyRun = tParentCopyRun;
+    root->_parentChanged.store(false, std::memory_order_release);
     void *parentCpu = [root->_parentBuffer contents];
     const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
     const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
