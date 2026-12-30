@@ -111,7 +111,7 @@ Beyond `Garnet.kext`, `GarnetAccel.kext`, and `GarnetMetal.bundle` (`src/garnet-
 
 ## Runtime shader cache and ABI notes
 
-On `main` (`0.3.x`), the Metal stack (`GarnetMetal.bundle` in `src/garnet-metal/` over Mesa RADV) translates Metal AIR to SPIR-V in-process through `libgarnet_m2vrt.dylib` ABI v2 (`GM2VRT_ABI_VERSION == 2`) without Apple shader-substitution caches (the retired `libgarnetxlate.dylib` path was removed in `0.3.0`). On `cutting-edge` (`0.4.0-alpha`), the direct native track compiles AIR directly through `InSnh-Gd/NativeMetal-AMD` (`AIR -> NIR -> ACO -> PM4`) without runtime SPIR-V. Compiled compute test shaders remain in `src/garnet/shaders/`.
+On `main` (`0.3.x`), the Metal stack (`GarnetMetal.bundle` in `src/garnet-metal/` over Mesa RADV) translates Metal AIR to SPIR-V in-process through `libgarnet_m2vrt.dylib` ABI v2 (`GM2VRT_ABI_VERSION == 2`) without Apple shader-substitution caches (the retired `libgarnetxlate.dylib` path was removed in `0.3.0`). On `cutting-edge` (`0.4.0-alpha`), the direct native track compiles AIR directly through `MarklarLabs/NativeMetal-AMD` (`AIR -> NIR -> ACO -> PM4`) without runtime SPIR-V. Compiled compute test shaders remain in `src/garnet/shaders/`.
 
 ## Rebuilding matching components together
 
@@ -144,7 +144,7 @@ export GARNET_M2V_SRC="$HOME/garnet-deps/metal2vulkan"
 `deps/deps.lock` pins these upstream dependencies:
 
 - `MESA_COMMIT`: Mesa [Darwin fork](https://github.com/InSnh-Gd/mesa) (`garnet-native-metal-amd`, MIT) for `libvulkan_radeon.dylib`, Zink OpenGL, and the NIR/ACO libraries of the pure-native Metal bundle.
-- `NATIVEMETAL_AMD_COMMIT`: [NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (`main`, BSD-2-Clause-Patent), the AIR compiler that `tools/rdna4/build-native-metal.sh` links. `fetch-deps.sh` does not fetch it; clone it and check out this commit. Its Mesa calls must exist in `MESA_COMMIT`, so update both pins together.
+- `NATIVEMETAL_AMD_COMMIT`: [NativeMetal-AMD](https://github.com/MarklarLabs/NativeMetal-AMD) (`main`, BSD-2-Clause-Patent), the AIR compiler that `tools/rdna4/build-native-metal.sh` links. `fetch-deps.sh` fetches it into `NativeMetal-AMD` and prints `GARNET_NATIVEMETAL_SRC=...`. Its Mesa calls must exist in `MESA_COMMIT`, so update both pins together.
 - `M2V_COMMIT`: [metal2vulkan fork](https://github.com/InSnh-Gd/metal2vulkan) (`garnet-v030-runtime`, LGPL-3.0-or-later) for the dynamically loaded `libgarnet_m2vrt.dylib` translator/runtime.
 - `VULKAN_LOADER_COMMIT`: Khronos [Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) (`v1.4.328`) used by `tools/rdna4/build-vulkan-loader.sh` for `/Library/Vulkan/lib/libvulkan.1.dylib`.
 - `GLFW_COMMIT`: [GLFW](https://github.com/glfw/glfw) (`3.4`) used by `tools/rdna4/build-zink-gl.sh` for the Zink OpenGL test harness and EGL window integration.

@@ -268,14 +268,14 @@ Interleaved steady-state `garnet_perf_bench` A/B runs on RX 9060 XT showed `GARN
 
 - **Status**: Accepted (compiler toolchain bring-up in progress; live RX 9060 XT execution and WindowServer soak remain **`UNTESTED / RELEASE-BLOCKING`** until verified on hardware)
 - **Date**: 2026-12-18
-- **Repos**: `Garnet` (`deps/deps.lock`, `tools/rdna4/build-nir-aco.sh`, `third-party/THIRD-PARTY-LICENSES.txt`), `InSnh-Gd/NativeMetal-AMD` (`amd/compiler/`, `amd/tests/`, `amd/docs/`), `mesa` (`src/amd/common/nir/ac_nir_{lower_cooperative_matrix,wave_policy}.c`, `src/amd/common/nir/ac_nir.h`, `src/amd/compiler/`)
+- **Repos**: `Garnet` (`deps/deps.lock`, `tools/rdna4/build-nir-aco.sh`, `third-party/THIRD-PARTY-LICENSES.txt`), `MarklarLabs/NativeMetal-AMD` (`air/compiler/`, `amd/compiler/`, `amd/tests/`, `amd/docs/`), `mesa` (`src/amd/common/nir/ac_nir_{lower_cooperative_matrix,wave_policy}.c`, `src/amd/common/nir/ac_nir.h`, `src/amd/compiler/`)
 
 ### Context
 With `0.3.0` proving native GFX12 PM4 compute/blit/draw parity against RADV (`Decision 11`), retaining both a Metal-to-SPIR-V translator (`libgarnet_m2vrt.dylib`) and an embedded Vulkan driver (`libvulkan_radeon.dylib`) inside `GarnetMetal.bundle` duplicates command encoding, virtual-address management, surface tiling (`ac_surface`/`addrlib`), shader reflection, and Mesa runtime memory while keeping an unnecessary SPIR-V translation hop between Apple AIR bitcode and Mesa NIR/ACO.
 
 ### Decision
 1. **Pure-Native Metal Architecture on `cutting-edge` (`AIR -> NIR -> ACO -> GFX12 PM4`)**:
-   - Compile Metal AIR directly to Mesa NIR via a standalone zero-`libLLVM` C++20 frontend and Mesa NIR/ACO bridge maintained in the dedicated `InSnh-Gd/NativeMetal-AMD` fork (`amd/compiler/`, adapted under `BSD-2-Clause-Patent` from `UniXNU/NativeMetal` and pinned via `NATIVEMETAL_AMD_REPO` / `NATIVEMETAL_AMD_COMMIT` in `deps/deps.lock`), then lower/compile through Mesa 27 `libnir` + `libamd_common` + `libaco` directly into GFX12 ISA and native PM4 command streams over `ac_darwin_{drm,kext,umq,sync}` + `amdgpu_vamgr` + `ac_surface`/`addrlib` + `ac_descriptors`.
+   - Compile Metal AIR directly to Mesa NIR via a standalone zero-`libLLVM` frontend (`air/compiler/`) and Mesa NIR/ACO bridge maintained in the dedicated `MarklarLabs/NativeMetal-AMD` repository (`amd/compiler/`, adapted under `BSD-2-Clause-Patent` from `UniXNU/NativeMetal` and pinned via `NATIVEMETAL_AMD_REPO` / `NATIVEMETAL_AMD_COMMIT` in `deps/deps.lock`), then lower/compile through Mesa 27 `libnir` + `libamd_common` + `libaco` directly into GFX12 ISA and native PM4 command streams over `ac_darwin_{drm,kext,umq,sync}` + `amdgpu_vamgr` + `ac_surface`/`addrlib` + `ac_descriptors`.
    - Keep `Garnet` itself lean (no duplicated `NativeMetal-AMD` compiler source tree inside `src/garnet-metal/`), and keep `GarnetMetal.bundle` free of `metal2vulkan`, `libvtn`, SPIR-V translation, and Vulkan runtime calls/fallbacks.
    - Retain RADV (`libvulkan_radeon.dylib`) strictly as an independent native Vulkan ICD and `GarnetZinkGLDriver` (OpenGL 4.6) backend, completely decoupled from Metal execution.
 2. **Two-Class Zero-Runtime-SPIR-V Built-In Shaders**:
