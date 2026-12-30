@@ -928,6 +928,21 @@ enum L10nKey: String, CaseIterable {
     case hudHideMenuBar
     case appsMpsFP32Exact
     case appsMpsFP32ExactNote
+    case msgAdminAuthCancelled
+    case msgInstallPreviewing
+    case msgInstallingDriver
+    case msgInstallPreviewDone
+    case msgInstallComplete
+    case instInstallFailedTitle
+    case msgUninstallPreviewing
+    case msgUninstallingDriver
+    case msgUninstallPreviewDone
+    case msgUninstallComplete
+    case instUninstallFailedTitle
+    case msgRebuildAuxPreviewing
+    case msgRebuildingAux
+    case msgRebuildAuxPreviewDone
+    case msgRebuildAuxComplete
 }
 
 /// Copy lookup for the two supported languages. Pure functions: no state, no actor isolation.
@@ -1959,6 +1974,21 @@ extension L10nKey {
         case .hudHideMenuBar: return "Hide HUD"
         case .appsMpsFP32Exact: return "Exact FP32 MPS Shaders"
         case .appsMpsFP32ExactNote: return "Sets GARNET_MPS_FP32_MODE=exact for this app, disabling 3-term split-precision FP32 Conv2D WMMA."
+        case .msgAdminAuthCancelled: return "Administrator authentication cancelled."
+        case .msgInstallPreviewing: return "Previewing install changes…"
+        case .msgInstallingDriver: return "Installing driver…"
+        case .msgInstallPreviewDone: return "Dry-run complete — review Activity Log."
+        case .msgInstallComplete: return "Installation complete. Reboot to activate."
+        case .instInstallFailedTitle: return "Installation Failed"
+        case .msgUninstallPreviewing: return "Previewing uninstall changes…"
+        case .msgUninstallingDriver: return "Uninstalling Garnet…"
+        case .msgUninstallPreviewDone: return "Uninstall preview complete — review Activity Log."
+        case .msgUninstallComplete: return "Uninstall complete. Reboot to finish."
+        case .instUninstallFailedTitle: return "Uninstall Failed"
+        case .msgRebuildAuxPreviewing: return "Previewing AuxKC rebuild…"
+        case .msgRebuildingAux: return "Rebuilding AuxKC…"
+        case .msgRebuildAuxPreviewDone: return "AuxKC rebuild preview complete — review Activity Log."
+        case .msgRebuildAuxComplete: return "AuxKC rebuild complete. Reboot to activate."
         }
     }
 }
