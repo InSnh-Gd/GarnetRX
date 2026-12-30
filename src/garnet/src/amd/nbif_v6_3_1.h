@@ -184,7 +184,7 @@ constexpr uint32_t nbif_vcn_doorbell(uint32_t instance) {
 }
 
 constexpr uint32_t nbif_jpeg_doorbell(uint32_t instance) {
-    return 0x314u + 8u * instance;
+    return 0x311u + 8u * instance; // right after the base of the VCN range
 }
 
 kern_return_t nbif_v6_3_1_enable_doorbell_aperture(DeviceContext &dev, bool enable);

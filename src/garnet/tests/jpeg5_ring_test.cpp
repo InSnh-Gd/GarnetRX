@@ -67,17 +67,12 @@ bool testBootGateAndRingPackets() {
     ok &= check(garnet_jpeg5_ring_reserve(1, 0, 256, 16, &off) == 0,
                 "JPEG ring reserve rejects odd pointer alignment");
 
-    uint32_t ring[16] {};
-    amdgpu::jpeg5::JpegRingPackets pkts(ring, 16);
-    ok &= check(pkts.regWrite(GARNET_JPEG5_MM_CNTL, 0x6u) &&
-                pkts.regWait(GARNET_JPEG5_MM_RB_RPTR, 0xFFFFFFFFu) &&
-                pkts.fence(GARNET_JPEG5_MM_LMI_WR_BAR_LO_1, GARNET_JPEG5_MM_LMI_WR_BAR_HI_1,
-                           GARNET_JPEG5_MM_JRBC_REF_DATA, GARNET_JPEG5_MM_INT_EN, 0x800000ull, 7u) &&
-                pkts.nop() && pkts.size() == 13,
-                "JpegRingPackets encodes write, wait, fence, and nop cleanly");
-    ok &= check(!pkts.fence(GARNET_JPEG5_MM_LMI_WR_BAR_LO_1, GARNET_JPEG5_MM_LMI_WR_BAR_HI_1,
-                            GARNET_JPEG5_MM_JRBC_REF_DATA, GARNET_JPEG5_MM_INT_EN, 0x800000ull, 8u) &&
-                pkts.size() == 13,
+    uint32_t ring[20] {};
+    amdgpu::jpeg5::JpegRingPackets pkts(ring, 20);
+    ok &= check(pkts.regWait(GARNET_JPEG5_MM_RB_RPTR, 0xFFFFFFFFu) && pkts.fence(0x800000ull, 7u) && pkts.size() == 20,
+                "JpegRingPackets encodes wait and fence cleanly");
+    amdgpu::jpeg5::JpegRingPackets tight(ring, 17);
+    ok &= check(!tight.fence(0x800000ull, 8u) && tight.size() == 0,
                 "JpegRingPackets rejects overflowing fence without partial write");
     return ok;
 }
@@ -145,6 +140,12 @@ bool testKernelIbValidation() {
     n = amdgpu::jpeg5::stage_jpeg5_ib({st.ibVa, st.userIbBytes}, staged, GARNET_JPEG5_MAX_IB_DWORDS, maps, &sum);
     ok &= check(n == st.userIbBytes / 4 && sum.fcEnabled && sum.cropEnabled && sum.pitchBytes == 1280u,
                 "kernel stages valid FC RGBA8 + ROI crop JPEG 5.0 IB");
+
+    ok &= check(buildUserPlanAndIb(GARNET_VT_JPEG_SUBSAMPLING_420, GARNET_VT_JPEG_FMT_NATIVE_YUV,
+                                   GARNET_JPEG5_SWIZZLE_LINEAR, nullptr, &st, 4097u) &&
+                amdgpu::jpeg5::stage_jpeg5_ib({st.ibVa, st.userIbBytes}, staged, GARNET_JPEG5_MAX_IB_DWORDS, maps, &sum) != 0 &&
+                sum.bitstreamBytes == 4224u,
+                "bitstream size is rounded up to the 128-byte fetch block");
 
     // 2. Adversarial fail-closed rejections (starting from valid 4:2:0 IB)
     ok &= check(buildUserPlanAndIb(GARNET_VT_JPEG_SUBSAMPLING_420, GARNET_VT_JPEG_FMT_NATIVE_YUV,
@@ -244,23 +245,52 @@ bool testJrbcBringupPowerGatingAndAbi() {
                 "JPEG 5.0 VRAM layout packs ring/fence/scratch cleanly");
     ok &= check(garnet_jpeg5_make_vram_layout(0x100004ull, GARNET_JPEG5_VRAM_BYTES, &lay) == 0,
                 "JPEG 5.0 VRAM layout rejects unaligned base");
-    ok &= check(garnet_jpeg5_doorbell_ctrl(0x314u) == ((0x314u << 2) | GARNET_JPEG5_DOORBELL_ENABLE),
+    ok &= check(lay.ibs == lay.scratch + GARNET_JPEG5_SCRATCH_BYTES &&
+                lay.ibs + GARNET_JPEG5_IB_SLOTS * GARNET_JPEG5_IB_SLOT_BYTES == 0x100000ull + GARNET_JPEG5_VRAM_BYTES,
+                "JPEG 5.0 VRAM layout holds one kernel IB per ring block");
+    ok &= check(garnet_jpeg5_doorbell_ctrl(0x311u) == ((0x311u << 2) | GARNET_JPEG5_DOORBELL_ENABLE),
                 "JPEG 5.0 doorbell control encodes index and enable bit");
 
-    // 2. JRBC ring submission block & fence probe
+    // 2. Ring blocks, word for word. A JRBC address used as an MMIO offset (or the
+    // other way round) writes into another block, so the literals stay literal here.
+    static const uint32_t fenceWords[] = {
+        0x0000404eu, 9u, 0x0000404fu, 9u, 0x000040abu, 0x45678000u, 0x000040acu, 0x00000012u,
+        0x0000404du, 8u, 0x4000404du, 0u, 0x60000000u, 0u, 0x60000000u, 0u, 0x70000000u, 0u,
+    };
+    static const uint32_t ibWords[] = {
+        0x0001bfffu, 0x00069004u, 0x00018000u, 0x80010000u,
+        0x000040a4u, 0u, 0x000040a6u, 0x00000888u, 0x000040b6u, 0x00200200u, 0x000040b7u, 0x00000003u,
+        0x00004082u, 64u, 0x000042d4u, 0x00100000u, 0x000042d5u, 0x00000003u, 0x20000000u, 0u,
+        0x00004085u, 0x01400200u, 0x00004084u, 2u, 0x33004089u, 2u,
+    };
+    static const uint32_t endWords[] = { 0x0001bfffu, 0x00069004u, 0x00018000u, 0x00010000u };
+    constexpr size_t kIb = sizeof(ibWords) / 4u, kFence = sizeof(fenceWords) / 4u, kEnd = sizeof(endWords) / 4u;
+    const auto padded = [](const uint32_t *words, size_t from) {
+        for (size_t i = from; i < GARNET_JPEG5_SUBMIT_BLOCK_DWORDS; i += 2u) {
+            if (words[i] != 0x60000000u || words[i + 1u] != 0u) return false;
+        }
+        return true;
+    };
     uint32_t block[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS] {};
-    ok &= check(amdgpu::jpeg5::build_jpeg5_ring_submission(8u, 0x200000ull, 64u, lay.fence, 1u, block) &&
-                block[0] == GARNET_JPEG5_PKTJ_ENCODE(GARNET_JPEG5_MM_LMI_JRBC_IB_VMID,
-                                                     GARNET_JPEG5_PKTJ_COND0,
-                                                     GARNET_JPEG5_PKTJ_TYPE0) &&
-                block[1] == 8u &&
-                block[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS - 1] ==
-                    GARNET_JPEG5_PKTJ_ENCODE(0u, 0u, GARNET_JPEG5_PKTJ_TYPE2),
-                "build_jpeg5_ring_submission encodes VMID, IB, fence, trap, and NOP padding");
-    ok &= check(!amdgpu::jpeg5::build_jpeg5_ring_submission(16u, 0x200000ull, 64u, lay.fence, 1u, block),
-                "build_jpeg5_ring_submission rejects out-of-range VMID");
-    ok &= check(amdgpu::jpeg5::build_jpeg5_fence_probe(lay.fence, 1u, block),
-                "build_jpeg5_fence_probe packs boot fence probe cleanly");
+    ok &= check(amdgpu::jpeg5::build_jpeg5_fence_probe(0x1245678000ull, 9u, block) &&
+                std::memcmp(block, fenceWords, sizeof(fenceWords)) == 0 && padded(block, kFence),
+                "fence probe block matches the JPEG 5.0 ring format");
+    ok &= check(amdgpu::jpeg5::build_jpeg5_ring_submission(8u, 0x300200200ull, 64u, 0x300100000ull, 0x1245678000ull, 9u, block) &&
+                std::memcmp(block, ibWords, sizeof(ibWords)) == 0 &&
+                std::memcmp(block + kIb, fenceWords, sizeof(fenceWords)) == 0 &&
+                std::memcmp(block + kIb + kFence, endWords, sizeof(endWords)) == 0 &&
+                padded(block, kIb + kFence + kEnd),
+                "decode block runs the kernel IB at VMID 0 and its data at the client VMID");
+    ok &= check(!amdgpu::jpeg5::build_jpeg5_ring_submission(16u, 0x200000ull, 64u, 0x100000ull, lay.fence, 1u, block) &&
+                !amdgpu::jpeg5::build_jpeg5_ring_submission(8u, 0x200004ull, 64u, 0x100000ull, lay.fence, 1u, block) &&
+                !amdgpu::jpeg5::build_jpeg5_ring_submission(8u, 0x200000ull, 40u, 0x100000ull, lay.fence, 1u, block),
+                "decode block rejects a bad VMID, IB alignment, and IB size");
+    uint32_t ib[GARNET_JPEG5_MAX_IB_DWORDS] {};
+    ok &= check(amdgpu::jpeg5::pad_jpeg5_ib(ib, 42u, GARNET_JPEG5_MAX_IB_DWORDS) == 48u && ib[41] == 0u &&
+                ib[42] == 0x60000000u && ib[46] == 0x60000000u && ib[48] == 0u &&
+                amdgpu::jpeg5::pad_jpeg5_ib(ib, 48u, GARNET_JPEG5_MAX_IB_DWORDS) == 48u &&
+                amdgpu::jpeg5::pad_jpeg5_ib(ib, 42u, 44u) == 0u,
+                "IB padding fills the fetch block and respects the capacity");
 
     // 3. Refcounted SMU PowerUpJpeg (0x2C) / PowerDownJpeg (0x2D) state machine
     garnet_jpeg_pg_state_t pg {};

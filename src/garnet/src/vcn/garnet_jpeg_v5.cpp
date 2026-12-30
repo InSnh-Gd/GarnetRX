@@ -21,41 +21,66 @@ bool JpegRingPackets::regWait(uint32_t reg, uint32_t mask) {
     return append2(GARNET_JPEG5_PKTJ_ENCODE(reg, GARNET_JPEG5_PKTJ_COND3, GARNET_JPEG5_PKTJ_TYPE3), mask);
 }
 
+bool JpegRingPackets::packet(uint32_t reg, uint32_t cond, uint32_t type, uint32_t value) {
+    if (reg > GARNET_JPEG5_PKTJ_REG_MASK) return false;
+    return append2(GARNET_JPEG5_PKTJ_ENCODE(reg, cond, type), value);
+}
+
 bool JpegRingPackets::nop() {
-    if (!buffer_ || used_ + 1 > capacity_) return false;
-    buffer_[used_++] = GARNET_JPEG5_PKTJ_ENCODE(0u, 0u, GARNET_JPEG5_PKTJ_TYPE2);
-    return true;
+    return packet(0u, 0u, GARNET_JPEG5_PKTJ_TYPE6, 0u);
 }
 
-bool JpegRingPackets::indirectBuffer(uint32_t vmid, uint64_t ibVa, uint32_t ibDwords) {
-    if (vmid > 15u || ibVa == 0ull || (ibVa & 3ull) != 0ull ||
+bool JpegRingPackets::mmhubAwake(bool on) {
+    const size_t saved = used_;
+    if (regWrite(GARNET_JPEG5_PKT_EXTERNAL_REG, GARNET_JPEG5_MMHUB_DEEPSLEEP_IB) &&
+        regWrite(GARNET_JPEG5_PKT_EXTERNAL_REG_WRITE,
+                 GARNET_JPEG5_MMHUB_DEEPSLEEP_JPEG | (on ? 0x80000000u : 0u))) {
+        return true;
+    }
+    used_ = saved;
+    return false;
+}
+
+bool JpegRingPackets::indirectBuffer(uint32_t dataVmid, uint64_t ibMc, uint32_t ibDwords, uint64_t ringMc) {
+    if (dataVmid > 15u || ibMc == 0ull || (ibMc & 255ull) != 0ull || ringMc == 0ull ||
         ibDwords == 0u || ibDwords > GARNET_JPEG5_MAX_IB_DWORDS ||
-        used_ + 8u > capacity_) {
+        (ibDwords & (GARNET_JPEG5_IB_ALIGN_DWORDS - 1u)) != 0u) {
         return false;
     }
     const size_t saved = used_;
-    if (!regWrite(GARNET_JPEG5_MM_LMI_JRBC_IB_VMID, vmid) ||
-        !regWrite(GARNET_JPEG5_MM_LMI_JRBC_IB_BAR_LO, static_cast<uint32_t>(ibVa)) ||
-        !regWrite(GARNET_JPEG5_MM_LMI_JRBC_IB_BAR_HI, static_cast<uint32_t>(ibVa >> 32)) ||
-        !regWrite(GARNET_JPEG5_MM_JRBC_RB_SIZE, ibDwords)) {
-        used_ = saved;
-        return false;
+    // The IB is a kernel copy at VMID 0; only bitstream and output go through the client's VMID.
+    if (regWrite(GARNET_JPEG5_PKT_LMI_JRBC_IB_VMID, 0u) &&
+        regWrite(GARNET_JPEG5_PKT_LMI_JPEG_VMID, dataVmid | (dataVmid << 4) | (dataVmid << 8)) &&
+        regWrite(GARNET_JPEG5_PKT_LMI_IB_BAR_LO, static_cast<uint32_t>(ibMc)) &&
+        regWrite(GARNET_JPEG5_PKT_LMI_IB_BAR_HI, static_cast<uint32_t>(ibMc >> 32)) &&
+        regWrite(GARNET_JPEG5_PKT_JRBC_IB_SIZE, ibDwords) &&
+        regWrite(GARNET_JPEG5_PKT_LMI_RB_MEM_RD_BAR_LO, static_cast<uint32_t>(ringMc)) &&
+        regWrite(GARNET_JPEG5_PKT_LMI_RB_MEM_RD_BAR_HI, static_cast<uint32_t>(ringMc >> 32)) &&
+        packet(0u, GARNET_JPEG5_PKTJ_COND0, GARNET_JPEG5_PKTJ_TYPE2, 0u) &&
+        regWrite(GARNET_JPEG5_PKT_JRBC_RB_COND_RD_TIMER, 0x01400200u) &&
+        regWrite(GARNET_JPEG5_PKT_JRBC_RB_REF_DATA, 2u) &&
+        regWait(GARNET_JPEG5_PKT_JRBC_STATUS, 2u)) {
+        return true;
     }
-    return true;
+    used_ = saved;
+    return false;
 }
 
-bool JpegRingPackets::fence(uint32_t lmiExtRegLo, uint32_t lmiExtRegHi, uint32_t fenceReg,
-                            uint32_t trapReg, uint64_t fenceVa, uint32_t seq) {
-    if (fenceVa == 0 || (fenceVa & 3ull) != 0 || used_ + 8 > capacity_) return false;
+bool JpegRingPackets::fence(uint64_t fenceMc, uint32_t seq) {
+    if (fenceMc == 0 || (fenceMc & 3ull) != 0) return false;
     const size_t saved = used_;
-    if (!regWrite(lmiExtRegLo, static_cast<uint32_t>(fenceVa)) ||
-        !regWrite(lmiExtRegHi, static_cast<uint32_t>(fenceVa >> 32)) ||
-        !regWrite(fenceReg, seq) ||
-        !regWrite(trapReg, 0u)) {
-        used_ = saved;
-        return false;
+    if (regWrite(GARNET_JPEG5_PKT_GPCOM_DATA0, seq) &&
+        regWrite(GARNET_JPEG5_PKT_GPCOM_DATA1, seq) &&
+        regWrite(GARNET_JPEG5_PKT_LMI_RB_MEM_WR_BAR_LO, static_cast<uint32_t>(fenceMc)) &&
+        regWrite(GARNET_JPEG5_PKT_LMI_RB_MEM_WR_BAR_HI, static_cast<uint32_t>(fenceMc >> 32)) &&
+        regWrite(GARNET_JPEG5_PKT_GPCOM_CMD, 8u) &&
+        packet(GARNET_JPEG5_PKT_GPCOM_CMD, GARNET_JPEG5_PKTJ_COND0, GARNET_JPEG5_PKTJ_TYPE4, 0u) &&
+        nop() && nop() &&
+        packet(0u, 0u, GARNET_JPEG5_PKTJ_TYPE7, 0u)) { // trap: IH source 153
+        return true;
     }
-    return true;
+    used_ = saved;
+    return false;
 }
 
 bool JpegRingPackets::padTo(size_t targetDwords) {
@@ -418,30 +443,31 @@ size_t stage_jpeg5_ib(const amdgpu::vcn5::IbRange &range,
     return dwords;
 }
 
-bool build_jpeg5_ring_submission(uint32_t vmid, uint64_t ibVa, uint32_t ibDwords,
-                                 uint64_t fenceVa, uint32_t seq,
+size_t pad_jpeg5_ib(uint32_t *words, size_t dwords, size_t capacity) {
+    if (!words || dwords == 0u || (dwords & 1u) != 0u) return 0u;
+    const size_t padded = (dwords + GARNET_JPEG5_IB_ALIGN_DWORDS - 1u) & ~size_t{GARNET_JPEG5_IB_ALIGN_DWORDS - 1u};
+    if (padded > capacity) return 0u;
+    JpegRingPackets pad(words + dwords, padded - dwords);
+    return pad.padTo(padded - dwords) ? padded : 0u;
+}
+
+bool build_jpeg5_ring_submission(uint32_t dataVmid, uint64_t ibMc, uint32_t ibDwords, uint64_t ringMc,
+                                 uint64_t fenceMc, uint32_t seq,
                                  uint32_t (&outBlock)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]) {
     memset(outBlock, 0, sizeof(outBlock));
     JpegRingPackets pkts(outBlock, GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
-    return pkts.indirectBuffer(vmid, ibVa, ibDwords) &&
-           pkts.fence(GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_LO,
-                      GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_HI,
-                      GARNET_JPEG5_MM_JRBC_RB_FENCE_DATA,
-                      GARNET_JPEG5_MM_JPEG_TRAP,
-                      fenceVa, seq) &&
+    return pkts.mmhubAwake(true) &&
+           pkts.indirectBuffer(dataVmid, ibMc, ibDwords, ringMc) &&
+           pkts.fence(fenceMc, seq) &&
+           pkts.mmhubAwake(false) &&
            pkts.padTo(GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
 }
 
-bool build_jpeg5_fence_probe(uint64_t fenceVa, uint32_t seq,
+bool build_jpeg5_fence_probe(uint64_t fenceMc, uint32_t seq,
                              uint32_t (&outBlock)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]) {
     memset(outBlock, 0, sizeof(outBlock));
     JpegRingPackets pkts(outBlock, GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
-    return pkts.fence(GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_LO,
-                      GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_HI,
-                      GARNET_JPEG5_MM_JRBC_RB_FENCE_DATA,
-                      GARNET_JPEG5_MM_JPEG_TRAP,
-                      fenceVa, seq) &&
-           pkts.padTo(GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
+    return pkts.fence(fenceMc, seq) && pkts.padTo(GARNET_JPEG5_SUBMIT_BLOCK_DWORDS);
 }
 
 } // namespace amdgpu::jpeg5

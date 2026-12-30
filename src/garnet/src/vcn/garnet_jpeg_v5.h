@@ -29,13 +29,14 @@ public:
     bool regWrite(uint32_t reg, uint32_t value);
     bool regWait(uint32_t reg, uint32_t mask);
     bool nop();
-    bool indirectBuffer(uint32_t vmid, uint64_t ibVa, uint32_t ibDwords);
-    bool fence(uint32_t lmiExtRegLo, uint32_t lmiExtRegHi, uint32_t fenceReg,
-               uint32_t trapReg, uint64_t fenceVa, uint32_t seq);
+    bool mmhubAwake(bool on);
+    bool indirectBuffer(uint32_t dataVmid, uint64_t ibMc, uint32_t ibDwords, uint64_t ringMc);
+    bool fence(uint64_t fenceMc, uint32_t seq);
     bool padTo(size_t targetDwords);
 
 private:
     bool append2(uint32_t w0, uint32_t w1);
+    bool packet(uint32_t reg, uint32_t cond, uint32_t type, uint32_t value);
 
     uint32_t *buffer_;
     size_t capacity_;
@@ -61,17 +62,23 @@ size_t stage_jpeg5_ib(const amdgpu::vcn5::IbRange &range,
                       JpegIbSummary *summaryOut = nullptr);
 
 /*
- * Pack a 32-dword JRBC ring submission block: VMID + IB address/size + fence
- * writeback + IH trap + NOP padding.
+ * Pad a validated IB with NOPs to the fetch alignment. Returns the new size, 0 on failure.
  */
-bool build_jpeg5_ring_submission(uint32_t vmid, uint64_t ibVa, uint32_t ibDwords,
-                                 uint64_t fenceVa, uint32_t seq,
+size_t pad_jpeg5_ib(uint32_t *words, size_t dwords, size_t capacity);
+
+/*
+ * Pack one JRBC ring block: MMHUB wake, IB (kernel copy, VMID 0) with the client's
+ * VMID for its data, fence write, IH trap, and NOP padding. All addresses but the
+ * data behind `dataVmid` are MC addresses.
+ */
+bool build_jpeg5_ring_submission(uint32_t dataVmid, uint64_t ibMc, uint32_t ibDwords, uint64_t ringMc,
+                                 uint64_t fenceMc, uint32_t seq,
                                  uint32_t (&outBlock)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]);
 
 /*
- * Pack a 32-dword JRBC fence-only probe block for boot/bringup health checks.
+ * Pack a JRBC fence-only probe block for boot/bringup health checks.
  */
-bool build_jpeg5_fence_probe(uint64_t fenceVa, uint32_t seq,
+bool build_jpeg5_fence_probe(uint64_t fenceMc, uint32_t seq,
                              uint32_t (&outBlock)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]);
 
 } // namespace amdgpu::jpeg5

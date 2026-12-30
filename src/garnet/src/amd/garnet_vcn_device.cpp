@@ -264,13 +264,16 @@ void arm_next_timer(Device &video) {
         if (due && (!deadline || due < deadline)) deadline = due;
     }
     for (const auto &j : video.jpeg) {
-        const uint64_t due = j.pg.idle_deadline;
-        if (due && (!deadline || due < deadline)) deadline = due;
+        const uint64_t idle = j.pg.idle_deadline, job = j.jobDeadline;
+        if (idle && (!deadline || idle < deadline)) deadline = idle;
+        if (job && (!deadline || job < deadline)) deadline = job;
     }
     if (deadline) (void)video.timer->wakeAtTime(deadline);
 }
 
 kern_return_t stop_jpeg_instance(BringupContext &ctx, uint32_t index, bool recovering = false);
+void poll_jpeg(BringupContext &ctx, uint32_t index);
+void reset_jpeg_if_hung(BringupContext &ctx, uint32_t index, uint64_t now);
 
 void idle_timer(OSObject *, IOTimerEventSource *sender) {
     auto &ctx = *static_cast<BringupContext *>(sender->getRefcon());
@@ -289,12 +292,10 @@ void idle_timer(OSObject *, IOTimerEventSource *sender) {
         AMDGPU_LOG("vcn", "instance %u idle power-down: %#x", index, result);
         if (result != kIOReturnSuccess) __atomic_store_n(&ctx.vcn.probeStatus, 0, __ATOMIC_RELEASE);
     }
-    for (uint32_t index = 0; index < 2; ++index) {
+    for (uint32_t index = 0; index < GARNET_JPEG5_MAX_INSTANCES; ++index) {
         auto &j = ctx.vcn.jpeg[index];
-        if (j.ringEnabled && j.retired != j.emitted && j.memory.fence != 0ull) {
-            const auto fence = vram_offset(ctx, j.memory.fence);
-            j.retired = retire_fence(j.retired, j.emitted, RBAR0_32(*ctx.dev, fence));
-        }
+        poll_jpeg(ctx, index);
+        reset_jpeg_if_hung(ctx, index, now);
         if (!garnet_jpeg_pg_idle_ready(&j.pg, now, j.retired, j.emitted)) continue;
         const auto result = stop_jpeg_instance(ctx, index);
         AMDGPU_LOG("vcn", "jpeg%u idle power-down: %#x", index, result);
@@ -428,6 +429,7 @@ kern_return_t start_instance(BringupContext &ctx, uint32_t index, bool dpg) {
 
 bool vmid_reached(void *context, uint32_t domain, uint64_t seq) {
     const auto &video = static_cast<const BringupContext *>(context)->vcn;
+    if (domain == rdna4vmid::kDomainJpeg) return video.jpeg[0].retired >= seq;
     return domain <= rdna4vmid::kDomainVcn1 && video.instances[domain].retired >= seq;
 }
 
@@ -879,7 +881,7 @@ kern_return_t prepare_jpeg_instance(BringupContext &ctx, uint32_t index) {
     j.base = dev.vcnDiscovery.instances[index].ip.bases[1];
     const uint64_t doorbellBytes = uint64_t{nbif_jpeg_doorbell(index)} * 4 + 4;
     if (!dev.rmmio || !j.base ||
-        (uint64_t{j.base} + GARNET_JPEG5_MM_JPEG_TRAP + 1) * 4 > dev.rmmioSize ||
+        (uint64_t{j.base} + GARNET_JPEG5_MMIO_LAST + 1) * 4 > dev.rmmioSize ||
         !dev.bar2 || doorbellBytes > dev.bar2Size) {
         return kIOReturnUnsupported;
     }
@@ -896,6 +898,31 @@ kern_return_t prepare_jpeg_instance(BringupContext &ctx, uint32_t index) {
     garnet_jpeg_pg_init(&j.pg);
     amdgpu_hdp_flush(dev);
     return kIOReturnSuccess;
+}
+
+uint32_t jpeg_read(const DeviceContext &dev, const Device::JpegInstance &j, uint32_t reg) {
+    return RREG32(dev, j.base + reg);
+}
+
+void jpeg_write(const DeviceContext &dev, const Device::JpegInstance &j, uint32_t reg, uint32_t value) {
+    WREG32(dev, j.base + reg, value);
+}
+
+void jpeg_update(const DeviceContext &dev, const Device::JpegInstance &j, uint32_t reg, uint32_t mask, uint32_t value) {
+    jpeg_write(dev, j, reg, (jpeg_read(dev, j, reg) & ~mask) | value);
+}
+
+// Switches the JPEG power island and waits until its status bit follows.
+bool jpeg_power_island(const DeviceContext &dev, const Device::JpegInstance &j, bool on) {
+    jpeg_write(dev, j, GARNET_JPEG5_MMIO_IPX_DLDO_CONFIG, on ? GARNET_JPEG5_DLDO_ONO1_ON : GARNET_JPEG5_DLDO_ONO1_OFF);
+    const uint32_t want = on ? 0u : GARNET_JPEG5_DLDO_STATUS_ONO1;
+    for (uint32_t elapsed = 0; elapsed <= kWaitMs; ++elapsed) {
+        const uint32_t status = jpeg_read(dev, j, GARNET_JPEG5_MMIO_IPX_DLDO_STATUS);
+        if (status == UINT32_MAX) return false;
+        if ((status & GARNET_JPEG5_DLDO_STATUS_ONO1) == want) return true;
+        if (elapsed != kWaitMs) IOSleep(1);
+    }
+    return false;
 }
 
 kern_return_t start_jpeg_instance(BringupContext &ctx, uint32_t index) {
@@ -921,74 +948,127 @@ kern_return_t start_jpeg_instance(BringupContext &ctx, uint32_t index) {
     }
 
     if (!j.ringEnabled) {
-        const uint64_t ringVa = j.memory.ring;
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_CNTL, 0u);
-        WREG32(dev, j.base + GARNET_JPEG5_MM_LMI_JRBC_RB_VMID, 0u);
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_BASE_LO, static_cast<uint32_t>(ringVa));
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_BASE_HI, static_cast<uint32_t>(ringVa >> 32));
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_SIZE, GARNET_JPEG5_RING_DWORDS);
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_RPTR, 0u);
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_WPTR, 0u);
-        if (RREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_RPTR) == UINT32_MAX) {
+        if (!jpeg_power_island(dev, j, true)) {
+            (void)stop_jpeg_instance(ctx, index, true);
+            return kIOReturnTimeout;
+        }
+        jpeg_update(dev, j, GARNET_JPEG5_MMIO_JPEG_POWER_STATUS, GARNET_JPEG5_POWER_STATUS_ANTI_HANG, 0u);
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_JPEG_CGC_GATE, 0u);
+        jpeg_update(dev, j, GARNET_JPEG5_MMIO_JPEG_CGC_CTRL,
+                    GARNET_JPEG5_CGC_CTRL_DEC_MODE | GARNET_JPEG5_CGC_CTRL_ENC_MODE, 0u);
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_GFX10_ADDR_CONFIG, ctx.gfx.gb_addr_config_raw);
+        jpeg_update(dev, j, GARNET_JPEG5_MMIO_JMI_CNTL, GARNET_JPEG5_JMI_SOFT_RESET, 0u);
+        jpeg_update(dev, j, GARNET_JPEG5_MMIO_JPEG_SYS_INT_EN, 0u, GARNET_JPEG5_SYS_INT_DJRBC0);
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_JPEG_DB_CTRL, garnet_jpeg5_doorbell_ctrl(nbif_jpeg_doorbell(index)));
+
+        const uint64_t ringMc = j.memory.ring;
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_LMI_JRBC_RB_VMID, 0u);
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_JRBC_RB_CNTL, GARNET_JPEG5_RB_NO_FETCH | GARNET_JPEG5_RB_RPTR_WR_EN);
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_LMI_JRBC_RB_BAR_LO, static_cast<uint32_t>(ringMc));
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_LMI_JRBC_RB_BAR_HI, static_cast<uint32_t>(ringMc >> 32));
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_JRBC_RB_RPTR, 0u);
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_JRBC_RB_WPTR, 0u);
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_JRBC_RB_CNTL, GARNET_JPEG5_RB_RPTR_WR_EN);
+        jpeg_write(dev, j, GARNET_JPEG5_MMIO_JRBC_RB_SIZE, GARNET_JPEG5_RING_DWORDS);
+        j.writePointer = 0u;
+        j.ringEnabled = true;
+        // Also catches a wrong register address: the ring size must read back.
+        if (jpeg_read(dev, j, GARNET_JPEG5_MMIO_JRBC_RB_SIZE) != GARNET_JPEG5_RING_DWORDS) {
+            (void)stop_jpeg_instance(ctx, index, true);
             return kIOReturnIOError;
         }
-        j.writePointer = 0u;
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JPEG_DOORBELL_CTRL,
-               garnet_jpeg5_doorbell_ctrl(nbif_jpeg_doorbell(index)));
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JPEG_IH_CTRL, 1u);
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_CNTL, 1u);
-        j.ringEnabled = true;
     }
     return kIOReturnSuccess;
 }
 
+// Turn the power island off before PowerDownJpeg, as Linux does.
 kern_return_t stop_jpeg_instance(BringupContext &ctx, uint32_t index, bool recovering) {
     auto &dev = *ctx.dev;
     auto &j = ctx.vcn.jpeg[index];
-    if (!j.pg.powered && !j.ringEnabled) return kIOReturnSuccess;
+    if (!j.pg.powered) return kIOReturnSuccess;
     if (!recovering && j.ringEnabled && j.retired != j.emitted) return kIOReturnTimeout;
 
-    if (j.ringEnabled) {
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JPEG_IH_CTRL, 0u);
-        WREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_CNTL, 0u);
-        j.ringEnabled = false;
-    }
-    kern_return_t pwrKr = kIOReturnSuccess;
-    if (j.pg.powered) {
-        ScopedDfCstateGuard jpegDfGuard(&dev);
-        pwrKr = send_vcn_power_msg(dev, PPSMC::PowerDownJpeg, index, "PowerDownJpeg");
-        garnet_jpeg_pg_commit_powerdown(&j.pg, pwrKr == kIOReturnSuccess ? 1 : 0);
-    }
+    ScopedDfCstateGuard jpegDfGuard(&dev);
+    jpeg_update(dev, j, GARNET_JPEG5_MMIO_JMI_CNTL, 0u, GARNET_JPEG5_JMI_SOFT_RESET);
+    jpeg_update(dev, j, GARNET_JPEG5_MMIO_JPEG_CGC_CTRL, 0u, GARNET_JPEG5_CGC_CTRL_DEC_MODE);
+    jpeg_update(dev, j, GARNET_JPEG5_MMIO_JPEG_CGC_GATE, 0u, GARNET_JPEG5_CGC_GATE_BLOCKS);
+    jpeg_update(dev, j, GARNET_JPEG5_MMIO_JPEG_POWER_STATUS, 0u, GARNET_JPEG5_POWER_STATUS_ANTI_HANG);
+    j.ringEnabled = false;
+    if (!jpeg_power_island(dev, j, false)) return kIOReturnTimeout;
+
+    const kern_return_t pwrKr = send_vcn_power_msg(dev, PPSMC::PowerDownJpeg, index, "PowerDownJpeg");
+    garnet_jpeg_pg_commit_powerdown(&j.pg, pwrKr == kIOReturnSuccess ? 1 : 0);
     return pwrKr;
 }
 
-kern_return_t emit_jpeg(BringupContext &ctx, uint32_t index, uint32_t vmid,
-                        const uint32_t (&block)[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS]) {
+void poll_jpeg(BringupContext &ctx, uint32_t index) {
+    auto &j = ctx.vcn.jpeg[index];
+    if (j.ringEnabled && j.retired != j.emitted && j.memory.fence != 0ull) {
+        j.retired = retire_fence(j.retired, j.emitted, RBAR0_32(*ctx.dev, vram_offset(ctx, j.memory.fence)));
+    }
+    if (j.retired == j.emitted) j.jobDeadline = 0ull;
+    __atomic_store_n(&ctx.vcn.jpegUserRetired, j.retired, __ATOMIC_RELEASE);
+}
+
+// Power-cycles an engine whose newest job is overdue and fails every job it had.
+void reset_jpeg_if_hung(BringupContext &ctx, uint32_t index, uint64_t now) {
+    auto &j = ctx.vcn.jpeg[index];
+    if (j.jobDeadline == 0ull || now < j.jobDeadline) return;
+    AMDGPU_LOG("vcn", "jpeg%u hung: retired=%llu emitted=%llu status=%#x", index, j.retired, j.emitted,
+               jpeg_read(*ctx.dev, j, GARNET_JPEG5_MMIO_JRBC_STATUS));
+    const kern_return_t kr = stop_jpeg_instance(ctx, index, true);
+    j.failedFirst = j.retired + 1ull;
+    j.failedLast = j.emitted;
+    j.retired = j.emitted;
+    j.jobDeadline = 0ull;
+    __atomic_store_n(&ctx.vcn.jpegUserRetired, j.retired, __ATOMIC_RELEASE);
+    if (kr != kIOReturnSuccess) __atomic_fetch_and(&ctx.vcn.jpegProbeMask, ~(1u << index), __ATOMIC_ACQ_REL);
+}
+
+// `ib` is null for a fence-only block, else a validated IB padded by pad_jpeg5_ib().
+kern_return_t emit_jpeg(BringupContext &ctx, uint32_t index, uint32_t vmid, const uint32_t *ib, uint32_t ibDwords) {
     auto &dev = *ctx.dev;
     auto &j = ctx.vcn.jpeg[index];
-    const uint32_t rptr = RREG32(dev, j.base + GARNET_JPEG5_MM_JRBC_RB_RPTR);
+    const uint32_t rptr = jpeg_read(dev, j, GARNET_JPEG5_MMIO_JRBC_RB_RPTR);
     if (rptr == UINT32_MAX) return kIOReturnIOError;
     uint32_t offset = 0u;
-    if (!garnet_jpeg5_ring_reserve(rptr, j.writePointer, GARNET_JPEG5_RING_DWORDS,
+    if (j.emitted - j.retired >= GARNET_JPEG5_IB_SLOTS - 1u ||
+        !garnet_jpeg5_ring_reserve(rptr, j.writePointer, GARNET_JPEG5_RING_DWORDS,
                                    GARNET_JPEG5_SUBMIT_BLOCK_DWORDS, &offset)) {
         return kIOReturnNotReady;
     }
-    bar0_memcpy_to_vram(dev, vram_offset(ctx, j.memory.ring) + offset * sizeof(uint32_t),
-                        block, sizeof(block));
+    uint32_t block[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS] {};
+    const uint32_t seq = static_cast<uint32_t>(j.emitted + 1ull);
+    if (ib) {
+        const uint64_t ibMc = j.memory.ibs +
+            uint64_t{offset / GARNET_JPEG5_SUBMIT_BLOCK_DWORDS} * GARNET_JPEG5_IB_SLOT_BYTES;
+        if (!amdgpu::jpeg5::build_jpeg5_ring_submission(vmid, ibMc, ibDwords, j.memory.ring, j.memory.fence, seq, block)) {
+            return kIOReturnBadArgument;
+        }
+        bar0_memcpy_to_vram(dev, vram_offset(ctx, ibMc), ib, ibDwords * sizeof(uint32_t));
+    } else if (!amdgpu::jpeg5::build_jpeg5_fence_probe(j.memory.fence, seq, block)) {
+        return kIOReturnBadArgument;
+    }
+    bar0_memcpy_to_vram(dev, vram_offset(ctx, j.memory.ring) + offset * sizeof(uint32_t), block, sizeof(block));
     amdgpu_hdp_flush(dev);
     j.writePointer = (j.writePointer + GARNET_JPEG5_SUBMIT_BLOCK_DWORDS) & (GARNET_JPEG5_RING_DWORDS - 1u);
     ++j.emitted;
-    if (vmid) ctx.vcn.vmids.noteSubmit(vmid, rdna4vmid::kDomainVcn0 + index, j.emitted);
+    uint64_t now = 0, ticks = 0;
+    clock_get_uptime(&now);
+    nanoseconds_to_absolutetime(kJobTimeoutNs, &ticks);
+    j.jobDeadline = now + ticks;
+    __atomic_store_n(&ctx.vcn.jpegUserEmitted, j.emitted, __ATOMIC_RELEASE);
+    if (vmid) ctx.vcn.vmids.noteSubmit(vmid, rdna4vmid::kDomainJpeg, j.emitted);
     WDOORBELL32(dev, uint64_t{nbif_jpeg_doorbell(index)} * 4, j.writePointer);
     return kIOReturnSuccess;
 }
 
-bool wait_jpeg_fence_locked(BringupContext &ctx, Device::JpegInstance &j, uint64_t timeoutNs) {
-    const uint64_t fenceOff = vram_offset(ctx, j.memory.fence);
+bool wait_jpeg_fence_locked(BringupContext &ctx, uint32_t index, uint64_t timeoutNs) {
+    const auto &j = ctx.vcn.jpeg[index];
     uint64_t start = 0, now = 0, elapsed = 0;
     clock_get_uptime(&start);
     for (;;) {
-        j.retired = retire_fence(j.retired, j.emitted, RBAR0_32(*ctx.dev, fenceOff));
+        poll_jpeg(ctx, index);
         if (j.retired == j.emitted) return true;
         clock_get_uptime(&now);
         absolutetime_to_nanoseconds(now - start, &elapsed);
@@ -1005,7 +1085,7 @@ uint32_t submit_mask(const BringupContext &ctx) {
 
 uint32_t jpeg_submit_mask(const BringupContext &ctx) {
     if (!jpeg_enabled()) return 0u;
-    const uint32_t probe = __atomic_load_n(&ctx.vcn.jpegProbeMask, __ATOMIC_ACQUIRE) & 3u;
+    const uint32_t probe = __atomic_load_n(&ctx.vcn.jpegProbeMask, __ATOMIC_ACQUIRE) & ((1u << GARNET_JPEG5_MAX_INSTANCES) - 1u);
     return garnet_jpeg_hw_admit(1, probe != 0u ? 1 : 0, ctx.vcn.suspended ? 1 : 0, 0) ? probe : 0u;
 }
 
@@ -1241,10 +1321,8 @@ kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner) {
 }
 
 kern_return_t submit_jpeg(BringupContext &ctx, uintptr_t owner, uint64_t root, uint64_t tlbSeq,
-                          const UserIb &ib, uint64_t &sequence, uint64_t &fault) {
-    (void)fault;
-    if (!ib.va || (ib.va & 3ull) != 0ull || ib.dwords < GARNET_JPEG5_MIN_IB_DWORDS ||
-        ib.dwords > GARNET_JPEG5_MAX_IB_DWORDS) {
+                          const uint32_t *ib, uint32_t ibDwords, uint64_t &sequence) {
+    if (!ib || ibDwords < GARNET_JPEG5_MIN_IB_DWORDS || ibDwords > GARNET_JPEG5_MAX_IB_DWORDS) {
         return kIOReturnBadArgument;
     }
     auto &video = ctx.vcn;
@@ -1254,47 +1332,37 @@ kern_return_t submit_jpeg(BringupContext &ctx, uintptr_t owner, uint64_t root, u
     IOLockLock(video.lock);
     const auto result = [&]() -> kern_return_t {
         if (video.suspended) return kIOReturnNotReady;
-        const uint32_t index = (mask & 1u) ? 0u : 1u;
+        constexpr uint32_t index = 0u;
         auto &j = video.jpeg[index];
+        uint64_t now = 0, idleTicks = 0;
+        clock_get_uptime(&now);
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(kIdleMs) * 1000000ull, &idleTicks);
+        poll_jpeg(ctx, index);
+        reset_jpeg_if_hung(ctx, index, now);
         const kern_return_t startKr = start_jpeg_instance(ctx, index);
         if (startKr != kIOReturnSuccess) {
             __atomic_fetch_and(&video.jpegProbeMask, ~(1u << index), __ATOMIC_ACQ_REL);
             return startKr;
         }
+        const auto finish = [&](kern_return_t kr) {
+            garnet_jpeg_pg_release(&j.pg, now, idleTicks);
+            arm_next_timer(video);
+            return kr;
+        };
 
         rdna4vmid::Grant grant {};
-        if (video.vmids.grab(owner, root, tlbSeq, grant) != rdna4vmid::Result::Ok) {
-            uint64_t now = 0;
-            clock_get_uptime(&now);
-            garnet_jpeg_pg_release(&j.pg, now, static_cast<uint64_t>(kIdleMs) * 1000000ull);
-            return kIOReturnBusy;
-        }
+        if (video.vmids.grab(owner, root, tlbSeq, grant) != rdna4vmid::Result::Ok) return finish(kIOReturnBusy);
 
         VcnVmRegs regs {};
         kern_return_t rc = mmhub_vmid_regs(ctx, grant.vmid, regs, kGartInvalidateEngine);
-        if (rc != kIOReturnSuccess) {
-            uint64_t now = 0;
-            clock_get_uptime(&now);
-            garnet_jpeg_pg_release(&j.pg, now, static_cast<uint64_t>(kIdleMs) * 1000000ull);
-            return rc;
-        }
+        if (rc != kIOReturnSuccess) return finish(rc);
         uint32_t control = RREG32(*ctx.dev, regs.contextControl);
-        if (control == UINT32_MAX) {
-            uint64_t now = 0;
-            clock_get_uptime(&now);
-            garnet_jpeg_pg_release(&j.pg, now, static_cast<uint64_t>(kIdleMs) * 1000000ull);
-            return kIOReturnIOError;
-        }
+        if (control == UINT32_MAX) return finish(kIOReturnIOError);
         if ((control & rdna4native::kCntlEnableMask) == 0u ||
             control != rdna4native::cntl_native(control)) {
             WREG32(*ctx.dev, regs.contextControl, rdna4native::cntl_native(control));
             control = RREG32(*ctx.dev, regs.contextControl);
-            if (control == UINT32_MAX || (control & rdna4native::kCntlEnableMask) == 0u) {
-                uint64_t now = 0;
-                clock_get_uptime(&now);
-                garnet_jpeg_pg_release(&j.pg, now, static_cast<uint64_t>(kIdleMs) * 1000000ull);
-                return kIOReturnIOError;
-            }
+            if (control == UINT32_MAX || (control & rdna4native::kCntlEnableMask) == 0u) return finish(kIOReturnIOError);
         }
         if (grant.rebind) {
             constexpr uint64_t lastPfn = rdna4native::kMaxPfn - 1;
@@ -1306,27 +1374,10 @@ kern_return_t submit_jpeg(BringupContext &ctx, uintptr_t owner, uint64_t root, u
             WREG32(*ctx.dev, regs.endHi, static_cast<uint32_t>(lastPfn >> 32));
         }
 
-        uint32_t block[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS] {};
-        if (!amdgpu::jpeg5::build_jpeg5_ring_submission(
-                grant.vmid, ib.va, ib.dwords, j.memory.fence,
-                static_cast<uint32_t>(j.emitted + 1), block)) {
-            uint64_t now = 0;
-            clock_get_uptime(&now);
-            garnet_jpeg_pg_release(&j.pg, now, static_cast<uint64_t>(kIdleMs) * 1000000ull);
-            return kIOReturnBadArgument;
-        }
-        rc = emit_jpeg(ctx, index, grant.vmid, block);
-        uint64_t now = 0;
-        clock_get_uptime(&now);
-        uint64_t idleTicks = 0;
-        nanoseconds_to_absolutetime(static_cast<uint64_t>(kIdleMs) * 1000000ull, &idleTicks);
-        garnet_jpeg_pg_release(&j.pg, now, idleTicks);
-        if (rc != kIOReturnSuccess) return rc == kIOReturnNotReady ? kIOReturnBusy : rc;
-
-        const uint64_t seq = __atomic_add_fetch(&video.jpegUserEmitted, 1ull, __ATOMIC_ACQ_REL);
-        sequence = seq;
-        arm_next_timer(video);
-        return kIOReturnSuccess;
+        rc = emit_jpeg(ctx, index, grant.vmid, ib, ibDwords);
+        if (rc != kIOReturnSuccess) return finish(rc == kIOReturnNotReady ? kIOReturnBusy : rc);
+        sequence = j.emitted;
+        return finish(kIOReturnSuccess);
     }();
     IOLockUnlock(video.lock);
     return result;
@@ -1347,16 +1398,10 @@ kern_return_t wait_jpeg(BringupContext &ctx, uint64_t seq, const uint64_t &fault
         clock_get_uptime(&now);
 
         IOLockLock(video.lock);
-        uint64_t totalRetired = 0ull;
-        for (uint32_t i = 0u; i < GARNET_JPEG5_MAX_INSTANCES; ++i) {
-            auto &j = video.jpeg[i];
-            if (j.ringEnabled && j.memory.fence != 0ull && j.retired != j.emitted) {
-                const uint64_t fenceOff = vram_offset(ctx, j.memory.fence);
-                j.retired = retire_fence(j.retired, j.emitted, RBAR0_32(*ctx.dev, fenceOff));
-            }
-            totalRetired += j.retired;
-        }
-        __atomic_store_n(&video.jpegUserRetired, totalRetired, __ATOMIC_RELEASE);
+        poll_jpeg(ctx, 0u);
+        reset_jpeg_if_hung(ctx, 0u, now);
+        const uint64_t totalRetired = video.jpeg[0].retired;
+        const bool dropped = seq != 0ull && seq >= video.jpeg[0].failedFirst && seq <= video.jpeg[0].failedLast;
         const uint64_t emitted = __atomic_load_n(&video.jpegUserEmitted, __ATOMIC_ACQUIRE);
         const uint64_t failed = __atomic_load_n(&fault, __ATOMIC_ACQUIRE);
         IOLockUnlock(video.lock);
@@ -1365,7 +1410,7 @@ kern_return_t wait_jpeg(BringupContext &ctx, uint64_t seq, const uint64_t &fault
         if (seq > emitted) return kIOReturnBadArgument;
         out[1] = totalRetired | RDNA4N_SEQ_RING_JPEG;
         out[2] = emitted | RDNA4N_SEQ_RING_JPEG;
-        if (seq && failed && seq >= failed) return kIOReturnAborted;
+        if (dropped || (seq && failed && seq >= failed)) return kIOReturnAborted;
         if (totalRetired >= seq) {
             out[0] = 0ull;
             return kIOReturnSuccess;
@@ -1462,16 +1507,12 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
                 kern_return_t jkr = prepare_jpeg_instance(ctx, index);
                 if (jkr == kIOReturnSuccess) jkr = start_jpeg_instance(ctx, index);
                 if (jkr == kIOReturnSuccess) {
-                    uint32_t probeBlock[GARNET_JPEG5_SUBMIT_BLOCK_DWORDS] {};
-                    if (amdgpu::jpeg5::build_jpeg5_fence_probe(
-                            video.jpeg[index].memory.fence, 1u, probeBlock)) {
-                        jkr = emit_jpeg(ctx, index, 0u, probeBlock);
-                        if (jkr == kIOReturnSuccess &&
-                            !wait_jpeg_fence_locked(ctx, video.jpeg[index], 250ull * 1000000ull)) {
-                            jkr = kIOReturnTimeout;
-                        }
-                    } else {
-                        jkr = kIOReturnBadArgument;
+                    jkr = emit_jpeg(ctx, index, 0u, nullptr, 0u);
+                    if (jkr == kIOReturnSuccess && !wait_jpeg_fence_locked(ctx, index, 250ull * 1000000ull)) {
+                        jkr = kIOReturnTimeout;
+                        AMDGPU_LOG("vcn", "jpeg%u boot fence timeout: rptr=%#x status=%#x", index,
+                                   jpeg_read(*ctx.dev, video.jpeg[index], GARNET_JPEG5_MMIO_JRBC_RB_RPTR),
+                                   jpeg_read(*ctx.dev, video.jpeg[index], GARNET_JPEG5_MMIO_JRBC_STATUS));
                     }
                 }
                 if (jkr == kIOReturnSuccess) {
@@ -1482,7 +1523,10 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
                     jMask |= (1u << index);
                     AMDGPU_LOG("vcn", "jpeg%u boot JRBC fence probe ok", index);
                 } else {
-                    (void)stop_jpeg_instance(ctx, index, true);
+                    if (video.jpeg[index].base) (void)stop_jpeg_instance(ctx, index, true);
+                    video.jpeg[index].retired = video.jpeg[index].emitted;
+                    video.jpeg[index].jobDeadline = 0ull;
+                    __atomic_store_n(&video.jpegUserRetired, video.jpeg[index].retired, __ATOMIC_RELEASE);
                     AMDGPU_LOG("vcn", "jpeg%u boot bringup skipped/failed: %#x", index, jkr);
                 }
             }
@@ -1522,7 +1566,11 @@ kern_return_t quiesce(BringupContext &ctx, bool forceRecovering) {
     for (uint32_t index = 0; index < 2; ++index) {
         const auto stopped = stop_instance(ctx, index, /*recovering=*/skipWaits);
         if (stopped != kIOReturnSuccess) result = stopped;
+    }
+    for (uint32_t index = 0; index < GARNET_JPEG5_MAX_INSTANCES; ++index) {
         garnet_jpeg_pg_suspend(&video.jpeg[index].pg);
+        if (!skipWaits && video.jpeg[index].retired != video.jpeg[index].emitted)
+            (void)wait_jpeg_fence_locked(ctx, index, kJobTimeoutNs);
         const auto jStopped = stop_jpeg_instance(ctx, index, /*recovering=*/skipWaits);
         if (jStopped != kIOReturnSuccess) {
             __atomic_fetch_and(&video.jpegProbeMask, ~(1u << index), __ATOMIC_ACQ_REL);
@@ -1598,6 +1646,16 @@ void resume(BringupContext &ctx, bool hwReset) {
             j.routed = false;
             j.ringEnabled = false;
             j.writePointer = 0u;
+            if (j.backing.size) {
+                if (j.retired != j.emitted) {
+                    j.failedFirst = j.retired + 1ull;
+                    j.failedLast = j.emitted;
+                    j.retired = j.emitted;
+                }
+                j.jobDeadline = 0ull;
+                WBAR0_32(*ctx.dev, vram_offset(ctx, j.memory.fence), static_cast<uint32_t>(j.retired));
+                __atomic_store_n(&video.jpegUserRetired, j.retired, __ATOMIC_RELEASE);
+            }
         }
         garnet_jpeg_pg_resume(&j.pg, hwReset ? 1 : 0);
     }
@@ -1644,6 +1702,8 @@ kern_return_t teardown(BringupContext &ctx) {
                 instance = {};
             }
             if (stopped != kIOReturnSuccess) stoppedResult = stopped;
+        }
+        for (uint32_t index = 0; index < GARNET_JPEG5_MAX_INSTANCES; ++index) {
             auto &j = video.jpeg[index];
             (void)stop_jpeg_instance(ctx, index, true);
             if (j.backing.size) {

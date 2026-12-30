@@ -902,11 +902,12 @@ IOReturn submit_jpeg_user(Session &session, const void *input, uint32_t ibCount,
         {userIbVa, userIbBytes}, staged, GARNET_JPEG5_MAX_IB_DWORDS, mappings, nullptr);
     if (dwords == 0u) return kIOReturnBadArgument;
 
-    vcn5::UserIb uib { userIbVa, static_cast<uint32_t>(dwords) };
+    const size_t padded = amdgpu::jpeg5::pad_jpeg5_ib(staged, dwords, GARNET_JPEG5_MAX_IB_DWORDS);
+    if (padded == 0u) return kIOReturnBadArgument;
     uint64_t jpegSeq = 0ull;
     const kern_return_t jkr = vcn5::submit_jpeg(
         *gCtx, reinterpret_cast<uintptr_t>(&session), session.rootPa, session.tlbSeq,
-        uib, jpegSeq, session.jpegFaultSeq);
+        staged, static_cast<uint32_t>(padded), jpegSeq);
     if (jkr == kIOReturnSuccess) {
         __atomic_store_n(&session.emittedJpeg, jpegSeq, __ATOMIC_RELEASE);
         *sequence = seq_with_jpeg(jpegSeq);

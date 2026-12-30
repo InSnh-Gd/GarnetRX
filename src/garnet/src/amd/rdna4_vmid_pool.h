@@ -11,6 +11,7 @@ constexpr uint32_t kSlots = 16u;
 constexpr uint32_t kMaxDomains = 8u;
 constexpr uint32_t kDomainVcn0 = 0u;
 constexpr uint32_t kDomainVcn1 = 1u;
+constexpr uint32_t kDomainJpeg = 2u; // MMHUB pool only; the GFXHUB pool uses this slot for GFX
 constexpr uint32_t kDomainGfx = 2u;
 constexpr uint32_t kDomainCompute = 3u;
 // One domain per SDMA user slot: slots finish out of order with respect to each other.

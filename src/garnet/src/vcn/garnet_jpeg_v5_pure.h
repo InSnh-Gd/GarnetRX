@@ -21,15 +21,21 @@ extern "C" {
 #define GARNET_JPEG5_MAX_DIM                16384u
 #define GARNET_JPEG5_MAX_PITCH              65536u
 #define GARNET_JPEG5_RING_FETCH_DWORDS      16u
-#define GARNET_JPEG5_SUBMIT_BLOCK_DWORDS    32u
+#define GARNET_JPEG5_SUBMIT_BLOCK_DWORDS    64u
 #define GARNET_JPEG5_RING_BYTES             16384u
 #define GARNET_JPEG5_RING_DWORDS            (GARNET_JPEG5_RING_BYTES / 4u)
 #define GARNET_JPEG5_FENCE_BYTES            4096u
 #define GARNET_JPEG5_SCRATCH_BYTES          4096u
-#define GARNET_JPEG5_VRAM_BYTES             (GARNET_JPEG5_RING_BYTES + GARNET_JPEG5_FENCE_BYTES + GARNET_JPEG5_SCRATCH_BYTES)
+/* One kernel-owned IB per ring block, so a validated IB cannot change before it runs. */
+#define GARNET_JPEG5_IB_SLOTS               (GARNET_JPEG5_RING_DWORDS / GARNET_JPEG5_SUBMIT_BLOCK_DWORDS)
+#define GARNET_JPEG5_IB_SLOT_BYTES          (GARNET_JPEG5_MAX_IB_DWORDS * 4u)
+#define GARNET_JPEG5_IB_ALIGN_DWORDS        16u
+#define GARNET_JPEG5_VRAM_BYTES             (GARNET_JPEG5_RING_BYTES + GARNET_JPEG5_FENCE_BYTES + GARNET_JPEG5_SCRATCH_BYTES + \
+                                             GARNET_JPEG5_IB_SLOTS * GARNET_JPEG5_IB_SLOT_BYTES)
 #define GARNET_JPEG5_DOORBELL_ENABLE        (1u << 30)
 #define GARNET_JPEG5_IH_SRCID_DECODE        153u
-#define GARNET_JPEG5_MAX_INSTANCES          2u
+/* JPEG 5.0.0 has one decode engine, also on chips with two VCN instances. */
+#define GARNET_JPEG5_MAX_INSTANCES          1u
 
 #define GARNET_JPEG5_PKTJ_REG_MASK          0x0003FFFFu
 #define GARNET_JPEG5_PKTJ_RES_MASK          0x00FC0000u
@@ -43,21 +49,78 @@ extern "C" {
 #define GARNET_JPEG5_PKTJ_TYPE0             0u
 #define GARNET_JPEG5_PKTJ_TYPE2             2u
 #define GARNET_JPEG5_PKTJ_TYPE3             3u
+#define GARNET_JPEG5_PKTJ_TYPE4             4u
+#define GARNET_JPEG5_PKTJ_TYPE6             6u
+#define GARNET_JPEG5_PKTJ_TYPE7             7u
 
 #define GARNET_JPEG5_PKTJ_ENCODE(reg, cond, type) \
     (((uint32_t)(reg) & GARNET_JPEG5_PKTJ_REG_MASK) | \
      (((uint32_t)(cond) & GARNET_JPEG5_PKTJ_COND_MASK) << GARNET_JPEG5_PKTJ_COND_SHIFT) | \
      (((uint32_t)(type) & GARNET_JPEG5_PKTJ_TYPE_MASK) << GARNET_JPEG5_PKTJ_TYPE_SHIFT))
 
-/* VCN 5.0 JRBC ring, doorbell, VMID, and IH control registers (relative to VCN base). */
-#define GARNET_JPEG5_MM_JPEG_DOORBELL_CTRL  0x0073u
+/*
+ * MMIO dword offsets from the VCN BASE_IDX 1 segment, for WREG32/RREG32 only.
+ * The JRBC sees the same registers at other addresses (GARNET_JPEG5_MM_* and
+ * GARNET_JPEG5_PKT_*); those must never be added to the MMIO base.
+ */
+#define GARNET_JPEG5_MMIO_IPX_DLDO_CONFIG      0x0000u
+#define GARNET_JPEG5_MMIO_IPX_DLDO_STATUS      0x0001u
+#define GARNET_JPEG5_MMIO_JPEG_POWER_STATUS    0x0003u
+#define GARNET_JPEG5_MMIO_JPEG_DB_CTRL         0x0068u
+#define GARNET_JPEG5_MMIO_GFX10_ADDR_CONFIG    0x060au
+#define GARNET_JPEG5_MMIO_JRBC_RB_WPTR         0x0640u
+#define GARNET_JPEG5_MMIO_JRBC_RB_CNTL         0x0641u
+#define GARNET_JPEG5_MMIO_JRBC_STATUS          0x0649u
+#define GARNET_JPEG5_MMIO_JRBC_RB_RPTR         0x064au
+#define GARNET_JPEG5_MMIO_JRBC_RB_SIZE         0x0653u
+#define GARNET_JPEG5_MMIO_LMI_JRBC_RB_VMID     0x0665u
+#define GARNET_JPEG5_MMIO_LMI_JRBC_RB_BAR_LO   0x0669u
+#define GARNET_JPEG5_MMIO_LMI_JRBC_RB_BAR_HI   0x066au
+#define GARNET_JPEG5_MMIO_JMI_CNTL             0x06ceu
+#define GARNET_JPEG5_MMIO_JPEG_SYS_INT_EN      0x0701u
+#define GARNET_JPEG5_MMIO_JPEG_CGC_GATE        0x0720u
+#define GARNET_JPEG5_MMIO_JPEG_CGC_CTRL        0x0721u
+#define GARNET_JPEG5_MMIO_LAST                 GARNET_JPEG5_MMIO_JPEG_CGC_CTRL
+
+#define GARNET_JPEG5_DLDO_ONO1_ON              (1u << 4)
+#define GARNET_JPEG5_DLDO_ONO1_OFF             (2u << 4)
+#define GARNET_JPEG5_DLDO_STATUS_ONO1          (1u << 2)
+#define GARNET_JPEG5_POWER_STATUS_ANTI_HANG    (1u << 0)
+#define GARNET_JPEG5_RB_NO_FETCH               (1u << 0)
+#define GARNET_JPEG5_RB_RPTR_WR_EN             (1u << 1)
+#define GARNET_JPEG5_JMI_SOFT_RESET            (1u << 0)
+#define GARNET_JPEG5_SYS_INT_DJRBC0            (1u << 8)
+#define GARNET_JPEG5_CGC_GATE_BLOCKS           0x00000701u
+#define GARNET_JPEG5_CGC_CTRL_DEC_MODE         (1u << 16)
+#define GARNET_JPEG5_CGC_CTRL_ENC_MODE         (1u << 24)
+
+/* Register addresses inside kernel ring packets. */
+#define GARNET_JPEG5_PKT_GPCOM_CMD             0x404du
+#define GARNET_JPEG5_PKT_GPCOM_DATA0           0x404eu
+#define GARNET_JPEG5_PKT_GPCOM_DATA1           0x404fu
+#define GARNET_JPEG5_PKT_JRBC_IB_SIZE          0x4082u
+#define GARNET_JPEG5_PKT_JRBC_RB_REF_DATA      0x4084u
+#define GARNET_JPEG5_PKT_JRBC_RB_COND_RD_TIMER 0x4085u
+#define GARNET_JPEG5_PKT_JRBC_STATUS           0x4089u
+#define GARNET_JPEG5_PKT_LMI_JRBC_IB_VMID      0x40a4u
+#define GARNET_JPEG5_PKT_LMI_JPEG_VMID         0x40a6u
+#define GARNET_JPEG5_PKT_LMI_RB_MEM_WR_BAR_LO  0x40abu
+#define GARNET_JPEG5_PKT_LMI_RB_MEM_WR_BAR_HI  0x40acu
+#define GARNET_JPEG5_PKT_LMI_IB_BAR_LO         0x40b6u
+#define GARNET_JPEG5_PKT_LMI_IB_BAR_HI         0x40b7u
+#define GARNET_JPEG5_PKT_LMI_RB_MEM_RD_BAR_LO  0x42d4u
+#define GARNET_JPEG5_PKT_LMI_RB_MEM_RD_BAR_HI  0x42d5u
+#define GARNET_JPEG5_PKT_EXTERNAL_REG_WRITE    0x18000u
+#define GARNET_JPEG5_PKT_EXTERNAL_REG          0x1bfffu
+#define GARNET_JPEG5_MMHUB_DEEPSLEEP_IB        0x69004u /* byte address, MMHUB 4.1.0 */
+#define GARNET_JPEG5_MMHUB_DEEPSLEEP_JPEG      0x00010000u
+
+/* Register addresses inside a user IB; checked by validate_jpeg5_ib(). */
 #define GARNET_JPEG5_MM_CNTL                0x4000u
 #define GARNET_JPEG5_MM_RB_BASE             0x4001u
 #define GARNET_JPEG5_MM_RB_WPTR             0x4002u
 #define GARNET_JPEG5_MM_RB_RPTR             0x4003u
 #define GARNET_JPEG5_MM_RB_SIZE             0x4004u
-#define GARNET_JPEG5_MM_JPEG_POWER_STATUS   0x4005u
-#define GARNET_JPEG5_MM_JPEG_IH_CTRL        0x4009u
 #define GARNET_JPEG5_MM_INT_EN              0x400au
 #define GARNET_JPEG5_MM_INT_STAT            0x400bu
 #define GARNET_JPEG5_MM_TIER_CNTL2_1        0x400eu
@@ -82,23 +145,8 @@ extern "C" {
 #define GARNET_JPEG5_MM_DEC_Y_TILING_1      0x4048u
 #define GARNET_JPEG5_MM_DEC_UV_TILING_1     0x4049u
 #define GARNET_JPEG5_MM_DEC_ADDR_MODE_1     0x404bu
-#define GARNET_JPEG5_MM_JRBC_RB_CNTL        0x404eu
-#define GARNET_JPEG5_MM_JRBC_RB_RPTR        0x404fu
-#define GARNET_JPEG5_MM_JRBC_RB_WPTR        0x4050u
 #define GARNET_JPEG5_MM_DEC_SOFT_RST_1      0x4051u
 #define GARNET_JPEG5_MM_FC_SPS_INFO         0x4052u
-#define GARNET_JPEG5_MM_JRBC_RB_BASE_LO     0x4060u
-#define GARNET_JPEG5_MM_JRBC_RB_BASE_HI     0x4061u
-#define GARNET_JPEG5_MM_JRBC_RB_SIZE        0x4062u
-#define GARNET_JPEG5_MM_JRBC_STATUS         0x4063u
-#define GARNET_JPEG5_MM_LMI_JRBC_RB_VMID    0x4064u
-#define GARNET_JPEG5_MM_LMI_JRBC_IB_VMID    0x4065u
-#define GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_LO  0x4066u
-#define GARNET_JPEG5_MM_LMI_JRBC_RB_BAR_HI  0x4067u
-#define GARNET_JPEG5_MM_LMI_JRBC_IB_BAR_LO  0x4068u
-#define GARNET_JPEG5_MM_LMI_JRBC_IB_BAR_HI  0x4069u
-#define GARNET_JPEG5_MM_JRBC_RB_FENCE_DATA  0x406au
-#define GARNET_JPEG5_MM_JPEG_TRAP           0x406bu
 #define GARNET_JPEG5_MM_JRBC_COND_RD_TIMER  0x408eu
 #define GARNET_JPEG5_MM_JRBC_REF_DATA       0x408fu
 #define GARNET_JPEG5_MM_LMI_RD_BAR_LO_1     0x40b2u
@@ -199,6 +247,7 @@ typedef struct garnet_jpeg5_vram_layout {
     uint64_t ring;
     uint64_t fence;
     uint64_t scratch;
+    uint64_t ibs;
 } garnet_jpeg5_vram_layout_t;
 
 static inline int garnet_jpeg5_make_vram_layout(uint64_t baseVa, uint64_t bytes,
@@ -210,6 +259,7 @@ static inline int garnet_jpeg5_make_vram_layout(uint64_t baseVa, uint64_t bytes,
     out->ring    = baseVa;
     out->fence   = baseVa + GARNET_JPEG5_RING_BYTES;
     out->scratch = out->fence + GARNET_JPEG5_FENCE_BYTES;
+    out->ibs     = out->scratch + GARNET_JPEG5_SCRATCH_BYTES;
     return 1;
 }
 

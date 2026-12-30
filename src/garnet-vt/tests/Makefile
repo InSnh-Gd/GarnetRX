@@ -53,3 +53,9 @@ fuzz: $(BUILD)/fuzz-vt-bitstreams
 	mkdir -p "$(BUILD)/fuzz"
 	"$(BUILD)/fuzz-vt-bitstreams" -max_total_time=$(FUZZ_SECONDS) -max_len=2048 -use_value_profile=1 \
 		-artifact_prefix="$(BUILD)/fuzz/" "$(BUILD)/fuzz" fuzz-seeds
+
+# Needs a Garnet GPU, so it is not part of `test`.
+jpeg-live: $(BUILD)/test-jpeg-live
+$(BUILD)/test-jpeg-live: test-jpeg-live.c ../garnet_vt_jpeg.c Makefile
+	mkdir -p "$(BUILD)"
+	$(CC) $(CFLAGS) $(INCLUDES) test-jpeg-live.c ../garnet_vt_jpeg.c $(LIBS) -framework CoreGraphics -framework ImageIO -o "$@"

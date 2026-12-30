@@ -19,6 +19,9 @@ extern "C" {
 #define GARNET_VT_JPEG_MAX_BITSTREAM_BYTES  (64u * 1024u * 1024u)
 #define GARNET_VT_JPEG_MAX_OUTPUT_BYTES     (256u * 1024u * 1024u)
 #define GARNET_VT_JPEG_PITCH_ALIGN          256u
+/* Upload buffers must be mapped (and zeroed) up to the aligned bitstream size. */
+#define GARNET_VT_JPEG_BITSTREAM_ALIGN      128u
+#define GARNET_VT_JPEG_BITSTREAM_VA_ALIGN   256ull
 #define GARNET_VT_JPEG_MAX_IB_DWORDS        128u
 
 /* VCN 5.0 (RDECODE_JPEG_VER_3) JRBC packet encoding and register offsets. */
@@ -602,14 +605,15 @@ static inline enum garnet_vt_jpeg_status garnet_vt_jpeg_build_ib(
     if (!plan || !ibWords || !outDwords || plan->planeCount == 0u || plan->planeCount > 3u) {
         return GARNET_VT_JPEG_ERR_INVALID_ARG;
     }
-    if (bitstreamVa == 0ull || (bitstreamVa & 3ull) != 0ull ||
+    if (bitstreamVa == 0ull || (bitstreamVa & (GARNET_VT_JPEG_BITSTREAM_VA_ALIGN - 1ull)) != 0ull ||
         bitstreamBytes == 0u || bitstreamBytes > GARNET_VT_JPEG_MAX_BITSTREAM_BYTES ||
         outputVa == 0ull || (outputVa & 255ull) != 0ull) {
         return GARNET_VT_JPEG_ERR_INVALID_ARG;
     }
     if (capacityDwords > GARNET_VT_JPEG_MAX_IB_DWORDS) capacityDwords = GARNET_VT_JPEG_MAX_IB_DWORDS;
 
-    const uint32_t alignedBsBytes = garnet_vt_jpeg_align_up(bitstreamBytes, 4u);
+    /* The engine fetches whole blocks: with any other size its read pointer never meets the end. */
+    const uint32_t alignedBsBytes = garnet_vt_jpeg_align_up(bitstreamBytes, GARNET_VT_JPEG_BITSTREAM_ALIGN);
     const uint32_t bsWptr = alignedBsBytes >> 2;
     size_t used = 0u;
 

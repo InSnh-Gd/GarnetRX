@@ -102,9 +102,20 @@
 - **Rejected**: Putting RADV back into `GarnetMetal.bundle` breaks the zero-Vulkan rule for that bundle. Bundling a copy in `GarnetVADriver.bundle` duplicates the library.
 - **Cost**: Creating the bundle for the first time needs Filesystem Protections disabled, like every other GPU bundle. Later upgrades replace the files in place.
 
+## 7. JPEG 5.0 Engine Follows the Linux Start, Stop, and Ring Sequence (`0.4.0-alpha`)
+
+- **Status**: Accepted (live decode verified on RX 9060 XT)
+- **Date**: 2026-12-30
+- **Context**: The first kernel half used ring-internal register offsets for MMIO, skipped the power island and clock gating, and never enabled ring fetch. The boot probe could not pass, and the fabric clock stayed at 2378 MHz instead of 2016 MHz. One memory-bound compute shader took 59.9 us per dispatch instead of 51.3 us, and idle board power rose from 26 W to 31 W.
+- **Decision**: Follow Linux `jpeg_v5_0_0` for start and stop and `jpeg_v4_0_3` for ring packets, with one ring instance. The kernel copies each validated command buffer into its own VRAM slot, uses a separate VMID domain, and resets the engine when a job passes its deadline.
+- **Evidence**: `test-jpeg-live` decodes ImageIO output on the GPU and compares it with the software decoder: 1920x1088 4:2:0 in 1.79 ms at 52.5 dB PSNR, 4096x2160 in 7.30 ms at 52.3 dB, and 640x480 gray at 63.5 dB, all including submit and wait.
+- **Rejected**: Disabling the engine also restores the clock, but removes a working feature.
+- **Open**: No VideoToolbox or ImageIO path submits JPEG work yet; only the live test uses the engine. A register-level cause for the raised fabric clock was not isolated.
+
 ---
 
 ## Change Log
+- `2026-12-30`: Corrected the JPEG 5.0 kernel sequence and bitstream alignment, and added a live decode test.
 - `2026-12-29`: Moved the shared RADV dylib to `GarnetVulkan.bundle` so sandboxed video processes can read it.
 - `2026-12-17`: Added verified macOS 26 `AppleGVA.framework` HEVC SPS/PPS `scaling_list_data` (`+0x1158`/`+0x0100`, `0x18dc` B) and `Main Still Picture` (`profile_idc = 3`) synthesis/decode support for HEIC thumbnails.
 - `2026-12-17`: Recorded verified macOS 26 `AppleGVA.framework` HEVC LTR SPS layout (`0x8dd8`/`0x8ddc`/`0x8de0`/`0x8e60`) and fail-closed synthesis rules.

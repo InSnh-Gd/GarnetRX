@@ -47,9 +47,12 @@ struct Device {
         uint32_t writePointer = 0;
         uint64_t emitted = 0;
         uint64_t retired = 0;
+        uint64_t jobDeadline = 0;   // of the newest job; 0 = none in flight
+        uint64_t failedFirst = 0;   // jobs dropped by the last engine reset
+        uint64_t failedLast = 0;
         bool routed = false;
         bool ringEnabled = false;
-    } jpeg[2];
+    } jpeg[GARNET_JPEG5_MAX_INSTANCES];
 
     uint32_t jpegProbeMask = 0;
     uint64_t jpegUserEmitted = 0;
@@ -91,7 +94,7 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
 kern_return_t wait_user(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3],
                         bool (*aliveFn)(void *) = nullptr, void *aliveCtx = nullptr);
 kern_return_t submit_jpeg(BringupContext &ctx, uintptr_t owner, uint64_t root, uint64_t tlbSeq,
-                          const UserIb &ib, uint64_t &sequence, uint64_t &fault);
+                          const uint32_t *ib, uint32_t ibDwords, uint64_t &sequence);
 kern_return_t wait_jpeg(BringupContext &ctx, uint64_t seq, const uint64_t &fault, uint64_t timeoutNs, uint64_t out[3],
                         bool (*aliveFn)(void *) = nullptr, void *aliveCtx = nullptr);
 kern_return_t release_user_vmid(BringupContext &ctx, uintptr_t owner);
