@@ -484,8 +484,9 @@ static gm::native::PrewarmPsoDiskCache *ensure_prewarm_cache_locked(
 
     auto cache = std::make_unique<gm::native::PrewarmPsoDiskCache>();
     std::string err;
-    const bool ok = forWrite ? cache->init_writable(rootDir, id, build, err)
-                             : cache->init_readonly(rootDir, id, build, err);
+    /* The first call is always a lookup, and the handle it opens is the one later stores use. */
+    const bool ok = gm::native::pso_prewarm_write_enabled() ? cache->init_writable(rootDir, id, build, err)
+                                                            : cache->init_readonly(rootDir, id, build, err);
     if (!ok)
         return nullptr;
     core->prewarmCache = std::move(cache);

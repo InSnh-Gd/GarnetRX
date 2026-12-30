@@ -226,6 +226,10 @@ int main(int argc, const char *argv[]) {
          * before initializing any MTLDevice in this process. */
         setenv("GARNET_PSO_PREWARM_DIR", cacheDir, 1);
         setenv("GARNET_PSO_PREWARM_WRITE", "1", 1);
+        /* A hit in this user's own cache would end the lookup before the entry reaches the shared directory. */
+        setenv("GARNET_NATIVE_DISK_CACHE", "0", 1);
+        /* The installer runs this as root, and the bundle turns root processes away unless they ask. */
+        setenv("GARNET_ALLOW", "1", 1);
 
         BOOL driverActive = garnet_driver_service_active();
         id<MTLDevice> device = driverActive ? select_garnet_metal_device() : nil;
