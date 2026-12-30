@@ -318,6 +318,21 @@ static BOOL gm_native_headless_for_port(uint32_t port) {
 /* Same values as MTLPipelineOptionBindingInfo / BufferTypeInfo. */
 static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo;
 
+/* CoreAnimation asks for the GPU family with every surface it creates, so the environment is read once. */
+struct CapabilityEnv {
+    const char *mesh = std::getenv("GARNET_NATIVE_MESH");
+    const char *rt = std::getenv("GARNET_NATIVE_RT");
+    const char *metal4 = std::getenv("GARNET_METAL4");
+    const char *wmma = std::getenv("GARNET_MLX_WMMA");
+    const char *vft = std::getenv("GARNET_NATIVE_VFT");
+    const char *dynlib = std::getenv("GARNET_NATIVE_DYNLIB");
+    const char *cap_override = std::getenv("GARNET_NATIVE_CAP_OVERRIDE");
+};
+static const CapabilityEnv &capability_env() {
+    static const CapabilityEnv env;
+    return env;
+}
+
 @implementation GarnetDevice {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     NSString *_deviceName;
@@ -484,15 +499,15 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     caps.tiled_blit_ready = caps.compute_ready && caps.render_ready;
     caps.sparse_heap_ready = caps.compute_ready;
     caps.mesh_tess_ready = gm::native::mesh::native_mesh_ready(
-        isWs, std::getenv("GARNET_NATIVE_MESH"), caps.render_ready);
+        isWs, capability_env().mesh, caps.render_ready);
     const bool hasRtBundle =
         !isWs && _core && _ready && [GarnetNativeRtBundleRuntime hasValidBundleForCore:_core];
     caps.rt_ready = gm::native::rt::native_rt_ready(
-        isWs, std::getenv("GARNET_NATIVE_RT"), hasRtBundle);
+        isWs, capability_env().rt, hasRtBundle);
     caps.fx_ready = caps.compute_ready && [self gmFXAvailable];
-    caps.metal4_disabled = garnet_fx_cfg_is_false(std::getenv("GARNET_METAL4"));
+    caps.metal4_disabled = garnet_fx_cfg_is_false(capability_env().metal4);
     caps.wmma_ready = caps.compute_ready &&
-                      gm::native::native_ai_wmma_enabled(isWs, std::getenv("GARNET_MLX_WMMA"));
+                      gm::native::native_ai_wmma_enabled(isWs, capability_env().wmma);
     return caps;
 }
 
@@ -507,7 +522,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 - (BOOL)supportsFunctionPointers {
     return gm::native::vft::native_vft_ready(
                gm::native::mtl::is_current_process_window_server(),
-               std::getenv("GARNET_NATIVE_VFT"))
+               capability_env().vft)
                ? YES
                : NO;
 }
@@ -515,7 +530,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 - (BOOL)supportsFunctionPointersFromRender {
     return gm::native::vft::native_vft_ready(
                gm::native::mtl::is_current_process_window_server(),
-               std::getenv("GARNET_NATIVE_VFT"))
+               capability_env().vft)
                ? YES
                : NO;
 }
@@ -523,7 +538,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 - (BOOL)supportsDynamicLibraries {
     return gm::native::dynlib::native_dynlib_ready(
                gm::native::mtl::is_current_process_window_server(),
-               std::getenv("GARNET_NATIVE_DYNLIB"))
+               capability_env().dynlib)
                ? YES
                : NO;
 }
@@ -857,7 +872,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
     const gm::native::mtl::NativeCapabilityMatrix caps = [self gmCapabilityMatrix];
-    const char *env = std::getenv("GARNET_NATIVE_CAP_OVERRIDE");
+    const char *env = capability_env().cap_override;
     if (gm::native::mtl::native_cap_override_enabled(caps.is_window_server, env)) {
         static std::once_flag sOverrideLogOnce;
         std::call_once(sOverrideLogOnce, []() {
@@ -922,7 +937,7 @@ static constexpr MTLPipelineOption kReflectionOptions = MTLPipelineOptionArgumen
     }
     const gm_native_gpu_profile_t &prof = _core->runner->gpu_profile();
     const gm::native::mtl::NativeCapabilityMatrix caps = [self gmCapabilityMatrix];
-    const char *capEnv = std::getenv("GARNET_NATIVE_CAP_OVERRIDE");
+    const char *capEnv = capability_env().cap_override;
     const bool capOverrideActive =
         gm::native::mtl::native_cap_override_enabled(caps.is_window_server, capEnv);
     return @{
