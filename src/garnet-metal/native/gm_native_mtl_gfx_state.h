@@ -296,6 +296,12 @@ inline bool native_commit_runs_inline(bool inline_default, bool caller_waits, ui
     return (inline_default || caller_waits) && async_pending == 0ull && !has_encoded_waits;
 }
 
+/* commitAndWaitUntilSubmitted may return before the submission when no other process can observe
+ * the difference and nothing in the command buffer can block it. See SubmitLagTracker. */
+inline bool native_submit_may_lag(bool writes_iosurface, bool uses_events, bool presents) {
+    return !writes_iosurface && !uses_events && !presents;
+}
+
 /* Determine whether a CPU-accessible buffer bound to a compute dispatch may be
  * written (requiring IB-end GL2_WB). Fails closed (returns true) when no access
  * metadata matches the buffer. */

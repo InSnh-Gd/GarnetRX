@@ -65,10 +65,7 @@ GM_ENCODER_SPI
 @implementation GarnetNativeCommandBuffer (BaseSpi)
 - (void)commitWithDeadline:(uint64_t)deadline { [self commit]; }
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
-    self.gmCallerWaitsForSubmit = YES;
-    [self commit];
-    [self waitUntilScheduled];
-    return YES;
+    return [self commitAndWaitUntilSubmitted];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable options:(id)options { [(id<MTLCommandBuffer>)self presentDrawable:drawable]; }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value agentMask:(uint64_t)mask {

@@ -20,6 +20,7 @@
 #include "gm_native_gfx_pure.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_nir_meta_compute.h"
+#include "gm_native_submit_lag.h"
 #include "gm_native_sync.h"
 
 #include <algorithm>
@@ -125,6 +126,24 @@ struct ExecBatch {
     bool onComputeRing = false;   /* AsyncWork that submits to the compute ring */
     std::vector<std::pair<GarnetNativeTexture *, bool>> surfaces; /* texture, written */
 };
+
+inline bool batches_write_iosurface(const std::vector<ExecBatch> &batches) {
+    for (const auto &b : batches) {
+        for (const auto &d : b.dispatches)
+            for (GarnetNativeTexture *t : d.writtenTextures)
+                if (t && [t gmHasIoSurface]) return true;
+        for (const auto &s : b.surfaces)
+            if (s.second && s.first && [s.first gmHasIoSurface]) return true;
+    }
+    return false;
+}
+
+inline bool batches_use_events(const std::vector<ExecBatch> &batches) {
+    return std::any_of(batches.begin(), batches.end(), [](const ExecBatch &b) {
+        return b.kind == ExecBatchKind::SignalEvent || b.kind == ExecBatchKind::WaitEvent ||
+               b.kind == ExecBatchKind::SignalFence || b.kind == ExecBatchKind::WaitFence;
+    });
+}
 
 inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
 

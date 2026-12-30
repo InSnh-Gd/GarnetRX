@@ -11,12 +11,16 @@
 #include "native/gm_native_mtl_state.h"
 #include "native/gm_native_managed_lifecycle.h"
 #include "native/gm_native_mtl_gfx_state.h"
+#include "native/gm_native_submit_lag.h"
 #include "native/gm_native_compute_bindings.h"
 #include "native/gm_native_kernel_bindings.h"
 #include "native/gm_native_resource_sync_pure.h"
 
 #include <array>
 #include <cassert>
+#include <thread>
+#include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -662,6 +666,34 @@ static void test_inline_commit_and_shared_write_detection() {
     assert(native_commit_runs_inline(true, false, 0ull, false));
     assert(!native_commit_runs_inline(true, true, 1ull, false));
     assert(!native_commit_runs_inline(true, true, 0ull, true));
+
+    /* A submission may only lag its caller when nobody else can observe it. */
+    assert(native_submit_may_lag(false, false, false));
+    assert(!native_submit_may_lag(true, false, false));
+    assert(!native_submit_may_lag(false, true, false));
+    assert(!native_submit_may_lag(false, false, true));
+    {
+        gm::native::SubmitLagTracker lag;
+        const int a = 0, b = 0;
+        assert(lag.may_follow(&a, 0u) && !lag.may_follow(&a, 1u));
+        lag.wait_other_queues(&a);
+        const uint64_t t1 = lag.begin(&a);
+        const uint64_t t2 = lag.begin(&a);
+        /* Work that may block an event wait sits in the queue: no lag behind it. */
+        assert(lag.may_follow(&a, 2u) && !lag.may_follow(&a, 3u) && lag.may_follow(&b, 0u));
+        lag.wait_other_queues(&a); /* its own queue keeps the order */
+        std::atomic<bool> passed{false};
+        std::thread other([&] {
+            lag.wait_other_queues(&b);
+            passed.store(true);
+        });
+        lag.end(t1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        assert(!passed.load());
+        lag.end(t2);
+        other.join();
+        assert(passed.load() && lag.may_follow(&a, 0u));
+    }
 
     /* Buffer write detection: RO Shared buffers return false, RW/untracked fail closed (true). */
     const uint64_t kBase = 0x100000000ull;

@@ -347,15 +347,20 @@ static const void *gm_resource_root(id obj) {
     static const bool kInlineCommit = gm::native::mtl::native_inline_commit_enabled(
         gm::native::mtl::is_current_process_window_server(),
         std::getenv("GARNET_NATIVE_ASYNC_COMMIT"));
+    gm::native::submit_lag_tracker().wait_other_queues((__bridge const void *)self);
     std::lock_guard<std::mutex> inlineLock(_inlineSubmitMutex);
     bool runInline = false;
     {
         std::lock_guard<std::mutex> lock(_seqMutex);
         [self gmFlushHeldLocked];
         if (cb && _execQueue) {
-            runInline = gm::native::mtl::native_commit_runs_inline(
-                kInlineCommit, cb.gmCallerWaitsForSubmit,
-                _asyncExecPending.load(std::memory_order_acquire), [cb gmHasEncodedWaits]);
+            const uint64_t pending = _asyncExecPending.load(std::memory_order_acquire);
+            auto &lag = gm::native::submit_lag_tracker();
+            if (!kInlineCommit && cb.gmCallerWaitsForSubmit && [cb gmSubmitMayLag] &&
+                lag.may_follow((__bridge const void *)self, pending))
+                cb.gmLagTicket = lag.begin((__bridge const void *)self);
+            runInline = cb.gmLagTicket == 0ull && gm::native::mtl::native_commit_runs_inline(
+                kInlineCommit, cb.gmCallerWaitsForSubmit, pending, [cb gmHasEncodedWaits]);
             if (!runInline) {
                 gm::native::mtl::profile_note_commit(false);
                 [cb gmEnqueueOnExecQueue:_execQueue];
@@ -3215,6 +3220,14 @@ static bool cached_commit_hold_env_ready() {
     [queue gmCommitInOrder:self ticket:_enqueueTicket];
 }
 
+/* Another process sees a surface write only through the fence published at submit. */
+- (BOOL)gmSubmitMayLag {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return gm::native::mtl::native_submit_may_lag(
+        _hasIoSurfaceWrite || gm::native::mtl::batches_write_iosurface(_batches), gm::native::mtl::batches_use_events(_batches),
+        !_pendingDrawables.empty());
+}
+
 /* Second half of -commit, once every command buffer enqueued before this one has got here. */
 - (void)gmDispatchCommitted {
     GarnetNativeCommandQueue *queue = self.commandQueue;
@@ -3243,26 +3256,9 @@ static bool cached_commit_hold_env_ready() {
                 holdIn.has_event_segments = true;
                 holdIn.has_pending_waits = true;
                 hasUnsatisfiedWait = true;
-            } else if (b.kind == gm::native::mtl::ExecBatchKind::Compute) {
-                for (const auto &d : b.dispatches) {
-                    for (GarnetNativeTexture *t : d.writtenTextures) {
-                        if (t && [t gmHasIoSurface]) {
-                            holdIn.has_ios_writes = true;
-                            break;
-                        }
-                    }
-                    if (holdIn.has_ios_writes) break;
-                }
-            }
-            if (!holdIn.has_ios_writes) {
-                for (const auto &s : b.surfaces) {
-                    if (s.second && s.first && [s.first gmHasIoSurface]) {
-                        holdIn.has_ios_writes = true;
-                        break;
-                    }
-                }
             }
         }
+        if (!holdIn.has_ios_writes) holdIn.has_ios_writes = gm::native::mtl::batches_write_iosurface(_batches);
         const bool hasHandlers = (!_scheduledHandlers.empty() || !_completedHandlers.empty());
         canFastpathEmpty = gm::native::native_cb_can_fastpath_empty(
             !_batches.empty(), !_pendingDrawables.empty(),
@@ -3303,6 +3299,7 @@ static bool cached_commit_hold_env_ready() {
     gm::native::mtl::PendingAsyncCompletion pending;
     NSError *submitErr = [self gmSubmitBatches:pending];
     if (isAsyncPending && queue) [queue gmEndAsyncExecPending];
+    if (self.gmLagTicket != 0ull) gm::native::submit_lag_tracker().end(self.gmLagTicket);
     if (submitErr) {
         NSError *waitErr = [self gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];
         NSError *finalErr = waitErr ?: submitErr;

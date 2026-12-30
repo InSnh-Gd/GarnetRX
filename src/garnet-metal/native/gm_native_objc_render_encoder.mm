@@ -333,10 +333,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
     _vsBindVer = 1ull;
     _fsBindVer = 1ull;
     _objBindVer = 1ull;
-    if (_core) {
-        std::lock_guard<std::mutex> gfxLock(_core->gfxMutex);
-        _pools = std::static_pointer_cast<RenderEncoderPools>(_core->take_recycled_render_pools());
-    }
+    if (_core) _pools = std::static_pointer_cast<RenderEncoderPools>(_core->take_recycled_render_pools());
     if (!_pools) {
         _pools = std::make_shared<RenderEncoderPools>();
     }
@@ -356,7 +353,6 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
 - (void)dealloc {
     if (_pools && _core) {
         _pools->clear_keep_capacity();
-        std::lock_guard<std::mutex> gfxLock(_core->gfxMutex);
         _core->recycle_render_pools(std::move(_pools));
     }
 }

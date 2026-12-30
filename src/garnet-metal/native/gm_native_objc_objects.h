@@ -158,7 +158,7 @@ struct GarnetDeviceCore {
     bool icbExpandKernelReady = false;
     RenderIcbRegistry renderIcb;
 
-    /* Base type for render-encoder flat pool recycling held under gfxMutex. */
+    /* Base type for render-encoder flat pool recycling. */
     struct RecycledRenderPoolsHolder {
         virtual ~RecycledRenderPoolsHolder() = default;
         size_t touchedBytes = 0u; /* of the draw records, by the largest pass that used this pool */
@@ -170,19 +170,23 @@ struct GarnetDeviceCore {
     gm::native::NativeChunkedStagingRing stagingRing;
     gm::native::StagingGenTracker stagingGenTracker;
 
-    /* Render hot-path stage-table bump arena lease pool and flat encoder pool recycling (under gfxMutex). */
+    /* Render hot-path stage-table bump arena lease pool (under gfxMutex) and flat encoder pool recycling. */
     static constexpr size_t kMaxRecycledRenderPools = 128u; /* passes recorded and not submitted yet */
     static constexpr size_t kMaxRecycledRenderPoolBytes = 192u << 20;
     gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
+    /* Its own lock: encoders are created while the submit thread holds gfxMutex for a whole pass. */
+    std::mutex recycledRenderPoolMutex;
     std::vector<std::shared_ptr<RecycledRenderPoolsHolder>> recycledRenderPools;
     size_t recycledRenderPoolBytes = 0u;
     void recycle_render_pools(std::shared_ptr<RecycledRenderPoolsHolder> pools) {
+        std::lock_guard<std::mutex> lock(recycledRenderPoolMutex);
         if (!pools || recycledRenderPools.size() >= kMaxRecycledRenderPools ||
             pools->touchedBytes > kMaxRecycledRenderPoolBytes - recycledRenderPoolBytes) return;
         recycledRenderPoolBytes += pools->touchedBytes;
         recycledRenderPools.push_back(std::move(pools));
     }
     std::shared_ptr<RecycledRenderPoolsHolder> take_recycled_render_pools() {
+        std::lock_guard<std::mutex> lock(recycledRenderPoolMutex);
         if (recycledRenderPools.empty()) return nullptr;
         auto pools = std::move(recycledRenderPools.back());
         recycledRenderPools.pop_back();
@@ -639,6 +643,10 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmHasEncodedWaits;
 /* Set by the calls that commit and then wait for the submission. */
 @property (nonatomic) BOOL gmCallerWaitsForSubmit;
+/* Nonzero when such a call returned early; see SubmitLagTracker. */
+@property (nonatomic) uint64_t gmLagTicket;
+- (BOOL)gmSubmitMayLag;
+- (BOOL)commitAndWaitUntilSubmitted;
 - (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
                                                            gm::native::mtl::RenderPassSubmitOut &))block
                    hasTaskDraws:(BOOL)hasTaskDraws;

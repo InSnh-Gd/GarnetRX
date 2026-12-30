@@ -137,6 +137,7 @@ static char gm_finish_key;
 - (BOOL)commitAndWaitUntilSubmitted {
     self.gmCallerWaitsForSubmit = YES;
     [self commit];
+    if (self.gmLagTicket != 0ull) return self.status != MTLCommandBufferStatusError;
     /* Surfaces the CPU stages are only current after retirement, when scheduling is reported. */
     [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;

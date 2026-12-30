@@ -1436,7 +1436,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                 }
             }
             for (uint32_t ampId = 0u; ampId < ampLoop; ++ampId) {
-                gm::native::NativeGfxDrawCall call = rd.call;
+                gm::native::NativeGfxDrawCall &call = pools.scratchMainDraws.emplace_back(rd.call);
                 gm_native_gfx_viewport_t effVp = rd.viewport;
                 gm_native_gfx_scissor_t effSc = rd.scissor;
                 if (NSError *viewError =
@@ -1804,7 +1804,6 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                      call.kind == gm::native::NativeGfxDrawKind::TessPatches ||
                      call.kind ==
                          gm::native::NativeGfxDrawKind::TessIndexedPatches);
-                pools.scratchMainDraws.push_back(std::move(call));
                 writtenColorSlots |=
                     (rd.icb
                          ? colorEnableMask

@@ -139,15 +139,26 @@ void populate_stage_table(uint8_t *cpu,
                                  const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
                                  size_t sampCount,
                                  uint32_t * _Nullable texDirty) {
-    /* The texture slots are half of the table and mostly unused: clear only what a previous
-     * table in this memory wrote. */
+    /* Most of the table is unused. After its first use only clear what a stage may have written:
+     * the texture blocks a previous table filled and the small regions below. The buffer slots are
+     * rewritten in full. */
     constexpr uint32_t kTexBlock = (kStSampBase - kStTexBase) / 32u;
+    constexpr uint32_t kBufVaEnd = kStBufVaBase + 32u * sizeof(uint64_t);
+    constexpr uint32_t kBufLenEnd = kStBufLenBase + 32u * sizeof(uint32_t);
+    constexpr uint32_t kStrideEnd = kStVtxStrideBase + 32u * sizeof(uint32_t);
     uint32_t written = 0u;
-    if (texDirty) {
-        std::memset(cpu, 0, kStTexBase);
-        for (uint32_t left = *texDirty; left != 0u; left &= left - 1u)
-            std::memset(cpu + kStTexBase + static_cast<uint32_t>(__builtin_ctz(left)) * kTexBlock, 0, kTexBlock);
-        std::memset(cpu + kStSampBase, 0, static_cast<size_t>(kStageTableAllocBytes) - kStSampBase);
+    if (texDirty && *texDirty != UINT32_MAX) {
+        const auto clear = [cpu](uint32_t begin, uint32_t end) { std::memset(cpu + begin, 0, end - begin); };
+        clear(kBufVaEnd, kStBufLenBase);
+        clear(kBufLenEnd, kStTexBase);
+        for (uint32_t left = *texDirty; left != 0u; left &= left - 1u) {
+            const uint32_t block = kStTexBase + static_cast<uint32_t>(__builtin_ctz(left)) * kTexBlock;
+            clear(block, block + kTexBlock);
+        }
+        clear(kStSampBase, kStrideEnd);
+        clear(gm::air::kGmStageTableSamplePositionsBase, gm::air::kGmStageTableSamplePositionsBase + 64u);
+        clear(gm::air::kGmStageTableColorFetchBase,
+              gm::air::kGmStageTableColorFetchBase + gm::native::mtl::kGfx12MaxColorTargets * 32u);
     } else {
         std::memset(cpu, 0, static_cast<size_t>(kStageTableAllocBytes));
     }
@@ -186,7 +197,6 @@ void populate_stage_table(uint8_t *cpu,
         }
     }
     if (texDirty) *texDirty = written;
-    (void)kStVtxStrideBase;
 }
 
 gm_native_gfx_pipeline_state_t meta_to_gfx_pso(const gm::native::mtl::CachedMetaGfxPipeline &m,
