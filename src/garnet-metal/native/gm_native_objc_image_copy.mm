@@ -158,7 +158,8 @@ NSError *submit_image_copy(GarnetDeviceCore &core, const CopyEnd &src, const Cop
 
 NSError *append_image_copy_dispatch(GarnetNativeCommandBuffer *cmd, const CopyEnd &src, const CopyEnd &dst,
                                     const copy::Extent &extent, uint32_t bpe, GarnetNativeTexture *written,
-                                    const std::vector<id> &used) {
+                                    const std::vector<id> &used,
+                                    const gm_native_bo_access_t * _Nullable bufAccess) {
     auto core = [cmd gmCore];
     NativeComputeRunner::ImageCopy image;
     ComputeDispatchItem item;
@@ -180,6 +181,10 @@ NSError *append_image_copy_dispatch(GarnetNativeCommandBuffer *cmd, const CopyEn
         }
     }
     if (written) item.writtenTextures.push_back(written);
+    if (bufAccess && bufAccess->bo_id != 0ull && bufAccess->size > 0ull) {
+        item.bufferRanges.push_back(*bufAccess);
+        item.exactWriteRanges = true;
+    }
     [cmd gmAppendComputeDispatch:std::move(item)];
     return nil;
 }

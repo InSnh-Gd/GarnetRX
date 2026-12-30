@@ -2269,6 +2269,21 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               "ComputeBlitCopy: kill-switch forces SDMA even for 64 MiB");
         CHECK(!gm_native_blit_use_compute_copy(&sdma_tl_cfg, kSrc, kSrc + 1024ull, kMiB),
               "ComputeBlitCopy: overlapping src/dst is not compute-routed");
+        /* Managed inline compute-copy fusion up to 2 MiB (eliminates 1 MiB Fluid UMQ split). */
+        CHECK(gm_native_blit_use_compute_copy_managed(&sdma_tl_cfg, kSrc, kDst, kMiB, true),
+              "ComputeBlitManaged: 1 MiB Managed copy fuses inline into Compute UMQ IB");
+        CHECK(gm_native_blit_use_compute_copy_managed(&sdma_tl_cfg, kSrc, kDst, 2ull * kMiB, true),
+              "ComputeBlitManaged: 2 MiB Managed copy fuses inline into Compute UMQ IB");
+        CHECK(!gm_native_blit_use_compute_copy_managed(&sdma_tl_cfg, kSrc, kDst, 2ull * kMiB + 1ull, true),
+              "ComputeBlitManaged: > 2 MiB Managed copy stays on separate BlitCopy path");
+        CHECK(!gm_native_blit_use_compute_copy_managed(&sdma_tl_cfg, kSrc, kDst, kMiB, false),
+              "ComputeBlitManaged: non-Managed 1 MiB copy keeps existing >= 1 MiB policy");
+        CHECK(!gm_native_blit_use_compute_copy_managed(&off_cfg, kSrc, kDst, kMiB, true),
+              "ComputeBlitManaged: GARNET_NATIVE_COMPUTE_BLIT=0 disables Managed inline fusion");
+        auto low_cfg = sdma_tl_cfg;
+        low_cfg.min_bytes = 65536ull;
+        CHECK(!gm_native_blit_use_compute_copy_managed(&low_cfg, kSrc, kDst, kMiB, true),
+              "ComputeBlitManaged: explicit downward MIN_BYTES override is respected");
 
         CHECK(gm_native_blit_use_compute_fill(&sdma_tl_cfg, kDst, kMiB - 1ull),
               "ComputeBlitFill: < 1 MiB stays inline on Compute UMQ");
@@ -2752,7 +2767,240 @@ static void test_managed_use_memo() {
     CHECK(!wrong && memo.seen(&bufs[39]) == Use::Write, "ManagedUseMemo: a full table forgets, never mixes up");
 }
 
+static void test_wc_bar0_memcpy_helpers() {
+    const size_t k256K = kAmdDarwinWcMemcpyChunkBytes;
+    CHECK(k256K == 256u * 1024u, "WcBar0Memcpy: chunk size is 256 KiB");
+    const size_t kLens[] = {
+        0u, 1u, 7u, 63u, 64u, 79u,
+        k256K - 1u, k256K, k256K + 1u,
+        2u * k256K, 2u * k256K + 13u,
+    };
+    constexpr size_t kGuard = 32u;
+    constexpr size_t kMaxOff = 17u;
+    constexpr size_t kMaxLen = 2u * 256u * 1024u + 13u;
+    std::vector<uint8_t> src(kGuard + kMaxOff + kMaxLen + kGuard, 0u);
+    std::vector<uint8_t> dst(kGuard + kMaxOff + kMaxLen + kGuard, 0u);
+    for (size_t i = 0u; i < src.size(); ++i)
+        src[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    const size_t kOffsets[] = {0u, 1u, 7u, 15u, 16u};
+    bool all_ok = true;
+    for (size_t len : kLens) {
+        for (size_t off : kOffsets) {
+            if (len >= k256K && off != 0u && off != 7u) continue;
+            for (int mode = 0; mode < 3; ++mode) {
+                std::fill(dst.begin(), dst.end(), 0xA5u);
+                uint8_t *d = dst.data() + kGuard + off;
+                const uint8_t *s = src.data() + kGuard + off;
+                if (mode == 0) wc_bar0_memcpy_chunked(d, s, len, k256K);
+                else if (mode == 1) wc_bar0_memcpy(d, s, len);
+                else wc_bar0_read_memcpy(d, s, len);
+                for (size_t g = 0u; g < kGuard + off; ++g)
+                    if (dst[g] != 0xA5u) all_ok = false;
+                if (len > 0u && std::memcmp(d, s, len) != 0) all_ok = false;
+                for (size_t g = kGuard + off + len; g < dst.size(); ++g)
+                    if (dst[g] != 0xA5u) all_ok = false;
+            }
+        }
+    }
+    wc_bar0_memcpy_chunked(nullptr, src.data(), 64u, k256K);
+    wc_bar0_memcpy(dst.data(), nullptr, 64u);
+    wc_bar0_read_memcpy(nullptr, nullptr, 0u);
+    CHECK(all_ok, "WcBar0Memcpy: chunked write, wc_bar0_memcpy, and MOVNTDQA read preserve bytes and guards");
+}
+
+static void test_managed_gpu_dirty_range_readback() {
+    constexpr uint64_t kBufLen = 64ull * 1024ull * 1024ull; /* 64 MiB */
+    NativeManagedBufferState st{};
+    st.init(kBufLen, 0x1000000ull, true, true);
+    CHECK(st.attach_vram(0x2000000ull), "GpuDirtyRange: attach VRAM");
+
+    NativeManagedBufferState::DirtyRange out[kManagedMaxDirtyRanges] = {};
+    uint32_t cnt = 99u;
+
+    /* Untouched buffer emits 0 readback ranges. */
+    CHECK(!st.plan_readback_ranges(false, nullptr, 0u, out, kManagedMaxDirtyRanges, cnt) && cnt == 0u,
+          "GpuDirtyRange: untouched buffer plans 0 readback ranges");
+    CHECK(!st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) && cnt == 0u,
+          "GpuDirtyRange: untouched buffer consumes 0 readback ranges");
+
+    /* Single 4 KiB write in a 64 MiB buffer -> readback copies ONLY 4 KiB. */
+    st.record_gpu_dirty_range(16384ull, 4096ull);
+    CHECK(st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == 1u,
+          "GpuDirtyRange: single 4 KiB write stays partial");
+    CHECK(st.plan_readback_ranges(false, nullptr, 0u, out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 16384ull && out[0].length == 4096ull,
+          "GpuDirtyRange: plan returns exact 4 KiB range");
+
+    /* Disjoint + overlapping + adjacent writes coalesce cleanly in sorted order. */
+    st.record_gpu_dirty_range(32ull << 20, 4096ull);
+    st.record_gpu_dirty_range(18432ull, 4096ull); /* overlaps [16384, 20480) -> [16384, 22528) */
+    st.record_gpu_dirty_range(22528ull, 1024ull); /* adjacent -> [16384, 23552) */
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 2u &&
+              out[0].offset == 16384ull && out[0].length == 7168ull &&
+              out[1].offset == (32ull << 20) && out[1].length == 4096ull,
+          "GpuDirtyRange: overlapping/adjacent/disjoint ranges coalesce sorted and consume");
+    CHECK(!st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == 0u,
+          "GpuDirtyRange: consume clears dirty state");
+
+    /* restore_readback_ranges puts consumed ranges back (and fails closed if count > cap). */
+    st.restore_readback_ranges(out, cnt);
+    CHECK(st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == 2u,
+          "GpuDirtyRange: restore preserves exact partial ranges");
+    /* Merging with same-CB extra range in plan_readback_ranges without mutating state. */
+    const NativeManagedBufferState::DirtyRange extra{8ull << 20, 2048ull};
+    CHECK(st.plan_readback_ranges(false, &extra, 1u, out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 3u &&
+              out[0].offset == 16384ull &&
+              out[1].offset == (8ull << 20) && out[1].length == 2048ull &&
+              out[2].offset == (32ull << 20),
+          "GpuDirtyRange: plan merges prior-CB and same-CB ranges in sorted order");
+    CHECK(st.gpu_dirty_range_count == 2u, "GpuDirtyRange: plan does not mutate buffer state");
+
+    /* Overflow (> kManagedMaxDirtyRanges) coalesces nearest-gap pairs while covering all written bytes. */
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt), "GpuDirtyRange: clear before overflow test");
+    for (uint32_t i = 0u; i < kManagedMaxDirtyRanges + 4u; ++i)
+        st.record_gpu_dirty_range(static_cast<uint64_t>(i) * 65536ull, 1024ull);
+    CHECK(st.gpu_written && !st.gpu_dirty_full && st.gpu_dirty_range_count == kManagedMaxDirtyRanges,
+          "GpuDirtyRange: >16 disjoint ranges coalesce to capacity 16");
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) && cnt == kManagedMaxDirtyRanges,
+          "GpuDirtyRange: overflow-coalesced ranges consume cleanly");
+    uint64_t covered_bytes = 0ull;
+    for (uint32_t i = 0u; i < cnt; ++i) covered_bytes += out[i].length;
+    CHECK(covered_bytes < kBufLen && out[0].offset == 0ull &&
+              out[cnt - 1u].offset + out[cnt - 1u].length == (kManagedMaxDirtyRanges + 3u) * 65536ull + 1024ull,
+          "GpuDirtyRange: coalesced ranges cover full written span without full-buffer copy");
+
+    /* Fail-closed: mark_gpu_written() -> full [0, logical_length), even after partial ranges. */
+    st.record_gpu_dirty_range(4096ull, 4096ull);
+    st.mark_gpu_written();
+    CHECK(st.gpu_written && st.gpu_dirty_full && st.gpu_dirty_range_count == 0u,
+          "GpuDirtyRange: mark_gpu_written fails closed to gpu_dirty_full");
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 0ull && out[0].length == kBufLen,
+          "GpuDirtyRange: gpu_dirty_full returns full buffer range");
+
+    /* Fail-closed: OOB / overflowing GPU range or force_full -> full buffer. */
+    st.record_gpu_dirty_range(kBufLen - 16ull, 64ull);
+    CHECK(st.gpu_written && st.gpu_dirty_full, "GpuDirtyRange: OOB range fails closed to full");
+    CHECK(st.consume_readback_ranges(out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 0ull && out[0].length == kBufLen,
+          "GpuDirtyRange: OOB range consumes as full buffer");
+    CHECK(st.plan_readback_ranges(true, nullptr, 0u, out, kManagedMaxDirtyRanges, cnt) &&
+              cnt == 1u && out[0].offset == 0ull && out[0].length == kBufLen,
+          "GpuDirtyRange: force_full plans full buffer even when gpu_written is false");
+    /* restore_readback_ranges with > kManagedMaxDirtyRanges fails closed to full. */
+    const NativeManagedBufferState::DirtyRange dummy{0ull, 64ull};
+    st.restore_readback_ranges(&dummy, kManagedMaxDirtyRanges + 1u);
+    CHECK(st.gpu_written && st.gpu_dirty_full,
+          "GpuDirtyRange: restore overflow fails closed to full buffer");
+}
+
+static void test_shared_readback_gtt_migration_policy() {
+    SharedReadbackGttPlanInput base{};
+    base.is_window_server = false;
+    base.storage_mode = StorageMode::Shared;
+    base.bo_is_vram = true;
+    base.length_bytes = kSharedReadbackGttMinBytes; /* exact 1.5 MiB */
+    base.env_override = nullptr;
+    base.contents_exposed = false;
+    base.gpu_va_bound = false;
+    base.is_bda_pinned = false;
+    base.is_heap_backed = false;
+    base.is_nocopy = false;
+    base.is_write_combined = false;
+    base.has_cpu_init_bytes = false;
+    base.src_is_non_shared = true;
+    base.dst_offset = 0ull;
+    base.copy_size = kSharedReadbackGttMinBytes;
+
+    CHECK(kSharedReadbackGttMinBytes == 1572864ull, "SharedReadbackGtt: threshold is 1.5 MiB");
+    CHECK(plan_shared_readback_gtt_migration(base),
+          "SharedReadbackGtt: eligible >= 1.5 MiB unexposed Shared VRAM buffer migrates");
+
+    /* Partial copy into uninitialized buffer is allowed. */
+    {
+        auto p = base;
+        p.dst_offset = 4096ull;
+        p.copy_size = 65536ull;
+        CHECK(plan_shared_readback_gtt_migration(p),
+              "SharedReadbackGtt: partial blit into uninitialized buffer migrates");
+    }
+    /* Size threshold boundary: < 1.5 MiB rejected. */
+    {
+        auto p = base;
+        p.length_bytes = kSharedReadbackGttMinBytes - 1ull;
+        p.copy_size = p.length_bytes;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: < 1.5 MiB stays in VRAM");
+    }
+    /* WindowServer & kill-switch =0 rejected; =1 accepted. */
+    {
+        auto p = base; p.is_window_server = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: WindowServer refused");
+        p = base; p.env_override = "0";
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: GARNET_SHARED_READBACK_GTT=0 disables");
+        p = base; p.env_override = "1";
+        CHECK(plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: GARNET_SHARED_READBACK_GTT=1 enables");
+    }
+    /* Storage mode & BO domain checks. */
+    {
+        auto p = base; p.storage_mode = StorageMode::Managed;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: Managed refused");
+        p = base; p.storage_mode = StorageMode::Private;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: Private refused");
+        p = base; p.bo_is_vram = false;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: already-GTT BO skipped");
+    }
+    /* Pointer / VA / pin / heap / nocopy / WC safety preconditions. */
+    {
+        auto p = base; p.contents_exposed = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: contentsExposed refused");
+        p = base; p.gpu_va_bound = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: gpuVaBound refused");
+        p = base; p.is_bda_pinned = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: bdaPinned refused");
+        p = base; p.is_heap_backed = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: heap-backed refused");
+        p = base; p.is_nocopy = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: noCopy refused");
+        p = base; p.is_write_combined = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: writeCombined refused");
+    }
+    /* Source domain check: Shared->Shared refused; Private/Managed/Texture accepted. */
+    {
+        auto p = base; p.src_is_non_shared = false;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: Shared source refused");
+    }
+    /* CPU-initialized buffer: partial overwrite refused, full overwrite accepted. */
+    {
+        auto p = base;
+        p.has_cpu_init_bytes = true;
+        p.dst_offset = 0ull;
+        p.copy_size = base.length_bytes - 4096ull;
+        CHECK(!plan_shared_readback_gtt_migration(p),
+              "SharedReadbackGtt: partial overwrite of newBufferWithBytes refused");
+        p.dst_offset = 4096ull;
+        p.copy_size = base.length_bytes - 4096ull;
+        CHECK(!plan_shared_readback_gtt_migration(p),
+              "SharedReadbackGtt: non-zero offset overwrite of newBufferWithBytes refused");
+        p.dst_offset = 0ull;
+        p.copy_size = base.length_bytes;
+        CHECK(plan_shared_readback_gtt_migration(p),
+              "SharedReadbackGtt: full overwrite of newBufferWithBytes accepted");
+    }
+    /* Bounds / zero-size checks. */
+    {
+        auto p = base; p.copy_size = 0ull;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: zero copy_size refused");
+        p = base; p.dst_offset = base.length_bytes; p.copy_size = 16ull;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: OOB range refused");
+    }
+}
+
 int main() {
+    test_wc_bar0_memcpy_helpers();
+    test_managed_gpu_dirty_range_readback();
+    test_shared_readback_gtt_migration_policy();
     test_managed_use_memo();
     test_enqueue_order();
     test_gpu_wait_progress();

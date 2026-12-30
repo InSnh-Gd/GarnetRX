@@ -286,7 +286,8 @@ NSError * _Nullable submit_image_copy(GarnetDeviceCore &core, const CopyEnd &src
 NSError * _Nullable append_image_copy_dispatch(GarnetNativeCommandBuffer *cmd, const CopyEnd &src,
                                                 const CopyEnd &dst, const copy::Extent &extent, uint32_t bpe,
                                                 GarnetNativeTexture * _Nullable written,
-                                                const std::vector<id> &used);
+                                                const std::vector<id> &used,
+                                                const gm_native_bo_access_t * _Nullable bufAccess = nullptr);
 
 /* Texture<->buffer and texture<->texture blit recorders (invoked by BlitCommandEncoder). */
 void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,

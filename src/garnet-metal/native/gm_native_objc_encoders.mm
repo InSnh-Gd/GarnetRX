@@ -1960,6 +1960,13 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     }
     auto *src = static_cast<GarnetNativeBuffer *>(sourceBuffer);
     auto *dst = static_cast<GarnetNativeBuffer *>(destinationBuffer);
+    const BOOL srcNonShared =
+        (src.storageMode == MTLStorageModePrivate || src.storageMode == MTLStorageModeManaged);
+    if (srcNonShared && dst != src && size > 0) {
+        (void)[dst gmTryMigrateSharedForReadbackFromNonShared:YES
+                                                    dstOffset:static_cast<uint64_t>(destinationOffset)
+                                                     copySize:static_cast<uint64_t>(size)];
+    }
     gm::native::mtl::BufferCopyValidation v;
     std::string err;
     const auto st = gm::native::mtl::validate_buf_copy(

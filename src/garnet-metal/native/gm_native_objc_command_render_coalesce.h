@@ -250,8 +250,10 @@ inline NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineSt
         const size_t count = copy ? batch.copies.size() : batch.fills.size();
         const auto compute = [&](size_t i) {
             return copy ? batch.copies[i].sparse ||
-                              gm_native_blit_use_compute_copy(&cfg, batch.copies[i].srcVA, batch.copies[i].dstVA,
-                                                              batch.copies[i].size)
+                              gm_native_blit_use_compute_copy_managed(
+                                  &cfg, batch.copies[i].srcVA, batch.copies[i].dstVA,
+                                  batch.copies[i].size,
+                                  batch.copies[i].managedCopy != ManagedCopyKind::None)
                         : batch.fills[i].sparse ||
                               gm_native_blit_use_compute_fill(&cfg, batch.fills[i].dstVA, batch.fills[i].size);
         };
@@ -279,6 +281,7 @@ inline NSError *plan_compute_batches(GarnetDeviceCore &core, const QueueEngineSt
                     item.bufferRanges = {range(c.srcBuf, c.srcVA, c.size, GM_NATIVE_HAZARD_ACCESS_READ),
                                          range(c.dstBuf, c.dstVA, c.size, GM_NATIVE_HAZARD_ACCESS_WRITE)};
                     item.managedCopy = c.managedCopy;
+                    item.managedCopyLast = c.managedCopyLast;
                     item.managedBuf = c.managedCopy != ManagedCopyKind::None ? c.srcBuf : nil;
                     if (c.srcBuf) item.retainedBuffers.push_back(c.srcBuf);
                     if (c.dstBuf) item.retainedBuffers.push_back(c.dstBuf);

@@ -51,8 +51,10 @@ public:
         const QueueEngineState state = queue ? [queue gmEngineStateSnapshot] : QueueEngineState{};
         const uint64_t signaled = std::max(state.last_compute_tl_val, state.last_sdma_tl_val);
         Published p{state, queue ? [queue gmQueueTimeline] : nullptr, signaled >= firstTlVal ? signaled : 0ull};
-        for (const auto &d : batch.dispatches) close(d.managedBuf, d.managedCopy, p);
-        for (const auto &c : batch.copies) close(c.srcBuf, c.managedCopy, p);
+        for (const auto &d : batch.dispatches)
+            if (d.managedCopyLast) close(d.managedBuf, d.managedCopy, p);
+        for (const auto &c : batch.copies)
+            if (c.managedCopyLast) close(c.srcBuf, c.managedCopy, p);
     }
 
 private:
@@ -87,8 +89,64 @@ inline GarnetNativeBuffer * _Nullable managed_buffer(id _Nullable obj) {
     return [buf gmIsManagedDualCopy] ? buf : nil;
 }
 
-/* Calls fn(buffer, may_write) for the Managed buffers of a dispatch that `memo` does not cover yet.
- * Stops at the first error. */
+/* Extract exact GPU-written ranges for a Managed buffer in a compute dispatch.
+ * Returns false (fail closed -> full buffer) unless the kernel cannot write
+ * through pointers/heaps and every matching WRITE range is strictly bounded
+ * within [0, logical_length). */
+inline bool extract_compute_dispatch_write_ranges(
+    const ComputeDispatchItem &d,
+    GarnetNativeBuffer *buf,
+    std::array<NativeManagedBufferState::DirtyRange, kManagedMaxDirtyRanges> &outRanges,
+    uint32_t &outCount) {
+    outCount = 0u;
+    if (!buf || d.bufferRanges.empty()) return false;
+    const uint64_t logicalLen = static_cast<uint64_t>(buf.length);
+    if (logicalLen == 0ull) return false;
+    bool safeKernel = false;
+    if (d.hasPrebuiltKernel) {
+        safeKernel = d.exactWriteRanges;
+    } else if (d.pipeline) {
+        const auto &bindings = [d.pipeline gmBindings];
+        safeKernel = (bindings != nullptr && !bindings->writes_pointers && !bindings->uses_heap);
+    }
+    if (!safeKernel) return false;
+    const uint64_t activeVA = [buf gmBaseGpuVA];
+    if (activeVA == 0ull) return false;
+    bool matchedWrite = false;
+    for (const auto &r : d.bufferRanges) {
+        if (r.bo_id != activeVA || (r.flags & GM_NATIVE_HAZARD_ACCESS_WRITE) == 0u) continue;
+        matchedWrite = true;
+        if (r.size == 0ull || r.offset >= logicalLen || r.size > logicalLen - r.offset)
+            return false;
+        if (r.offset == 0ull && r.size == logicalLen)
+            return false;
+        NativeManagedBufferState::insert_range(outRanges, outCount, logicalLen, r.offset, r.size);
+    }
+    if (!matchedWrite || outCount == 0u) return false;
+    if (outCount == 1u && outRanges[0].offset == 0ull && outRanges[0].length == logicalLen)
+        return false;
+    return true;
+}
+
+inline bool extract_blit_write_range(GarnetNativeBuffer * _Nullable buf,
+                                     uint64_t dstVA,
+                                     uint64_t size,
+                                     uint64_t &outOffset,
+                                     uint64_t &outLength) {
+    if (!buf || size == 0ull) return false;
+    const uint64_t activeVA = [buf gmBaseGpuVA];
+    const uint64_t logicalLen = static_cast<uint64_t>(buf.length);
+    if (activeVA == 0ull || logicalLen == 0ull || dstVA < activeVA) return false;
+    const uint64_t off = dstVA - activeVA;
+    if (off >= logicalLen || size > logicalLen - off) return false;
+    outOffset = off;
+    outLength = size;
+    return true;
+}
+
+/* Calls fn(buffer, may_write, ranges, range_count) for the Managed buffers of a dispatch
+ * that `memo` does not cover yet. Partial-range writes keep `memo` at Read so a later
+ * dispatch writing a different subrange of the same buffer is not skipped. */
 template <typename Fn>
 inline NSError * _Nullable for_each_managed_buffer(const ComputeDispatchItem &d, ManagedUseMemo &memo, Fn &&fn) {
     using Use = ManagedUseMemo::Use;
@@ -103,31 +161,53 @@ inline NSError * _Nullable for_each_managed_buffer(const ComputeDispatchItem &d,
         }
         const bool mayWrite = compute_dispatch_buffer_may_write(d, buf);
         if (seen == Use::Read && !mayWrite) continue;
-        if (NSError *e = fn(buf, mayWrite)) return e;
-        memo.record(key, mayWrite ? Use::Write : Use::Read);
+        std::array<NativeManagedBufferState::DirtyRange, kManagedMaxDirtyRanges> exact = {};
+        uint32_t exactCount = 0u;
+        const bool hasExact = mayWrite && extract_compute_dispatch_write_ranges(d, buf, exact, exactCount);
+        if (NSError *e = fn(buf, mayWrite, hasExact ? exact.data() : nullptr, hasExact ? exactCount : 0u))
+            return e;
+        memo.record(key, (mayWrite && !hasExact) ? Use::Write : Use::Read);
     }
     for (size_t i = 0u; i < d.textures.size(); ++i) {
         GarnetNativeTexture *tex = d.textures[i];
         GarnetNativeBuffer *parent = tex ? managed_buffer(([tex gmRootTexture] ?: tex).buffer) : nil;
         if (!parent) continue;
-        if (NSError *e = fn(parent, i < d.textureWritten.size() ? d.textureWritten[i] != 0u : true)) return e;
+        const bool mayWrite = i < d.textureWritten.size() ? d.textureWritten[i] != 0u : true;
+        if (NSError *e = fn(parent, mayWrite, nullptr, 0u)) return e;
+        if (mayWrite) memo.record((__bridge const void *)parent, Use::Write);
     }
     return nil;
 }
 
-/* Uploads what is still pending, marks GPU writes and consumes the readbacks of one batch, in order. */
+/* Uploads what is still pending, marks GPU writes (with exact dirty ranges when known)
+ * and consumes the readbacks of one batch, in order. */
 inline NSError * _Nullable sync_managed_buffers_for_batch(
     const std::vector<id> &retainList, size_t &retainListSynced, const ExecBatch &b,
     bool consumeGl2Inv, ManagedCopyGuard &guard, bool &outNeedsGl2Inv) {
-    const auto sync = [&](GarnetNativeBuffer *buf, bool mayWrite) {
+    const auto sync = [&](GarnetNativeBuffer * _Nullable buf, bool mayWrite,
+                          const NativeManagedBufferState::DirtyRange * _Nullable ranges,
+                          uint32_t rangeCount) -> NSError * {
+        if (!buf || ![buf gmIsManagedDualCopy]) return nil;
+        if (mayWrite && ranges && rangeCount > 0u) {
+            if (NSError *e = sync_managed_dual_copy_buf(buf, false, consumeGl2Inv, outNeedsGl2Inv))
+                return e;
+            if (![buf gmIsReadOnly]) {
+                for (uint32_t i = 0u; i < rangeCount; ++i)
+                    [buf gmRecordManagedGpuDirtyOffset:ranges[i].offset length:ranges[i].length];
+            }
+            return nil;
+        }
         return sync_managed_dual_copy_buf(buf, mayWrite, consumeGl2Inv, outNeedsGl2Inv);
+    };
+    const auto syncFull = [&](GarnetNativeBuffer * _Nullable buf, bool mayWrite) {
+        return sync(buf, mayWrite, nullptr, 0u);
     };
     const auto readback = [&](GarnetNativeBuffer *buf) {
         if ([buf gmConsumeManagedReadback]) guard.opened(buf, ManagedCopyKind::Readback);
     };
     for (size_t i = retainListSynced; i < retainList.size(); ++i) {
         if (GarnetNativeBuffer *buf = managed_buffer(retainList[i]))
-            if (NSError *e = sync(buf, true)) return e;
+            if (NSError *e = syncFull(buf, true)) return e;
     }
     if (consumeGl2Inv) retainListSynced = retainList.size();
     ManagedUseMemo memo;
@@ -142,11 +222,27 @@ inline NSError * _Nullable sync_managed_buffers_for_batch(
     for (const auto &c : b.copies) {
         if (c.managedCopy == ManagedCopyKind::Readback) readback(c.srcBuf);
         if (c.managedCopy != ManagedCopyKind::None) continue;
-        if (NSError *e = sync(c.srcBuf, false)) return e;
-        if (NSError *e = sync(c.dstBuf, true)) return e;
+        if (NSError *e = syncFull(c.srcBuf, false)) return e;
+        if (GarnetNativeBuffer *dst = managed_buffer(c.dstBuf)) {
+            uint64_t off = 0ull, len = 0ull;
+            if (extract_blit_write_range(dst, c.dstVA, c.size, off, len)) {
+                const NativeManagedBufferState::DirtyRange rng{off, len};
+                if (NSError *e = sync(dst, true, &rng, 1u)) return e;
+            } else {
+                if (NSError *e = syncFull(dst, true)) return e;
+            }
+        }
     }
     for (const auto &f : b.fills) {
-        if (NSError *e = sync(f.dstBuf, true)) return e;
+        if (GarnetNativeBuffer *dst = managed_buffer(f.dstBuf)) {
+            uint64_t off = 0ull, len = 0ull;
+            if (extract_blit_write_range(dst, f.dstVA, f.size, off, len)) {
+                const NativeManagedBufferState::DirtyRange rng{off, len};
+                if (NSError *e = sync(dst, true, &rng, 1u)) return e;
+            } else {
+                if (NSError *e = syncFull(dst, true)) return e;
+            }
+        }
     }
     return nil;
 }
@@ -160,10 +256,51 @@ inline NSError * _Nullable resolve_managed_copies(
     std::vector<NativeTimelineSubmitWait> * _Nullable gpuWaits, std::vector<ExecBatch> &work) {
     if (core.managedDualCopyCount.load(std::memory_order_relaxed) == 0u) return nil;
     const void *owner = (__bridge const void *)queue;
-    std::vector<GarnetNativeBuffer *> written;
+    struct PendingWrite {
+        GarnetNativeBuffer *buf = nil;
+        bool full = false;
+        std::array<NativeManagedBufferState::DirtyRange, kManagedMaxDirtyRanges> ranges = {};
+        uint32_t count = 0u;
+    };
+    std::vector<PendingWrite> written;
     bool unknownWrites = false; /* an earlier batch does not say what it writes */
     std::vector<BlitCopyItem> uploads;
-    const auto use = [&](GarnetNativeBuffer *buf, bool mayWrite) -> NSError * {
+    const auto recordWrite = [&](GarnetNativeBuffer *buf,
+                                 const NativeManagedBufferState::DirtyRange * _Nullable ranges,
+                                 uint32_t rangeCount) {
+        if ([buf gmIsReadOnly]) return;
+        const uint64_t logicalLen = static_cast<uint64_t>(buf.length);
+        auto it = std::find_if(written.begin(), written.end(),
+                               [&](const PendingWrite &pw) { return pw.buf == buf; });
+        if (it == written.end()) {
+            written.push_back({buf, false, {}, 0u});
+            it = std::prev(written.end());
+        }
+        if (it->full) return;
+        if (!ranges || rangeCount == 0u || logicalLen == 0ull) {
+            it->full = true;
+            it->count = 0u;
+            return;
+        }
+        for (uint32_t i = 0u; i < rangeCount; ++i) {
+            const uint64_t off = ranges[i].offset;
+            const uint64_t len = ranges[i].length;
+            if (len == 0ull) continue;
+            if (off >= logicalLen || len > logicalLen - off || (off == 0ull && len == logicalLen)) {
+                it->full = true;
+                it->count = 0u;
+                return;
+            }
+            NativeManagedBufferState::insert_range(it->ranges, it->count, logicalLen, off, len);
+        }
+        if (it->count == 1u && it->ranges[0].offset == 0ull && it->ranges[0].length == logicalLen) {
+            it->full = true;
+            it->count = 0u;
+        }
+    };
+    const auto use = [&](GarnetNativeBuffer * _Nullable buf, bool mayWrite,
+                         const NativeManagedBufferState::DirtyRange * _Nullable ranges,
+                         uint32_t rangeCount) -> NSError * {
         if (!managed_buffer(buf)) return nil;
         /* Another queue can take the upload at any moment. Whether it did is known only from the same
          * look at the buffer that found nothing left to take, so order behind it after that. */
@@ -193,8 +330,11 @@ inline NSError * _Nullable resolve_managed_copies(
             }
             if (repeated) break; /* the ranges are dirty again, and the blocking path copies them */
         }
-        if (mayWrite && ![buf gmIsReadOnly]) written.push_back(buf);
+        if (mayWrite) recordWrite(buf, ranges, rangeCount);
         return nil;
+    };
+    const auto useFull = [&](GarnetNativeBuffer * _Nullable buf, bool mayWrite) -> NSError * {
+        return use(buf, mayWrite, nullptr, 0u);
     };
     /* Reached through pointers, so the first batch may already use them and every shader may write them. */
     bool retainedSeen = false;
@@ -202,7 +342,7 @@ inline NSError * _Nullable resolve_managed_copies(
         if (std::exchange(retainedSeen, true)) return nil;
         for (id obj : retainList)
             if (GarnetNativeBuffer *buf = managed_buffer(obj))
-                if (NSError *e = use(buf, true)) return e;
+                if (NSError *e = useFull(buf, true)) return e;
         return nil;
     };
 
@@ -217,7 +357,7 @@ inline NSError * _Nullable resolve_managed_copies(
             const auto &snap = batch.renderPrepare ? batch.renderPrepare->encoder : nullptr;
             if (snap && snap->pools) {
                 if (NSError *e = render_detail::for_each_render_managed_buffer(
-                        *snap->pools, snap->colors, snap->depthTex, snap->stencilTex, use)) return e;
+                        *snap->pools, snap->colors, snap->depthTex, snap->stencilTex, useFull)) return e;
             } else {
                 unknownWrites = true;
             }
@@ -229,23 +369,45 @@ inline NSError * _Nullable resolve_managed_copies(
             ManagedUseMemo memo;
             for (const auto &d : batch.dispatches)
                 if (NSError *e = for_each_managed_buffer(d, memo, use)) return e;
-            for (const auto &f : batch.fills)
-                if (NSError *e = use(f.dstBuf, true)) return e;
+            for (const auto &f : batch.fills) {
+                if (GarnetNativeBuffer *dst = managed_buffer(f.dstBuf)) {
+                    uint64_t off = 0ull, len = 0ull;
+                    if (extract_blit_write_range(dst, f.dstVA, f.size, off, len)) {
+                        const NativeManagedBufferState::DirtyRange rng{off, len};
+                        if (NSError *e = use(dst, true, &rng, 1u)) return e;
+                    } else {
+                        if (NSError *e = useFull(dst, true)) return e;
+                    }
+                }
+            }
             std::vector<BlitCopyItem> kept;
             kept.reserve(batch.copies.size());
             for (auto &c : batch.copies) {
                 if (c.managedCopy != ManagedCopyKind::Readback) {
-                    if (NSError *e = use(c.srcBuf, false)) return e;
-                    if (NSError *e = use(c.dstBuf, true)) return e;
+                    if (NSError *e = useFull(c.srcBuf, false)) return e;
+                    if (GarnetNativeBuffer *dst = managed_buffer(c.dstBuf)) {
+                        uint64_t off = 0ull, len = 0ull;
+                        if (extract_blit_write_range(dst, c.dstVA, c.size, off, len)) {
+                            const NativeManagedBufferState::DirtyRange rng{off, len};
+                            if (NSError *e = use(dst, true, &rng, 1u)) return e;
+                        } else {
+                            if (NSError *e = useFull(dst, true)) return e;
+                        }
+                    }
                     kept.push_back(std::move(c));
                     continue;
                 }
                 GarnetNativeBuffer *buf = c.srcBuf;
-                if (NSError *e = use(buf, false)) return e;
-                const auto it = std::find(written.begin(), written.end(), buf);
-                if ([buf gmResolveManagedReadback:&c force:(unknownWrites || it != written.end())])
-                    kept.push_back(std::move(c));
-                written.erase(std::remove(written.begin(), written.end(), buf), written.end());
+                if (NSError *e = useFull(buf, false)) return e;
+                const auto it = std::find_if(written.begin(), written.end(),
+                                             [&](const PendingWrite &pw) { return pw.buf == buf; });
+                const bool forceFull = unknownWrites || (it != written.end() && it->full);
+                const NativeManagedBufferState::DirtyRange *extraPtr =
+                    (!forceFull && it != written.end() && it->count > 0u) ? it->ranges.data() : nullptr;
+                const uint32_t extraCnt = extraPtr ? it->count : 0u;
+                (void)[buf gmResolveManagedReadbackInto:&kept forceFull:(forceFull ? YES : NO)
+                                            extraRanges:extraPtr extraCount:extraCnt];
+                if (it != written.end()) written.erase(it);
             }
             batch.copies = std::move(kept);
             if (batch.kind == ExecBatchKind::External || batch.kind == ExecBatchKind::AsyncWork)

@@ -916,6 +916,9 @@ static bool probe_host_range_readonly(const void *ptr,
     std::mutex _managedMu;
     std::condition_variable _managedUploadDone;
     bool _managedUploading; /* guarded by _managedMu */
+    bool _contentsExposed;  /* guarded by _managedMu */
+    bool _sharedGpuVaBound; /* guarded by _managedMu */
+    bool _hasCpuInitBytes;
     std::shared_ptr<gm::native::NativeTimelineEvent> _managedUploadTimeline; /* guarded by _managedMu */
     std::shared_ptr<gm::native::mtl::SparseResource> _sparse;
 }
@@ -1022,7 +1025,13 @@ static bool probe_host_range_readonly(const void *ptr,
     }
 
     if (bytes && _bo.cpu) {
-        std::memcpy(_bo.cpu, bytes, length);
+        _hasCpuInitBytes = true;
+        if (_bo.is_vram) {
+            gm::native::wc_bar0_memcpy(_bo.cpu, bytes, length);
+            gm::native::flush_write_combined_store_fence();
+        } else {
+            std::memcpy(_bo.cpu, bytes, length);
+        }
         if (dualCopyOn) {
             _managedState.record_cpu_dirty_range(0ull, static_cast<uint64_t>(length));
         }
@@ -1186,12 +1195,8 @@ static bool probe_host_range_readonly(const void *ptr,
             core->runner->count_client_resource(impBo);
         }
         if (promotedVram) {
-            std::memcpy(impBo.cpu, pointer, length);
-#if defined(__x86_64__) || defined(__i386__)
-            __asm__ __volatile__("sfence" ::: "memory");
-#else
-            std::atomic_thread_fence(std::memory_order_release);
-#endif
+            gm::native::wc_bar0_memcpy(impBo.cpu, pointer, length);
+            gm::native::flush_write_combined_store_fence();
         }
         _core = std::move(core);
         if (_core) {
@@ -1379,6 +1384,8 @@ static bool probe_host_range_readonly(const void *ptr,
 }
 
 - (nullable void *)contents {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    _contentsExposed = true;
     return (_noCopyPromotedVram && _noCopyUserPtr != nullptr) ? _noCopyUserPtr : _bo.cpu;
 }
 
@@ -1425,8 +1432,10 @@ static bool probe_host_range_readonly(const void *ptr,
     if (!_core) return _bo.gpu_va;
     {
         std::lock_guard<std::mutex> lock(_managedMu);
-        if (!_managedState.dual_copy_enabled)
+        if (!_managedState.dual_copy_enabled) {
+            _sharedGpuVaBound = true;
             return _bo.gpu_va;
+        }
     }
     bool hasVramHeadroom = true;
     uint32_t vramUsedPct = 0u;
@@ -1573,9 +1582,9 @@ static bool probe_host_range_readonly(const void *ptr,
     }
     if (useWcFastPath) {
         for (uint32_t i = 0u; i < rangeCount; ++i) {
-            std::memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
-                        static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
-                        static_cast<size_t>(ranges[i].length));
+            gm::native::wc_bar0_memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
+                                       static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
+                                       static_cast<size_t>(ranges[i].length));
         }
         gm::native::flush_write_combined_store_fence();
         _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
@@ -1610,9 +1619,9 @@ static bool probe_host_range_readonly(const void *ptr,
     }
     if (!sr.ok && shadowCpu && vramCpu) {
         for (uint32_t i = 0u; i < rangeCount; ++i) {
-            std::memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
-                        static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
-                        static_cast<size_t>(ranges[i].length));
+            gm::native::wc_bar0_memcpy(static_cast<uint8_t *>(vramCpu) + ranges[i].offset,
+                                       static_cast<const uint8_t *>(shadowCpu) + ranges[i].offset,
+                                       static_cast<size_t>(ranges[i].length));
         }
         gm::native::flush_write_combined_store_fence();
         _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
@@ -1641,42 +1650,51 @@ static bool probe_host_range_readonly(const void *ptr,
     }
 }
 
+- (void)gmRecordManagedGpuDirtyOffset:(uint64_t)offset length:(uint64_t)length {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    if (_managedState.dual_copy_enabled) {
+        _managedState.record_gpu_dirty_range(offset, length);
+    }
+}
+
 - (BOOL)gmSyncManagedReadbackIfNeeded:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
-    uint64_t srcBase = 0ull, dstBase = 0ull, len = 0ull;
+    gm::native::NativeManagedBufferState::DirtyRange ranges[gm::native::kManagedMaxDirtyRanges] = {};
+    uint32_t rangeCount = 0u;
+    uint64_t srcBase = 0ull, dstBase = 0ull;
     {
         std::lock_guard<std::mutex> lock(_managedMu);
-        if (!_managedState.consume_readback_needed()) {
+        if (!_managedState.consume_readback_ranges(ranges, gm::native::kManagedMaxDirtyRanges, rangeCount)) {
             return YES;
         }
         srcBase = _vramBo.gpu_va;
         dstBase = _bo.gpu_va;
-        len = _managedState.logical_length;
     }
-    if (!_core || srcBase == 0ull || dstBase == 0ull || len == 0ull) {
+    if (!_core || srcBase == 0ull || dstBase == 0ull || rangeCount == 0u) {
         std::lock_guard<std::mutex> lock(_managedMu);
-        _managedState.mark_gpu_written();
+        _managedState.restore_readback_ranges(ranges, rangeCount);
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(4, @"Managed SDMA readback invalid backing");
         }
         return NO;
     }
-    gm::native::NativeComputeRunner::NativeSdmaCopySpec cp{};
-    cp.src_va = srcBase;
-    cp.dst_va = dstBase;
-    cp.byte_count = len;
+    std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> copies;
+    copies.reserve(rangeCount);
+    for (uint32_t i = 0u; i < rangeCount; ++i) {
+        copies.push_back({srcBase + ranges[i].offset, dstBase + ranges[i].offset, ranges[i].length});
+    }
     gm::native::NativeSubmitResult sr{};
     {
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (!_core->runner || !_core->runner->is_initialized()) {
             std::lock_guard<std::mutex> lock(_managedMu);
-            _managedState.mark_gpu_written();
+            _managedState.restore_readback_ranges(ranges, rangeCount);
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(2, @"Managed SDMA readback runner unavailable");
             }
             return NO;
         }
-        sr = _core->runner->run_sdma_copies({cp});
+        sr = _core->runner->run_sdma_copies(copies);
         if (sr.ok && _core) {
             _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
             gm::native::mtl::NativeResProfileCounters::instance().managed_sync_readbacks.fetch_add(
@@ -1684,12 +1702,17 @@ static bool probe_host_range_readonly(const void *ptr,
         }
     }
     if (!sr.ok && _bo.cpu && _vramBo.cpu) {
-        std::memcpy(_bo.cpu, _vramBo.cpu, static_cast<size_t>(len));
+        for (uint32_t i = 0u; i < rangeCount; ++i) {
+            gm::native::wc_bar0_read_memcpy(
+                static_cast<uint8_t *>(_bo.cpu) + ranges[i].offset,
+                static_cast<const uint8_t *>(_vramBo.cpu) + ranges[i].offset,
+                static_cast<size_t>(ranges[i].length));
+        }
         sr.ok = true;
     }
     if (!sr.ok) {
         std::lock_guard<std::mutex> lock(_managedMu);
-        _managedState.mark_gpu_written();
+        _managedState.restore_readback_ranges(ranges, rangeCount);
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
                 4, [NSString stringWithFormat:@"Managed SDMA readback failed: %s", sr.error.c_str()]);
@@ -1729,6 +1752,7 @@ static bool probe_host_range_readonly(const void *ptr,
         item.dstVA = _vramBo.gpu_va + ranges[i].offset;
         item.size = ranges[i].length;
         item.managedCopy = gm::native::mtl::ManagedCopyKind::Upload;
+        item.managedCopyLast = (i + 1u == count);
         copies->push_back(item);
     }
     /* The CPU wrote the source and the copy writes the destination: neither may be read from a stale line. */
@@ -1807,14 +1831,29 @@ static bool probe_host_range_readonly(const void *ptr,
     return YES;
 }
 
-- (BOOL)gmResolveManagedReadback:(gm::native::mtl::BlitCopyItem *)item force:(BOOL)force {
+- (BOOL)gmResolveManagedReadbackInto:(std::vector<gm::native::mtl::BlitCopyItem> *)outCopies
+                           forceFull:(BOOL)forceFull
+                         extraRanges:(const gm::native::NativeManagedBufferState::DirtyRange * _Nullable)extraRanges
+                          extraCount:(uint32_t)extraCount {
     std::lock_guard<std::mutex> lock(_managedMu);
-    if (!item || !_managedState.vram_resident || _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull ||
-        (!force && !_managedState.gpu_written))
+    if (!outCopies || !_managedState.vram_resident || _bo.gpu_va == 0ull || _vramBo.gpu_va == 0ull)
         return NO;
-    item->srcVA = _vramBo.gpu_va;
-    item->dstVA = _bo.gpu_va;
-    item->size = _managedState.logical_length;
+    gm::native::NativeManagedBufferState::DirtyRange ranges[gm::native::kManagedMaxDirtyRanges] = {};
+    uint32_t count = 0u;
+    if (!_managedState.plan_readback_ranges(forceFull ? true : false, extraRanges, extraCount,
+                                            ranges, gm::native::kManagedMaxDirtyRanges, count))
+        return NO;
+    for (uint32_t i = 0u; i < count; ++i) {
+        gm::native::mtl::BlitCopyItem item;
+        item.srcBuf = self;
+        item.dstBuf = self;
+        item.srcVA = _vramBo.gpu_va + ranges[i].offset;
+        item.dstVA = _bo.gpu_va + ranges[i].offset;
+        item.size = ranges[i].length;
+        item.managedCopy = gm::native::mtl::ManagedCopyKind::Readback;
+        item.managedCopyLast = (i + 1u == count);
+        outCopies->push_back(item);
+    }
     gm::native::mtl::NativeResProfileCounters::instance().managed_gpu_readbacks.fetch_add(
         1ull, std::memory_order_relaxed);
     return YES;
@@ -1834,15 +1873,67 @@ static bool probe_host_range_readonly(const void *ptr,
     return _bo.is_read_only ? YES : NO;
 }
 
+- (BOOL)gmTryMigrateSharedForReadbackFromNonShared:(BOOL)srcIsNonShared
+                                         dstOffset:(uint64_t)dstOffset
+                                          copySize:(uint64_t)copySize {
+    if (!_core || !srcIsNonShared) return NO;
+    static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
+    static const char *const kEnv = std::getenv(gm::native::kSharedReadbackGttEnvVar);
+    const auto eligibleLocked = [&]() -> bool {
+        gm::native::SharedReadbackGttPlanInput in{
+            kIsWs, static_cast<gm::native::StorageMode>(_storageMode), _bo.is_vram,
+            static_cast<uint64_t>(_logicalLength), kEnv, _contentsExposed, _sharedGpuVaBound,
+            _managedState.is_bda_pinned(), _parentHeap != nil, _noCopyUserPtr != nullptr,
+            _cpuCacheMode == MTLCPUCacheModeWriteCombined, _hasCpuInitBytes, true, dstOffset, copySize};
+        return gm::native::plan_shared_readback_gtt_migration(in);
+    };
+    {
+        std::lock_guard<std::mutex> lock(_managedMu);
+        if (!eligibleLocked()) return NO;
+    }
+    gm::native::NativeBuffer newBo{}, oldBo{};
+    std::string err;
+    bool migrated = false;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner && _core->runner->is_initialized() &&
+            _core->runner->alloc_buffer(static_cast<uint64_t>(_logicalLength), false, newBo, err) &&
+            !newBo.is_vram && newBo.gpu_va != 0ull && newBo.cpu != nullptr) {
+            std::lock_guard<std::mutex> lock(_managedMu);
+            if (eligibleLocked()) {
+                _core->runner->count_client_resource(newBo);
+                oldBo = _bo;
+                _bo = newBo;
+                newBo = {};
+                _sharedGpuVaBound = true;
+                migrated = true;
+                std::lock_guard<std::mutex> mapLock(_core->bufferMutex);
+                if (oldBo.gpu_va != 0ull) _core->buffers.erase(oldBo.gpu_va);
+                _core->buffers[_bo.gpu_va].buffer = self;
+            }
+        }
+        if (newBo.gpu_va != 0ull && _core->runner) _core->runner->free_buffer(newBo);
+        if (oldBo.gpu_va != 0ull && _core->runner) _core->runner->free_buffer(oldBo);
+    }
+    if (migrated) {
+        _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+        _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+    }
+    return migrated ? YES : NO;
+}
+
 - (nullable id)newTextureWithDescriptor:(id)descriptor
                                  offset:(NSUInteger)offset
                             bytesPerRow:(NSUInteger)bytesPerRow {
     if (!_core || _aliasable) {
         return nil;
     }
-    gm::native::NativeBuffer viewBO = _bo;
+    gm::native::NativeBuffer viewBO{};
     {
         std::lock_guard<std::mutex> lock(_managedMu);
+        _sharedGpuVaBound = true;
+        _contentsExposed = true;
+        viewBO = _bo;
         if (_managedState.dual_copy_enabled) {
             _managedState.pin_bda(gm::native::BdaPinSite::HeapOrAliased);
             if (_managedState.vram_resident && _vramBo.gpu_va != 0ull) {
