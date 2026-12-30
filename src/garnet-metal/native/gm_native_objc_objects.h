@@ -353,6 +353,9 @@ __attribute__((visibility("hidden")))
 - (void)gmMarkManagedGpuWritten;
 - (void)gmRecordManagedGpuDirtyOffset:(uint64_t)offset length:(uint64_t)length;
 - (BOOL)gmSyncManagedReadbackIfNeeded:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmTryMigrateSharedForReadbackFromNonShared:(BOOL)srcIsNonShared
+                                         dstOffset:(uint64_t)dstOffset
+                                          copySize:(uint64_t)copySize;
 
 @end
 

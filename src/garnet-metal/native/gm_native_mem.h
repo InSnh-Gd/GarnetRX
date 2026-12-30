@@ -602,6 +602,50 @@ enum class HeapType : uint8_t {
     Placement = 1, /* MTLHeapTypePlacement */
 };
 
+inline constexpr const char *kSharedReadbackGttEnvVar   = "GARNET_SHARED_READBACK_GTT";
+inline constexpr uint64_t    kSharedReadbackGttMinBytes = 1536ull * 1024ull; /* 1.5 MiB */
+
+struct SharedReadbackGttPlanInput {
+    bool        is_window_server   = false;
+    StorageMode storage_mode       = StorageMode::Shared;
+    bool        bo_is_vram         = false;
+    uint64_t    length_bytes       = 0ull;
+    const char *env_override       = nullptr;
+    bool        contents_exposed   = false;
+    bool        gpu_va_bound       = false;
+    bool        is_bda_pinned      = false;
+    bool        is_heap_backed     = false;
+    bool        is_nocopy          = false;
+    bool        is_write_combined  = false;
+    bool        has_cpu_init_bytes = false;
+    bool        src_is_non_shared  = false;
+    uint64_t    dst_offset         = 0ull;
+    uint64_t    copy_size          = 0ull;
+};
+
+/* Decide whether a large (>= 1.5 MiB) Shared VRAM buffer proven to be a blit
+ * readback destination from Private/Managed/Texture may safely migrate to
+ * HOST_CACHED GTT before its CPU pointer or GPU VA has ever been exposed.
+ * Default-ON for non-WindowServer processes; GARNET_SHARED_READBACK_GTT=0 disables. */
+inline bool plan_shared_readback_gtt_migration(const SharedReadbackGttPlanInput &in) {
+    if (in.env_override && in.env_override[0] == '0' && in.env_override[1] == '\0')
+        return false;
+    if (in.is_window_server || in.storage_mode != StorageMode::Shared || !in.bo_is_vram)
+        return false;
+    if (in.length_bytes < kSharedReadbackGttMinBytes || in.copy_size == 0ull)
+        return false;
+    if (in.dst_offset > in.length_bytes || in.copy_size > in.length_bytes - in.dst_offset)
+        return false;
+    if (in.contents_exposed || in.gpu_va_bound || in.is_bda_pinned ||
+        in.is_heap_backed || in.is_nocopy || in.is_write_combined)
+        return false;
+    if (!in.src_is_non_shared)
+        return false;
+    if (in.has_cpu_init_bytes && !(in.dst_offset == 0ull && in.copy_size == in.length_bytes))
+        return false;
+    return true;
+}
+
 struct BarClassification {
     BarClass bar_class       = BarClass::Unknown;
     uint64_t vram_size_kb    = 0;

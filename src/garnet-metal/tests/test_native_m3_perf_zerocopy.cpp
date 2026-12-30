@@ -2881,9 +2881,111 @@ static void test_managed_gpu_dirty_range_readback() {
           "GpuDirtyRange: restore overflow fails closed to full buffer");
 }
 
+static void test_shared_readback_gtt_migration_policy() {
+    SharedReadbackGttPlanInput base{};
+    base.is_window_server = false;
+    base.storage_mode = StorageMode::Shared;
+    base.bo_is_vram = true;
+    base.length_bytes = kSharedReadbackGttMinBytes; /* exact 1.5 MiB */
+    base.env_override = nullptr;
+    base.contents_exposed = false;
+    base.gpu_va_bound = false;
+    base.is_bda_pinned = false;
+    base.is_heap_backed = false;
+    base.is_nocopy = false;
+    base.is_write_combined = false;
+    base.has_cpu_init_bytes = false;
+    base.src_is_non_shared = true;
+    base.dst_offset = 0ull;
+    base.copy_size = kSharedReadbackGttMinBytes;
+
+    CHECK(kSharedReadbackGttMinBytes == 1572864ull, "SharedReadbackGtt: threshold is 1.5 MiB");
+    CHECK(plan_shared_readback_gtt_migration(base),
+          "SharedReadbackGtt: eligible >= 1.5 MiB unexposed Shared VRAM buffer migrates");
+
+    /* Partial copy into uninitialized buffer is allowed. */
+    {
+        auto p = base;
+        p.dst_offset = 4096ull;
+        p.copy_size = 65536ull;
+        CHECK(plan_shared_readback_gtt_migration(p),
+              "SharedReadbackGtt: partial blit into uninitialized buffer migrates");
+    }
+    /* Size threshold boundary: < 1.5 MiB rejected. */
+    {
+        auto p = base;
+        p.length_bytes = kSharedReadbackGttMinBytes - 1ull;
+        p.copy_size = p.length_bytes;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: < 1.5 MiB stays in VRAM");
+    }
+    /* WindowServer & kill-switch =0 rejected; =1 accepted. */
+    {
+        auto p = base; p.is_window_server = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: WindowServer refused");
+        p = base; p.env_override = "0";
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: GARNET_SHARED_READBACK_GTT=0 disables");
+        p = base; p.env_override = "1";
+        CHECK(plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: GARNET_SHARED_READBACK_GTT=1 enables");
+    }
+    /* Storage mode & BO domain checks. */
+    {
+        auto p = base; p.storage_mode = StorageMode::Managed;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: Managed refused");
+        p = base; p.storage_mode = StorageMode::Private;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: Private refused");
+        p = base; p.bo_is_vram = false;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: already-GTT BO skipped");
+    }
+    /* Pointer / VA / pin / heap / nocopy / WC safety preconditions. */
+    {
+        auto p = base; p.contents_exposed = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: contentsExposed refused");
+        p = base; p.gpu_va_bound = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: gpuVaBound refused");
+        p = base; p.is_bda_pinned = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: bdaPinned refused");
+        p = base; p.is_heap_backed = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: heap-backed refused");
+        p = base; p.is_nocopy = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: noCopy refused");
+        p = base; p.is_write_combined = true;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: writeCombined refused");
+    }
+    /* Source domain check: Shared->Shared refused; Private/Managed/Texture accepted. */
+    {
+        auto p = base; p.src_is_non_shared = false;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: Shared source refused");
+    }
+    /* CPU-initialized buffer: partial overwrite refused, full overwrite accepted. */
+    {
+        auto p = base;
+        p.has_cpu_init_bytes = true;
+        p.dst_offset = 0ull;
+        p.copy_size = base.length_bytes - 4096ull;
+        CHECK(!plan_shared_readback_gtt_migration(p),
+              "SharedReadbackGtt: partial overwrite of newBufferWithBytes refused");
+        p.dst_offset = 4096ull;
+        p.copy_size = base.length_bytes - 4096ull;
+        CHECK(!plan_shared_readback_gtt_migration(p),
+              "SharedReadbackGtt: non-zero offset overwrite of newBufferWithBytes refused");
+        p.dst_offset = 0ull;
+        p.copy_size = base.length_bytes;
+        CHECK(plan_shared_readback_gtt_migration(p),
+              "SharedReadbackGtt: full overwrite of newBufferWithBytes accepted");
+    }
+    /* Bounds / zero-size checks. */
+    {
+        auto p = base; p.copy_size = 0ull;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: zero copy_size refused");
+        p = base; p.dst_offset = base.length_bytes; p.copy_size = 16ull;
+        CHECK(!plan_shared_readback_gtt_migration(p), "SharedReadbackGtt: OOB range refused");
+    }
+}
+
 int main() {
     test_wc_bar0_memcpy_helpers();
     test_managed_gpu_dirty_range_readback();
+    test_shared_readback_gtt_migration_policy();
     test_managed_use_memo();
     test_enqueue_order();
     test_gpu_wait_progress();

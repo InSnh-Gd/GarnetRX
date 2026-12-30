@@ -123,6 +123,11 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
     const uint32_t x = static_cast<uint32_t>(origin.x) / td.blk_w;
     const uint32_t y = static_cast<uint32_t>(origin.y) / td.blk_h;
     const uint32_t z = static_cast<uint32_t>(origin.z);
+    if (!upload) {
+        (void)[buf gmTryMigrateSharedForReadbackFromNonShared:YES
+                                                    dstOffset:v.buf_start_offset
+                                                     copySize:v.min_buf_bytes];
+    }
     const uint64_t bufBaseVA = [buf gmBaseGpuVA];
     const copy::MemRegion memory{bufBaseVA + v.buf_start_offset, v.buf_row_stride, v.buf_img_stride};
     const gm_native_bo_access_t bufAccess{

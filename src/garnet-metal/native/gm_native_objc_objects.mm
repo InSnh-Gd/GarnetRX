@@ -916,6 +916,9 @@ static bool probe_host_range_readonly(const void *ptr,
     std::mutex _managedMu;
     std::condition_variable _managedUploadDone;
     bool _managedUploading; /* guarded by _managedMu */
+    bool _contentsExposed;  /* guarded by _managedMu */
+    bool _sharedGpuVaBound; /* guarded by _managedMu */
+    bool _hasCpuInitBytes;
     std::shared_ptr<gm::native::NativeTimelineEvent> _managedUploadTimeline; /* guarded by _managedMu */
     std::shared_ptr<gm::native::mtl::SparseResource> _sparse;
 }
@@ -1022,6 +1025,7 @@ static bool probe_host_range_readonly(const void *ptr,
     }
 
     if (bytes && _bo.cpu) {
+        _hasCpuInitBytes = true;
         if (_bo.is_vram) {
             gm::native::wc_bar0_memcpy(_bo.cpu, bytes, length);
             gm::native::flush_write_combined_store_fence();
@@ -1380,6 +1384,8 @@ static bool probe_host_range_readonly(const void *ptr,
 }
 
 - (nullable void *)contents {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    _contentsExposed = true;
     return (_noCopyPromotedVram && _noCopyUserPtr != nullptr) ? _noCopyUserPtr : _bo.cpu;
 }
 
@@ -1426,8 +1432,10 @@ static bool probe_host_range_readonly(const void *ptr,
     if (!_core) return _bo.gpu_va;
     {
         std::lock_guard<std::mutex> lock(_managedMu);
-        if (!_managedState.dual_copy_enabled)
+        if (!_managedState.dual_copy_enabled) {
+            _sharedGpuVaBound = true;
             return _bo.gpu_va;
+        }
     }
     bool hasVramHeadroom = true;
     uint32_t vramUsedPct = 0u;
@@ -1865,15 +1873,67 @@ static bool probe_host_range_readonly(const void *ptr,
     return _bo.is_read_only ? YES : NO;
 }
 
+- (BOOL)gmTryMigrateSharedForReadbackFromNonShared:(BOOL)srcIsNonShared
+                                         dstOffset:(uint64_t)dstOffset
+                                          copySize:(uint64_t)copySize {
+    if (!_core || !srcIsNonShared) return NO;
+    static const bool kIsWs = gm::native::mtl::is_current_process_window_server();
+    static const char *const kEnv = std::getenv(gm::native::kSharedReadbackGttEnvVar);
+    const auto eligibleLocked = [&]() -> bool {
+        gm::native::SharedReadbackGttPlanInput in{
+            kIsWs, static_cast<gm::native::StorageMode>(_storageMode), _bo.is_vram,
+            static_cast<uint64_t>(_logicalLength), kEnv, _contentsExposed, _sharedGpuVaBound,
+            _managedState.is_bda_pinned(), _parentHeap != nil, _noCopyUserPtr != nullptr,
+            _cpuCacheMode == MTLCPUCacheModeWriteCombined, _hasCpuInitBytes, true, dstOffset, copySize};
+        return gm::native::plan_shared_readback_gtt_migration(in);
+    };
+    {
+        std::lock_guard<std::mutex> lock(_managedMu);
+        if (!eligibleLocked()) return NO;
+    }
+    gm::native::NativeBuffer newBo{}, oldBo{};
+    std::string err;
+    bool migrated = false;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner && _core->runner->is_initialized() &&
+            _core->runner->alloc_buffer(static_cast<uint64_t>(_logicalLength), false, newBo, err) &&
+            !newBo.is_vram && newBo.gpu_va != 0ull && newBo.cpu != nullptr) {
+            std::lock_guard<std::mutex> lock(_managedMu);
+            if (eligibleLocked()) {
+                _core->runner->count_client_resource(newBo);
+                oldBo = _bo;
+                _bo = newBo;
+                newBo = {};
+                _sharedGpuVaBound = true;
+                migrated = true;
+                std::lock_guard<std::mutex> mapLock(_core->bufferMutex);
+                if (oldBo.gpu_va != 0ull) _core->buffers.erase(oldBo.gpu_va);
+                _core->buffers[_bo.gpu_va].buffer = self;
+            }
+        }
+        if (newBo.gpu_va != 0ull && _core->runner) _core->runner->free_buffer(newBo);
+        if (oldBo.gpu_va != 0ull && _core->runner) _core->runner->free_buffer(oldBo);
+    }
+    if (migrated) {
+        _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+        _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+    }
+    return migrated ? YES : NO;
+}
+
 - (nullable id)newTextureWithDescriptor:(id)descriptor
                                  offset:(NSUInteger)offset
                             bytesPerRow:(NSUInteger)bytesPerRow {
     if (!_core || _aliasable) {
         return nil;
     }
-    gm::native::NativeBuffer viewBO = _bo;
+    gm::native::NativeBuffer viewBO{};
     {
         std::lock_guard<std::mutex> lock(_managedMu);
+        _sharedGpuVaBound = true;
+        _contentsExposed = true;
+        viewBO = _bo;
         if (_managedState.dual_copy_enabled) {
             _managedState.pin_bda(gm::native::BdaPinSite::HeapOrAliased);
             if (_managedState.vram_resident && _vramBo.gpu_va != 0ull) {
