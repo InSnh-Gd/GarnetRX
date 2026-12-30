@@ -21,7 +21,9 @@ public enum ElevatedCLI {
             "PATH=/usr/bin:/bin:$PATH",
             "d=$(mktemp -d \(quote(stagingParent + "/garnetctl.XXXXXX"))) || exit 1",
             "trap 'rm -rf \"$d\"' EXIT",
-            "cp \(quote(cliPath)) \"$d/garnetctl\" && chmod 500 \"$d/garnetctl\" || exit 1",
+            "cp \(quote(cliPath)) \"$d/garnetctl\" || exit 1",
+            "xattr -d com.apple.quarantine \"$d/garnetctl\" 2>/dev/null || true",
+            "chmod 500 \"$d/garnetctl\" || exit 1",
             "set -- $(shasum -a 256 \"$d/garnetctl\")",
             "[ \"$1\" = \(quote(expectedSHA256)) ] || { echo 'garnetctl changed since Garnet.app started; nothing was run. Reinstall Garnet.app.' >&2; exit 1; }",
             "\"$d/garnetctl\" " + arguments.map(quote).joined(separator: " ")

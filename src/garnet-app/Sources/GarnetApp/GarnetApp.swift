@@ -449,6 +449,17 @@ final class GarnetAppModel: ObservableObject {
     private var keepFsSipEditedByUser: Bool = false
     @Published var justCompletedBootKCInstall: Bool = false
     @Published var showPostBootKCUpdateEFIAlert: Bool = false
+    @Published var isInstalling: Bool = false
+    @Published var installActionMessage: String = ""
+    @Published var installActionFailed: Bool = false
+    @Published var installActionCancelled: Bool = false
+    @Published var isUninstalling: Bool = false
+    @Published var uninstallActionMessage: String = ""
+    @Published var uninstallActionFailed: Bool = false
+    @Published var uninstallActionCancelled: Bool = false
+    @Published var isRebuildingAux: Bool = false
+    @Published var rebuildAuxActionMessage: String = ""
+    @Published var rebuildAuxActionFailed: Bool = false
     @Published var sipActionMessage: String = ""
     @Published var sipActionFailed: Bool = false
     @Published var allowExperimentalNavi48: Bool = false
@@ -867,11 +878,17 @@ final class GarnetAppModel: ObservableObject {
 
     func runInstall(dryRun: Bool) {
         guard let pURL = payloadURL else {
+            installActionFailed = true
+            installActionCancelled = false
+            installActionMessage = t(.msgPayloadMissing)
             appendLog("ERROR: " + t(.msgPayloadMissing))
             return
         }
         let needsNavi48Ack = requiresExperimentalNavi48Ack
         if needsNavi48Ack && !allowExperimentalNavi48 {
+            installActionFailed = true
+            installActionCancelled = false
+            installActionMessage = t(.msgNavi48AckRequired)
             appendLog("ERROR: " + t(.msgNavi48AckRequired))
             return
         }
@@ -879,20 +896,63 @@ final class GarnetAppModel: ObservableObject {
         args.append(installVulkanICD ? "--with-vulkan" : "--without-vulkan")
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
+        let title = dryRun ? t(.actInstallDryRun) : t(.actInstallUpgrade)
+        isInstalling = true
+        installActionFailed = false
+        installActionCancelled = false
+        installActionMessage = dryRun ? t(.msgInstallPreviewing) : t(.msgInstallingDriver)
         if dryRun {
-            runCLI(args: args, requiresAdmin: false, title: t(.actInstallDryRun))
+            runCLI(
+                args: args,
+                requiresAdmin: false,
+                title: title,
+                onSuccess: { [weak self] in
+                    guard let self else { return }
+                    self.isInstalling = false
+                    self.installActionFailed = false
+                    self.installActionCancelled = false
+                    self.installActionMessage = self.t(.msgInstallPreviewDone)
+                    self.refreshAll()
+                },
+                onFailure: { [weak self] res in
+                    guard let self else { return }
+                    self.isInstalling = false
+                    let failure = self.cliFailureSummary(res: res, title: title)
+                    self.installActionCancelled = failure.cancelled
+                    self.installActionFailed = !failure.cancelled
+                    self.installActionMessage = failure.message
+                }
+            )
         } else {
             let wasBootKC = (selectedInstallMode == .bootkc)
-            runCLI(args: args, requiresAdmin: true, title: t(.actInstallUpgrade)) { [weak self] in
-                if wasBootKC {
-                    self?.justCompletedBootKCInstall = true
-                    self?.refreshBootKCEFIKextState()
-                    if self?.bootKCEFIKextsUpToDate != true {
-                        self?.showPostBootKCUpdateEFIAlert = true
+            runCLI(
+                args: args,
+                requiresAdmin: true,
+                title: title,
+                onSuccess: { [weak self] in
+                    guard let self else { return }
+                    self.isInstalling = false
+                    self.installActionFailed = false
+                    self.installActionCancelled = false
+                    self.installActionMessage = self.t(.msgInstallComplete)
+                    if wasBootKC {
+                        self.justCompletedBootKCInstall = true
+                        self.refreshBootKCEFIKextState()
+                        if self.bootKCEFIKextsUpToDate != true {
+                            self.showPostBootKCUpdateEFIAlert = true
+                        }
                     }
+                    self.handlePostInstallMediaExtension()
+                },
+                onFailure: { [weak self] res in
+                    guard let self else { return }
+                    self.isInstalling = false
+                    let failure = self.cliFailureSummary(res: res, title: title)
+                    self.installActionCancelled = failure.cancelled
+                    self.installActionFailed = !failure.cancelled
+                    self.installActionMessage = failure.message
                 }
-                self?.handlePostInstallMediaExtension()
-            }
+            )
         }
     }
 
@@ -954,13 +1014,61 @@ final class GarnetAppModel: ObservableObject {
         var args = ["uninstall"]
         if removeDenylistOnUninstall { args.append("--remove-denylist") }
         if dryRun { args.append("--dry-run") }
-        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? t(.actUninstallDryRun) : t(.actUninstall))
+        let title = dryRun ? t(.actUninstallDryRun) : t(.actUninstall)
+        isUninstalling = true
+        uninstallActionFailed = false
+        uninstallActionCancelled = false
+        uninstallActionMessage = dryRun ? t(.msgUninstallPreviewing) : t(.msgUninstallingDriver)
+        runCLI(
+            args: args,
+            requiresAdmin: !dryRun,
+            title: title,
+            onSuccess: { [weak self] in
+                guard let self else { return }
+                self.isUninstalling = false
+                self.uninstallActionFailed = false
+                self.uninstallActionCancelled = false
+                self.uninstallActionMessage = dryRun ? self.t(.msgUninstallPreviewDone) : self.t(.msgUninstallComplete)
+                self.refreshAll()
+            },
+            onFailure: { [weak self] res in
+                guard let self else { return }
+                self.isUninstalling = false
+                let failure = self.cliFailureSummary(res: res, title: title)
+                self.uninstallActionCancelled = failure.cancelled
+                self.uninstallActionFailed = !failure.cancelled
+                self.uninstallActionMessage = failure.message
+            }
+        )
     }
 
     func runRebuildAux(dryRun: Bool) {
         var args = ["rebuild-aux"]
         if dryRun { args.append("--dry-run") }
-        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? t(.actRebuildAuxDryRun) : t(.actRebuildAux))
+        let title = dryRun ? t(.actRebuildAuxDryRun) : t(.actRebuildAux)
+        isRebuildingAux = true
+        rebuildAuxActionFailed = false
+        rebuildAuxActionMessage = dryRun ? t(.msgRebuildAuxPreviewing) : t(.msgRebuildingAux)
+        runCLI(
+            args: args,
+            requiresAdmin: !dryRun,
+            title: title,
+            onSuccess: { [weak self] in
+                guard let self else { return }
+                self.isRebuildingAux = false
+                self.rebuildAuxActionFailed = false
+                self.rebuildAuxActionMessage = dryRun ? self.t(.msgRebuildAuxPreviewDone) : self.t(.msgRebuildAuxComplete)
+                self.refreshAll()
+            },
+            onFailure: { [weak self] res in
+                guard let self else { return }
+                self.isRebuildingAux = false
+                let failure = self.cliFailureSummary(res: res, title: title)
+                self.rebuildAuxActionFailed = !failure.cancelled
+                self.rebuildAuxActionMessage = failure.message
+                self.appendLog("ERROR [\(title)]: \(failure.message)")
+            }
+        )
     }
 
     func markAMFIModeEditedByUser() {
@@ -2305,6 +2413,30 @@ final class GarnetAppModel: ObservableObject {
             return []
         }
         return payload.displays
+    }
+
+    private func cliFailureSummary(res: CommandResult, title: String) -> (message: String, cancelled: Bool) {
+        let stderr = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stdout = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = stderr.isEmpty ? stdout : stderr
+        if combined.contains("(-128)") || combined.localizedCaseInsensitiveContains("User canceled") {
+            return (t(.msgAdminAuthCancelled), true)
+        }
+        let lines = combined
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let chosen = lines.last(where: {
+            let lower = $0.lowercased()
+            return lower.hasPrefix("error:") || lower.contains("error:") || lower.contains("failed")
+        }) ?? lines.last
+        if let line = chosen, !line.isEmpty {
+            if line.count > 240 {
+                return (String(line.prefix(239)) + "…", false)
+            }
+            return (line, false)
+        }
+        return (t(.msgActionFailedExit, title, res.exitCode), false)
     }
 
     private func runCLI(
