@@ -7,6 +7,7 @@
 // pageon/pageoff skip & fallback, lock-order verification, refcounted
 // GarnetSharedVramBo lifecycle, and GRNT ABI 2.2 wire contracts.
 
+#include <initializer_list>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -2087,6 +2088,24 @@ void test_driver_allocation_accounting() {
            nullAcc.summary.totalVramBytes == (3ull << 20));
 }
 
+static void test_slot_end() {
+    struct Entry { bool inUse; } table[8] {};
+    garnet_ioaccel::SlotEnd end;
+    end.trim(table);
+    assert(end.value == 0u);
+    for (uint32_t slot : { 0u, 5u, 2u }) {
+        table[slot].inUse = true;
+        end.used(slot);
+    }
+    assert(end.value == 6u);
+    table[2].inUse = false;
+    end.trim(table);
+    assert(end.value == 6u);
+    table[5].inUse = false;
+    end.trim(table);
+    assert(end.value == 1u);
+}
+
 int main() {
     struct Descriptor {
         unsigned depth = 1u;
@@ -2130,6 +2149,7 @@ int main() {
     test_purged_bo_is_replaced_when_backed_again();
     test_umq_safe_purgeable_and_selective_s3();
     test_driver_allocation_accounting();
+    test_slot_end();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

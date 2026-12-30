@@ -1890,4 +1890,17 @@ struct DriverAllocAccumulator {
     }
 };
 
+/* First unused slot at or above every used one, so that scans of a large table stop there. */
+struct SlotEnd {
+    uint32_t value = 0u;
+
+    void used(uint32_t slot) {
+        if (slot >= value) value = slot + 1u;
+    }
+    template <typename Entry>
+    void trim(const Entry *table) {
+        while (value != 0u && !table[value - 1u].inUse) --value;
+    }
+};
+
 } // namespace garnet_ioaccel
