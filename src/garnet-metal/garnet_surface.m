@@ -504,7 +504,12 @@ static BOOL gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
         : nil;
     BOOL copied = NO;
     if (stg && stg->_ptr && stg->_buf != VK_NULL_HANDLE) {
-        memcpy(stg->_ptr, src, total);
+        if (stg->_mem.devLocal &&
+            gm_vk_mem_type_is_wc_bar0(&RDNA4R.coreDev.mem_props, stg->_mem.mt)) {
+            gm_wc_memcpy(stg->_ptr, src, total);
+        } else {
+            memcpy(stg->_ptr, src, total);
+        }
         if (stg->_mem.devLocal) gm_wc_sfence();
         copied = YES;
     }
