@@ -1399,6 +1399,18 @@ def command_verify_release_payload(args):
     recover_efi = payload / RECOVER_EFI_REL
     if recover_efi.exists():
         verify_pe32plus_efi(recover_efi)
+        if manifest_kv.get("TRUST_ANCHOR_ENABLED", "0") == "1":
+            recover_efi_sig = payload / (RECOVER_EFI_REL + ".p7s")
+            if (
+                recover_efi_sig.is_symlink()
+                or not recover_efi_sig.is_file()
+                or recover_efi_sig.stat().st_size == 0
+            ):
+                raise IdentityError(
+                    "TRUST_ANCHOR_ENABLED=1 with {} requires non-empty regular file {}.p7s".format(
+                        RECOVER_EFI_REL, RECOVER_EFI_REL
+                    )
+                )
 
     trust_enabled = manifest_kv.get("TRUST_ANCHOR_ENABLED", "0")
     anchor_kext = payload / "optional" / ANCHOR_INJECTOR_KEXT

@@ -1206,6 +1206,29 @@ class BuildIdentityTests(unittest.TestCase):
             "AMFIANCHOR_BUNDLED=1\n",
         )
         (payload / "MANIFEST.txt").write_text(m_anchor)
+        recover_sig = payload / "optional" / "GarnetRecover.efi.p7s"
+        self._write_sha256sums(payload)
+        # Missing optional/GarnetRecover.efi.p7s under TRUST_ANCHOR_ENABLED=1 must fail closed
+        fail_no_sig = self.run_cli("verify-release-payload", str(payload))
+        self.assertNotEqual(fail_no_sig.returncode, 0)
+        self.assertIn("GarnetRecover.efi.p7s", fail_no_sig.stderr)
+
+        # Empty optional/GarnetRecover.efi.p7s under TRUST_ANCHOR_ENABLED=1 must fail closed
+        recover_sig.write_bytes(b"")
+        self._write_sha256sums(payload)
+        fail_empty_sig = self.run_cli("verify-release-payload", str(payload))
+        self.assertNotEqual(fail_empty_sig.returncode, 0)
+        self.assertIn("GarnetRecover.efi.p7s", fail_empty_sig.stderr)
+
+        # Symlink optional/GarnetRecover.efi.p7s under TRUST_ANCHOR_ENABLED=1 must fail closed
+        recover_sig.unlink()
+        recover_sig.symlink_to(payload / "optional" / "GarnetRecover.efi")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        recover_sig.unlink()
+
+        # Valid non-empty optional/GarnetRecover.efi.p7s passes
+        recover_sig.write_bytes(b"detached-cms-signature-fixture\n")
         self._write_sha256sums(payload)
         ok = self.run_cli("verify-release-payload", str(payload))
         self.assertEqual(ok.returncode, 0, ok.stderr)

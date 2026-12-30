@@ -1118,6 +1118,9 @@ public enum SystemDiskInstaller {
         if resolvedSelfCLIURL != nil {
             planned.append(GarnetPaths.selfContainedCLIPath)
         }
+        if FileManager.default.fileExists(atPath: payloadRootResolved.appendingPathComponent("garnet-shader-prewarm").path) {
+            planned.append(GarnetPaths.shaderPrewarmBinPath)
+        }
         for f in nativeSupportFiles where f != "MANIFEST.txt" {
             planned.append("\(nativeSupportDir)/\(f)")
         }
@@ -1854,6 +1857,16 @@ public enum SystemDiskInstaller {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cliDst.path)
             }
 
+            // Copy garnet-shader-prewarm when bundled so post-install and garnetctl prewarm-shaders can run it.
+            let prewarmSrc = payloadRoot.appendingPathComponent("garnet-shader-prewarm")
+            if fm.fileExists(atPath: prewarmSrc.path) {
+                try assertNotSymlink(url: prewarmSrc)
+                let prewarmDst = env.url(forSystemPath: GarnetPaths.shaderPrewarmBinPath)
+                try recordAndBackup(target: prewarmDst)
+                try replaceItem(from: prewarmSrc, to: prewarmDst)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: prewarmDst.path)
+            }
+
             // Copy optional Vulkan ICD, loader, MoltenVK re-export bridge, LaunchAgent, and safe /usr/local symlinks
             if options.installVulkanICD {
                 let icdDst = env.url(forSystemPath: vulkanICDPath)
@@ -2267,6 +2280,7 @@ public enum SystemDiskInstaller {
             GarnetPaths.openglEnvAgentPath,
             GarnetPaths.openglRoutingConfigPath,
             GarnetPaths.selfContainedCLIPath,
+            GarnetPaths.shaderPrewarmBinPath,
             // Other Vulkan software may keep files in these two directories: only ours go.
             GarnetPaths.vulkanICDPath,
             GarnetPaths.vulkanLoaderDylibPath,

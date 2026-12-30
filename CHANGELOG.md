@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased — `cutting-edge` (`0.4.0-alpha`)]
 
-Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone for native Vulkan 1.4 and Zink OpenGL 4.6). Isolated RX 9060 XT bring-up has verified pure-native GFX12 compute, blit/SDMA 7.0, core 3D rendering, and offline `GMNIRB1` AI/WMMA (FP8 E4M3 `102.15 TFLOP/s`, FP8 E5M2 `101.58 TFLOP/s`, UINT8 `99.02 TOPS`, FP16 `31.90 TFLOP/s` FP32-acc); full `GarnetMetal.bundle` cutover and `GARNET_AIR_ACO_WS=1` soak remain `UNTESTED / RELEASE-BLOCKING`.
+Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development backed by [MarklarLabs/NativeMetal-AMD](https://github.com/MarklarLabs/NativeMetal-AMD) (zero `metal2vulkan`, zero runtime SPIR-V inside `GarnetMetal.bundle`; RADV remains standalone for native Vulkan 1.4 and Zink OpenGL 4.6). On RX 9060 XT (Navi 44), pure-native full-Metal desktop + WindowServer, Metal compute benchmark (`144,090`), offline `GMNIRB1` WMMA (FP8 E4M3 `102.15 TFLOP/s`, FP8 E5M2 `101.58 TFLOP/s`, UINT8 `99.02 TOPS`, FP16 `31.90 TFLOP/s` FP32-acc), and the Blender `opt_phi_web_single_val` compiler hang fix are verified. Full SIP (`0x0000`) release-signed DMG sign-off, live Navi 48 (RX 9070 XT) hardware verification, and live OpenCL 1.2 hardware suite execution remain `UNTESTED / RELEASE-BLOCKING`.
 
 - Version is now `0.4.0-alpha`. Includes every `main` change up to and including `0.3.2`.
 - Moved the shared RADV library to `/Library/GPUBundles/GarnetVulkan.bundle` so Safari's sandboxed GPU process can load it for hardware video decode.
@@ -47,6 +47,9 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Creating a Private buffer while the GPU is busy no longer waits for the GPU. It took about 6 ms and held up every other thread of the program that used Metal; now it takes a few microseconds.
 - `garnetctl telemetry` reports video memory again instead of 0.
 - `garnet-shader-prewarm` now works when the installer runs it as root, and writes its cache.
+- Wired `garnet-shader-prewarm` end-to-end into payload packaging, CA signing, signature verification, `Garnet.app` installation, and uninstall cleanup.
+- Fixed a Blender compute compiler hang caused by a self-cycle in `opt_phi_web_single_val`.
+- Switched the pure-native compiler dependency to `MarklarLabs/NativeMetal-AMD` (`nm::air`).
 - Split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD macOS x86_64 CPUs and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.
 - Rendering with much overdraw is faster at high resolutions, by up to half in a stencil test at 5K: Metal now uses the primitive binning hardware of the GPU. `GARNET_NATIVE_HW_BINNING=0` turns it off.
 

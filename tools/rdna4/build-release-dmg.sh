@@ -229,6 +229,7 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         "$EMBEDDED_PAYLOAD/mtlprobe-direct" \
         "$EMBEDDED_PAYLOAD/garnettest" \
         "$EMBEDDED_PAYLOAD/coreml-check" \
+        "$EMBEDDED_PAYLOAD/garnet-shader-prewarm" \
         "$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib" \
         "$EMBEDDED_PAYLOAD/optional/opencl/clspv" \
         "$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib" \
@@ -379,13 +380,15 @@ ${QUICKSTART_HEADER}
 6. Licenses & LGPL-3.0 Section 4 Corresponding-Source Notice
    - Garnet is licensed under the MIT License (see LICENSE). Bundled AMD GPU firmware is
      redistributed under LICENSE.amdgpu. Third-party attributions are in THIRD-PARTY-LICENSES.txt.
-   - GarnetMetal.bundle dynamically loads libgarnet_m2vrt.dylib (metal2vulkan-runtime / garnet-m2vrt),
-     licensed under GNU LGPL-3.0-or-later. Verbatim copies of LICENSE-LGPL-3.0 and
-     LICENSE-GPL-3.0 are included on this disk image.
-   - Corresponding source for libgarnet_m2vrt.dylib is available at:
+   - Pure-native GarnetMetal.bundle (0.4.0-alpha) does not bundle or load libgarnet_m2vrt.dylib
+     (zero metal2vulkan and zero runtime SPIR-V inside GarnetMetal.bundle).
+   - Standalone GarnetVulkan.bundle (libvulkan_radeon.dylib) provides native Vulkan 1.4 and
+     Zink OpenGL 4.6 under Mesa/MIT licensing.
+   - If a legacy m2v compatibility build includes libgarnet_m2vrt.dylib (GNU LGPL-3.0-or-later),
+     verbatim copies of LICENSE-LGPL-3.0 and LICENSE-GPL-3.0 are included on this disk image;
+     corresponding source is available at:
        https://github.com/InSnh-Gd/metal2vulkan  (branch: garnet-v030-runtime; pinned commit in deps/deps.lock and MANIFEST.txt)
-   - Per LGPL-3.0 Section 4(d)(1), you may rebuild libgarnet_m2vrt.dylib and replace
-     GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib with a compatible build.
+     and per LGPL-3.0 Section 4(d)(1) you may replace it with a compatible rebuild.
 
 -----------------------------------------------------------------------------------------
 快速安装提示（简体中文）
@@ -402,7 +405,7 @@ ${SUPPORTED_GPU_ZH}
 - 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
   也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。
 - 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=0、garnet-gfxoff=0、garnet-s3=0、garnet-multi-display=0、garnet-hdmi-frl=0、garnet-mes-umq=0；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
-- 许可证与 LGPL-3.0 第 4 条声明：Garnet 主体采用 MIT 许可（见 LICENSE），AMD 固件见 LICENSE.amdgpu，第三方声明见 THIRD-PARTY-LICENSES.txt。GarnetMetal.bundle 动态加载基于 LGPL-3.0-or-later 许可的 libgarnet_m2vrt.dylib，本镜像随附完整 LICENSE-LGPL-3.0 与 LICENSE-GPL-3.0 文本；对应源码位于 https://github.com/InSnh-Gd/metal2vulkan（garnet-v030-runtime 分支，具体提交记录于 deps/deps.lock 与 MANIFEST.txt），可按 LGPL-3.0 §4(d)(1) 自行编译并替换接口兼容版本。
+- 许可证与 LGPL-3.0 第 4 条声明：Garnet 主体采用 MIT 许可（见 LICENSE），AMD 固件见 LICENSE.amdgpu，第三方声明见 THIRD-PARTY-LICENSES.txt。0.4.0-alpha 纯原生 GarnetMetal.bundle 不包含也不加载 libgarnet_m2vrt.dylib（零 metal2vulkan、零运行时 SPIR-V）；独立的 GarnetVulkan.bundle（libvulkan_radeon.dylib）按 Mesa/MIT 许可提供原生 Vulkan 1.4 与 Zink OpenGL 4.6。本镜像仍随附完整 LICENSE-LGPL-3.0 与 LICENSE-GPL-3.0 文本；若构建包含旧版 m2v 兼容运行时 libgarnet_m2vrt.dylib，其对应源码位于 https://github.com/InSnh-Gd/metal2vulkan（garnet-v030-runtime 分支，具体提交记录于 deps/deps.lock 与 MANIFEST.txt），可按 LGPL-3.0 §4(d)(1) 自行编译并替换接口兼容版本。
 EOF
 
 find "$DMG_ROOT" \( -name '.DS_Store' -o -name '._*' \) -delete

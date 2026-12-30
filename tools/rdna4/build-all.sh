@@ -661,7 +661,7 @@ if [ "$1" = --label-self-check ]; then
         record_input "OUTPUT_${name}_INFO_PLIST" "$work/fixture"
     done
     for name in native-bundle-check \
-        mtlprobe-direct garnettest coreml-check; do
+        mtlprobe-direct garnettest coreml-check garnet-shader-prewarm; do
         label=${name//-/_}
         record_input "OUTPUT_TOOL_${label}" "$work/fixture"
     done
@@ -1139,6 +1139,11 @@ case "$GARNET_ALLOW_NO_RECOVER_EFI" in
     0|1) ;;
     *) fail "GARNET_ALLOW_NO_RECOVER_EFI must be 0 or 1: $GARNET_ALLOW_NO_RECOVER_EFI" ;;
 esac
+GARNET_ALLOW_NO_BVH8=${GARNET_ALLOW_NO_BVH8:-0}
+case "$GARNET_ALLOW_NO_BVH8" in
+    0|1) ;;
+    *) fail "GARNET_ALLOW_NO_BVH8 must be 0 or 1: $GARNET_ALLOW_NO_BVH8" ;;
+esac
 GARNET_BUILD_BOOTKC=$(resolve_release_bootkc "$RDNA4_RELEASE" "${GARNET_SIGN_CA_DIR:-}" "${GARNET_BUILD_BOOTKC:-}" "$GARNET_ALLOW_NO_BOOTKC")
 GARNET_BUILD_HDAU=$(resolve_build_hdau "${GARNET_BUILD_HDAU:-}") \
     || fail "GARNET_BUILD_HDAU must be 0 or 1: ${GARNET_BUILD_HDAU:-}"
@@ -1447,7 +1452,7 @@ if [ "$GARNET_BUILD_VA_GVA" = 1 ]; then
     require_file 'VA-GVA Makefile' "$repo/src/garnet-va-gva/Makefile"
     gva_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
         || fail 'GARNET_BUILD_VA_GVA=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
-    # Omit RADV_LIB so GarnetVADriver.bundle loads the shared GarnetMetal.bundle copy.
+    # Omit RADV_LIB so GarnetVADriver.bundle loads the shared GarnetVulkan.bundle copy.
     va_make_sign=1
     [ -z "${GARNET_SIGN_CA_DIR:-}" ] || va_make_sign=0
     make -C "$repo/src/garnet-va-gva" all "BUILD=$work/va-gva" \
@@ -1632,7 +1637,7 @@ if [ "$GARNET_METAL_BACKEND" = native ]; then
             GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
             GARNET_LTO_MODE="$GARNET_LTO_MODE" \
             GARNET_ALLOW_NO_FSR3="$GARNET_ALLOW_NO_FSR3" \
-            GARNET_ALLOW_NO_BVH8="${GARNET_ALLOW_NO_BVH8:-0}" \
+            GARNET_ALLOW_NO_BVH8="$GARNET_ALLOW_NO_BVH8" \
             GARNET_BUILD_UUID="$GARNET_BUILD_UUID" \
             bash "$repo/tools/rdna4/build-native-metal.sh" "${native_metal_args[@]}"
     ) >&2
@@ -1783,7 +1788,7 @@ if [ "$RDNA4_RELEASE" = 1 ] && [ "$GARNET_ALLOW_NO_VULKAN_LOADER" != 1 ]; then
 fi
 cp "$metal_bundle_tar_src" "$payload/GarnetMetal.bundle.tar"
 cp "$work/LOCAL-SOURCE-MANIFEST.txt" "$payload/"
-tools=(native-bundle-check mtlprobe-direct garnettest coreml-check)
+tools=(native-bundle-check mtlprobe-direct garnettest coreml-check garnet-shader-prewarm)
 for name in "${tools[@]}"; do cp "$work/tools/$name" "$payload/"; done
 for name in install-native.sh uninstall-native.sh deploy-common.sh \
     recover-uninstall.sh collect-installed.sh \
@@ -2373,6 +2378,7 @@ fi
     printf 'GARNET_ALLOW_NO_FSR3=%s\n' "$GARNET_ALLOW_NO_FSR3"
     printf 'GARNET_ALLOW_NO_VULKAN_LOADER=%s\n' "$GARNET_ALLOW_NO_VULKAN_LOADER"
     printf 'GARNET_ALLOW_NO_RECOVER_EFI=%s\n' "$GARNET_ALLOW_NO_RECOVER_EFI"
+    printf 'GARNET_ALLOW_NO_BVH8=%s\n' "$GARNET_ALLOW_NO_BVH8"
     printf 'BUILD_OPENCL=%s\n' "$([ -n "$opencl_lib" ] && printf 1 || printf 0)"
     printf 'BUILD_CLSPV=%s\n' "$([ -n "$clspv_bin" ] && printf 1 || printf 0)"
     printf 'BUILD_VULKAN_LOADER=%s\n' "$([ -n "$vulkan_loader_lib" ] && printf 1 || printf 0)"

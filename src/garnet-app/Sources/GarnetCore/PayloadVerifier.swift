@@ -420,6 +420,7 @@ public enum PayloadVerifier {
             for optionalBinary in [
                 "garnetctl",
                 "coreml-check",
+                "garnet-shader-prewarm",
                 "optional/gl/garnet-gl-test",
                 "optional/opencl/libgarnetopencl.dylib",
                 "optional/opencl/clspv",

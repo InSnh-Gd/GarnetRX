@@ -291,7 +291,24 @@ WindowServer starts a frame only after the previous flip has latched. On a 5K di
 - **Merging more passes (tried, not kept)**: a restore frame at 5K has about 415 passes and 660 draws. Joining passes that rewrite one surface texture or contain a barrier, with a limit of 64 instead of 16 subpasses, cut the submissions per frame from 55 to 21 and showed no pixel differences, but no gain in frame rate: the GPU is busy for about 5 of the 12.5 ms and starts later with larger groups.
 - **Claiming an Apple GPU family**: Core Animation waits for the GPU after every 128 surface switches on devices without Apple family 3. That is its behaviour for every such GPU; a false claim would also select shaders and storage modes that this GPU does not have.
 
+## 9. Pure-Native Background Pretranslation Opt-In Default (`GARNET_NATIVE_PRETRANSLATE=1`)
+
+- **Status**: Accepted (`0.4.0-alpha`)
+- **Date**: 2026-12-30
+- **Repos**: `Garnet` (`src/garnet-metal/native/gm_native_cache.h`, `src/garnet-metal/native/gm_native_objc_objects.mm`)
+
+### Context
+The legacy RADV/m2v backend kept background shader pretranslation (`GARNET_PRETRANSLATE`) default-ON because translation ran outside the GPU submission lock. In the pure-native backend, the background worker in `gm_native_objc_objects.mm` executes `compile_air_bitcode_fc()` while holding `coreRef.runnerMutex`.
+
+### Decision
+- Keep pure-native background `.metallib` pretranslation (`GARNET_NATIVE_PRETRANSLATE=1`) intentionally opt-in in `0.4.0-alpha` (always disabled in `WindowServer` and sandboxed processes).
+- Leave RADV `GARNET_PRETRANSLATE` unchanged as default-ON.
+
+### Rationale and Retirement Criteria
+Running `compile_air_bitcode_fc()` on background worker threads under `runnerMutex` risks stalling foreground command submissions and pipeline creation on the same device. Flipping `GARNET_NATIVE_PRETRANSLATE` to default-ON waits for lock-free compiler decoupling in `0.4.1`, after which foreground contention can be re-measured under interactive workloads.
+
 ## Change Log
+- `2026-12-30`: Recorded why pure-native `GARNET_NATIVE_PRETRANSLATE=1` remains opt-in in `0.4.0-alpha` (compiler runs under `runnerMutex`).
 - `2026-12-30`: Recorded two rejected ways to lower the compositor frame cost.
 - `2026-12-30`: Added the compositor frame cost decision.
 - `2026-12-30`: Recycled Private buffers are cleared in the background.

@@ -128,9 +128,9 @@ JSON
 expect_fail "invalid JSON" verify_spvcache_metadata 1 "$cache_dir" 4 2
 rm -f "$cache_dir/bad_json.meta.json"
 
-# 7. Check coreml-check and manifest allow flags in build-all.sh
-grep -F 'tools=(native-bundle-check mtlprobe-direct garnettest coreml-check)' "$repo/tools/rdna4/build-all.sh" >/dev/null
-for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_CLSPV GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC GARNET_ALLOW_NO_PGO GARNET_ALLOW_NO_FSR3 GARNET_ALLOW_NO_VULKAN_LOADER GARNET_ALLOW_NO_RECOVER_EFI; do
+# 7. Check coreml-check, garnet-shader-prewarm, and manifest allow flags in build-all.sh
+grep -F 'tools=(native-bundle-check mtlprobe-direct garnettest coreml-check garnet-shader-prewarm)' "$repo/tools/rdna4/build-all.sh" >/dev/null
+for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_CLSPV GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC GARNET_ALLOW_NO_PGO GARNET_ALLOW_NO_FSR3 GARNET_ALLOW_NO_VULKAN_LOADER GARNET_ALLOW_NO_RECOVER_EFI GARNET_ALLOW_NO_BVH8; do
     grep -F "$flag=" "$repo/tools/rdna4/build-all.sh" >/dev/null
 done
 

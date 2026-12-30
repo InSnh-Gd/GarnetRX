@@ -119,19 +119,7 @@ jobs:
           make -C src/garnet-accel MKSDK="$MKSDK" GARNET_BOOTKC_LATEBIND=1 BUILD="$RUNNER_TEMP/accel-lb" SIGN=1 all
           cp -R "$RUNNER_TEMP/accel-lb/GarnetAccel.kext" "$STAGE/components/"
 
-          # Build x86_64 GarnetMetal.bundle, GarnetDisplayAudio.driver, and libgarnetopencl.dylib.
-          RDNA4_RELEASE=1 \
-          RDNA4_VK_INC="$RUNNER_TEMP/Vulkan-Headers/include" \
-          GARNET_METAL_OUT="$RUNNER_TEMP/garnet-metal" \
-          SIGN=1 \
-            bash src/garnet-metal/build.sh
-          # Never publish a development build (its lock-order checks abort() the host process).
-          if grep -q -F 'GARNET LOCK ORDER VIOLATION' "$RUNNER_TEMP/garnet-metal/GarnetMetal.bundle/Contents/MacOS/GarnetMetal"; then
-            echo "FAIL: GarnetMetal.bundle is a development build" >&2
-            exit 1
-          fi
-          cp -R "$RUNNER_TEMP/garnet-metal/GarnetMetal.bundle" "$STAGE/components/"
-
+          # Build x86_64 GarnetDisplayAudio.driver and libgarnetopencl.dylib.
           make -C src/garnet-display-audio BUILD="$RUNNER_TEMP/audio" bundle
           cp -R "$RUNNER_TEMP/audio/GarnetDisplayAudio.driver" "$STAGE/components/"
 
@@ -151,7 +139,7 @@ jobs:
           REPOSITORY_HEAD=${{ steps.meta.outputs.target_sha }}
           BUILD_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           SIGNING_MODE=ad-hoc-ci-preview
-          NOTE=Hosted runner preview bundle (excludes proprietary AMD microcode and host-specific macOS 26 KC layout dumps).
+          NOTE=Hosted CI preview ships Garnet.app, garnetctl, GarnetPCIBarCompat.kext, BootKC late-bind GarnetAccel.kext, GarnetDisplayAudio.driver, and libgarnetopencl.dylib (excludes pure-native GarnetMetal.bundle, GarnetVulkan.bundle, GarnetVideoDecoder.appex, GarnetVADriver.bundle, GarnetRecover.efi, garnet-shader-prewarm, clspv, libgarnet_afmf_layer.dylib, proprietary AMD microcode, host-specific macOS 26 KC layout dumps, and CA-signed DMGs; full builds run tools/rdna4/build-all.sh on a macOS build host).
           EOF
 
           # Generate and verify SHA256SUMS over every file in the staged bundle.
@@ -208,7 +196,8 @@ jobs:
 
           ## Scope of Hosted CI Preview Bundle
 
-          This archive contains hosted-runner \`x86_64\` builds of \`Garnet.app\`, \`garnetctl\`, \`GarnetPCIBarCompat.kext\`, BootKC late-bind \`GarnetAccel.kext\`, \`GarnetMetal.bundle\`, \`GarnetDisplayAudio.driver\`, and \`libgarnetopencl.dylib\`, along with \`MANIFEST.txt\`, \`SHA256SUMS\`, and LGPL-3.0 / MIT license notices.
+          This archive contains hosted-runner \`x86_64\` builds of \`Garnet.app\`, \`garnetctl\`, \`GarnetPCIBarCompat.kext\`, BootKC late-bind \`GarnetAccel.kext\`, \`GarnetDisplayAudio.driver\`, and \`libgarnetopencl.dylib\`, along with \`MANIFEST.txt\`, \`SHA256SUMS\`, and LGPL-3.0 / MIT license notices.
+          Full pure-native \`GarnetMetal.bundle\`, \`GarnetVulkan.bundle\`, \`GarnetVideoDecoder.appex\`, \`GarnetVADriver.bundle\`, \`GarnetRecover.efi\`, \`garnet-shader-prewarm\`, \`clspv\`, \`libgarnet_afmf_layer.dylib\`, and CA-signed DMGs are produced via \`tools/rdna4/build-all.sh\` on a macOS build host.
           Proprietary AMD GPU microcode (\`linux-firmware\`), host-extracted macOS 26 kernel layout variants, and official offline \`AMFIAnchor\` CA signatures are never produced on hosted CI runners.
 
           ## Pinned Upstream Dependencies (\`deps/deps.lock\`)

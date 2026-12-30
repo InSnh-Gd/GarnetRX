@@ -8,6 +8,7 @@
 #include "../include/GarnetControlABI.h"
 #include "../../garnet/src/GarnetUserClientABI.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -142,8 +143,11 @@ garnet_ctl_status_t garnet_ctl_read_vram_stats(garnet_ctl_t *handle, garnet_ctl_
     out->struct_size = sz;
     /* Used covers driver reservations too, so that used + free is always the total. */
     out->total_bytes = scalars[0];
-    out->free_bytes  = scalars[3] + scalars[5];
-    out->used_bytes  = out->total_bytes > out->free_bytes ? out->total_bytes - out->free_bytes : 0u;
+    const uint64_t raw_free = (scalars[5] > UINT64_MAX - scalars[3])
+        ? UINT64_MAX
+        : (scalars[3] + scalars[5]);
+    out->free_bytes  = raw_free > out->total_bytes ? out->total_bytes : raw_free;
+    out->used_bytes  = out->total_bytes - out->free_bytes;
     return GARNET_CTL_OK;
 #endif
 }

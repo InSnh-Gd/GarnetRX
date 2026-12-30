@@ -9,7 +9,7 @@ cp "$repo/tools/rdna4/"{fetch-deps,dep-common}.sh "$fixture/tools/rdna4/"
 fetch="$fixture/tools/rdna4/fetch-deps.sh"
 lock="$fixture/deps/deps.lock"
 
-for dep in mesa metal2vulkan vulkan-loader clspv llvm spirv-headers; do
+for dep in mesa metal2vulkan NativeMetal-AMD vulkan-loader clspv llvm spirv-headers; do
     git init -q "$work/$dep-source"
     printf '%s\n' "$dep" > "$work/$dep-source/input"
     [ "$dep" != clspv ] || printf 'third_party/\n' > "$work/$dep-source/.gitignore"
@@ -19,12 +19,14 @@ for dep in mesa metal2vulkan vulkan-loader clspv llvm spirv-headers; do
 done
 mesa=$(git -C "$work/mesa-source" rev-parse HEAD)
 m2v=$(git -C "$work/metal2vulkan-source" rev-parse HEAD)
+nm_amd=$(git -C "$work/NativeMetal-AMD-source" rev-parse HEAD)
 vk=$(git -C "$work/vulkan-loader-source" rev-parse HEAD)
 clspv=$(git -C "$work/clspv-source" rev-parse HEAD)
 llvm=$(git -C "$work/llvm-source" rev-parse HEAD)
 headers=$(git -C "$work/spirv-headers-source" rev-parse HEAD)
 sed -e "s/^MESA_COMMIT=.*/MESA_COMMIT=$mesa/" \
     -e "s/^M2V_COMMIT=.*/M2V_COMMIT=$m2v/" \
+    -e "s/^NATIVEMETAL_AMD_COMMIT=.*/NATIVEMETAL_AMD_COMMIT=$nm_amd/" \
     -e "s/^VULKAN_LOADER_COMMIT=.*/VULKAN_LOADER_COMMIT=$vk/" \
     -e "s/^CLSPV_COMMIT=.*/CLSPV_COMMIT=$clspv/" \
     -e "s/^CLSPV_LLVM_COMMIT=.*/CLSPV_LLVM_COMMIT=$llvm/" \
@@ -32,6 +34,7 @@ sed -e "s/^MESA_COMMIT=.*/MESA_COMMIT=$mesa/" \
     "$repo/deps/deps.lock" > "$lock"
 export GARNET_MESA_FETCH_URL="file://$work/mesa.git"
 export GARNET_M2V_FETCH_URL="file://$work/metal2vulkan.git"
+export GARNET_NATIVEMETAL_FETCH_URL="file://$work/NativeMetal-AMD.git"
 export GARNET_VULKAN_LOADER_FETCH_URL="file://$work/vulkan-loader.git"
 export GARNET_CLSPV_FETCH_URL="file://$work/clspv.git"
 export GARNET_CLSPV_LLVM_FETCH_URL="file://$work/llvm.git"
@@ -51,6 +54,8 @@ GARNET_FETCH_CLSPV=0 bash "$fetch" "$out" > "$work/output"
 ! grep -q CLSPV "$work/output"
 bash "$fetch" "$out" > "$work/output"
 grep -Fx "GARNET_CLSPV_SRC=$out/clspv" "$work/output" >/dev/null
+grep -Fx "GARNET_NATIVEMETAL_SRC=$out/NativeMetal-AMD" "$work/output" >/dev/null
+[ "$(git -C "$out/NativeMetal-AMD" rev-parse HEAD)" = "$nm_amd" ]
 [ "$(git -C "$out/clspv" rev-parse HEAD)" = "$clspv" ]
 [ "$(git -C "$out/clspv/third_party/llvm" rev-parse HEAD)" = "$llvm" ]
 [ "$(git -C "$out/clspv/third_party/SPIRV-Headers" rev-parse HEAD)" = "$headers" ]
