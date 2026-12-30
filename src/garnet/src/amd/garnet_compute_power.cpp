@@ -128,7 +128,8 @@ bool cpw_eval_locked(uint64_t nowNs, bool ringBusy, uint32_t gfxActivityPct, ker
 	}
 
 	const bool want = rdna4cpw::want_active(
-	    gCpwState.mode, nowNs, gCpwState.lastKcqNs, gCpwState.active, ringBusy);
+	    gCpwState.mode, nowNs, gCpwState.lastKcqNs, gCpwState.active, ringBusy,
+	    gCpwState.busyBoostEnabled);
 	const rdna4cpw::Plan p = rdna4cpw::plan(gCpwState, want);
 	if (p.sendMask || p.ds != 0) {
 		const kern_return_t err = cpw_apply_locked(*gCpwDev, p);
@@ -322,6 +323,33 @@ bool compute_power_needs_poll() {
 	}
 	return __atomic_load_n(&gCpwLastKcqNs, __ATOMIC_SEQ_CST) >
 	       __atomic_load_n(&gCpwSnapLastKcqNs, __ATOMIC_ACQUIRE);
+}
+
+kern_return_t compute_power_set_busy_boost(const DeviceContext &dev, bool enabled) {
+	bool needPoll = false;
+	kern_return_t err = kIOReturnSuccess;
+	{
+		SmuSeq seq;
+		if (!seq.held) return kIOReturnNoResources;
+		gCpwState.busyBoostEnabled = enabled;
+		if (gCpwDev == &dev && cpw_gate_ok(gCpwDev, gCpwSmu)) {
+			const bool kcqBusy = (gCpwKcqBusyFn != nullptr) && gCpwKcqBusyFn(gCpwKcqBusyCtx);
+			needPoll = cpw_eval_locked(cpw_now_ns(), kcqBusy,
+			                           smu_idle_dpm_cached_gfx_activity_pct(), &err);
+		}
+	}
+	if (needPoll) smu_idle_dpm_arm_poll();
+	return err;
+}
+
+bool compute_power_busy_boost_enabled() {
+	SmuSeq seq;
+	if (!seq.held) return true;
+	return gCpwState.busyBoostEnabled;
+}
+
+bool compute_power_busy_boost_active() {
+	return __atomic_load_n(&gCpwSnapActive, __ATOMIC_ACQUIRE) != 0u;
 }
 
 }  // namespace amdgpu

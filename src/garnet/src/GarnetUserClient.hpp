@@ -21,7 +21,7 @@ class GarnetUserClient : public IOUserClient {
 public:
     static constexpr uint32_t kMaxAllocs = 64u;
 
-    static GarnetUserClient *withDriver(GarnetDriver *driver, task_t task);
+    static GarnetUserClient *withDriver(GarnetDriver *driver, task_t task, bool readOnly = false);
 
     bool     start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void     stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -46,6 +46,7 @@ private:
     GarnetDriver *fDriver    { nullptr };
     task_t        fTask      { nullptr };
     IOLock       *fLock      { nullptr };
+    bool          fReadOnly  { false };
     AllocSlot     fAllocs[kMaxAllocs] {};
 };
 

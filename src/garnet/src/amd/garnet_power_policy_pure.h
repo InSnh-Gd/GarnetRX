@@ -99,6 +99,74 @@ struct Fams2ModeProof {
 // manual power state override is active.
 constexpr uint64_t kIdleDpmTimeoutNs          = 4000ULL * 1000ULL * 1000ULL; // 4000 ms
 constexpr uint32_t kIdleDpmLowMaxMhz          = 600u; // Low soft GFXCLK max (low idle power without high-Hz wake stalls)
+
+struct SoftGfxclkRange {
+	uint16_t minMhz { 0u }; // 0 = stock floor
+	uint16_t maxMhz { 0u }; // 0 = stock ceiling
+};
+
+// Validates a user-requested soft GFXCLK range against live DPM table bounds.
+constexpr bool validate_soft_gfxclk_range(uint16_t minMhz, uint16_t maxMhz,
+                                          uint16_t dpmMinMhz, uint16_t dpmMaxMhz) {
+	if (minMhz == 0u && maxMhz == 0u) return true;
+	if (dpmMinMhz == 0u || dpmMaxMhz == 0u || dpmMinMhz > dpmMaxMhz) return false;
+	if (minMhz != 0u && (minMhz < dpmMinMhz || minMhz > dpmMaxMhz)) return false;
+	if (maxMhz != 0u && (maxMhz < dpmMinMhz || maxMhz > dpmMaxMhz)) return false;
+	if (minMhz != 0u && maxMhz != 0u && minMhz > maxMhz) return false;
+	return true;
+}
+
+// Resolves effective GFXCLK SetSoftMinByFreq / SetSoftMaxByFreq targets for an
+// SMUPowerState transition while preserving any active user soft min/max range.
+// Idle Low never drops below user minMhz and Auto never unclamps past user maxMhz.
+constexpr void resolve_power_state_gfxclk_range(uint32_t state,
+                                                SoftGfxclkRange userRange,
+                                                uint32_t peakMhz,
+                                                uint32_t *outMinMhz,
+                                                uint32_t *outMaxMhz) {
+	uint32_t minMhz = userRange.minMhz;
+	uint32_t maxMhz = (userRange.maxMhz != 0u) ? static_cast<uint32_t>(userRange.maxMhz) : 0xFFFFu;
+
+	switch (state) {
+	case 0u: // SMUPowerState::Auto
+	case 2u: // SMUPowerState::Nominal
+		break;
+	case 1u: { // SMUPowerState::Low
+		uint32_t lowCap = kIdleDpmLowMaxMhz;
+		if (userRange.minMhz != 0u && userRange.minMhz > lowCap) {
+			lowCap = userRange.minMhz;
+		}
+		if (userRange.maxMhz != 0u && userRange.maxMhz < lowCap) {
+			lowCap = userRange.maxMhz;
+		}
+		maxMhz = lowCap;
+		break;
+	}
+	case 3u: { // SMUPowerState::High
+		minMhz = (userRange.minMhz > 1500u) ? static_cast<uint32_t>(userRange.minMhz) : 1500u;
+		if (userRange.maxMhz != 0u) {
+			if (minMhz > userRange.maxMhz) minMhz = userRange.maxMhz;
+			maxMhz = userRange.maxMhz;
+		} else {
+			maxMhz = 0u;
+		}
+		break;
+	}
+	case 4u: { // SMUPowerState::Peak
+		if (peakMhz != 0u) {
+			minMhz = (userRange.maxMhz != 0u && userRange.maxMhz < peakMhz)
+			             ? static_cast<uint32_t>(userRange.maxMhz)
+			             : peakMhz;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+
+	if (outMinMhz) *outMinMhz = minMhz;
+	if (outMaxMhz) *outMaxMhz = maxMhz;
+}
 constexpr uint32_t kIdleDpmBoostSubmits       = 4u;   // >= 4 submits / 250 ms fallback when SMU activity is unknown
 constexpr uint32_t kIdleDpmKeepAutoSubmits    = 3u;   // >= 3 submits / 250 ms fallback when SMU activity is unknown
 constexpr uint32_t kIdleDpmWsAnimSubmits      = 18u;  // >= 18 WindowServer submits / 250 ms (catches 60 Hz UI anim; above 30 FPS idle)

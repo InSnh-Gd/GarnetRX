@@ -653,8 +653,13 @@ extern "C" void garnet_stats_write_perf(GarnetStatistics *self, OSDictionary *di
                 garnet_dict_set_u64(dict, "vramUsedBytes", t.vram_used_bytes);
                 garnet_dict_set_u64(dict, "inUseVidMemoryBytes", t.vram_used_bytes);
             }
+            if ((t.valid_mask & (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED)) ==
+                (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED)) {
+                garnet_dict_set_u64(dict, "vramTotalBytes", t.vram_used_bytes + t.vram_free_bytes);
+            }
             if (t.valid_mask & GARNET_TELEM2_SYS_USED) {
                 garnet_dict_set_u64(dict, "inUseSysMemoryBytes", t.sys_used_bytes);
+                garnet_dict_set_u64(dict, "inUseSystemMemory", t.sys_used_bytes);
             }
         }
         if (garnetaccel::telemetry_v3_enabled(gOps)) {

@@ -631,6 +631,24 @@ void smu_idle_dpm_kick_async_ms(uint32_t, bool) {}
 
 // ---- Power state, DPM queries, workload mask, metrics ----
 
+bool smu_query_dpm_min_mhz(const DeviceContext &dev, uint32_t clk, uint32_t *outMhz) {
+    if (outMhz) *outMhz = 0u;
+    if (!dev.smuOnline) return false;
+
+    SmuSeq seq;
+    if (!seq.held) return false;
+
+    uint32_t rawFreq = 0u;
+    if (smu_send_msg_with_param(dev, PPSMC::GetDpmFreqByIndex,
+                                (clk << 16) | 0u, &rawFreq) != kIOReturnSuccess) {
+        return false;
+    }
+    const uint32_t mhz = rawFreq & 0xFFFFu;
+    if (mhz == 0u || mhz > 5000u) return false;
+    if (outMhz) *outMhz = mhz;
+    return true;
+}
+
 bool smu_query_dpm_max_mhz(const DeviceContext &dev, uint32_t clk, uint32_t *outMhz) {
     if (outMhz) *outMhz = 0u;
     if (!dev.smuOnline) return false;
@@ -658,42 +676,41 @@ bool smu_query_dpm_max_mhz(const DeviceContext &dev, uint32_t clk, uint32_t *out
     return true;
 }
 
+namespace {
+volatile uint32_t gUserSoftGfxRangePacked { 0u }; // low 16 = minMhz, high 16 = maxMhz
+
+inline rdna4pwr::SoftGfxclkRange load_user_soft_gfxclk_range() {
+    const uint32_t packed = __atomic_load_n(&gUserSoftGfxRangePacked, __ATOMIC_ACQUIRE);
+    return rdna4pwr::SoftGfxclkRange {
+        static_cast<uint16_t>(packed & 0xFFFFu),
+        static_cast<uint16_t>((packed >> 16) & 0xFFFFu),
+    };
+}
+} // namespace
+
+void smu_get_user_soft_gfxclk_range(uint16_t *outMinMhz, uint16_t *outMaxMhz) {
+    const rdna4pwr::SoftGfxclkRange r = load_user_soft_gfxclk_range();
+    if (outMinMhz) *outMinMhz = r.minMhz;
+    if (outMaxMhz) *outMaxMhz = r.maxMhz;
+}
+
 kern_return_t smu_set_power_state(const DeviceContext &dev, uint32_t state) {
     if (!dev.smuOnline) return kIOReturnNotReady;
 
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
 
+    if (state > SMUPowerState::Peak) return kIOReturnBadArgument;
+
+    uint32_t peakMhz = 0u;
+    if (state == SMUPowerState::Peak) {
+        (void)smu_query_dpm_max_mhz(dev, PPCLK::GFXCLK, &peakMhz);
+    }
+
     uint32_t minMhz = 0u;
     uint32_t maxMhz = 0u;
-    switch (state) {
-    case SMUPowerState::Auto:
-    case SMUPowerState::Nominal:
-        minMhz = 0u;
-        maxMhz = 0xFFFFu;
-        break;
-    case SMUPowerState::Low:
-        minMhz = 0u;
-        maxMhz = rdna4pwr::kIdleDpmLowMaxMhz;
-        break;
-    case SMUPowerState::High:
-        minMhz = 1500u;
-        maxMhz = 0u; // leave soft max untouched
-        break;
-    case SMUPowerState::Peak: {
-        uint32_t peakMhz = 0u;
-        if (smu_query_dpm_max_mhz(dev, PPCLK::GFXCLK, &peakMhz)) {
-            minMhz = peakMhz;
-            maxMhz = 0xFFFFu;
-        } else {
-            minMhz = 0u;
-            maxMhz = 0xFFFFu;
-        }
-        break;
-    }
-    default:
-        return kIOReturnBadArgument;
-    }
+    rdna4pwr::resolve_power_state_gfxclk_range(
+        state, load_user_soft_gfxclk_range(), peakMhz, &minMhz, &maxMhz);
 
     const bool sendMin = (minMhz != 0u) ||
                          (state == SMUPowerState::Auto) ||
@@ -711,6 +728,16 @@ kern_return_t smu_set_power_state(const DeviceContext &dev, uint32_t state) {
         if (r != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = r;
     }
     return firstErr;
+}
+
+kern_return_t smu_set_user_soft_gfxclk_range(const DeviceContext &dev,
+                                             uint16_t minMhz, uint16_t maxMhz) {
+    const uint32_t packed = static_cast<uint32_t>(minMhz) |
+                            (static_cast<uint32_t>(maxMhz) << 16);
+    __atomic_store_n(&gUserSoftGfxRangePacked, packed, __ATOMIC_RELEASE);
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    const uint32_t curState = smu_idle_dpm_is_low() ? SMUPowerState::Low : SMUPowerState::Auto;
+    return smu_set_power_state(dev, curState);
 }
 
 kern_return_t smu_set_soft_freq_range(const DeviceContext &dev, uint32_t clk,

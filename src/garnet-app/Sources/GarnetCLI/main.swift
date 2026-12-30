@@ -86,6 +86,12 @@ struct GarnetCLI {
                 return FanCLI.run(args: rest)
             case "ppt":
                 return FanCLI.runPptCommand(args: rest)
+            case "telemetry":
+                return OdV2CLI.runTelemetry(args: rest)
+            case "od-v2":
+                return OdV2CLI.runOdV2(args: rest)
+            case "mps-fp32":
+                return OdV2CLI.runMpsFP32(args: rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":

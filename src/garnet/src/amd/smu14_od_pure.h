@@ -33,11 +33,20 @@ constexpr uint32_t kOdFeatureTemperatureBit  = 12u;
 constexpr uint32_t kOdFeatureEdcBit          = 13u;
 constexpr uint32_t kOdFeatureCount           = 14u;
 
+constexpr uint32_t kOdFeatureGfxVfCurveMask  = 1u << kOdFeatureGfxVfCurveBit;
 constexpr uint32_t kOdFeaturePptMask         = 1u << kOdFeaturePptBit;
 constexpr uint32_t kOdFeatureFanCurveMask    = 1u << kOdFeatureFanCurveBit;
+constexpr uint32_t kOdFeatureGfxclkMask      = 1u << kOdFeatureGfxclkBit;
 constexpr uint32_t kOdFeatureZeroFanMask     = 1u << kOdFeatureZeroFanBit;
 constexpr uint32_t kOdFanAllowedFeatureMask  = kOdFeatureFanCurveMask | kOdFeatureZeroFanMask;
 constexpr uint32_t kOdManagedFeatureMask     = kOdFeatureFanCurveMask | kOdFeatureZeroFanMask | kOdFeaturePptMask;
+constexpr uint32_t kOdManagedFeatureV2Mask   = kOdManagedFeatureMask | kOdFeatureGfxVfCurveMask | kOdFeatureGfxclkMask;
+
+// GFX VF offset is strictly undervolt-only; never allow positive voltage offsets or drops below -120 mV.
+constexpr int16_t  kOdVfUndervoltFloorMv     = -120;
+constexpr int16_t  kOdVfUndervoltMaxMv       = 0;
+constexpr int16_t  kOdGfxclkOffsetSanityMin  = -1000;
+constexpr int16_t  kOdGfxclkOffsetSanityMax  = 1000;
 
 // Bounded Zero-RPM hysteresis deadband (C) and thermal-override stop ceiling (C).
 constexpr uint8_t  kZeroRpmHysteresisMaxC    = 25u;
@@ -770,25 +779,105 @@ struct ZeroRpmHysteresisTracker {
     }
 };
 
+struct OdV2Limits {
+    bool    vfSupported           = false;
+    int16_t vfMinMv               = 0;     // max(boardMin, -120), always <= 0
+    int16_t vfMaxMv               = 0;     // always 0 (undervolt only)
+    bool    gfxclkOffsetSupported = false;
+    int16_t gfxclkOffsetMinMhz    = 0;
+    int16_t gfxclkOffsetMaxMhz    = 0;
+};
+
+constexpr bool od_parse_v2_limits(const OverDriveLimits_t &minLim,
+                                  const OverDriveLimits_t &maxLim,
+                                  OdV2Limits *out) {
+    if (!out) return false;
+    *out = OdV2Limits {};
+
+    if ((maxLim.FeatureCtrlMask & kOdFeatureGfxVfCurveMask) != 0u) {
+        // Use the tightest (least negative) lower bound across all 6 VF zones.
+        int16_t tightestMin = minLim.VoltageOffsetPerZoneBoundary[0];
+        for (uint32_t i = 1u; i < kNumOdVfCurvePoints; ++i) {
+            if (minLim.VoltageOffsetPerZoneBoundary[i] > tightestMin) {
+                tightestMin = minLim.VoltageOffsetPerZoneBoundary[i];
+            }
+        }
+        if (tightestMin < 0) {
+            out->vfMinMv = (tightestMin < kOdVfUndervoltFloorMv) ? kOdVfUndervoltFloorMv : tightestMin;
+            out->vfMaxMv = kOdVfUndervoltMaxMv;
+            out->vfSupported = true;
+        }
+    }
+
+    if ((maxLim.FeatureCtrlMask & kOdFeatureGfxclkMask) != 0u) {
+        const int16_t lo = minLim.GfxclkFoffset;
+        const int16_t hi = maxLim.GfxclkFoffset;
+        if (lo <= hi && (lo != 0 || hi != 0) &&
+            lo >= kOdGfxclkOffsetSanityMin && hi <= kOdGfxclkOffsetSanityMax) {
+            out->gfxclkOffsetMinMhz = lo;
+            out->gfxclkOffsetMaxMhz = hi;
+            out->gfxclkOffsetSupported = true;
+        }
+    }
+
+    return out->vfSupported || out->gfxclkOffsetSupported;
+}
+
+constexpr int16_t od_clamp_vf_offset(const OdV2Limits &limits, int16_t mv) {
+    if (!limits.vfSupported) return 0;
+    if (mv > kOdVfUndervoltMaxMv) return kOdVfUndervoltMaxMv;
+    if (mv < limits.vfMinMv) return limits.vfMinMv;
+    return mv;
+}
+
+constexpr bool od_vf_offsets_valid(const OdV2Limits &limits,
+                                   const int16_t offsets[kNumOdVfCurvePoints]) {
+    if (!limits.vfSupported || !offsets) return false;
+    for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) {
+        if (offsets[i] > kOdVfUndervoltMaxMv) return false; // reject any overvolt
+        if (offsets[i] < limits.vfMinMv) return false;      // reject below max(boardMin, -120)
+    }
+    return true;
+}
+
+constexpr bool od_gfxclk_offset_valid(const OdV2Limits &limits, int16_t offsetMhz) {
+    if (!limits.gfxclkOffsetSupported) return false;
+    return offsetMhz >= limits.gfxclkOffsetMinMhz && offsetMhz <= limits.gfxclkOffsetMaxMhz;
+}
+
+constexpr int16_t od_clamp_gfxclk_offset(const OdV2Limits &limits, int16_t offsetMhz) {
+    if (!limits.gfxclkOffsetSupported) return 0;
+    if (offsetMhz < limits.gfxclkOffsetMinMhz) return limits.gfxclkOffsetMinMhz;
+    if (offsetMhz > limits.gfxclkOffsetMaxMhz) return limits.gfxclkOffsetMaxMhz;
+    return offsetMhz;
+}
+
 struct OdCompositeDesired {
-    bool       fanManualCurve  = false; // true = manual 5-point curve; false = firmware AUTO
-    OdFanCurve curve           {};
-    bool       zeroRpmOverride = false; // true = apply zeroRpmEnable/zeroRpmStopTemp; false = baseline
-    bool       zeroRpmEnable   = false;
-    uint8_t    zeroRpmStopTemp = 0u;
-    bool       pptActive       = false; // true = apply pptOffsetPct; false = baseline.Ppt
-    bool       includePptMask  = false; // set kOdFeaturePptMask (for active PPT or explicit PPT stock reset)
-    int16_t    pptOffsetPct    = 0;
+    bool       fanManualCurve        = false; // true = manual 5-point curve; false = firmware AUTO
+    OdFanCurve curve                 {};
+    bool       zeroRpmOverride       = false; // true = apply zeroRpmEnable/zeroRpmStopTemp; false = baseline
+    bool       zeroRpmEnable         = false;
+    uint8_t    zeroRpmStopTemp       = 0u;
+    bool       pptActive             = false; // true = apply pptOffsetPct; false = baseline.Ppt
+    bool       includePptMask        = false; // set kOdFeaturePptMask (for active PPT or explicit PPT stock reset)
+    int16_t    pptOffsetPct          = 0;
+    bool       vfActive              = false; // true = apply vfOffsetMv[0..5] (undervolt only)
+    bool       includeVfMask         = false; // set kOdFeatureGfxVfCurveMask (active or stock reset)
+    int16_t    vfOffsetMv[kNumOdVfCurvePoints] = {};
+    bool       gfxclkOffsetActive    = false; // true = apply gfxclkOffsetMhz
+    bool       includeGfxclkMask     = false; // set kOdFeatureGfxclkMask (active or stock reset)
+    int16_t    gfxclkOffsetMhz       = 0;
 };
 
 // Encodes an atomic OverDriveTable_t combining fan curve, Zero-RPM stop temp,
-// and PPT power limit over baseline. FeatureCtrlMask is built strictly from
-// kOdManagedFeatureMask bits so unrelated clock/voltage/TDC/EDC bits never leak.
+// PPT%, GFX VF undervolt, and GfxclkFoffset over baseline. FeatureCtrlMask is
+// restricted to kOdManagedFeatureV2Mask (UclkFmax and Vmax bits are never set).
 constexpr bool od_encode_composite(const OverDriveTable_t &baseline,
                                    const OdFanLimits &fanLimits,
                                    const OdPptLimits &pptLimits,
                                    const OdCompositeDesired &desired,
-                                   OverDriveTable_t *out) {
+                                   OverDriveTable_t *out,
+                                   const OdV2Limits *v2Limits = nullptr) {
     if (!out) return false;
     *out = baseline;
     uint32_t mask = 0u;
@@ -835,8 +924,41 @@ constexpr bool od_encode_composite(const OverDriveTable_t &baseline,
         out->Ppt = baseline.Ppt;
     }
 
+    if (desired.vfActive || desired.includeVfMask) {
+        if (!v2Limits || !v2Limits->vfSupported) return false;
+        if (desired.vfActive) {
+            if (!od_vf_offsets_valid(*v2Limits, desired.vfOffsetMv)) return false;
+            for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) {
+                out->VoltageOffsetPerZoneBoundary[i] = desired.vfOffsetMv[i];
+            }
+        } else {
+            for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) {
+                out->VoltageOffsetPerZoneBoundary[i] = baseline.VoltageOffsetPerZoneBoundary[i];
+            }
+        }
+        mask |= kOdFeatureGfxVfCurveMask;
+    } else {
+        for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) {
+            out->VoltageOffsetPerZoneBoundary[i] = baseline.VoltageOffsetPerZoneBoundary[i];
+        }
+    }
+
+    if (desired.gfxclkOffsetActive || desired.includeGfxclkMask) {
+        if (!v2Limits || !v2Limits->gfxclkOffsetSupported) return false;
+        const int16_t targetOff = desired.gfxclkOffsetActive
+            ? desired.gfxclkOffsetMhz
+            : baseline.GfxclkFoffset;
+        if (desired.gfxclkOffsetActive && !od_gfxclk_offset_valid(*v2Limits, targetOff)) {
+            return false;
+        }
+        out->GfxclkFoffset = targetOff;
+        mask |= kOdFeatureGfxclkMask;
+    } else {
+        out->GfxclkFoffset = baseline.GfxclkFoffset;
+    }
+
     if (mask == 0u) return false;
-    out->FeatureCtrlMask = mask & kOdManagedFeatureMask;
+    out->FeatureCtrlMask = mask & kOdManagedFeatureV2Mask;
     return true;
 }
 
@@ -844,7 +966,9 @@ constexpr bool od_verify_readback_composite(const OverDriveTable_t &expected,
                                             const OverDriveTable_t &actual,
                                             bool checkFanCurve,
                                             bool checkZeroRpm,
-                                            bool checkPpt) {
+                                            bool checkPpt,
+                                            bool checkVf = false,
+                                            bool checkGfxclkOffset = false) {
     if (checkFanCurve) {
         if (actual.FanMode != expected.FanMode) return false;
         if (expected.FanMode == kFanModeManualLinear) {
@@ -863,6 +987,16 @@ constexpr bool od_verify_readback_composite(const OverDriveTable_t &expected,
     }
     if (checkPpt) {
         if (actual.Ppt != expected.Ppt) return false;
+    }
+    if (checkVf) {
+        for (uint32_t i = 0u; i < kNumOdVfCurvePoints; ++i) {
+            if (actual.VoltageOffsetPerZoneBoundary[i] != expected.VoltageOffsetPerZoneBoundary[i]) {
+                return false;
+            }
+        }
+    }
+    if (checkGfxclkOffset) {
+        if (actual.GfxclkFoffset != expected.GfxclkFoffset) return false;
     }
     return true;
 }

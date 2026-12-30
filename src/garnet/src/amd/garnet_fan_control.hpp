@@ -41,6 +41,12 @@ IOReturn od_set_request(const RDNA4OdRequest &req, uint32_t source,
                         bool hasAdminPrivilege, uint64_t ownerId);
 void     fan_on_client_close(uint64_t ownerId);
 
+// UserClient selectors 28..29. The V2 state reports the V1 fields unchanged in base;
+// a rejected set still lets the caller read back why (validation_error, rollback_*).
+IOReturn od_v2_get_state(RDNA4OdStateV2 *out);
+IOReturn od_v2_set_request(const RDNA4OdRequestV2 &req, uint32_t source,
+                           bool hasAdminPrivilege, uint64_t ownerId);
+
 // Strictly non-blocking SMC vtable entry points (seqlock read + async enqueue).
 int32_t  fan_smc_read_state(GarnetFanState *out);
 int32_t  fan_smc_request_async(uint32_t mode, uint32_t pct, uint32_t source);

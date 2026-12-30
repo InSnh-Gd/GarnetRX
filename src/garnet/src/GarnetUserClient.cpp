@@ -24,6 +24,7 @@
 #include "dcn/dcn41_hazard_pure.h"
 #include "dcn/dcn_hdr_refwhite.hpp"
 #include "dcn41_allow.h"
+#include "garnet_uc_readonly_pure.h"
 
 #define super IOUserClient
 
@@ -34,9 +35,10 @@ constexpr uint32_t kMemFBVram    = 0x46425652u; // 'FBVR'
 
 OSDefineMetaClassAndStructors(GarnetUserClient, IOUserClient)
 
-GarnetUserClient *GarnetUserClient::withDriver(GarnetDriver *driver, task_t task) {
+GarnetUserClient *GarnetUserClient::withDriver(GarnetDriver *driver, task_t task, bool readOnly) {
     if (!driver || !task) return nullptr;
-    if (IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+    if (!readOnly &&
+        IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
         return nullptr;
     }
     GarnetUserClient *uc = OSTypeAlloc(GarnetUserClient);
@@ -46,9 +48,10 @@ GarnetUserClient *GarnetUserClient::withDriver(GarnetDriver *driver, task_t task
         return nullptr;
     }
     driver->retain();
-    uc->fDriver = driver;
-    uc->fTask   = task;
-    uc->fLock   = IOLockAlloc();
+    uc->fDriver   = driver;
+    uc->fTask     = task;
+    uc->fReadOnly = readOnly;
+    uc->fLock     = IOLockAlloc();
     if (!uc->fLock) {
         uc->release();
         return nullptr;
@@ -114,6 +117,9 @@ void GarnetUserClient::free(void) {
 IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                           IOExternalMethodDispatch *, OSObject *, void *) {
     if (!args || !fDriver || !fLock) return kIOReturnBadArgument;
+    if (fReadOnly && !garnet_uc_readonly::selector_allowed(selector)) {
+        return kIOReturnNotPrivileged;
+    }
     if (args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr) {
         return kIOReturnBadArgument;
     }
@@ -597,6 +603,44 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         return kr;
     }
 
+    case kRDNA4SelOdV2Get: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4OdStateV2)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4OdStateV2 st {};
+        const IOReturn kr = amdgpu::od_v2_get_state(&st);
+        if (kr != kIOReturnSuccess) return kr;
+        memcpy(args->structureOutput, &st, sizeof(st));
+        args->structureOutputSize = sizeof(st);
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelOdV2Set: {
+        const bool isAdmin = (fTask != nullptr &&
+                              IOUserClient::clientHasPrivilege(fTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+        if (!isAdmin) {
+            return kIOReturnNotPrivileged;
+        }
+        if (!args->structureInput || args->structureInputSize < sizeof(RDNA4OdRequestV2)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4OdRequestV2 req {};
+        memcpy(&req, args->structureInput, sizeof(req));
+        const uint32_t src = ((req.base.flags & RDNA4_OD_FLAG_SOURCE_APP) != 0u)
+            ? GARNET_FAN_SRC_APP
+            : GARNET_FAN_SRC_CLI;
+        const IOReturn kr = amdgpu::od_v2_set_request(
+            req, src, isAdmin, reinterpret_cast<uint64_t>(this));
+        if (args->structureOutput && args->structureOutputSize >= sizeof(RDNA4OdStateV2)) {
+            RDNA4OdStateV2 st {};
+            if (amdgpu::od_v2_get_state(&st) == kIOReturnSuccess) {
+                memcpy(args->structureOutput, &st, sizeof(st));
+                args->structureOutputSize = sizeof(st);
+            }
+        }
+        return kr;
+    }
+
     case kRDNA4SelHdrRefWhiteGet: {
         if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4HdrRefWhiteState)) {
             return kIOReturnBadArgument;
@@ -641,6 +685,9 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 
 IOReturn GarnetUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
                                                IOMemoryDescriptor **memory) {
+    if (fReadOnly && !garnet_uc_readonly::client_memory_allowed(type)) {
+        return kIOReturnNotPrivileged;
+    }
     if (!memory || !fDriver) return kIOReturnBadArgument;
     *memory = nullptr;
     if (type != kMemFBScanout && type != kMemFBVram) return kIOReturnUnsupported;

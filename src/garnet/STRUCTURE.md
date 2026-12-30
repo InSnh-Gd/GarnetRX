@@ -14,7 +14,7 @@
 | `GarnetDriverIrq.cpp`, `GarnetDriverPmS3.cpp`, `GarnetDriverDiag.cpp` | Dedicated-workloop MSI/IH draining, S3 and opt-in Runtime PM (`D3hot`/BACO), and root-only `AccelExperiment` diagnostics |
 | `GarnetBootSequencer.cpp`, `GarnetAccelLink.cpp`, `GarnetMetalOps.h`, `GarnetDisplayOps.h`, `GarnetBootArgs.h` | Pure-IOKit `adjustBusy` boot sequencing, byte-identical `GarnetMetalOps` ABI 7 and `GarnetDisplayOps` ABI 3 tables, boot-arg migration shim |
 | `syskc_latebind.{hpp,cpp}`, `webkit_mmap_hook.{hpp,cpp}` | Full SIP BootKC `SystemKernelExtensions.kc` symbol resolver and sealed-SSV `_mac_file_check_mmap` MACF hook for WebKit/VT XPC |
-| `GarnetNativeClient.{hpp,cpp}`, `GarnetNativeABI.h`, `GarnetUserClient.{hpp,cpp}`, `GarnetUserClientABI.h`, `GarnetAppKey.h` | `'GRNT'` ABI 2.1 user client (selectors `0..58`), WebKit APP selector aliases, and root-only diagnostic client (selectors `0..21`) |
+| `GarnetNativeClient.{hpp,cpp}`, `GarnetNativeABI.h`, `GarnetUserClient.{hpp,cpp}`, `GarnetUserClientABI.h`, `garnet_uc_readonly_pure.h`, `GarnetAppKey.h` | `'GRNT'` ABI 2.1 user client (selectors `0..58`), WebKit APP selector aliases, root-only diagnostic client (type 0, selectors `0..29`), and unprivileged read-only telemetry client (`'GRTM'`, 9 read-only selectors) |
 
 ### Primary and secondary display framebuffers (`src/`)
 
