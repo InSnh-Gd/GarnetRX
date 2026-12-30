@@ -144,11 +144,86 @@ static void spawnChild(const char *self, const char *bundle, uint32_t sid) {
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status), "second process");
 }
 
+/* A texture over a buffer whose rows are not aligned for the GPU keeps a copy of them. Draws that
+ * sample it must see what the CPU and the GPU wrote last, in every submission. */
+static void bufferRows(void) {
+    enum { W = 100, H = 40, ROW = 464 };
+    NSError *error = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
+        "fragment uint4 f(float4 p [[position]], texture2d<uint> t [[texture(0)]]) { return t.read(uint2(p.xy)); }\n"
+        options:nil error:&error];
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"v"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"f"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&error];
+    CHECK(pso, "buffer rows pipeline");
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Uint
+                                                                                 width:W height:H mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLBuffer> rows = [dev newBufferWithLength:ROW * H options:MTLResourceStorageModeShared];
+    id<MTLTexture> src = [rows newTextureWithDescriptor:d offset:0 bytesPerRow:ROW];
+    CHECK(src, "buffer rows texture");
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> targets[2] = {[dev newTextureWithDescriptor:d], [dev newTextureWithDescriptor:d]};
+    id<MTLBuffer> out = [dev newBufferWithLength:512 * H * 2 options:MTLResourceStorageModeShared];
+    for (uint32_t step = 0; step < 6; ++step) {
+        const uint32_t seed = 20 + step * 3;
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x)
+                ((uint32_t *)((uint8_t *)rows.contents + y * ROW))[x] = pixel(x, y, seed);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && step % 2) { /* the GPU writes the rows between the passes */
+                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                const uint32_t next = seed + 1;
+                [ce setComputePipelineState:fillPso];
+                [ce setTexture:src atIndex:0];
+                [ce setBytes:&next length:4 atIndex:0];
+                [ce dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [ce endEncoding];
+            }
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = targets[pass];
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+            [re setRenderPipelineState:pso];
+            [re setFragmentTexture:src atIndex:0];
+            for (int n = 0; n < 3; ++n) [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [re endEncoding];
+        }
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        for (int pass = 0; pass < 2; ++pass)
+            [be copyFromTexture:targets[pass] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(W, H, 1) toBuffer:out destinationOffset:512 * H * pass
+         destinationBytesPerRow:512 destinationBytesPerImage:512 * H];
+        [be endEncoding];
+        SEL submit = sel_registerName("commitAndWaitUntilSubmitted");
+        if (step >= 2 && [(id)cb respondsToSelector:submit]) ((BOOL (*)(id, SEL))objc_msgSend)(cb, submit);
+        else [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted, "buffer rows command buffer");
+        for (int pass = 0; pass < 2; ++pass) {
+            const uint32_t want = seed + (pass == 1 && step % 2 ? 1 : 0);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                    CHECK(((uint32_t *)((uint8_t *)out.contents + 512 * (H * pass + y)))[x] == pixel(x, y, want),
+                          pass ? "second pass sees the latest rows" : "first pass sees the CPU rows");
+        }
+    }
+    printf("ok buffer rows\n");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         setbuf(stdout, NULL);
         setup(argv[1]);
         if (argc == 4) return child((uint32_t)strtoul(argv[3], NULL, 10));
+        bufferRows();
 
         /* 1000 is not a multiple of 64, so the row pitch is not the obvious one. */
         IOSurfaceRef s = surface(1000, 600);

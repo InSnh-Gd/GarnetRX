@@ -44,6 +44,10 @@ struct SurfaceWriteOwner {
     const void *previous;
 };
 
+/* Starts a run of passes this thread submits together. Within it, a texture that copies its rows
+ * from a buffer does so once, not for every draw that samples it. */
+void begin_parent_copy_run();
+
 __attribute__((visibility("hidden")))
 @interface GarnetNativeTexture : NSObject
 

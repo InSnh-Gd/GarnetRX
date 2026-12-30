@@ -161,8 +161,16 @@ static bool selector60_bad_argument(bool call_ok, uint32_t status, const std::st
  * ------------------------------------------------------------------------- */
 
 static thread_local const void *tSurfaceOwner;
+static thread_local uint64_t tParentCopyRun;
 SurfaceWriteOwner::SurfaceWriteOwner(const void *owner) : previous(tSurfaceOwner) { tSurfaceOwner = owner; }
-SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
+SurfaceWriteOwner::~SurfaceWriteOwner() {
+    tSurfaceOwner = previous;
+    tParentCopyRun = 0ull;
+}
+void begin_parent_copy_run() {
+    static std::atomic<uint64_t> runs{0ull};
+    tParentCopyRun = runs.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+}
 
 @implementation GarnetNativeTexture {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
@@ -180,6 +188,7 @@ SurfaceWriteOwner::~SurfaceWriteOwner() { tSurfaceOwner = previous; }
     std::mutex _repitchMu;
     std::condition_variable _repitchCV;
     uint32_t _repitchWrites;
+    uint64_t _parentCopyRun; /* the run that copied last, 0 after a GPU write */
     gm::native::NativeBuffer _hizMetaBO;
     BOOL _ownsHiZMetaBO;
     BOOL _hizNeedsInit;
@@ -1834,7 +1843,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         if (![root->_parentBuffer gmSyncManagedReadbackIfNeeded:&readbackError]) return;
     }
     std::unique_lock<std::mutex> lock(root->_repitchMu);
-    root->_repitchCV.wait_for(lock, std::chrono::milliseconds(200), [&] { return root->_repitchWrites == 0u; });
+    /* After a GPU write the aligned copy is the newer one until the write retires. A submission must
+     * not wait for that: the write can be an earlier pass of the same command buffer. */
+    if (tParentCopyRun == 0ull)
+        root->_repitchCV.wait_for(lock, std::chrono::milliseconds(200), [&] { return root->_repitchWrites == 0u; });
+    if (root->_repitchWrites != 0u) return;
+    if (tParentCopyRun != 0ull && root->_parentCopyRun == tParentCopyRun) return;
+    root->_parentCopyRun = tParentCopyRun;
     void *parentCpu = [root->_parentBuffer contents];
     const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
     const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
@@ -1855,6 +1870,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (!overwrite) [root gmSyncFromParentBuffer];
     std::lock_guard<std::mutex> lock(root->_repitchMu);
     ++root->_repitchWrites;
+    root->_parentCopyRun = 0ull;
 }
 - (void)gmAbandonRepitchWrite {
     GarnetNativeTexture *root = [self gmRootTexture];

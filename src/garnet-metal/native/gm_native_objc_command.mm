@@ -1980,6 +1980,7 @@ static const void *gm_resource_root(id obj) {
 
     for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
         const uint64_t firstTlVal = queue ? [queue gmNextQueueTimelineVal] : 0ull;
+        begin_parent_copy_run();
         const auto &batch = work[batchIdx];
         bool batchManagedNeedsGl2Inv = false;
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute ||
