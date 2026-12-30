@@ -581,6 +581,71 @@ void test_shared_deadline_and_slot_quarantine() {
           "oldest_in_flight_slot picks older UMQ commit over lower numeric kernel seqno");
 }
 
+void test_clear_retired_queue_engine_watermarks() {
+    using namespace gm::native;
+    FakeTimelineCtx ctx;
+    ctx.init_valid_ro_page();
+    NativeTimelineBackendOps ops = make_fake_ops(ctx);
+    NativeTimelineRoPage ro;
+    check(ro.attach(ops), "watermark clear test attaches RO timeline page");
+
+    NativeTimelineEvent queue_tl;
+    std::string err;
+    check(queue_tl.create(ops, 0ull, false, err), "watermark clear test creates queue timeline");
+    queue_tl.set_ro_page(&ro);
+
+    QueueEngineState st{};
+    st.last_compute_seq = 101ull;
+    st.last_compute_tl_val = 4ull;
+    st.last_sdma_seq = 202ull;
+    st.last_sdma_tl_val = 7ull;
+    st.last_gfx_seq = 303ull;
+    st.last_gfx_tl_val = 9ull;
+
+    /* Before RO page advances, nothing clears and GFX still waits on Compute/SDMA. */
+    check(!clear_retired_queue_engine_watermarks(st, queue_tl.completed_seq()) &&
+              st.last_compute_seq == 101ull && st.last_sdma_seq == 202ull &&
+              st.last_gfx_seq == 303ull && ctx.query_calls == 0,
+          "unsignaled RO page leaves all queue engine watermarks intact with zero traps");
+
+    /* Signal value 5 via lock-free RO page: clears Compute (4) only; SDMA (7) and GFX (9) stay. */
+    ctx.publish_ro(queue_tl.kernel_handle(), 5ull);
+    check(clear_retired_queue_engine_watermarks(st, queue_tl.completed_seq()) &&
+              st.last_compute_seq == 0ull && st.last_compute_tl_val == 0ull &&
+              st.last_sdma_seq == 202ull && st.last_sdma_tl_val == 7ull &&
+              st.last_gfx_seq == 303ull && st.last_gfx_tl_val == 9ull &&
+              ctx.query_calls == 0,
+          "partial RO timeline progress clears only retired Compute watermark with zero traps");
+
+    /* Signal value 9 via lock-free RO page: clears SDMA (7) and GFX (9); next GFX returns to UMQ. */
+    ctx.publish_ro(queue_tl.kernel_handle(), 9ull);
+    check(clear_retired_queue_engine_watermarks(st, queue_tl.completed_seq()) &&
+              st.last_sdma_seq == 0ull && st.last_sdma_tl_val == 0ull &&
+              st.last_gfx_seq == 0ull && st.last_gfx_tl_val == 0ull &&
+              ctx.query_calls == 0,
+          "retired SDMA and GFX watermarks clear once RO page reaches their timeline values");
+
+    const auto gfx_plan =
+        plan_cross_engine_order(PendingGpuEngine::Gfx, st, CrossEngineCaps{true, true, true});
+    check(!gfx_plan.has_cpu_wait() && gfx_plan.gpu_timeline_wait_val == 0ull,
+          "cleared queue state needs no cross-engine wait so pure-GFX can return to UMQ");
+
+    /* Non-timeline entries (tl_val == 0) and GFX gang passes (last_gfx_comp_seq != 0) must stay. */
+    QueueEngineState guarded{};
+    guarded.last_compute_seq = 500ull;
+    guarded.last_compute_tl_val = 0ull;
+    guarded.last_sdma_seq = 600ull;
+    guarded.last_sdma_tl_val = 0ull;
+    guarded.last_gfx_seq = 700ull;
+    guarded.last_gfx_comp_seq = 701ull;
+    guarded.last_gfx_tl_val = 3ull;
+    check(!clear_retired_queue_engine_watermarks(guarded, 100ull) &&
+              guarded.last_compute_seq == 500ull && guarded.last_sdma_seq == 600ull &&
+              guarded.last_gfx_seq == 700ull && guarded.last_gfx_comp_seq == 701ull &&
+              guarded.last_gfx_tl_val == 3ull,
+          "non-timeline watermarks and GFX gang passes are never cleared by timeline progress");
+}
+
 } // namespace
 
 int main() {
@@ -594,6 +659,7 @@ int main() {
     test_timeline_state_observe_external();
     test_umq_bit_and_sdma_timeline_order();
     test_shared_deadline_and_slot_quarantine();
+    test_clear_retired_queue_engine_watermarks();
 
     std::printf("\n=== Wave 1 Async Timeline Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

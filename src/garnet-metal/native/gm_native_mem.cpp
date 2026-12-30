@@ -39,8 +39,6 @@ inline uint64_t monotonic_now_ns() {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-inline constexpr uint64_t kRecycleIdleReapNs = 2ull * 1000ull * 1000ull * 1000ull;
-
 } // namespace
 
 BarClassification classify_bar_from_kb(uint64_t vram_size_kb, uint64_t vram_vis_size_kb) {
@@ -307,10 +305,12 @@ NativeMemBackendOps make_darwin_mem_backend(void *ac_drm_device_ptr) {
 
 PureVramRecyclePool::PureVramRecyclePool(NativeMemBackendOps ops,
                                          uint64_t vram_cap_bytes,
-                                         uint64_t gtt_cap_bytes)
+                                         uint64_t gtt_cap_bytes,
+                                         uint64_t idle_reap_ns)
     : ops_(ops),
       vram_cap_bytes_(vram_cap_bytes ? vram_cap_bytes : kDefaultVramRecycleCap),
-      gtt_cap_bytes_(gtt_cap_bytes ? gtt_cap_bytes : kDefaultGttRecycleCap) {
+      gtt_cap_bytes_(gtt_cap_bytes ? gtt_cap_bytes : kDefaultGttRecycleCap),
+      idle_reap_ns_(idle_reap_ns ? idle_reap_ns : kRecycleIdleReapNs) {
     stats_.vram_cap_bytes = vram_cap_bytes_;
     stats_.gtt_cap_bytes = gtt_cap_bytes_;
 }
@@ -389,8 +389,13 @@ bool PureVramRecyclePool::acquire(uint64_t size_bytes,
 
     const uint32_t bidx = bucket_index_for(alloc_size);
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        reap_idle_locked(monotonic_now_ns());
+        std::vector<NativeBo> reaped;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            reap_idle_locked(monotonic_now_ns(), reaped);
+        }
+        for (auto &victim : reaped)
+            destroy_bo(victim);
     }
 
     /* Attempt to reuse from the matching size bucket (prefer same-owner first). */
@@ -524,20 +529,21 @@ bool PureVramRecyclePool::acquire(uint64_t size_bytes,
     return true;
 }
 
-void PureVramRecyclePool::reap_idle_locked(uint64_t now_ns) {
+void PureVramRecyclePool::reap_idle_locked(uint64_t now_ns,
+                                           std::vector<NativeBo> &out_victims) {
     auto reap = [&](std::deque<Entry> *buckets, uint64_t &cached) {
         for (uint32_t i = 0u; i < kNumBuckets; ++i) {
             while (!buckets[i].empty()) {
                 const Entry &entry = buckets[i].front();
                 if (now_ns < entry.idle_since_ns ||
-                    now_ns - entry.idle_since_ns <= kRecycleIdleReapNs) {
+                    now_ns - entry.idle_since_ns <= idle_reap_ns_) {
                     break;
                 }
                 NativeBo victim = entry.bo;
                 buckets[i].pop_front();
                 cached -= victim.size;
                 stats_.idle_evictions++;
-                destroy_bo(victim);
+                out_victims.push_back(victim);
             }
         }
     };
@@ -545,7 +551,9 @@ void PureVramRecyclePool::reap_idle_locked(uint64_t now_ns) {
     reap(gtt_buckets_, gtt_cached_bytes_);
 }
 
-void PureVramRecyclePool::evict_oldest_locked(MemDomain domain, uint64_t target_free_bytes) {
+void PureVramRecyclePool::evict_oldest_locked(MemDomain domain,
+                                              uint64_t target_free_bytes,
+                                              std::vector<NativeBo> &out_victims) {
     auto *buckets = (domain == MemDomain::Vram) ? vram_buckets_ : gtt_buckets_;
     uint64_t &cached = (domain == MemDomain::Vram) ? vram_cached_bytes_ : gtt_cached_bytes_;
 
@@ -569,7 +577,7 @@ void PureVramRecyclePool::evict_oldest_locked(MemDomain domain, uint64_t target_
             target_free_bytes = 0ull;
         else
             target_free_bytes -= victim.size;
-        destroy_bo(victim);
+        out_victims.push_back(victim);
     }
 }
 
@@ -594,22 +602,28 @@ void PureVramRecyclePool::recycle(NativeBo &bo) {
         return;
     }
 
-    std::lock_guard<std::mutex> lock(mu_);
-    reap_idle_locked(monotonic_now_ns());
-    uint64_t &cached = is_vram ? vram_cached_bytes_ : gtt_cached_bytes_;
-    if (cached + bo.size > cap) {
-        evict_oldest_locked(bo.domain, (cached + bo.size) - cap);
+    std::vector<NativeBo> victims;
+    {
+        const uint64_t now_ns = monotonic_now_ns();
+        std::lock_guard<std::mutex> lock(mu_);
+        reap_idle_locked(now_ns, victims);
+        uint64_t &cached = is_vram ? vram_cached_bytes_ : gtt_cached_bytes_;
+        if (cached + bo.size > cap) {
+            evict_oldest_locked(bo.domain, (cached + bo.size) - cap, victims);
+        }
+        if (cached + bo.size > cap) {
+            victims.push_back(bo);
+            bo = {};
+            stats_.direct_frees++;
+        } else {
+            auto &q = is_vram ? vram_buckets_[bidx] : gtt_buckets_[bidx];
+            q.push_back(Entry{bo, ++lru_seq_, now_ns});
+            cached += bo.size;
+            bo = {};
+        }
     }
-    if (cached + bo.size > cap) {
-        destroy_bo(bo);
-        stats_.direct_frees++;
-        return;
-    }
-
-    auto &q = is_vram ? vram_buckets_[bidx] : gtt_buckets_[bidx];
-    q.push_back(Entry{bo, ++lru_seq_, monotonic_now_ns()});
-    cached += bo.size;
-    bo = {};
+    for (auto &victim : victims)
+        destroy_bo(victim);
 }
 
 void PureVramRecyclePool::flush_domain(MemDomain domain) {

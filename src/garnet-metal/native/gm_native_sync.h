@@ -939,6 +939,33 @@ CrossEngineOrderPlan plan_cross_engine_order(PendingGpuEngine target,
                                              const QueueEngineState &state,
                                              const CrossEngineCaps &caps);
 
+/* Clear any engine's cross-engine watermarks whose recorded queue timeline value has
+ * already been signaled on the GPU (lock-free RO 'GRTL' page read). Preserves unsignaled
+ * entries, non-timeline (tl_val == 0) entries, and GFX gang passes (last_gfx_comp_seq != 0)
+ * so pure-GFX / pure-Compute queues return to Same-VMID UMQ after cross-engine work retires. */
+inline bool clear_retired_queue_engine_watermarks(QueueEngineState &state,
+                                                  uint64_t signaled_tl_val) {
+    if (signaled_tl_val == 0ull) return false;
+    bool cleared = false;
+    if (state.last_compute_tl_val != 0ull && signaled_tl_val >= state.last_compute_tl_val) {
+        state.last_compute_seq = 0ull;
+        state.last_compute_tl_val = 0ull;
+        cleared = true;
+    }
+    if (state.last_sdma_tl_val != 0ull && signaled_tl_val >= state.last_sdma_tl_val) {
+        state.last_sdma_seq = 0ull;
+        state.last_sdma_tl_val = 0ull;
+        cleared = true;
+    }
+    if (state.last_gfx_tl_val != 0ull && state.last_gfx_comp_seq == 0ull &&
+        signaled_tl_val >= state.last_gfx_tl_val) {
+        state.last_gfx_seq = 0ull;
+        state.last_gfx_tl_val = 0ull;
+        cleared = true;
+    }
+    return cleared;
+}
+
 /* Multi-ring tagged seqno helpers & deferred BO retirement queue (tested offline).
  * Keeps BOs mapped and alive until all submitted Compute, SDMA, and GFX rings at
  * dealloc time have retired, preventing UTCL2 VM faults on async/argbuf deallocs. */

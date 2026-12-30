@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 @class GarnetNativeIndirectCommandBuffer;
@@ -330,6 +331,42 @@ struct RenderPassCoalesceBlock {
     RenderPassSyncState syncState = RenderPassSyncState::None;
 };
 
+/* Stack-inline pointer dedup set (0 heap allocs for <= InlineCap distinct pointers;
+ * spills to an unordered_set beyond InlineCap to stay O(1) on large passes). */
+template <size_t InlineCap = 16u>
+struct InlinePtrDedupSet {
+    const void *inlineItems[InlineCap] = {};
+    size_t inlineCount = 0u;
+    std::unordered_set<const void *> overflow;
+
+    bool contains(const void *ptr) const {
+        if (!overflow.empty()) return overflow.find(ptr) != overflow.end();
+        for (size_t i = 0u; i < inlineCount; ++i) {
+            if (inlineItems[i] == ptr) return true;
+        }
+        return false;
+    }
+
+    bool insert(const void *ptr) {
+        if (!overflow.empty()) return overflow.insert(ptr).second;
+        for (size_t i = 0u; i < inlineCount; ++i) {
+            if (inlineItems[i] == ptr) return false;
+        }
+        if (inlineCount < InlineCap) {
+            inlineItems[inlineCount++] = ptr;
+            return true;
+        }
+        overflow.reserve(InlineCap * 2u);
+        for (size_t i = 0u; i < inlineCount; ++i) overflow.insert(inlineItems[i]);
+        return overflow.insert(ptr).second;
+    }
+
+    void clear() {
+        inlineCount = 0u;
+        overflow.clear();
+    }
+};
+
 struct RenderPassCoalesceGroup {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
     std::shared_ptr<RenderPassRetireState> retire;
@@ -341,6 +378,7 @@ struct RenderPassCoalesceGroup {
     std::vector<GarnetNativeTexture *> ioSurfaceWrites;
     std::vector<GarnetNativeTexture *> ioSurfaceFullOverwrites;
     std::vector<GarnetNativeTexture *> repitchedWrites;
+    InlinePtrDedupSet<16u> syncedReadOnlyIoAccelRoots;
     std::atomic<bool> ioAccelNeedsGl2Inv{false};
     bool hasTaskDraws = false;
     bool writesIoAccelVram = false;
@@ -354,6 +392,9 @@ struct RenderPassCoalesceGroup {
     RenderPassCoalesceBlock *find_block(uint32_t blockId);
     bool has_io_surface_write(GarnetNativeTexture *texture) const;
     bool has_repitched_write(GarnetNativeTexture *texture) const;
+    bool has_any_block_io_write_or_alias(GarnetNativeTexture *texture) const;
+    bool can_skip_readonly_ioaccel_sync(GarnetNativeTexture *texture) const;
+    void note_synced_readonly_ioaccel_root(GarnetNativeTexture *texture);
     void adopt_io_surface_writes(RenderPassCoalesceBlock &block);
     void publish_io_surface_writes(bool confirmed);
     void abandon_io_surface_writes();
@@ -556,20 +597,6 @@ using gm::native::render_detail::StageBindSlot;
 @end
 
 namespace gm::native::render_detail {
-
-/* Stack-inline pointer dedup set (0 heap allocs for <= 16 distinct sampled surfaces per pass).
- * Stores raw const void * so SmallInlineVec's trivially-copyable static_assert holds under -fobjc-arc. */
-template <size_t InlineCap = 16u>
-struct InlinePtrDedupSet {
-    gm::native::SmallInlineVec<const void *, InlineCap> items;
-    bool insert(const void *ptr) {
-        for (size_t i = 0u; i < items.size(); ++i) {
-            if (items[i] == ptr) return false;
-        }
-        items.push_back(ptr);
-        return true;
-    }
-};
 
 /* Map logical [[color(n)]] fetch mask through color attachment binding to physical RT slots. */
 inline uint32_t color_fetch_phys_mask(uint32_t colorFetch, uint32_t binding) {

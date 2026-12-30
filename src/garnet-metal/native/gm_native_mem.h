@@ -39,6 +39,7 @@ inline constexpr uint64_t kDefaultVramRecycleCap    = 256ull * 1024ull * 1024ull
 inline constexpr uint64_t kDefaultGttRecycleCap     = 128ull * 1024ull * 1024ull;
 inline constexpr uint64_t kWsGttRecycleCap          = 128ull * 1024ull * 1024ull;
 inline constexpr uint64_t kMaxRecycleBlockBytes     = 256ull * 1024ull * 1024ull;
+inline constexpr uint64_t kRecycleIdleReapNs        = 15ull * 1000ull * 1000ull * 1000ull;
 
 inline constexpr uint64_t default_gtt_recycle_cap(bool is_window_server) {
     return is_window_server ? kWsGttRecycleCap : kDefaultGttRecycleCap;
@@ -630,7 +631,8 @@ class PureVramRecyclePool {
 public:
     PureVramRecyclePool(NativeMemBackendOps ops,
                         uint64_t vram_cap_bytes = kDefaultVramRecycleCap,
-                        uint64_t gtt_cap_bytes = kDefaultGttRecycleCap);
+                        uint64_t gtt_cap_bytes = kDefaultGttRecycleCap,
+                        uint64_t idle_reap_ns = kRecycleIdleReapNs);
     ~PureVramRecyclePool();
 
     PureVramRecyclePool(const PureVramRecyclePool &) = delete;
@@ -679,13 +681,16 @@ private:
         uint64_t idle_since_ns = 0;
     };
 
-    void reap_idle_locked(uint64_t now_ns);
-    void evict_oldest_locked(MemDomain domain, uint64_t target_free_bytes);
+    void reap_idle_locked(uint64_t now_ns, std::vector<NativeBo> &out_victims);
+    void evict_oldest_locked(MemDomain domain,
+                             uint64_t target_free_bytes,
+                             std::vector<NativeBo> &out_victims);
     void destroy_bo(NativeBo &bo);
 
     NativeMemBackendOps ops_;
     uint64_t vram_cap_bytes_ = kDefaultVramRecycleCap;
     uint64_t gtt_cap_bytes_  = kDefaultGttRecycleCap;
+    uint64_t idle_reap_ns_   = kRecycleIdleReapNs;
 
     mutable std::mutex mu_;
     std::deque<Entry> vram_buckets_[kNumBuckets];

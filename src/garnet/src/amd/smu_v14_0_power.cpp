@@ -473,8 +473,7 @@ void idle_dpm_umq_timer_cb(OSObject *, IOTimerEventSource *sender) {
     const rdna4pwr::UmqActivity activity = gIdleDpmUmqFn();
     const bool busyBefore = gIdleDpmUmqBusy;
     gIdleDpmUmqBusy = (activity != rdna4pwr::UmqActivity::None);
-    const rdna4pwr::UmqWatchHint hint =
-        rdna4pwr::idle_dpm_umq_watch(activity, busyBefore, smu_idle_dpm_cached_gfx_activity_pct());
+    const rdna4pwr::UmqWatchHint hint = rdna4pwr::idle_dpm_umq_watch(activity, busyBefore);
     if (hint.note) smu_idle_dpm_note_activity(/*canBlock=*/false, hint.heavy);
     if (hint.compute) compute_power_note_kcq_submit(/*directCompute=*/true);
     (void)sender->setTimeoutMS(gIdleDpmUmqBusy && !busyBefore ? rdna4pwr::kIdleDpmUmqConfirmMs

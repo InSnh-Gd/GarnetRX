@@ -18,10 +18,12 @@
 #include "native/gm_native_mem.h"
 #include "native/gm_native_surface.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -2049,6 +2051,129 @@ int main() {
 
         r.shutdown();
         check(g_fault.all_balanced(), "RecyclePool: shutdown drains pool with 0 BO/VA/map leaks");
+    }
+
+    /* 25. Detached kext session token keeps ac_drm_device alive across concurrent shutdown(). */
+    {
+        g_fault.reset_scenario();
+        g_fault.fake_tl_submit_enabled = true;
+        NativeComputeRunner r;
+        check(!r.retain_kext_session(), "KextSession: null before init");
+        std::string err;
+        check(r.init(err), "KextSession: init succeeds");
+        std::shared_ptr<void> session = r.retain_kext_session();
+        const int deinit_before = g_fault.deinit_calls;
+        check(session != nullptr && g_fault.live_devs == 1,
+              "KextSession: retained session keeps ac_drm_device referenced");
+        r.shutdown();
+        check(!r.retain_kext_session() && g_fault.live_devs == 1 &&
+                  g_fault.deinit_calls == deinit_before,
+              "KextSession: shutdown defers ac_drm_device_deinitialize while session is in flight");
+        uint32_t in_word = 1u, out_word = 0u;
+        size_t out_sz = sizeof(out_word);
+        std::string kerr;
+        (void)NativeComputeRunner::call_kext_struct_detached(
+            session, 60u, &in_word, sizeof(in_word), &out_word, &out_sz, kerr);
+        check(g_fault.live_devs == 1 && g_fault.deinit_calls == deinit_before,
+              "KextSession: detached call after shutdown touches live ac_drm_device with 0 UAF");
+        session.reset();
+        check(g_fault.live_devs == 0 && g_fault.deinit_calls == deinit_before + 1 &&
+                  g_fault.all_balanced(),
+              "KextSession: dropping last session frees ac_drm_device cleanly with 0 leaks");
+    }
+
+    /* 26. PureVramRecyclePool: 15 s idle reap, >2 s survival, and unlocked free_bo destruction. */
+    {
+        using namespace gm::native;
+        static_assert(kRecycleIdleReapNs == 15ull * 1000ull * 1000ull * 1000ull,
+                      "default recycle idle reap must be 15 s");
+        struct PoolMock {
+            PureVramRecyclePool *pool = nullptr;
+            uint64_t next_va = 0x10000000ull;
+            uint32_t frees = 0u;
+            uint32_t reentrant_acquires = 0u;
+            bool in_reentrant = false;
+            bool ok = true;
+            static bool alloc_fn(void *c, uint64_t sz, uint64_t, MemDomain dom,
+                                 uint64_t vm, bool map, NativeBo *out, std::string *) {
+                auto *m = static_cast<PoolMock *>(c);
+                *out = {};
+                out->gpu_va = m->next_va;
+                m->next_va += sz + 4096ull;
+                out->size = sz;
+                out->domain = dom;
+                out->vm_flags = vm;
+                out->cpu_mapped = map;
+                out->zeroed = true;
+                return true;
+            }
+            static void free_fn(void *c, NativeBo *bo) {
+                auto *m = static_cast<PoolMock *>(c);
+                ++m->frees;
+                if (m->pool && !m->in_reentrant) {
+                    m->in_reentrant = true;
+                    (void)m->pool->stats();
+                    NativeBo probe{};
+                    bool pr = false;
+                    std::string perr;
+                    if (m->pool->acquire(4096ull, kPageBytes, MemDomain::Vram,
+                                         kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+                                         false, 9u, false, probe, &pr, perr)) {
+                        ++m->reentrant_acquires;
+                    } else {
+                        m->ok = false;
+                    }
+                    m->in_reentrant = false;
+                }
+                *bo = {};
+            }
+        };
+        const uint64_t vm = kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc;
+        PoolMock m_def{};
+        NativeMemBackendOps ops_def{};
+        ops_def.ctx = &m_def;
+        ops_def.alloc_bo = PoolMock::alloc_fn;
+        ops_def.free_bo = PoolMock::free_fn;
+        PureVramRecyclePool long_pool(ops_def, 1ull << 20, 1ull << 20);
+        NativeBo b0{}, b1{};
+        bool reused = false;
+        std::string perr;
+        check(long_pool.acquire(65536ull, kPageBytes, MemDomain::Vram, vm, false, 1u, false, b0, &reused, perr),
+              "RecyclePoolIdle: default 15s pool acquire");
+        const uint64_t va0 = b0.gpu_va;
+        long_pool.recycle(b0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+        check(long_pool.acquire(65536ull, kPageBytes, MemDomain::Vram, vm, false, 1u, false, b1, &reused, perr) &&
+                  reused && b1.gpu_va == va0 && long_pool.stats().idle_evictions == 0u,
+              "RecyclePoolIdle: entry survives >2 s under 15 s idle reap");
+        long_pool.recycle(b1);
+
+        PoolMock m_ul{};
+        NativeMemBackendOps ops_ul{};
+        ops_ul.ctx = &m_ul;
+        ops_ul.alloc_bo = PoolMock::alloc_fn;
+        ops_ul.free_bo = PoolMock::free_fn;
+        PureVramRecyclePool ul_pool(ops_ul, 65536ull, 65536ull, 50ull * 1000ull * 1000ull);
+        m_ul.pool = &ul_pool;
+        NativeBo c0{}, c1{}, c2{};
+        check(ul_pool.acquire(65536ull, kPageBytes, MemDomain::Vram, vm, false, 1u, false, c0, &reused, perr) &&
+                  ul_pool.acquire(65536ull, kPageBytes, MemDomain::Vram, vm, false, 1u, false, c1, &reused, perr),
+              "RecyclePoolUnlocked: cap-eviction setup");
+        ul_pool.recycle(c0);
+        ul_pool.recycle(c1);
+        check(ul_pool.stats().cap_evictions == 1u && m_ul.frees >= 1u &&
+                  m_ul.reentrant_acquires >= 1u && m_ul.ok,
+              "RecyclePoolUnlocked: evict_oldest_locked destroys BO with mu_ unlocked");
+        std::this_thread::sleep_for(std::chrono::milliseconds(70));
+        check(ul_pool.acquire(65536ull, kPageBytes, MemDomain::Vram, vm, false, 1u, false, c2, &reused, perr) &&
+                  !reused && ul_pool.stats().idle_evictions >= 1u && m_ul.ok,
+              "RecyclePoolUnlocked: idle reap past threshold destroys BO with mu_ unlocked");
+        ul_pool.recycle(c2);
+        const uint32_t before_flush = m_ul.frees;
+        ul_pool.flush_all();
+        check(m_ul.frees > before_flush && m_ul.ok,
+              "RecyclePoolUnlocked: flush_all destroys BO with mu_ unlocked");
+        m_ul.pool = nullptr;
     }
 
     std::printf("\n=== Native Runner Shutdown Summary: %d PASS, %d FAIL ===\n", g_pass, g_fail);

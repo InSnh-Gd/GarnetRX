@@ -594,11 +594,23 @@ public:
                                     bool *out_handle_consumed = nullptr);
     /* Release an unconsumed kernel BO handle on selector 59 error fallback paths. */
     void free_kext_bo_handle(uint32_t kms_handle);
+    /* Retain an opaque device/kext session reference (caller holds runnerMutex) so
+     * thread-safe selector-60 IOConnectCallMethod calls can run outside runnerMutex
+     * without racing runner shutdown or device teardown. */
+    std::shared_ptr<void> retain_kext_session() const;
+    static bool call_kext_struct_detached(const std::shared_ptr<void> &session,
+                                          uint32_t selector,
+                                          const void *in_buf, size_t in_size,
+                                          void *out_buf, size_t *io_out_size,
+                                          std::string &out_error);
     /* Direct Darwin GarnetNativeClient struct call (selectors 59/60 ioaccel_res). */
     bool call_kext_struct(uint32_t selector,
                           const void *in_buf, size_t in_size,
                           void *out_buf, size_t *io_out_size,
-                          std::string &out_error);
+                          std::string &out_error) {
+        return call_kext_struct_detached(retain_kext_session(), selector,
+                                         in_buf, in_size, out_buf, io_out_size, out_error);
+    }
     /* Query global kernel free VRAM (rdna4n_info.vram_free_bytes via RDNA4N_SEL_QUERYINFO). */
     bool query_kernel_vram_free_bytes(uint64_t &out_free_bytes, std::string &out_error) {
         out_free_bytes = 0ull;
