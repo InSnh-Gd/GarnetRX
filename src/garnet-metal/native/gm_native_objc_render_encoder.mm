@@ -1045,6 +1045,10 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             5, @"useResource requires a compatible device resource")];
         return;
     }
+    if (_pools) {
+        if ((usage & MTLResourceUsageWrite) != 0u) _pools->usesResourceWrites = true;
+        if ([resource isKindOfClass:[GarnetNativeTexture class]]) _pools->usesUndeclaredTextures = true;
+    }
     if ([resource isKindOfClass:[GarnetNativeBuffer class]] && _pools) {
         gm::native::render_detail::record_used_buffer(
             *_pools, (GarnetNativeBuffer *)resource, (usage & MTLResourceUsageWrite) != 0u);

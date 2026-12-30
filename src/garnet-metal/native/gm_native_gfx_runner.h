@@ -222,6 +222,7 @@ struct NativeGfxSubpassSpec {
      * sampled views or aliases that may match an earlier subpass write. */
     std::vector<uint64_t> hazard_write_keys;
     std::vector<uint64_t> hazard_read_keys;
+    bool reads_undeclared = false; /* may read any earlier target, e.g. through an argument buffer */
 
     std::vector<NativeGfxDrawCall> draws;
 };

@@ -170,6 +170,8 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
 
     std::vector<std::pair<GarnetNativeTexture *, bool>> usedIoSurfaceTextures;
     std::vector<std::pair<GarnetNativeBuffer *, bool>> usedBuffers;
+    bool usesUndeclaredTextures = false; /* useHeap:, or useResource: of a plain texture */
+    bool usesResourceWrites = false;     /* useResource: with write access */
 
     void clear_keep_capacity() {
         touchedBytes = std::max(touchedBytes, draws.size() * (sizeof(RecordedDraw) + sizeof(gm::native::NativeGfxDrawCall)));
@@ -182,6 +184,7 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         scratchMainDraws.clear();
         usedIoSurfaceTextures.clear();
         usedBuffers.clear();
+        usesUndeclaredTextures = usesResourceWrites = false;
         for (auto &sp : batchSpec.subpasses) {
             sp.draws.clear();
             sp.color_targets.clear();
@@ -215,6 +218,7 @@ struct RenderPassCoalesceMeta {
     bool hasPerPassTimestamps = false;
     bool hasOcclusionQueries = false;
     bool hasSparseIcb = false;
+    bool hasShaderWrites = false;     /* memory writes no attachment hazard covers */
     bool writesIoAccelVram = false;
     uint32_t drawCount = 0u;
     uint32_t subpassCountEstimate = 1u;
@@ -226,10 +230,10 @@ struct RenderPassCoalesceMeta {
     bool can_coalesce() const;
     bool has_io_surface_read(uint64_t aliasKey) const;
     bool has_io_surface_write(uint64_t aliasKey) const;
-    bool has_raw_or_waw_hazard_with(const RenderPassCoalesceMeta &next) const;
-    /* True when the two passes touch different wrappers of the same IOSurface
-     * plane (cross-wrapper RAW/WAR/WAW alias hazard must break coalescing). */
-    bool has_cross_wrapper_alias_hazard_with(const RenderPassCoalesceMeta &next) const;
+    std::vector<gm::native::RenderPassHazardRef> writeRefs, readRefs;
+    bool must_split_before(const RenderPassCoalesceMeta &next) const {
+        return gm::native::render_passes_need_split(writeRefs, readRefs, next.writeRefs, next.readRefs);
+    }
 };
 
 /* Encoder state needed after the Objective-C encoder has ended. */

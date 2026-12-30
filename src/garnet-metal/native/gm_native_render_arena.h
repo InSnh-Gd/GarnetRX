@@ -254,6 +254,40 @@ private:
 };
 
 /* -------------------------------------------------------------------------
+ * One texture a render pass writes or reads, for the decision whether the next pass
+ * may join the same submission.
+ * ------------------------------------------------------------------------- */
+struct RenderPassHazardRef {
+    const void *root = nullptr;
+    uint64_t surface_key = 0ull;  /* IOSurface and plane, 0 for none */
+    bool plain_private = false;   /* the runner orders repeated writes inside one IB */
+};
+
+/* True when `next` must not join a submission that contains `prev`: both write the same shared
+ * surface or depth memory, or they reach one IOSurface through different textures. A read of the
+ * exact texture written before stays in the submission behind a barrier. */
+inline bool render_passes_need_split(const std::vector<RenderPassHazardRef> &prev_writes,
+                                     const std::vector<RenderPassHazardRef> &prev_reads,
+                                     const std::vector<RenderPassHazardRef> &next_writes,
+                                     const std::vector<RenderPassHazardRef> &next_reads) {
+    for (const auto &w : prev_writes) {
+        for (const auto &n : next_writes) {
+            if (w.root == n.root && !w.plain_private) return true;
+            if (w.surface_key != 0ull && w.surface_key == n.surface_key) return true;
+        }
+        if (w.surface_key == 0ull) continue;
+        for (const auto &r : next_reads)
+            if (w.surface_key == r.surface_key && w.root != r.root) return true;
+    }
+    for (const auto &n : next_writes) {
+        if (n.surface_key == 0ull) continue;
+        for (const auto &r : prev_reads)
+            if (n.surface_key == r.surface_key && n.root != r.root) return true;
+    }
+    return false;
+}
+
+/* -------------------------------------------------------------------------
  * StageTableReuseCache: per-stage VA memoization keyed by (pipeline, version, amp_id).
  * ------------------------------------------------------------------------- */
 /* Draw state written into a stage table besides its bindings. */

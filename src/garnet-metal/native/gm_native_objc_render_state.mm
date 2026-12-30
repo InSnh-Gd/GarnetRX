@@ -338,6 +338,7 @@ GM_SAMPLER_LOD(Tile)
         [self gmFail:@"useHeap requires a heap of this device"];
         return;
     }
+    if (_pools) _pools->usesUndeclaredTextures = true;
     [_cmdBuf gmRetainInFlight:heap];
     if ([heap isKindOfClass:GarnetNativeHeap.class])
         [_cmdBuf gmRetainInFlight:[static_cast<GarnetNativeHeap *>(heap) gmBeginUse]];

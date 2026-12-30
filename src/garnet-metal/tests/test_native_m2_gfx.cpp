@@ -2088,6 +2088,7 @@ static int test_smart_gfx12_pass_barriers_and_scopes(void) {
         sp0.has_depth_target = false;
         sp0.draws = spec.draws;
         NativeGfxSubpassSpec sp1 = sp0;
+        sp1.color_targets[0].slice_max = 1u; /* identical targets need no barrier */
         spec.draws.clear();
         spec.subpasses.push_back(sp0);
         spec.subpasses.push_back(sp1);
@@ -2354,11 +2355,46 @@ static int test_multisubpass_coalesced_pws_barriers(void) {
         CHECK(res.oracle.pws_cache_flush_ts_pkts == 0u);
     }
 
-    /* Same color target WAW: one PWS CB_DATA_TS barrier, preamble/EOP still single. */
+    auto l0_barriers = [&](std::initializer_list<NativeGfxSubpassSpec> list) {
+        NativeGfxRenderPassSpec spec;
+        spec.subpasses = list;
+        NativeGfxSubmitResult res;
+        return run_spec(spec, res) ? static_cast<int>(res.oracle.acquire_l0_pkts) : -1;
+    };
+    auto pass = [&](uint64_t write, uint64_t read) {
+        NativeGfxSubpassSpec sp = make_subpass(write, 0ull);
+        if (read != 0ull) sp.hazard_read_keys.push_back(read);
+        return sp;
+    };
+    const uint64_t A = 0x10000000ull, B = 0x20000000ull, C = 0x30000000ull;
+    /* The color block orders draws on identical targets, like a clear in front of its pass. */
+    CHECK(l0_barriers({pass(A, 0), pass(A, 0)}) == 0);
+    /* The same memory with another slice or format is not covered by that. */
+    {
+        NativeGfxSubpassSpec slice = pass(A, 0);
+        slice.color_targets[0].slice_max = 1u;
+        CHECK(l0_barriers({pass(A, 0), slice}) == 1);
+    }
+    /* Blur chain A -> B -> A -> B: one barrier per step, none left over. */
+    CHECK(l0_barriers({pass(A, 0), pass(B, A), pass(A, B), pass(B, A)}) == 3);
+    /* Write after read only: A must not be overwritten while the pass before still samples it. */
+    CHECK(l0_barriers({pass(B, A), pass(A, C)}) == 1);
+    /* One barrier settles all earlier writes. */
+    CHECK(l0_barriers({pass(A, 0), pass(B, 0), pass(C, A), pass(C, B)}) == 1);
+    /* Reads through an argument buffer may hit any earlier target. */
+    {
+        NativeGfxSubpassSpec undeclared = pass(B, 0);
+        undeclared.reads_undeclared = true;
+        CHECK(l0_barriers({pass(A, 0), undeclared}) == 1);
+        CHECK(l0_barriers({undeclared, pass(A, 0)}) == 1);
+    }
+
+    /* Color WAW through another mip: one PWS CB_DATA_TS barrier, preamble/EOP still single. */
     {
         NativeGfxRenderPassSpec spec;
         spec.subpasses.push_back(make_subpass(0x10000000ull, 0ull));
         spec.subpasses.push_back(make_subpass(0x10000000ull, 0ull));
+        spec.subpasses[0].color_targets[0].slice_max = 1u;
         NativeGfxSubmitResult res;
         CHECK(run_spec(spec, res));
         CHECK(res.oracle.pws_bop_ts_pkts == 1u);
@@ -2427,6 +2463,7 @@ static int test_multisubpass_coalesced_pws_barriers(void) {
         NativeGfxRenderPassSpec spec;
         spec.subpasses.push_back(make_subpass(0x10000000ull, 0x30000000ull));
         spec.subpasses.push_back(make_subpass(0x10000000ull, 0x30000000ull));
+        spec.subpasses[1].color_targets[0].slice_max = 1u;
         NativeGfxSubmitResult res;
         CHECK(run_spec(spec, res));
         CHECK(res.oracle.pws_bop_ts_pkts == 1u);

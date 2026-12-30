@@ -1811,6 +1811,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (sid == 0u) return 0ull;
     return (static_cast<uint64_t>(sid) << 16) | (static_cast<uint64_t>(root->_iosurfacePlane) & 0xFFFFull);
 }
+- (BOOL)gmIsPlainPrivateColor {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    const bool depthStencil = root.pixelFormat >= MTLPixelFormatDepth16Unorm && root.pixelFormat <= MTLPixelFormatX24_Stencil8;
+    return !root->_hasIoSurface && !root->_parentBuffer && !root->_isRepitchedShadow && !depthStencil &&
+           root.storageMode == MTLStorageModePrivate;
+}
 - (BOOL)gmIsRepitchedShadow {
     GarnetNativeTexture *root = [self gmRootTexture];
     return root->_isRepitchedShadow;

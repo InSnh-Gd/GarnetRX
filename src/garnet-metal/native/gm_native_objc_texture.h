@@ -208,6 +208,8 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmIsRepitchedShadow;
+/* Private color memory that only this device's GPU queues can see. */
+- (BOOL)gmIsPlainPrivateColor;
 - (void)gmSyncFromParentBuffer;
 - (void)gmBeginRepitchWrite:(BOOL)overwrite;
 - (void)gmAbandonRepitchWrite;

@@ -1342,7 +1342,59 @@ static void test_async_render_pipeline_and_cross_engine_order() {
     std::free(cpu0);
     std::free(cpu1);
 
-    /* 5d2. Bounded AsyncRenderArenaLeasePool cap (kMaxIdleLeases=16) + multi-chunk trim + 64 KiB chunk. */
+    /* 5d1. Stage tables: a slot reports what its last table wrote, and everything once other data
+     * has covered it. */
+    {
+        std::vector<uint64_t> store;
+        RenderArenaOps ops{};
+        ops.ctx = &store;
+        ops.alloc_chunk = [](void *ctx, uint64_t bytes, uint64_t, RenderArenaChunk &out) {
+            auto &v = *static_cast<std::vector<uint64_t> *>(ctx);
+            if (!v.empty()) return false;
+            v.resize(bytes / 8u);
+            out.cpu = v.data();
+            out.gpu_va = 0x100000ull;
+            out.capacity = bytes;
+            return true;
+        };
+        RenderStageArena arena;
+        void *cpu = nullptr, *cpu2 = nullptr;
+        uint64_t va = 0ull, va2 = 0ull;
+        uint32_t *dirty = nullptr;
+        CHECK(arena.alloc_table(ops, cpu, va, dirty) && *dirty == UINT32_MAX,
+              "StageTable: fresh memory counts as dirty");
+        *dirty = 1u;
+        CHECK(arena.alloc_table(ops, cpu2, va2, dirty) && va2 + 8192u == va,
+              "StageTable: tables grow down at a fixed stride");
+        *dirty = 0u;
+        arena.reset_cursor();
+        CHECK(arena.alloc_table(ops, cpu2, va2, dirty) && va2 == va && cpu2 == cpu && *dirty == 1u,
+              "StageTable: reuse returns the mask of the previous table");
+        CHECK(!arena.alloc(64u * 1024u - 8192u + 1u, 256u, ops, cpu2, va2),
+              "StageTable: other data cannot grow into a live table");
+        arena.reset_cursor();
+        CHECK(arena.alloc(64u * 1024u, 256u, ops, cpu2, va2), "StageTable: whole chunk for other data");
+        arena.reset_cursor();
+        CHECK(arena.alloc_table(ops, cpu2, va2, dirty) && *dirty == UINT32_MAX,
+              "StageTable: covered slots count as dirty again");
+    }
+
+    /* 5d1b. When a render pass may join the submission of the passes before it. */
+    {
+        int t[4];
+        using R = std::vector<RenderPassHazardRef>;
+        const R plainA{{&t[0], 0ull, true}}, depth{{&t[1], 0ull, false}}, surf{{&t[2], 7ull, false}},
+            surfOther{{&t[3], 7ull, false}}, none;
+        CHECK(!render_passes_need_split(plainA, none, plainA, none), "PassSplit: private color chain joins");
+        CHECK(render_passes_need_split(depth, none, depth, none), "PassSplit: depth rewrite splits");
+        CHECK(render_passes_need_split(surf, none, surf, none), "PassSplit: surface rewrite splits");
+        CHECK(!render_passes_need_split(surf, none, plainA, surf), "PassSplit: reading the written texture joins");
+        CHECK(render_passes_need_split(surf, none, plainA, surfOther), "PassSplit: read through an alias splits");
+        CHECK(render_passes_need_split(plainA, surfOther, surf, none), "PassSplit: write after alias read splits");
+        CHECK(!render_passes_need_split(plainA, depth, surf, plainA), "PassSplit: disjoint passes join");
+    }
+
+    /* 5d2. Bounded AsyncRenderArenaLeasePool cap (kMaxIdleLeases) + multi-chunk trim + 64 KiB chunk. */
     CHECK(RenderStageArena::kDefaultChunkBytes == 64ull * 1024ull,
           "RenderStageArena: default chunk size is 64 KiB");
     {

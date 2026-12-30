@@ -272,6 +272,29 @@ struct SubpassView {
     const std::vector<NativeGfxDrawCall> *draws = nullptr;
 };
 
+/* True when both lists describe exactly the same surfaces, mips, slices and formats. */
+static bool same_color_targets(const std::vector<gm_native_gfx_color_target_t> &a,
+                               const std::vector<gm_native_gfx_color_target_t> &b) {
+    for (size_t i = 0u; i < std::max(a.size(), b.size()); ++i) {
+        const bool ea = i < a.size() && a[i].enabled;
+        const bool eb = i < b.size() && b[i].enabled;
+        if (ea != eb) return false;
+        if (!ea) continue;
+        const auto &x = a[i];
+        const auto &y = b[i];
+        if (x.gpu_va != y.gpu_va || x.format != y.format || x.width != y.width || x.height != y.height ||
+            x.linear_pitch_pixels != y.linear_pitch_pixels || x.depth != y.depth ||
+            x.resource_type != y.resource_type || x.mip_level != y.mip_level || x.max_mip != y.max_mip ||
+            x.slice_start != y.slice_start || x.slice_max != y.slice_max ||
+            x.sample_count != y.sample_count || x.swizzle_mode != y.swizzle_mode ||
+            x.tile_swizzle != y.tile_swizzle || x.dcc_enable != y.dcc_enable ||
+            x.has_dcc_max_compressed_block_size != y.has_dcc_max_compressed_block_size ||
+            x.dcc_max_compressed_block_size != y.dcc_max_compressed_block_size)
+            return false;
+    }
+    return true;
+}
+
 static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
                                gm_native_hazard_tracker_t &hazard,
                                gm_native_gfx_ib_chain_t &chain,
@@ -1069,6 +1092,10 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         std::vector<uint64_t> written_cb;
         std::vector<uint64_t> written_db;
         std::vector<uint64_t> written_generic;
+        std::vector<uint64_t> read_keys; /* since the last barrier, for write-after-read */
+        bool any_undeclared_read = false;
+        const std::vector<gm_native_gfx_color_target_t> *cb_order_targets = nullptr;
+        std::vector<uint64_t> cb_order_generic;
         bool any_cb_written = false;
         bool any_db_written = false;
         for (size_t sp_idx = 0u; sp_idx < spec.subpasses.size(); ++sp_idx) {
@@ -1097,11 +1124,25 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
             bool emit_barrier = false;
             bool flush_cb = false;
             bool flush_db = false;
+            /* The color block keeps the order of draws that write the same surface with the same
+             * state, so continuing on the targets of the previous subpass needs no barrier. */
+            const bool same_targets =
+                sp_idx > 0u && cb_order_targets && !sp.reads_undeclared &&
+                same_color_targets(*cb_order_targets, sp.color_targets) &&
+                cb_order_generic == cur_generic_writes;
             if (sp_idx > 0u) {
                 bool hazard_cb = false;
                 bool hazard_db = false;
+                bool hazard_war = any_undeclared_read && (!cur_cb_writes.empty() || !cur_db_writes.empty());
+                for (uint64_t key : cur_cb_writes) if (contains(read_keys, key)) hazard_war = true;
+                for (uint64_t key : cur_db_writes) if (contains(read_keys, key)) hazard_war = true;
+                for (uint64_t key : cur_generic_writes) if (contains(read_keys, key)) hazard_war = true;
+                if (sp.reads_undeclared) {
+                    hazard_cb = any_cb_written;
+                    hazard_db = any_db_written;
+                }
                 for (uint64_t key : cur_cb_writes)
-                    if (contains(written_cb, key)) hazard_cb = true;
+                    if (!same_targets && contains(written_cb, key)) hazard_cb = true;
                 for (uint64_t key : cur_db_writes)
                     if (contains(written_db, key)) hazard_db = true;
                 for (uint64_t key : cur_reads) {
@@ -1114,7 +1155,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                            contains(written_db, key);
                 };
                 for (uint64_t key : cur_generic_writes) {
-                    if (any_generic_match(key)) {
+                    if ((!same_targets || !cur_db_writes.empty()) && any_generic_match(key)) {
                         hazard_cb = hazard_cb || any_cb_written;
                         hazard_db = hazard_db || any_db_written;
                     }
@@ -1126,7 +1167,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                     }
                 }
                 for (uint64_t key : written_generic) {
-                    if (contains(cur_cb_writes, key))
+                    if (!same_targets && contains(cur_cb_writes, key))
                         hazard_cb = hazard_cb || any_cb_written;
                     if (contains(cur_db_writes, key))
                         hazard_db = hazard_db || any_db_written;
@@ -1141,6 +1182,11 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                 }
                 flush_cb = hazard_cb && any_cb_written;
                 flush_db = hazard_db && any_db_written;
+                if (hazard_war && !flush_cb && !flush_db) {
+                    /* Only the earlier texture reads must finish; the event waits for them. */
+                    flush_cb = any_cb_written || !any_db_written;
+                    flush_db = !flush_cb;
+                }
                 emit_barrier = flush_cb || flush_db;
                 if (sp.emit_pre_barrier_cb_db_to_tc && !emit_barrier) {
                     flush_cb = true;
@@ -1176,6 +1222,18 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
                                     out_result.error)) {
                 return false;
             }
+            if (emit_barrier) {
+                /* Everything before the barrier has finished and the flushed block is clean. */
+                read_keys.clear();
+                any_undeclared_read = false;
+                if (flush_cb) { written_cb.clear(); any_cb_written = false; }
+                if (flush_db) { written_db.clear(); any_db_written = false; }
+                if (!any_cb_written && !any_db_written) written_generic.clear();
+            }
+            for (uint64_t key : cur_reads) push_unique(read_keys, key);
+            any_undeclared_read = any_undeclared_read || sp.reads_undeclared;
+            cb_order_targets = sp_has_cb ? &sp.color_targets : nullptr;
+            cb_order_generic = cur_generic_writes;
             for (uint64_t key : cur_cb_writes) push_unique(written_cb, key);
             for (uint64_t key : cur_db_writes) push_unique(written_db, key);
             for (uint64_t key : cur_generic_writes)
@@ -1281,6 +1339,11 @@ struct NativeGfxRunner::Impl {
     NativeCodeHeap code_heap;
     NativeSurfaceContext surface_ctx;
     NativeTimelineBackendOps timeline_ops = {};
+    /* Signalled by submits that wait but have nothing to signal, so that a submit the kernel
+     * defers can still be confirmed. */
+    NativeTimelineEvent wait_only_signal;
+    uint64_t wait_only_value = 0ull;
+    bool last_submit_used_umq = false;
     NativeInFlightRing ib_ring{kGfxIbRingSlots};
     DualTagRetiredSeq retired_gfx;
     DualTagRetiredSeq retired_comp;
@@ -1339,11 +1402,6 @@ bool NativeGfxRunner::init([[maybe_unused]] uint64_t border_color_va, std::strin
 
     if (!gm_native_gfx_derive_ge_rings(&gpu_profile_, &ge_rings_)) {
         out_error = "gm_native_gfx_derive_ge_rings failed";
-    /* Signalled by submits that wait but have nothing to signal, so that a submit the kernel
-     * defers can still be confirmed. */
-    NativeTimelineEvent wait_only_signal;
-    uint64_t wait_only_value = 0ull;
-    bool last_submit_used_umq = false;
         shutdown();
         return false;
     }
@@ -1493,6 +1551,7 @@ void NativeGfxRunner::shutdown() {
     }
 #endif
     if (impl_) {
+        impl_->wait_only_signal.destroy();
         impl_->timeline_ops = {};
         impl_->ib_ring.reset(kGfxIbRingSlots);
         impl_->retired_gfx.reset();
@@ -1551,7 +1610,6 @@ void NativeGfxRunner::shutdown() {
     ib_chunks_.clear();
     task_ring_bo_ = {};
     task_ring_layout_ = {};
-        impl_->wait_only_signal.destroy();
     tess_ring_bo_ = {};
     tess_ring_layout_ = {};
     scratch_bo_ = {};

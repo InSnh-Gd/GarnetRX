@@ -1095,6 +1095,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                 pushHazardRead(msp.hazard_read_keys, used.first);
             }
         }
+        msp.reads_undeclared = pools.usesUndeclaredTextures;
         for (const auto &rd : draws) {
             for (const auto *rng :
                  {&rd.vsTextures, &rd.fsTextures, &rd.objTextures}) {
@@ -1901,82 +1902,10 @@ bool RenderPassCoalesceMeta::has_io_surface_write(uint64_t aliasKey) const {
                writtenIoSurfaceKeys.end();
 }
 
-bool RenderPassCoalesceMeta::has_raw_or_waw_hazard_with(
-    const RenderPassCoalesceMeta &next) const {
-    auto rootOf = [](GarnetNativeTexture *texture) -> GarnetNativeTexture * {
-        return texture ? ([texture gmRootTexture] ?: texture) : nil;
-    };
-    /* WAW on the same texture or IOSurface plane is always a hazard. */
-    for (GarnetNativeTexture *tex : writtenTextures) {
-        GarnetNativeTexture *root = rootOf(tex);
-        for (GarnetNativeTexture *nextTex : next.writtenTextures) {
-            GarnetNativeTexture *nextRoot = rootOf(nextTex);
-            if (root && nextRoot && root == nextRoot) return true;
-        }
-    }
-    for (uint64_t key : writtenIoSurfaceKeys) {
-        if (next.has_io_surface_write(key)) return true;
-    }
-
-    /* A read through a different view of the same IOSurface is a RAW alias hazard.
-     * Reading the exact texture written by the prior pass stays in the same GFX
-     * submission and uses the group's write reservation without another pageon. */
-    for (GarnetNativeTexture *tex : writtenTextures) {
-        GarnetNativeTexture *root = rootOf(tex);
-        const uint64_t key = root ? [root gmIoSurfaceAliasKey] : 0ull;
-        if (key == 0ull) continue;
-        for (GarnetNativeTexture *nextTex : next.readTextures) {
-            GarnetNativeTexture *nextRoot = rootOf(nextTex);
-            if (nextRoot && nextRoot != root &&
-                [nextRoot gmIoSurfaceAliasKey] == key) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 bool RenderPassCoalesceMeta::can_coalesce() const {
     return !hasTaskDraws && !hasPatchPrepasses && !hasSeparateResolves &&
            !hasMidPassFences && !hasFenceBoundary && !hasPerPassTimestamps &&
-           !hasOcclusionQueries && !hasSparseIcb;
-}
-
-bool RenderPassCoalesceMeta::has_cross_wrapper_alias_hazard_with(
-    const RenderPassCoalesceMeta &next) const {
-    auto rootOf = [](GarnetNativeTexture *texture) -> GarnetNativeTexture * {
-        return texture ? ([texture gmRootTexture] ?: texture) : nil;
-    };
-    auto aliasOf = [&](GarnetNativeTexture *texture) -> uint64_t {
-        GarnetNativeTexture *root = rootOf(texture);
-        return root ? [root gmIoSurfaceAliasKey] : 0ull;
-    };
-    auto hasCrossWrapper = [&](const std::vector<GarnetNativeTexture *> &writers,
-                               const std::vector<GarnetNativeTexture *> &others) -> bool {
-        for (GarnetNativeTexture *tex : writers) {
-            GarnetNativeTexture *root = rootOf(tex);
-            const uint64_t key = aliasOf(tex);
-            if (!root || key == 0ull) continue;
-            for (GarnetNativeTexture *other : others) {
-                GarnetNativeTexture *otherRoot = rootOf(other);
-                if (otherRoot && otherRoot != root && aliasOf(other) == key) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-    /* Cross-wrapper WAW and RAW: this pass writes an IOSurface plane that the next
-     * pass writes or reads through a different wrapper texture. */
-    if (hasCrossWrapper(writtenTextures, next.writtenTextures) ||
-        hasCrossWrapper(writtenTextures, next.readTextures)) {
-        return true;
-    }
-    /* Cross-wrapper WAR: this pass reads a plane that the next pass writes. */
-    if (hasCrossWrapper(next.writtenTextures, readTextures)) {
-        return true;
-    }
-    return false;
+           !hasOcclusionQueries && !hasSparseIcb && !hasShaderWrites;
 }
 
 RenderPassCoalesceBlock &RenderPassCoalesceGroup::add_block(
@@ -2645,6 +2574,10 @@ NSError *begin_render_occlusion(
         const auto &draws = enc->pools->draws;
         for (const auto &rd : draws) {
             if (rd.call.has_task_shader) meta.hasTaskDraws = true;
+            if ((rd.pipeline && [rd.pipeline gmGfxPipelineState].ps_writes_memory) ||
+                (rd.meshPipeline && [rd.meshPipeline gmGfxPipelineState].ps_writes_memory)) {
+                meta.hasShaderWrites = true;
+            }
             if (rd.call.kind == gm::native::NativeGfxDrawKind::Barrier) {
                 meta.hasMidPassFences = true;
             }
@@ -2675,6 +2608,7 @@ NSError *begin_render_occlusion(
                 }
             }
         }
+        meta.hasShaderWrites = meta.hasShaderWrites || enc->pools->usesResourceWrites;
         for (const auto &used : enc->pools->usedIoSurfaceTextures) {
             GarnetNativeTexture *tex = used.first;
             if (!tex) continue;
@@ -2731,6 +2665,16 @@ NSError *begin_render_occlusion(
         push_unique_key(meta.writtenIoSurfaceKeys,
                         [enc->stencilResolve.texture gmIoSurfaceAliasKey]);
     }
+    auto hazardRefs = [](const std::vector<GarnetNativeTexture *> &textures,
+                         std::vector<gm::native::RenderPassHazardRef> &out) {
+        out.reserve(textures.size());
+        for (GarnetNativeTexture *root : textures) {
+            out.push_back({(__bridge const void *)root, [root gmIoSurfaceAliasKey],
+                           [root gmIsPlainPrivateColor] == YES});
+        }
+    };
+    hazardRefs(meta.writtenTextures, meta.writeRefs);
+    hazardRefs(meta.readTextures, meta.readRefs);
     const bool mayDepthClear =
         enc->depthTex != nil && enc->depthLoad == MTLLoadActionClear;
     const bool mayStencilClear =

@@ -37,6 +37,9 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Migrated unexposed `>= 64 KiB` `MTLStorageModeShared` VRAM readback destinations (from Private/Managed/Texture blits) to `HOST_CACHED` GTT before their CPU pointer or GPU address is ever exposed (`GARNET_SHARED_READBACK_GTT=0` disables).
 - Fixed the CPU reading old data from a Managed buffer when another command queue had committed a synchronize that was still waiting for an event.
 - Window animations use less CPU: WindowServer no longer allocates and frees several megabytes for each render pass once a frame has more than 32 of them.
+- Window animations send about a third as many GPU submissions: WindowServer now joins render passes that draw into the same private texture again.
+- WindowServer reuses the memory of its compressed layer textures instead of allocating it in the kernel in every animation frame.
+- Fixed render passes that write memory from a pixel shader, or read textures through a heap or argument buffer, possibly running before the pass they depend on had finished.
 - `garnetctl telemetry` reports video memory again instead of 0.
 - `garnet-shader-prewarm` now works when the installer runs it as root, and writes its cache.
 - Split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD macOS x86_64 CPUs and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.
