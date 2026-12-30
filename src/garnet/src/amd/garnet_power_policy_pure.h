@@ -101,7 +101,7 @@ constexpr uint64_t kIdleDpmTimeoutNs          = 4000ULL * 1000ULL * 1000ULL; // 
 constexpr uint32_t kIdleDpmLowMaxMhz          = 600u; // Low soft GFXCLK max (low idle power without high-Hz wake stalls)
 constexpr uint32_t kIdleDpmBoostSubmits       = 4u;   // >= 4 submits / 250 ms fallback when SMU activity is unknown
 constexpr uint32_t kIdleDpmKeepAutoSubmits    = 3u;   // >= 3 submits / 250 ms fallback when SMU activity is unknown
-constexpr uint32_t kIdleDpmWsAnimSubmits      = 24u;  // >= 24 WindowServer submits / 250 ms (~>=50 Hz UI anim; above 30 FPS idle)
+constexpr uint32_t kIdleDpmWsAnimSubmits      = 18u;  // >= 18 WindowServer submits / 250 ms (catches 60 Hz UI anim; above 30 FPS idle)
 constexpr uint32_t kIdleDpmBusyProbeMs        = 50u;  // quick probe after a light submit while Low
 constexpr uint32_t kIdleDpmWindowRemainMs     = 200u; // remaining 250 ms rate window after 50 ms probe
 constexpr uint32_t kIdleDpmUmqWatchMs         = 16u;  // user-queue check while Low; a doorbell write never enters the kernel
@@ -144,16 +144,16 @@ enum class UmqActivity : uint8_t { None = 0, Gfx = 1, Compute = 2 };
 
 struct UmqWatchHint {
 	bool note;    // report a submit to the governor
-	bool heavy;   // same weight as the matching kernel submit
+	bool heavy;   // boost Low -> Auto directly without waiting on the Low probe
 	bool compute; // also report it to the compute workload profile
 };
 
-// What the user-queue check reports while Low: the same hints a kernel submit of that type gives.
-// Work that is gone at the second check was too short to need the full clock, so it reports nothing.
-constexpr UmqWatchHint idle_dpm_umq_watch(UmqActivity activity, bool busyBefore, uint32_t gfxActivityPct) {
+// What the user-queue check reports while Low: work still active on two checks in a row
+// (8 ms apart) is confirmed sustained non-WS work and lifts Low directly instead of
+// gating on the stale idle SMU activity cache. Work gone by the second check reports nothing.
+constexpr UmqWatchHint idle_dpm_umq_watch(UmqActivity activity, bool busyBefore) {
 	if (activity == UmqActivity::None || !busyBefore) return { false, false, false };
-	const bool compute = (activity == UmqActivity::Compute);
-	return { true, idle_dpm_submit_heavy(compute ? 1u : 0u, /*wsSession=*/false, gfxActivityPct), compute };
+	return { true, true, activity == UmqActivity::Compute };
 }
 
 enum class IdleDpmAction : uint8_t {

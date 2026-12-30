@@ -645,28 +645,28 @@ int main() {
 		expect(!idle_dpm_activity_cache_fresh(tBurst, tProbe, kIdleDpmProbeActRefreshNs, tBurst),
 		       "50 ms-old sample exceeds 40 ms Low-probe refresh bound");
 
-		// High-refresh WindowServer interactive UI animations (>= 24 WS submits / 250 ms)
+		// High-refresh WindowServer interactive UI animations (>= 18 WS submits / 250 ms)
 		// hold Auto and boost out of Low even when SMU AverageGfxActivity <= 15%, while
 		// static desktop and 30 FPS idle (~15 WS submits / 250 ms) still settle into Low.
-		static_assert(kIdleDpmWsAnimSubmits == 24u,
-		              "interactive WindowServer animation threshold is 24 submits / 250 ms");
+		static_assert(kIdleDpmWsAnimSubmits == 18u,
+		              "interactive WindowServer animation threshold is 18 submits / 250 ms");
 		expect(!idle_dpm_light_burst_boost(/*lightSubmits=*/30u, /*wsSubmits=*/15u, /*cachedAct=*/2u),
 		       "30 FPS idle (15 WS submits/250ms, 2% act) stays on Low probe");
-		expect(!idle_dpm_light_burst_boost(/*lightSubmits=*/23u, /*wsSubmits=*/23u, /*cachedAct=*/15u),
-		       "23 WS submits/250ms at 15% act stays below animation boost threshold");
-		expect(idle_dpm_light_burst_boost(/*lightSubmits=*/24u, /*wsSubmits=*/24u, /*cachedAct=*/2u),
-		       "24 WS submits/250ms immediately boosts Low -> Auto despite 2% cached activity");
+		expect(!idle_dpm_light_burst_boost(/*lightSubmits=*/17u, /*wsSubmits=*/17u, /*cachedAct=*/15u),
+		       "17 WS submits/250ms at 15% act stays below animation boost threshold");
+		expect(idle_dpm_light_burst_boost(/*lightSubmits=*/18u, /*wsSubmits=*/18u, /*cachedAct=*/2u),
+		       "18 WS submits/250ms immediately boosts Low -> Auto despite 2% cached activity");
 		expect(idle_dpm_light_burst_boost(/*lightSubmits=*/4u, /*wsSubmits=*/2u, kIdleDpmUnknownActivityPct),
 		       "unknown SMU activity preserves 4-submit fallback boost");
 
 		IdleDpmGovernor uiGov {};
 		uiGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
 		           kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
-		// Sustained 60-160 Hz UI animation (24..80 WS submits / 250 ms) at 8-15% SMU activity
+		// Sustained 60-160 Hz UI animation (18..80 WS submits / 250 ms) at 8-15% SMU activity
 		// must NEVER drop Auto -> Low mid-animation.
 		for (uint64_t step = 1u; step <= 24u; ++step) {
 			const uint64_t now = (1000ULL + step * 250ULL) * kMs;
-			const uint32_t wsSub = (step & 1u) ? 24u : 80u;
+			const uint32_t wsSub = (step & 1u) ? 18u : 80u;
 			const uint32_t actPct = (step & 1u) ? 8u : 15u;
 			expect(uiGov.on_tick(now, /*hwBusy=*/false, /*sampledSubmits=*/wsSub,
 			                     actPct, /*computeBusy=*/false, /*wsSubmits=*/wsSub) == IdleDpmAction::None,
@@ -688,7 +688,7 @@ int main() {
 		expect(uiGov.is_low(), "uiGov committed Low after 30 FPS idle");
 
 		// While Low, 30 FPS idle (15 WS submits) stays Low across probes, while a high-Hz UI
-		// animation burst (>= 24 WS submits) boosts immediately even at 6% SMU activity.
+		// animation burst (>= 18 WS submits) boosts immediately even at 6% SMU activity.
 		expect(uiGov.on_low_probe(tAnimEnd + 4050ULL * kMs, true, 12u, &probeMs, &probeReset,
 		                          6u, false, /*wsSubmits=*/8u) == IdleDpmAction::None &&
 		       probeMs == kIdleDpmWindowRemainMs && !probeReset && uiGov.is_low(),
@@ -697,10 +697,10 @@ int main() {
 		                          15u, false, /*wsSubmits=*/15u) == IdleDpmAction::None &&
 		       probeMs == 0u && probeReset && uiGov.is_low(),
 		       "Low 200 ms probe with 15 WS submits and 15% act stays Low");
-		expect(uiGov.on_low_probe(tAnimEnd + 4300ULL * kMs, false, 24u, &probeMs, &probeReset,
-		                          6u, false, /*wsSubmits=*/24u) == IdleDpmAction::SetAuto &&
+		expect(uiGov.on_low_probe(tAnimEnd + 4300ULL * kMs, false, 18u, &probeMs, &probeReset,
+		                          6u, false, /*wsSubmits=*/18u) == IdleDpmAction::SetAuto &&
 		       probeReset,
-		       "Low probe with >= 24 WS submits boosts Low -> Auto even at 6% SMU activity");
+		       "Low probe with >= 18 WS submits boosts Low -> Auto even at 6% SMU activity");
 		uiGov.commit(IdleDpmAction::SetAuto, true);
 		expect(!uiGov.is_low(), "uiGov restored Auto on high-Hz WS animation");
 	}
@@ -1073,24 +1073,34 @@ int main() {
 	// A user queue is kicked by a doorbell write, so only the check that runs while Low can lift the limit.
 	{
 		constexpr uint64_t kMs = 1000ULL * 1000ULL;
-		constexpr UmqWatchHint quiet = idle_dpm_umq_watch(UmqActivity::None, true, 90u);
+		constexpr UmqWatchHint quiet = idle_dpm_umq_watch(UmqActivity::None, true);
 		expect(!quiet.note && !quiet.heavy && !quiet.compute, "quiet user queues leave Low alone");
-		constexpr UmqWatchHint comp = idle_dpm_umq_watch(UmqActivity::Compute, true, 0u);
-		expect(comp.note && comp.heavy && comp.compute, "user-queue compute wakes like a kernel compute submit");
-		constexpr UmqWatchHint blip = idle_dpm_umq_watch(UmqActivity::Compute, false, 0u);
-		expect(!blip.note && !blip.heavy && !blip.compute, "user-queue work seen only once leaves Low alone");
-		constexpr UmqWatchHint gfxLight = idle_dpm_umq_watch(UmqActivity::Gfx, true, 2u);
-		expect(gfxLight.note && !gfxLight.heavy && !gfxLight.compute, "light user-queue GFX goes through the probe");
-		expect(idle_dpm_umq_watch(UmqActivity::Gfx, true, kIdleDpmUnknownActivityPct).heavy,
-		       "user-queue GFX with unknown activity wakes at once");
+		constexpr UmqWatchHint compBlip = idle_dpm_umq_watch(UmqActivity::Compute, false);
+		expect(!compBlip.note && !compBlip.heavy && !compBlip.compute,
+		       "compute user-queue work seen only once leaves Low alone");
+		constexpr UmqWatchHint gfxBlip = idle_dpm_umq_watch(UmqActivity::Gfx, false);
+		expect(!gfxBlip.note && !gfxBlip.heavy && !gfxBlip.compute,
+		       "GFX user-queue work seen only once leaves Low alone");
+		constexpr UmqWatchHint comp = idle_dpm_umq_watch(UmqActivity::Compute, true);
+		expect(comp.note && comp.heavy && comp.compute,
+		       "confirmed user-queue compute wakes directly and notifies compute profile");
+		constexpr UmqWatchHint gfx = idle_dpm_umq_watch(UmqActivity::Gfx, true);
+		expect(gfx.note && gfx.heavy && !gfx.compute,
+		       "confirmed sustained user-queue GFX wakes directly without stale-cache probe delay");
 
 		IdleDpmGovernor gov {};
 		gov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs, kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
 		gov.commit(gov.on_tick(5000ULL * kMs, false), true);
 		expect(gov.is_low(), "idle governor is Low before the user-queue kick");
 		if (comp.heavy) gov.commit(gov.on_activity((5000ULL + kIdleDpmUmqWatchMs + kIdleDpmUmqConfirmMs) * kMs), true);
-		expect(!gov.is_low(), "the second check after a user-queue kick lifts the clock limit");
-		expect(kIdleDpmUmqWatchMs + kIdleDpmUmqConfirmMs <= 25u, "sustained user-queue work waits at most 25 ms for the full clock");
+		expect(!gov.is_low(), "the second check after a compute user-queue kick lifts the clock limit");
+
+		gov.commit(gov.on_tick(10000ULL * kMs, false), true);
+		expect(gov.is_low(), "idle governor returns to Low before GFX user-queue kick");
+		if (gfx.heavy) gov.commit(gov.on_activity((10000ULL + kIdleDpmUmqWatchMs + kIdleDpmUmqConfirmMs) * kMs), true);
+		expect(!gov.is_low(), "the second check after a sustained GFX user-queue kick lifts the clock limit");
+		expect(kIdleDpmUmqWatchMs + kIdleDpmUmqConfirmMs <= 25u,
+		       "sustained user-queue work waits at most 25 ms for the full clock");
 	}
 
 	// CP_STAT idle check under active vs halted MES (bit 31 stays set while MES runs).
