@@ -40,6 +40,9 @@ using gm::native::render_detail::get_occlusion_resolve_kernel;
 using gm::native::render_detail::status_code;
 using gm::native::render_detail::texture_total_slices;
 using gm::native::render_detail::RecordedDraw;
+using gm::native::render_detail::StageBufferBindings;
+using gm::native::render_detail::StageBufferSlots;
+using gm::native::render_detail::kNoStageBuffers;
 
 static NSError *resolve_occlusion(GarnetNativeCommandBuffer *cmd,
                                   gm::native::mtl::GarnetDeviceCore &core,
@@ -338,6 +341,9 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
         _pools = std::make_shared<RenderEncoderPools>();
     }
     _pools->clear_keep_capacity();
+    _vsBuffers = _pools->vsBufSlots.slots;
+    _fsBuffers = _pools->fsBufSlots.slots;
+    _objBuffers = _pools->objBufSlots.slots;
     _startSampleTimestamps = std::move(startSamples);
     _endSampleTimestamps = std::move(endSamples);
     _visResultBuffer = visBuf;
@@ -381,13 +387,14 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
 - (void)gmUpdateStageBufMask:(StageBindSlot *)table index:(NSUInteger)index {
     const bool active = (table[index].effectiveVA != 0ull || table[index].buffer != nil);
     const uint32_t bit = 1u << static_cast<uint32_t>(index);
-    uint32_t *mask = (table == _vsBuffers) ? &_vsBufMask :
-                     (table == _fsBuffers) ? &_fsBufMask :
-                     (table == _objBuffers) ? &_objBufMask : nullptr;
-    if (mask) {
-        if (active) *mask |= bit;
-        else *mask &= ~bit;
-    }
+    const auto update = [&](uint32_t &mask, StageBufferSlots &stage) {
+        if (active) mask |= bit;
+        else mask &= ~bit;
+        stage.touched |= bit;
+    };
+    if (table == _vsBuffers) update(_vsBufMask, _pools->vsBufSlots);
+    else if (table == _fsBuffers) update(_fsBufMask, _pools->fsBufSlots);
+    else if (table == _objBuffers) update(_objBufMask, _pools->objBufSlots);
 }
 
 - (void)setRenderPipelineState:(id)pipelineState {
@@ -650,7 +657,8 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             5, @"setBuffer requires GarnetNativeBuffer or nil")];
         return;
     }
-    GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
+    /* The caller holds the buffer; a retain here contends with the threads that retire passes. */
+    __unsafe_unretained GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
     uint64_t effVA = 0ull;
     std::string err;
     if (![self gmValidStageBufferIndex:index]) return;
@@ -1356,17 +1364,17 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     d.meshPipeline = pso;
     d.call.kind = gm::native::NativeGfxDrawKind::MeshDirect;
     d.call.has_mesh_plan = true;
-    d.call.mesh_plan = plan;
+    d.call.special().mesh_plan = plan;
     if ([pso gmHasObjectStage]) {
         d.call.has_task_shader = true;
-        d.call.task_shader = [pso gmTaskShaderState];
-        d.call.task_grid_dims[0] = static_cast<uint32_t>(threadgroupsPerGrid.width);
-        d.call.task_grid_dims[1] = static_cast<uint32_t>(threadgroupsPerGrid.height);
-        d.call.task_grid_dims[2] = static_cast<uint32_t>(threadgroupsPerGrid.depth);
+        d.call.special().task_shader = [pso gmTaskShaderState];
+        d.call.special().task_grid_dims[0] = static_cast<uint32_t>(threadgroupsPerGrid.width);
+        d.call.special().task_grid_dims[1] = static_cast<uint32_t>(threadgroupsPerGrid.height);
+        d.call.special().task_grid_dims[2] = static_cast<uint32_t>(threadgroupsPerGrid.depth);
     }
     if ([pso gmHasPass1Pipeline]) {
         d.call.has_mesh_pass1_pipeline = true;
-        d.call.mesh_pass1_pipeline = [pso gmPass1GfxPipelineState];
+        d.call.special().mesh_pass1_pipeline = [pso gmPass1GfxPipelineState];
     }
 }
 
@@ -1419,31 +1427,31 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     d.meshPipeline = pso;
     d.call.kind = gm::native::NativeGfxDrawKind::MeshIndirect;
     d.call.has_mesh_plan = true;
-    d.call.mesh_plan = plan;
-    d.call.mesh_indirect_desc = {};
-    d.call.mesh_indirect_desc.indirect_buffer_va = indVA;
-    d.call.mesh_indirect_desc.data_offset = indDataOff;
-    d.call.mesh_indirect_desc.draw_count = 1u;
-    d.call.mesh_indirect_desc.stride_bytes = gm::native::mesh::kMeshIndirectArgsMinBytes;
+    d.call.special().mesh_plan = plan;
+    d.call.special().mesh_indirect_desc = {};
+    d.call.special().mesh_indirect_desc.indirect_buffer_va = indVA;
+    d.call.special().mesh_indirect_desc.data_offset = indDataOff;
+    d.call.special().mesh_indirect_desc.draw_count = 1u;
+    d.call.special().mesh_indirect_desc.stride_bytes = gm::native::mesh::kMeshIndirectArgsMinBytes;
     /* Keep XYZ_DIM disabled so indirect dispatch never overwrites ac.num_work_groups (ud[4:5])
      * or ac.draw_id (ud[6]) in the GFX12 NGG mesh user-SGPR layout. */
-    d.call.mesh_indirect_desc.xyz_dim_user_sgpr = 0u;
-    d.call.mesh_indirect_desc.disable_xyz_dim = true;
+    d.call.special().mesh_indirect_desc.xyz_dim_user_sgpr = 0u;
+    d.call.special().mesh_indirect_desc.disable_xyz_dim = true;
     if ([pso gmHasObjectStage]) {
         d.call.has_task_shader = true;
-        d.call.task_shader = [pso gmTaskShaderState];
-        d.call.task_indirect_desc = {};
-        d.call.task_indirect_desc.indirect_data_va = indVA;
-        d.call.task_indirect_desc.draw_count = 1u;
-        d.call.task_indirect_desc.stride_bytes = gm::native::mesh::kMeshIndirectArgsMinBytes;
-        d.call.task_indirect_desc.ring_entry_user_sgpr = gm::native::mesh::kTaskUserSgprRingEntry;
-        d.call.task_indirect_desc.draw_id_user_sgpr = gm::native::mesh::kTaskUserSgprDrawId;
-        d.call.task_indirect_desc.draw_id_enable = true;
-        d.call.task_indirect_desc.xyz_dim_enable = false;
+        d.call.special().task_shader = [pso gmTaskShaderState];
+        d.call.special().task_indirect_desc = {};
+        d.call.special().task_indirect_desc.indirect_data_va = indVA;
+        d.call.special().task_indirect_desc.draw_count = 1u;
+        d.call.special().task_indirect_desc.stride_bytes = gm::native::mesh::kMeshIndirectArgsMinBytes;
+        d.call.special().task_indirect_desc.ring_entry_user_sgpr = gm::native::mesh::kTaskUserSgprRingEntry;
+        d.call.special().task_indirect_desc.draw_id_user_sgpr = gm::native::mesh::kTaskUserSgprDrawId;
+        d.call.special().task_indirect_desc.draw_id_enable = true;
+        d.call.special().task_indirect_desc.xyz_dim_enable = false;
     }
     if ([pso gmHasPass1Pipeline]) {
         d.call.has_mesh_pass1_pipeline = true;
-        d.call.mesh_pass1_pipeline = [pso gmPass1GfxPipelineState];
+        d.call.special().mesh_pass1_pipeline = [pso gmPass1GfxPipelineState];
     }
 }
 
@@ -1510,30 +1518,31 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     if (extraBuf) {
         _pools->bufPool.push(extraBuf, d.retainedBuffers);
     }
-    for (uint32_t m = _vsBufMask; m != 0u; m &= m - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
-        d.vsBufVAs[i] = _vsBuffers[i].effectiveVA;
-        d.vsBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_vsBuffers[i].length, UINT32_MAX));
-        if (_vsBuffers[i].buffer) _pools->bufPool.push(_vsBuffers[i].buffer, d.retainedBuffers);
-    }
-    for (uint32_t m = _vsStrideMask; m != 0u; m &= m - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
-        d.vsStrides[i] = _vsStrides[i];
-    }
-    for (uint32_t m = _fsBufMask; m != 0u; m &= m - 1u) {
-        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
-        d.fsBufVAs[i] = _fsBuffers[i].effectiveVA;
-        d.fsBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_fsBuffers[i].length, UINT32_MAX));
-        if (_fsBuffers[i].buffer) _pools->bufPool.push(_fsBuffers[i].buffer, d.retainedBuffers);
-    }
-    if (hasObj) {
-        for (uint32_t m = _objBufMask; m != 0u; m &= m - 1u) {
-            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
-            d.objBufVAs[i] = _objBuffers[i].effectiveVA;
-            d.objBufLens[i] = static_cast<uint32_t>(std::min<uint64_t>(_objBuffers[i].length, UINT32_MAX));
-            if (_objBuffers[i].buffer) _pools->bufPool.push(_objBuffers[i].buffer, d.retainedBuffers);
+    const auto recordBuffers = [&](StageBufferSlots &stage, uint32_t mask, uint32_t strideMask,
+                                   uint64_t version) -> const StageBufferBindings * {
+        for (uint32_t m = mask; m != 0u; m &= m - 1u) {
+            const StageBindSlot &slot = stage.slots[__builtin_ctz(m)];
+            if (slot.buffer) _pools->bufPool.push(slot.buffer, d.retainedBuffers);
         }
-    }
+        if ((mask | strideMask) == 0u) return &kNoStageBuffers;
+        if (stage.recorded && stage.recordedVer == version) return stage.recorded;
+        StageBufferBindings &record = _pools->stageBufs.next();
+        for (uint32_t m = mask; m != 0u; m &= m - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            record.vas[i] = stage.slots[i].effectiveVA;
+            record.lens[i] = static_cast<uint32_t>(std::min<uint64_t>(stage.slots[i].length, UINT32_MAX));
+        }
+        for (uint32_t m = strideMask; m != 0u; m &= m - 1u) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            record.strides[i] = _vsStrides[i];
+        }
+        stage.recordedVer = version;
+        stage.recorded = &record;
+        return &record;
+    };
+    d.vsBufs = recordBuffers(_pools->vsBufSlots, _vsBufMask, _vsStrideMask, _vsBindVer);
+    d.fsBufs = recordBuffers(_pools->fsBufSlots, _fsBufMask, 0u, _fsBindVer);
+    if (hasObj) d.objBufs = recordBuffers(_pools->objBufSlots, _objBufMask, 0u, _objBindVer);
     auto copyTexMask = [&](const uint64_t mask[2],
                            GarnetNativeTexture * __strong const *arr,
                            gm::native::RenderSliceRange &dst) {
@@ -1943,32 +1952,32 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     if (_parallelChild) return;
 
     auto prepareBlock = [self gmRenderPassPrepareBlock];
-    bool hasSparseIcb = prepareBlock.meta.hasSparseIcb;
-    const bool hasPatchPrepasses = prepareBlock.meta.hasPatchPrepasses;
+    bool hasSparseIcb = prepareBlock->meta.hasSparseIcb;
+    const bool hasPatchPrepasses = prepareBlock->meta.hasPatchPrepasses;
     std::shared_ptr<gm::native::mtl::OcclusionQueryScratch> occState;
     GarnetNativeBuffer *visibility = _visResultBuffer;
-    if (!prepareBlock.encoder->occQueries.empty() && visibility && _core) {
+    if (!prepareBlock->encoder->occQueries.empty() && visibility && _core) {
         if (NSError *failure = gm::native::render_detail::begin_render_occlusion(
-                _cmdBuf, *_core, std::move(prepareBlock.encoder->occQueries), occState)) {
+                _cmdBuf, *_core, std::move(prepareBlock->encoder->occQueries), occState)) {
             [_cmdBuf gmRecordEncodeError:failure];
         } else {
-            prepareBlock.occlusion = occState;
+            prepareBlock->occlusion = occState;
         }
     }
-    prepareBlock.encoder->occQueries.clear();
+    prepareBlock->encoder->occQueries.clear();
 
     if (hasPatchPrepasses) {
         [self gmEncodePatchPrepasses];
         const bool cbWaits = [_cmdBuf gmHasEncodedWaits];
         hasSparseIcb =
-            prepareBlock.encoder && prepareBlock.encoder->pools &&
-            std::any_of(prepareBlock.encoder->pools->draws.begin(),
-                        prepareBlock.encoder->pools->draws.end(),
+            prepareBlock->encoder && prepareBlock->encoder->pools &&
+            std::any_of(prepareBlock->encoder->pools->draws.begin(),
+                        prepareBlock->encoder->pools->draws.end(),
                         [cbWaits](const auto &rd) {
                             return rd.icb && [rd.icb->icb gmIsSparse] &&
                                    (cbWaits || [rd.icb->icb gmMayBeGpuWritten]);
                         });
-        prepareBlock.meta.hasSparseIcb = hasSparseIcb;
+        prepareBlock->meta.hasSparseIcb = hasSparseIcb;
     }
     /* The pass expands indirect commands on the GPU, in front of the draws, so queue order
      * covers them. Sparse buffers are the exception: their commands are copied on the CPU
@@ -1982,8 +1991,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
                  gm::native::mtl::RenderPassSubmitOut &submitOut) {
         return gm::native::render_detail::render_coalesce_run_single(
             prepareBlock, submitCtx, submitOut);
-    } hasTaskDraws:(prepareBlock.meta.hasTaskDraws ? YES : NO)
-       writesIoAccelVram:(prepareBlock.meta.writesIoAccelVram ? YES : NO)];
+    } hasTaskDraws:(prepareBlock->meta.hasTaskDraws ? YES : NO)
+       writesIoAccelVram:(prepareBlock->meta.writesIoAccelVram ? YES : NO)];
 
     if (occState && visibility && _core) {
         resolve_occlusion_after_submit(_cmdBuf, *_core, *occState, visibility);
@@ -1995,8 +2004,8 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     _pendingUpdateFences.clear();
     [_cmdBuf gmEndActiveEncoder:self];
 
-    const bool hasSeparateResolves = prepareBlock.meta.hasSeparateResolves;
-    const uint32_t layers = prepareBlock.encoder ? prepareBlock.encoder->resolveLayers : 1u;
+    const bool hasSeparateResolves = prepareBlock->meta.hasSeparateResolves;
+    const uint32_t layers = prepareBlock->encoder ? prepareBlock->encoder->resolveLayers : 1u;
     if (hasSeparateResolves && layers > 0u) {
         [self gmEncodeSeparateResolves:std::max(1u, layers)];
     }
@@ -2042,11 +2051,13 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     d.retainedBuffers = _pools->bufPool.begin_slice();
     d.call.kind = gm::native::NativeGfxDrawKind::TileDispatch;
     d.call.has_tile_dispatch = true;
-    d.call.tile_plan = plan;
-    d.call.tile_req = req;
+    d.call.special().tile_plan = plan;
+    d.call.special().tile_req = req;
     if (bufVAs && bufLens) {
-        std::memcpy(d.vsBufVAs, bufVAs, sizeof(d.vsBufVAs));
-        std::memcpy(d.vsBufLens, bufLens, sizeof(d.vsBufLens));
+        StageBufferBindings &record = _pools->stageBufs.next();
+        std::memcpy(record.vas, bufVAs, sizeof(record.vas));
+        std::memcpy(record.lens, bufLens, sizeof(record.lens));
+        d.vsBufs = &record;
     }
     for (GarnetNativeBuffer *nb in retainedBuffers) {
         _pools->bufPool.push(nb, d.retainedBuffers);

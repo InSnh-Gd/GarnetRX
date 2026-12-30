@@ -391,14 +391,14 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
     block.core = enc->core;
     block.pools = enc->pools;
     block.resolveSources = enc->resolveSources;
-    block.meta = block.capability.meta;
+    const RenderPassCoalesceMeta &meta = block.capability->meta;
     block.submitCtx = group.sharedCtx;
     block.syncState = RenderPassSyncState::Preparing;
     group.core = enc->core;
     group.logVA = enc->logVA;
-    group.hasTaskDraws = group.hasTaskDraws || block.meta.hasTaskDraws;
+    group.hasTaskDraws = group.hasTaskDraws || meta.hasTaskDraws;
     group.writesIoAccelVram =
-        group.writesIoAccelVram || block.meta.writesIoAccelVram;
+        group.writesIoAccelVram || meta.writesIoAccelVram;
 
     const auto &colors = enc->colors;
     auto &pools = *enc->pools;
@@ -525,13 +525,6 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
     for (const auto &sample : enc->endSamples) block.allSamples.push_back(sample);
 
     const bool anyResolve = !block.resolveSources.empty();
-    block.meta.subpassCountEstimate =
-        ((block.gpuClearColorMask != 0u || block.needGpuDepthClear) ? 1u : 0u) +
-        (block.needGpuStencilClear ? 1u : 0u) +
-        (block.hasRealDraw ? 1u : 0u) +
-        static_cast<uint32_t>(block.resolveSources.size());
-    block.capability.meta.subpassCountEstimate =
-        block.meta.subpassCountEstimate;
     const bool empty = !block.hasRealDraw && block.gpuClearColorMask == 0u &&
                        !block.needGpuDepthClear && !block.needGpuStencilClear &&
                        !anyResolve && block.allSamples.empty() && !block.occlusion;
@@ -739,7 +732,7 @@ void recycle_group_pools(
             block->pools->scratchMainDraws.swap(
                 batchSpec->subpasses[block->mainSubpassIndex].draws);
         }
-        block->capability.encoder.reset();
+        block->capability.reset();
         block->encoder.reset();
         block->pools.reset();
     }
@@ -1133,7 +1126,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                 if (rd.call.has_task_shader) {
                     group.requiredTaskScratchBytesPerWave = std::max(
                         group.requiredTaskScratchBytesPerWave,
-                        rd.call.task_shader.scratch_bytes_per_wave);
+                        rd.call.special().task_shader.scratch_bytes_per_wave);
                 }
             }
         }
@@ -1206,7 +1199,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                 }
                 populate_stage_table(
                     static_cast<uint8_t *>(tStCpu), zeroPageVA, enc->logVA,
-                    rd.vsBufVAs, rd.vsBufLens,
+                    rd.vsBufs->vas, rd.vsBufs->lens,
                     pools.texPool.slice_data(rd.vsTextures),
                     pools.texPool.slice_count(rd.vsTextures),
                     pools.sampPool.slice_data(rd.vsSamplers),
@@ -1223,33 +1216,33 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                 gm::native::NativeGfxDrawCall tcall = rd.call;
                 std::string terr;
                 if (gm::native::pack_tile_stage_table_imageblock(
-                        static_cast<uint8_t *>(tStCpu), tcall.tile_plan.imageblock,
+                        static_cast<uint8_t *>(tStCpu), tcall.special().tile_plan.imageblock,
                         &terr) != gm::native::TileStatus::Ok) {
                     return make_native_objc_error(
                         5, [NSString stringWithFormat:@"tile stage-table pack failed: %s",
                                                       terr.c_str()]);
                 }
-                tcall.tile_req.fb_width = enc->targetW;
-                tcall.tile_req.fb_height = enc->targetH;
-                tcall.tile_req.fb_layers = 1u;
+                tcall.special().tile_req.fb_width = enc->targetW;
+                tcall.special().tile_req.fb_height = enc->targetH;
+                tcall.special().tile_req.fb_layers = 1u;
                 const uint32_t tw =
-                    tcall.tile_plan.imageblock.tile_width
-                        ? tcall.tile_plan.imageblock.tile_width : 16u;
+                    tcall.special().tile_plan.imageblock.tile_width
+                        ? tcall.special().tile_plan.imageblock.tile_width : 16u;
                 const uint32_t th =
-                    tcall.tile_plan.imageblock.tile_height
-                        ? tcall.tile_plan.imageblock.tile_height : 16u;
+                    tcall.special().tile_plan.imageblock.tile_height
+                        ? tcall.special().tile_plan.imageblock.tile_height : 16u;
                 const uint32_t gx = (enc->targetW + tw - 1u) / tw;
                 const uint32_t gy = (enc->targetH + th - 1u) / th;
                 const uint32_t gz = 1u;
                 const uint32_t tx =
-                    tcall.tile_req.threads_per_tile[0]
-                        ? tcall.tile_req.threads_per_tile[0] : 1u;
+                    tcall.special().tile_req.threads_per_tile[0]
+                        ? tcall.special().tile_req.threads_per_tile[0] : 1u;
                 const uint32_t ty =
-                    tcall.tile_req.threads_per_tile[1]
-                        ? tcall.tile_req.threads_per_tile[1] : 1u;
+                    tcall.special().tile_req.threads_per_tile[1]
+                        ? tcall.special().tile_req.threads_per_tile[1] : 1u;
                 const uint32_t tz =
-                    tcall.tile_req.threads_per_tile[2]
-                        ? tcall.tile_req.threads_per_tile[2] : 1u;
+                    tcall.special().tile_req.threads_per_tile[2]
+                        ? tcall.special().tile_req.threads_per_tile[2] : 1u;
                 const uint32_t gridSize[4] = {gx * tx, gy * ty, gz * tz, 0u};
                 const uint32_t numWg[4] = {gx, gy, gz, 0u};
                 const uint32_t localSz[4] = {tx, ty, tz, 0u};
@@ -1271,14 +1264,14 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                         tileBindings && tileBindings->uses_heap
                             ? heapVal
                             : tStVA + GM_NATIVE_STAGE_TABLE_NUM_WORKGROUPS_BASE,
-                        tcall.tile_plan.inline_buffer_mask, rd.vsBufVAs,
-                        numTileBufs, zeroPageVA, tcall.tile_req.user_data,
+                        tcall.special().tile_plan.inline_buffer_mask, rd.vsBufs->vas,
+                        numTileBufs, zeroPageVA, tcall.special().tile_req.user_data,
                         &packedTileSgprs)) {
                     return make_native_objc_error(
                         5, @"tile inline user SGPR packing failed");
                 }
-                tcall.tile_req.num_user_sgprs =
-                    std::max(tcall.tile_plan.num_user_sgprs, packedTileSgprs);
+                tcall.special().tile_req.num_user_sgprs =
+                    std::max(tcall.special().tile_plan.num_user_sgprs, packedTileSgprs);
                 pools.scratchMainDraws.push_back(std::move(tcall));
                 dirtyTracker.reset();
                 continue;
@@ -1504,7 +1497,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                             }
                             populate_stage_table(
                                 static_cast<uint8_t *>(oStCpu), zeroPageVA,
-                                enc->logVA, rd.objBufVAs, rd.objBufLens,
+                                enc->logVA, rd.objBufs->vas, rd.objBufs->lens,
                                 pools.texPool.slice_data(rd.objTextures),
                                 pools.texPool.slice_count(rd.objTextures),
                                 pools.sampPool.slice_data(rd.objSamplers),
@@ -1522,16 +1515,16 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                                 4, @"Object num_work_groups arena alloc failed");
                         }
                         const uint32_t dims[4] = {
-                            call.task_grid_dims[0], call.task_grid_dims[1],
-                            call.task_grid_dims[2], 0u};
+                            call.special().task_grid_dims[0], call.special().task_grid_dims[1],
+                            call.special().task_grid_dims[2], 0u};
                         std::memcpy(nwgCpu, dims, sizeof(dims));
                     } else if (call.kind ==
                                gm::native::NativeGfxDrawKind::MeshIndirect) {
-                        nwgVA = call.task_indirect_desc.indirect_data_va;
+                        nwgVA = call.special().task_indirect_desc.indirect_data_va;
                     }
                     const uint64_t taskRingOffVA =
                         enc->core->gfxRunner->task_ring_offsets_va();
-                    call.task_user_data = {
+                    call.special().task_user_data = {
                         static_cast<uint32_t>(objStVA & 0xFFFFFFFFull),
                         static_cast<uint32_t>(objStVA >> 32),
                         static_cast<uint32_t>(heapVal & 0xFFFFFFFFull),
@@ -1568,14 +1561,14 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                         }
                         populate_stage_table(
                             static_cast<uint8_t *>(stCpu), zeroPageVA,
-                            enc->logVA, rd.vsBufVAs, rd.vsBufLens,
+                            enc->logVA, rd.vsBufs->vas, rd.vsBufs->lens,
                             pools.texPool.slice_data(rd.vsTextures),
                             pools.texPool.slice_count(rd.vsTextures),
                             pools.sampPool.slice_data(rd.vsSamplers),
                             pools.sampPool.slice_count(rd.vsSamplers), tableDirty);
                         std::memcpy(static_cast<uint8_t *>(stCpu) +
                                         gm::native::render_detail::kStVtxStrideBase,
-                                    rd.vsStrides, sizeof(rd.vsStrides));
+                                    rd.vsBufs->strides, sizeof(rd.vsBufs->strides));
                         if (ampLoop > 1u) {
                             std::memcpy(
                                 static_cast<uint8_t *>(stCpu) +
@@ -1608,17 +1601,17 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                                     4, @"Mesh num_work_groups arena alloc failed");
                             }
                             const uint32_t mDims[4] = {
-                                call.mesh_plan.effective_grid_dims[0],
-                                call.mesh_plan.effective_grid_dims[1],
-                                call.mesh_plan.effective_grid_dims[2], 0u};
+                                call.special().mesh_plan.effective_grid_dims[0],
+                                call.special().mesh_plan.effective_grid_dims[1],
+                                call.special().mesh_plan.effective_grid_dims[2], 0u};
                             std::memcpy(mNwgCpu, mDims, sizeof(mDims));
                         } else if (
                             call.kind ==
                                 gm::native::NativeGfxDrawKind::MeshIndirect &&
-                            call.mesh_indirect_desc.indirect_buffer_va != 0ull) {
+                            call.special().mesh_indirect_desc.indirect_buffer_va != 0ull) {
                             meshNwgVA =
-                                call.mesh_indirect_desc.indirect_buffer_va +
-                                call.mesh_indirect_desc.data_offset;
+                                call.special().mesh_indirect_desc.indirect_buffer_va +
+                                call.special().mesh_indirect_desc.data_offset;
                         }
                     }
                     call.gs_user_data = {
@@ -1643,9 +1636,9 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                     const uint64_t hsRingOffVA =
                         enc->core->gfxRunner->tess_hs_ring_offsets_va();
                     uint32_t scaleBits = 0u;
-                    std::memcpy(&scaleBits, &call.tess_factor_scale,
+                    std::memcpy(&scaleBits, &call.special().tess_factor_scale,
                                 sizeof(scaleBits));
-                    call.hs_ring_offsets_va = hsRingOffVA;
+                    call.special().hs_ring_offsets_va = hsRingOffVA;
                     gm::native::mtl::TessPipelineMeta tessMeta{};
                     void *fetchCpu = nullptr;
                     uint64_t fetchVA = 0ull;
@@ -1663,19 +1656,19 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                                 gm::native::NativeGfxDrawKind::TessIndexedPatches
                             ? call.index_va
                             : 0ull,
-                        rd.vsBufVAs, rd.vsBufLens, rd.vsStrides);
-                    call.hs_user_data = {
+                        rd.vsBufs->vas, rd.vsBufs->lens, rd.vsBufs->strides);
+                    call.special().hs_user_data = {
                         static_cast<uint32_t>(hsRingOffVA & 0xFFFFFFFFull),
                         static_cast<uint32_t>(hsRingOffVA >> 32),
-                        static_cast<uint32_t>(call.tess_factor_va & 0xFFFFFFFFull),
-                        static_cast<uint32_t>(call.tess_factor_va >> 32),
-                        static_cast<uint32_t>(call.tess_patch_index_va & 0xFFFFFFFFull),
-                        static_cast<uint32_t>(call.tess_patch_index_va >> 32),
-                        call.tess_factor_stride,
+                        static_cast<uint32_t>(call.special().tess_factor_va & 0xFFFFFFFFull),
+                        static_cast<uint32_t>(call.special().tess_factor_va >> 32),
+                        static_cast<uint32_t>(call.special().tess_patch_index_va & 0xFFFFFFFFull),
+                        static_cast<uint32_t>(call.special().tess_patch_index_va >> 32),
+                        call.special().tess_factor_stride,
                         scaleBits,
-                        call.tess_offchip_layout,
-                        call.tess_patch_start,
-                        call.tess_factor_patch_stride,
+                        call.special().tess_offchip_layout,
+                        call.special().tess_patch_start,
+                        call.special().tess_factor_patch_stride,
                         0u,
                         call.base_instance,
                         static_cast<uint32_t>(fetchVA & 0xFFFFFFFFull),
@@ -1686,7 +1679,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                         static_cast<uint32_t>(vsStVA >> 32),
                         static_cast<uint32_t>(heapVal & 0xFFFFFFFFull),
                         static_cast<uint32_t>(heapVal >> 32),
-                        call.tess_offchip_layout,
+                        call.special().tess_offchip_layout,
                         0u,
                     };
                 } else {
@@ -1708,8 +1701,8 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                     for (uint8_t k = 0u; k < vsInCnt; ++k) {
                         const uint8_t slot = [rd.pipeline gmVsInlineSlot:k];
                         const uint64_t va =
-                            (slot < kMaxBufferBindings && rd.vsBufVAs[slot])
-                                ? rd.vsBufVAs[slot]
+                            (slot < kMaxBufferBindings && rd.vsBufs->vas[slot])
+                                ? rd.vsBufs->vas[slot]
                                 : zeroPageVA;
                         call.gs_user_data.push_back(
                             static_cast<uint32_t>(va & 0xFFFFFFFFull));
@@ -1742,7 +1735,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                             }
                             populate_stage_table(
                                 static_cast<uint8_t *>(stCpu), zeroPageVA,
-                                enc->logVA, rd.fsBufVAs, rd.fsBufLens,
+                                enc->logVA, rd.fsBufs->vas, rd.fsBufs->lens,
                                 pools.texPool.slice_data(rd.fsTextures),
                                 pools.texPool.slice_count(rd.fsTextures),
                                 pools.sampPool.slice_data(rd.fsSamplers),
@@ -1789,8 +1782,8 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                             rd.meshPipeline ? [rd.meshPipeline gmFsInlineSlot:k]
                                             : [rd.pipeline gmFsInlineSlot:k];
                         const uint64_t va =
-                            (slot < kMaxBufferBindings && rd.fsBufVAs[slot])
-                                ? rd.fsBufVAs[slot]
+                            (slot < kMaxBufferBindings && rd.fsBufs->vas[slot])
+                                ? rd.fsBufs->vas[slot]
                                 : zeroPageVA;
                         call.ps_user_data.push_back(
                             static_cast<uint32_t>(va & 0xFFFFFFFFull));
@@ -1919,14 +1912,13 @@ bool RenderPassCoalesceMeta::can_coalesce() const {
 }
 
 RenderPassCoalesceBlock &RenderPassCoalesceGroup::add_block(
-    const RenderPassPrepareBlock &prepareBlock) {
+    std::shared_ptr<const RenderPassPrepareBlock> prepareBlock) {
     auto block = std::make_unique<RenderPassCoalesceBlock>();
     block->blockId = static_cast<uint32_t>(blocks.size() + 1u);
     block->group = this;
-    block->capability = prepareBlock;
-    block->meta = prepareBlock.meta;
-    block->encoder = prepareBlock.encoder;
-    block->occlusion = prepareBlock.occlusion;
+    block->capability = std::move(prepareBlock);
+    block->encoder = block->capability->encoder;
+    block->occlusion = block->capability->occlusion;
     if (block->encoder) {
         block->core = block->encoder->core;
         block->pools = block->encoder->pools;
@@ -1982,13 +1974,13 @@ bool RenderPassCoalesceGroup::has_any_block_io_write_or_alias(
         if (block_has_io_write(*block, root) || block_has_repitched_write(*block, root)) {
             return true;
         }
-        for (GarnetNativeTexture *written : block->meta.writtenTextures) {
+        for (GarnetNativeTexture *written : block->capability->meta.writtenTextures) {
             if (!written) continue;
             GarnetNativeTexture *wRoot = [written gmRootTexture] ?: written;
             if (wRoot == root) return true;
             if (aliasKey != 0ull && [wRoot gmIoSurfaceAliasKey] == aliasKey) return true;
         }
-        if (aliasKey != 0ull && block->meta.has_io_surface_write(aliasKey)) {
+        if (aliasKey != 0ull && block->capability->meta.has_io_surface_write(aliasKey)) {
             return true;
         }
     }
@@ -2344,17 +2336,15 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
     return nil;
 }
 
-NSError *render_coalesce_run_single(const RenderPassPrepareBlock &prepareBlock,
+NSError *render_coalesce_run_single(const std::shared_ptr<const RenderPassPrepareBlock> &prepareBlock,
                                     const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
                                     gm::native::mtl::RenderPassSubmitOut &submitOut) {
     using namespace gm::native::mtl;
     RenderPassCoalesceGroup group;
     group.sharedCtx = submitCtx;
-    group.logVA = prepareBlock.encoder ? prepareBlock.encoder->logVA : 0ull;
+    group.logVA = prepareBlock->encoder ? prepareBlock->encoder->logVA : 0ull;
     RenderPassCoalesceBlock &block = group.add_block(prepareBlock);
-    NSError *err = block.capability.prepare
-                       ? block.capability.prepare(block)
-                       : render_coalesce_prepare_block(group, block);
+    NSError *err = render_coalesce_prepare_block(group, block);
     if (err) {
         render_coalesce_abandon(group, nullptr);
         return err;
@@ -2366,9 +2356,7 @@ NSError *render_coalesce_run_single(const RenderPassPrepareBlock &prepareBlock,
             render_coalesce_abandon_locked(group, &batchSpec);
             return make_native_objc_error(2, @"render pass core missing");
         }
-        err = block.capability.append
-                  ? block.capability.append(block, batchSpec)
-                  : render_coalesce_append_block(group, block, batchSpec);
+        err = render_coalesce_append_block(group, block, batchSpec);
         if (!err) {
             err = render_coalesce_submit_group(group, batchSpec);
         }
@@ -2484,12 +2472,13 @@ NSError *begin_render_occlusion(
 
 @implementation GarnetNativeRenderCommandEncoder (Subpass)
 
-- (gm::native::render_detail::RenderPassPrepareBlock)gmRenderPassPrepareBlock {
+- (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)gmRenderPassPrepareBlock {
     using namespace gm::native::render_detail;
     auto enc = std::make_shared<RenderPassEncoderSnapshot>();
     enc->cmdBuf = _cmdBuf;
     enc->core = _core;
     enc->pools = std::move(_pools);
+    _vsBuffers = _fsBuffers = _objBuffers = nullptr;
     enc->logVA = _cmdBuf->_logVA;
     enc->targetW = _targetW;
     enc->targetH = _targetH;
@@ -2567,9 +2556,9 @@ NSError *begin_render_occlusion(
     enc->resolveLayers = layers;
     build_resolve_sources(*enc, enc->resolveSources);
 
-    RenderPassPrepareBlock capability;
-    capability.encoder = enc;
-    RenderPassCoalesceMeta &meta = capability.meta;
+    auto capability = std::make_shared<RenderPassPrepareBlock>();
+    capability->encoder = enc;
+    RenderPassCoalesceMeta &meta = capability->meta;
     /* A mid-pass updateFence appends a SignalFence batch right after this pass;
      * keep the fence boundary visible so the pass never joins a coalesced IB. */
     meta.hasFenceBoundary = !_pendingUpdateFences.empty();
@@ -2703,24 +2692,6 @@ NSError *begin_render_occlusion(
         (hasRealDraw ? 1u : 0u) +
         static_cast<uint32_t>(enc->resolveSources.size());
 
-    capability.prepare = [](RenderPassCoalesceBlock &block) -> NSError * {
-        RenderPassCoalesceGroup *group = block.group;
-        if (!group) {
-            return gm::native::mtl::make_native_objc_error(
-                2, @"render pass preparation requires a coalesce group");
-        }
-        return gm::native::render_detail::render_coalesce_prepare_block(*group, block);
-    };
-    capability.append = [](RenderPassCoalesceBlock &block,
-                           gm::native::NativeGfxRenderPassSpec &batchSpec) -> NSError * {
-        RenderPassCoalesceGroup *group = block.group;
-        if (!group) {
-            return gm::native::mtl::make_native_objc_error(
-                2, @"render pass append requires a coalesce group");
-        }
-        return gm::native::render_detail::render_coalesce_append_block(
-            *group, block, batchSpec);
-    };
     if (enc->cmdBuf) {
         [enc->cmdBuf gmStageRenderPassPrepareBlock:capability];
     }

@@ -410,6 +410,44 @@ private:
     std::vector<T> items_;
 };
 
+/* Records that keep their address until clear(), so that draws can share one. */
+template <typename T, size_t kPerChunk = 16u>
+class StablePool {
+public:
+    T &next() {
+        if (used_ == chunks_.size() * kPerChunk) chunks_.push_back(std::make_unique<Chunk>());
+        T &record = (*chunks_[used_ / kPerChunk])[used_ % kPerChunk];
+        ++used_;
+        record = T{};
+        return record;
+    }
+
+    /* Takes over the records of `other`; pointers to them stay valid. */
+    void adopt(StablePool &other) {
+        const size_t taken = other.chunks_.size();
+        chunks_.insert(chunks_.begin(), std::make_move_iterator(other.chunks_.begin()),
+                       std::make_move_iterator(other.chunks_.end()));
+        used_ += taken * kPerChunk;
+        other.chunks_.clear();
+        other.used_ = 0u;
+    }
+
+    void clear() {
+        used_ = 0u;
+        if (chunks_.size() > kKeepChunks) chunks_.resize(kKeepChunks);
+    }
+
+    size_t size() const { return used_; }
+    size_t chunk_count() const { return chunks_.size(); }
+
+    static constexpr size_t kKeepChunks = 4u;
+
+private:
+    using Chunk = std::array<T, kPerChunk>;
+    std::vector<std::unique_ptr<Chunk>> chunks_;
+    size_t used_ = 0u;
+};
+
 /* -------------------------------------------------------------------------
  * RenderDirtyStateTracker: bitmask-keyed state elision across draws.
  * Eliminates redundant baked_pso_pm4, blend, raster, viewport, scissor, and
@@ -679,7 +717,11 @@ template <typename BoType>
 class AsyncRenderArenaLeasePool {
 public:
     using Lease = AsyncRenderArenaLease<BoType>;
-    static constexpr size_t kMaxIdleLeases = 256u; /* a compositor frame uses hundreds; 64 KiB each */
+    /* 64 KiB each. A lease that is freed costs a new buffer and a full clear of its tables, so the
+     * pool keeps as many as were in flight at once lately. */
+    static constexpr size_t kMinIdleLeases = 256u;
+    static constexpr size_t kMaxIdleLeases = 1024u;
+    static constexpr uint32_t kPeakWindow = 4096u; /* passes */
 
     std::shared_ptr<Lease> acquire() {
         std::shared_ptr<Lease> lease;
@@ -693,7 +735,18 @@ public:
         lease->in_flight = true;
         lease->quarantined = false;
         ++in_flight_count_;
+        if (++window_uses_ > kPeakWindow) {
+            last_peak_ = window_peak_;
+            window_peak_ = 0u;
+            window_uses_ = 1u;
+        }
+        window_peak_ = std::max(window_peak_, in_flight_count_);
         return lease;
+    }
+
+    /* Leases worth keeping, idle and in flight together. */
+    size_t keep_count() const {
+        return std::clamp(std::max(window_peak_, last_peak_), kMinIdleLeases, kMaxIdleLeases);
     }
 
     template <typename FreeFn>
@@ -717,7 +770,7 @@ public:
             } else {
                 lease->arena.reset_cursor();
             }
-            if (idle_.size() >= kMaxIdleLeases) {
+            if (idle_.size() + in_flight_count_ >= keep_count()) {
                 for (auto &bo : lease->bos) {
                     free_bo(bo);
                 }
@@ -782,6 +835,9 @@ private:
     std::vector<std::shared_ptr<Lease>> idle_;
     std::vector<std::shared_ptr<Lease>> quarantined_;
     size_t in_flight_count_ = 0u;
+    size_t window_peak_ = 0u;
+    size_t last_peak_ = 0u;
+    uint32_t window_uses_ = 0u;
 };
 
 /* Avoid racing CPU linear clears against in-flight GPU work when async render

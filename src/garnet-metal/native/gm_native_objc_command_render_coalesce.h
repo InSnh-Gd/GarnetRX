@@ -44,7 +44,7 @@ NS_ASSUME_NONNULL_BEGIN
  * passes can be coalesced into one multi-subpass GFX IB. */
 @interface GarnetNativeCommandBuffer (RenderPassCoalesce)
 - (void)gmStageRenderPassPrepareBlock:
-    (const gm::native::render_detail::RenderPassPrepareBlock &)capability;
+    (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)capability;
 - (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)
     gmTakeStagedRenderPassPrepareBlock;
 - (void)gmSubmitInlineOnQueue:(GarnetNativeCommandQueue *)queue;
@@ -1176,13 +1176,11 @@ size_t flush_render_pass_batches(const RenderPassGroupEnv &env,
         std::vector<RenderPassCoalesceBlock *> blocks;
         blocks.reserve(groupSize);
         for (size_t k = batchIdx; k < endIdx; ++k) {
-            RenderPassCoalesceBlock &b = group.add_block(*work[k].renderPrepare);
+            RenderPassCoalesceBlock &b = group.add_block(work[k].renderPrepare);
             blocks.push_back(&b);
         }
         for (RenderPassCoalesceBlock *b : blocks) {
-            NSError *e = b->capability.prepare
-                             ? b->capability.prepare(*b)
-                             : render_coalesce_prepare_block(group, *b);
+            NSError *e = render_coalesce_prepare_block(group, *b);
             if (e) {
                 rerr = e;
                 break;
@@ -1199,9 +1197,7 @@ size_t flush_render_pass_batches(const RenderPassGroupEnv &env,
             {
                 std::lock_guard<std::mutex> lock(group.core->gfxMutex);
                 for (RenderPassCoalesceBlock *b : blocks) {
-                    NSError *e = b->capability.append
-                                     ? b->capability.append(*b, batchSpec)
-                                     : render_coalesce_append_block(group, *b, batchSpec);
+                    NSError *e = render_coalesce_append_block(group, *b, batchSpec);
                     if (e) {
                         rerr = e;
                         break;

@@ -261,10 +261,10 @@ static void test_gfx_runner_mesh_direct_pass1_shader_switch() {
     NativeGfxDrawCall draw{};
     draw.kind = NativeGfxDrawKind::MeshDirect;
     draw.has_mesh_plan = true;
-    draw.mesh_plan = plan;
+    draw.special().mesh_plan = plan;
     draw.has_mesh_pass1_pipeline = true;
-    draw.mesh_pass1_pipeline = spec.initial_pipeline;
-    draw.mesh_pass1_pipeline.gs_code_va = 0x0000000200030000ull;
+    draw.special().mesh_pass1_pipeline = spec.initial_pipeline;
+    draw.special().mesh_pass1_pipeline.gs_code_va = 0x0000000200030000ull;
     spec.draws.push_back(draw);
 
     std::vector<uint32_t> ib(2048u, 0u);

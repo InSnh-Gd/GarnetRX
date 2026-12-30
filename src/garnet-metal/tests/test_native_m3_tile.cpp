@@ -176,17 +176,17 @@ void test_gfx_ib_tile_dispatch_and_shadow_reset() {
     NativeGfxDrawCall dt{};
     dt.kind = NativeGfxDrawKind::TileDispatch;
     dt.has_tile_dispatch = true;
-    dt.tile_plan = tplan;
-    dt.tile_req.fb_width = 64u;
-    dt.tile_req.fb_height = 64u;
-    dt.tile_req.fb_layers = 1u;
-    dt.tile_req.threads_per_tile[0] = 16u;
-    dt.tile_req.threads_per_tile[1] = 16u;
-    dt.tile_req.threads_per_tile[2] = 1u;
-    dt.tile_req.num_user_sgprs = 2u;
-    dt.tile_req.user_data[0] = 0x00001000u;
-    dt.tile_req.user_data[1] = 0x00000004u;
-    dt.tile_req.require_imageblock_barrier = true;
+    dt.special().tile_plan = tplan;
+    dt.special().tile_req.fb_width = 64u;
+    dt.special().tile_req.fb_height = 64u;
+    dt.special().tile_req.fb_layers = 1u;
+    dt.special().tile_req.threads_per_tile[0] = 16u;
+    dt.special().tile_req.threads_per_tile[1] = 16u;
+    dt.special().tile_req.threads_per_tile[2] = 1u;
+    dt.special().tile_req.num_user_sgprs = 2u;
+    dt.special().tile_req.user_data[0] = 0x00001000u;
+    dt.special().tile_req.user_data[1] = 0x00000004u;
+    dt.special().tile_req.require_imageblock_barrier = true;
     spec.draws.push_back(dt);
 
     NativeGfxDrawCall d1 = d0;
@@ -278,16 +278,16 @@ void test_gfx_ib_tile_dispatch_and_shadow_reset() {
         check(!encode_gfx_render_pass(bspec, nullptr, bchain, bres), label);
     };
     NativeGfxDrawCall bad = dt;
-    bad.tile_plan.valid = false;
+    bad.special().tile_plan.valid = false;
     check_bad(bad, "TileDispatch with invalid TilePipelinePlan fails closed");
     bad = dt;
-    bad.tile_plan.code_va = 0x80000104ull;
+    bad.special().tile_plan.code_va = 0x80000104ull;
     check_bad(bad, "TileDispatch with unaligned code_va fails closed");
     bad = dt;
-    bad.tile_plan.code_va = 0x00FF000080000100ull;
+    bad.special().tile_plan.code_va = 0x00FF000080000100ull;
     check_bad(bad, "TileDispatch with non-canonical code_va fails closed");
     bad = dt;
-    bad.tile_req.partial_tg_requested = true;
+    bad.special().tile_req.partial_tg_requested = true;
     check_bad(bad, "TileDispatch with partial_tg_requested fails closed");
 
     /* Compute-on-GFX scratch setup & fail-closed checks */
@@ -298,7 +298,7 @@ void test_gfx_ib_tile_dispatch_and_shadow_reset() {
               splan.scratch_bytes_per_wave == 1024u,
           "tile plan carries scratch_bytes_per_wave");
     NativeGfxDrawCall sdt = dt;
-    sdt.tile_plan = splan;
+    sdt.special().tile_plan = splan;
     {
         NativeGfxRenderPassSpec sspec = spec;
         sspec.draws = {sdt};

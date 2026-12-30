@@ -749,9 +749,9 @@ static void test_dirty_bit_and_hiz_elision() {
     mesh_dc.has_pipeline = (dmask_mesh & kRenderDirtyPipeline) != 0u;
     mesh_dc.pipeline = pso_a;
     mesh_dc.has_mesh_plan = true;
-    mesh_dc.mesh_plan = mplan;
+    mesh_dc.special().mesh_plan = mplan;
     mesh_dc.has_mesh_pass1_pipeline = true;
-    mesh_dc.mesh_pass1_pipeline = pso_pass1;
+    mesh_dc.special().mesh_pass1_pipeline = pso_pass1;
     mspec.draws.push_back(mesh_dc);
 
     /* Simulate render_encoder post-mesh dirtyTracker.reset(). */
@@ -1423,6 +1423,55 @@ static void test_async_render_pipeline_and_cross_engine_order() {
         bpool.destroy_idle(free_fn);
         CHECK(freed_bos == 6u + AsyncRenderArenaLeasePool<uint64_t>::kMaxIdleLeases,
               "AsyncLeaseCap: destroy_idle frees remaining capped idle leases");
+    }
+    /* The pool follows the number of passes in flight, up to the cap and back down. */
+    {
+        using Pool = AsyncRenderArenaLeasePool<uint64_t>;
+        Pool pool;
+        uint32_t freed = 0u;
+        auto free_fn = [&](uint64_t &) { ++freed; };
+        auto frame = [&](size_t passes) {
+            std::vector<std::shared_ptr<AsyncRenderArenaLease<uint64_t>>> active;
+            for (size_t i = 0u; i < passes; ++i) {
+                active.push_back(pool.acquire());
+                if (active.back()->bos.empty()) active.back()->bos.push_back(1ull);
+            }
+            for (auto &l : active) pool.release(l, true, free_fn);
+        };
+        for (int i = 0; i < 40; ++i) frame(420u);
+        CHECK(freed == 0u && pool.idle_count() == 420u, "LeasePeak: a steady frame frees nothing");
+        for (uint32_t i = 0u; i < 3u * Pool::kPeakWindow; ++i) frame(1u);
+        CHECK(pool.idle_count() == Pool::kMinIdleLeases, "LeasePeak: the pool shrinks after the burst");
+    }
+    /* Only a mesh, object, tile or patch draw carries their state, and copies do not share it. */
+    {
+        const NativeGfxDrawCall plain;
+        CHECK(plain.special().tess_factor_scale == 1.0f && !plain.has_special() &&
+                  !NativeGfxDrawCall(plain).has_special(), "SpecialDraw: reading an ordinary draw allocates nothing");
+        NativeGfxDrawCall a;
+        a.special().tess_patch_count = 7u;
+        NativeGfxDrawCall b = a;
+        b.special().tess_patch_count = 9u;
+        CHECK(a.special().tess_patch_count == 7u && b.special().tess_patch_count == 9u,
+              "SpecialDraw: a copy has its own state");
+    }
+    /* Shared records keep their address through growth and adoption. */
+    {
+        using Record = std::array<uint64_t, 4>;
+        using Records = StablePool<Record, 4u>;
+        Records a, b;
+        std::vector<const Record *> seen;
+        for (uint64_t i = 0u; i < 9u; ++i) { auto &r = a.next(); r[0] = i; seen.push_back(&r); }
+        for (uint64_t i = 9u; i < 15u; ++i) { auto &r = b.next(); r[0] = i; seen.push_back(&r); }
+        a.adopt(b);
+        CHECK(b.size() == 0u && b.chunk_count() == 0u, "StablePool: the source gives its records away");
+        for (uint64_t i = 15u; i < 40u; ++i) { auto &r = a.next(); r[0] = i; seen.push_back(&r); }
+        bool intact = true;
+        for (uint64_t i = 0u; i < seen.size(); ++i) intact = intact && (*seen[i])[0] == i;
+        CHECK(intact, "StablePool: every record keeps its address and value");
+        a.clear();
+        CHECK(a.chunk_count() == Records::kKeepChunks && a.next()[0] == 0u,
+              "StablePool: clear keeps a few chunks and hands out empty records");
     }
 
     /* 5e. Non-timeline Compute submit clears stale tlVal so RenderPass falls back to CPU wait. */

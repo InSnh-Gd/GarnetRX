@@ -184,15 +184,12 @@ std::vector<uint8_t> stage_template(GarnetNativeRenderPipelineState *pso, const 
                                     bool fragment, bool inherit, uint64_t zeroPageVA, uint64_t logVA,
                                     uint32_t ampId, const ColorFetch &fetch, std::string &error) {
     using namespace gm::native::render_detail;
-    static const uint64_t noVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    static const uint32_t noLens[gm::native::mtl::kMaxBufferBindings] = {};
+    const StageBufferBindings &bufs = !inherit ? kNoStageBuffers : fragment ? *draw.fsBufs : *draw.vsBufs;
     std::vector<uint8_t> table(kStageTableAllocBytes, 0u);
     populate_stage_table(table.data(), zeroPageVA, logVA,
-                         inherit ? (fragment ? draw.fsBufVAs : draw.vsBufVAs) : noVAs,
-                         inherit ? (fragment ? draw.fsBufLens : draw.vsBufLens) : noLens,
-                         nullptr, 0u, nullptr, 0u);
+                         bufs.vas, bufs.lens, nullptr, 0u, nullptr, 0u);
     if (!fragment)
-        std::memcpy(table.data() + kStVtxStrideBase, draw.vsStrides, sizeof(draw.vsStrides));
+        std::memcpy(table.data() + kStVtxStrideBase, draw.vsBufs->strides, sizeof(draw.vsBufs->strides));
     [pso gmWriteInlineSamplers:table.data() fragment:fragment ? YES : NO];
     std::memcpy(table.data() + gm::native::mtl::kStageTableAmplificationIdOffset, &ampId, sizeof(ampId));
     static_assert(gm::native::mtl::kStageTableAmplificationIdOffset + sizeof(uint32_t) <= kTemplateMinBytes);
@@ -313,7 +310,7 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
     for (uint32_t k = 0u; k < vsInline; ++k) {
         const uint8_t slot = [pso gmVsInlineSlot:static_cast<uint8_t>(k)];
         e.vs_inline_slot[k] = slot;
-        const uint64_t va = slot < mtl::kMaxBufferBindings ? draw.vsBufVAs[slot] : 0ull;
+        const uint64_t va = slot < mtl::kMaxBufferBindings ? draw.vsBufs->vas[slot] : 0ull;
         put(&e.vs_ud[8u + 2u * k], va ? va : zeroPageVA);
     }
     if (hasPs) {
@@ -324,7 +321,7 @@ bool build_pipeline_block(const gm_native_gfx_encoder_t &enc, GarnetNativeRender
         for (uint32_t k = 0u; k < fsInline; ++k) {
             const uint8_t slot = [pso gmFsInlineSlot:static_cast<uint8_t>(k)];
             e.ps_inline_slot[k] = slot;
-            const uint64_t va = slot < mtl::kMaxBufferBindings ? draw.fsBufVAs[slot] : 0ull;
+            const uint64_t va = slot < mtl::kMaxBufferBindings ? draw.fsBufs->vas[slot] : 0ull;
             put(&e.ps_ud[4u + 2u * k], va ? va : zeroPageVA);
         }
     }

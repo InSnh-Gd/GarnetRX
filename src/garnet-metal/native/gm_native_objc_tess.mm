@@ -833,23 +833,23 @@ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
     call.base_vtx_sh_reg = 0u;
     call.base_inst_sh_reg = 0u;
     call.has_tess_config = true;
-    call.tess_regs = meta.regs;
-    call.hs_code_va = hsCodeVA;
-    call.hs_rsrc1 = hsR1;
-    call.hs_rsrc2 = hsR2;
-    call.hs_rsrc3 = hsR3;
-    call.hs_rsrc4 = hsR4;
-    call.tess_offchip_layout = meta.tcs_offchip_layout;
-    call.tess_cp_count = meta.input_control_points;
-    call.tess_patch_start = static_cast<uint32_t>(patchStart);
-    call.tess_patch_count = static_cast<uint32_t>(patchCount);
-    call.tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
-    call.tess_patch_index_va = patchIndexBuffer
+    call.special().tess_regs = meta.regs;
+    call.special().hs_code_va = hsCodeVA;
+    call.special().hs_rsrc1 = hsR1;
+    call.special().hs_rsrc2 = hsR2;
+    call.special().hs_rsrc3 = hsR3;
+    call.special().hs_rsrc4 = hsR4;
+    call.special().tess_offchip_layout = meta.tcs_offchip_layout;
+    call.special().tess_cp_count = meta.input_control_points;
+    call.special().tess_patch_start = static_cast<uint32_t>(patchStart);
+    call.special().tess_patch_count = static_cast<uint32_t>(patchCount);
+    call.special().tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
+    call.special().tess_patch_index_va = patchIndexBuffer
         ? (static_cast<GarnetNativeBuffer *>(patchIndexBuffer).gpuAddress + patchIndexBufferOffset)
         : 0ull;
-    call.tess_factor_stride = meta.factor_per_instance ? static_cast<uint32_t>(ts.factorInstanceStride) : 0u;
-    call.tess_factor_patch_stride = meta.factor_patch_stride;
-    call.tess_factor_scale = ts.factorScale;
+    call.special().tess_factor_stride = meta.factor_per_instance ? static_cast<uint32_t>(ts.factorInstanceStride) : 0u;
+    call.special().tess_factor_patch_stride = meta.factor_patch_stride;
+    call.special().tess_factor_scale = ts.factorScale;
 
     NSMutableArray<GarnetNativeBuffer *> *retained = [NSMutableArray array];
     if (ts.factorBuffer) [retained addObject:ts.factorBuffer];
@@ -998,23 +998,23 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     call.base_vtx_sh_reg = 0u;
     call.base_inst_sh_reg = 0u;
     call.has_tess_config = true;
-    call.tess_regs = meta.regs;
-    call.hs_code_va = hsCodeVA;
-    call.hs_rsrc1 = hsR1;
-    call.hs_rsrc2 = hsR2;
-    call.hs_rsrc3 = hsR3;
-    call.hs_rsrc4 = hsR4;
-    call.tess_offchip_layout = meta.tcs_offchip_layout;
-    call.tess_cp_count = meta.input_control_points;
-    call.tess_patch_start = static_cast<uint32_t>(patchStart);
-    call.tess_patch_count = static_cast<uint32_t>(patchCount);
-    call.tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
-    call.tess_patch_index_va = patchIndexBuffer
+    call.special().tess_regs = meta.regs;
+    call.special().hs_code_va = hsCodeVA;
+    call.special().hs_rsrc1 = hsR1;
+    call.special().hs_rsrc2 = hsR2;
+    call.special().hs_rsrc3 = hsR3;
+    call.special().hs_rsrc4 = hsR4;
+    call.special().tess_offchip_layout = meta.tcs_offchip_layout;
+    call.special().tess_cp_count = meta.input_control_points;
+    call.special().tess_patch_start = static_cast<uint32_t>(patchStart);
+    call.special().tess_patch_count = static_cast<uint32_t>(patchCount);
+    call.special().tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
+    call.special().tess_patch_index_va = patchIndexBuffer
         ? (static_cast<GarnetNativeBuffer *>(patchIndexBuffer).gpuAddress + patchIndexBufferOffset)
         : 0ull;
-    call.tess_factor_stride = meta.factor_per_instance ? static_cast<uint32_t>(ts.factorInstanceStride) : 0u;
-    call.tess_factor_patch_stride = meta.factor_patch_stride;
-    call.tess_factor_scale = ts.factorScale;
+    call.special().tess_factor_stride = meta.factor_per_instance ? static_cast<uint32_t>(ts.factorInstanceStride) : 0u;
+    call.special().tess_factor_patch_stride = meta.factor_patch_stride;
+    call.special().tess_factor_scale = ts.factorScale;
 
     NSMutableArray<GarnetNativeBuffer *> *retained = [NSMutableArray array];
     [retained addObject:cpb];
@@ -1131,24 +1131,24 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
         call.index_va = static_cast<GarnetNativeBuffer *>(indexBuffer).gpuAddress + indexOffset;
         call.max_index_count = static_cast<uint32_t>(std::min<uint64_t>(maxIndices, UINT32_MAX));
     }
-    call.tess_indirect_va = out.gpuAddress;
+    call.special().tess_indirect_va = out.gpuAddress;
     call.is_indirect_hazard = true;
     call.has_tess_config = true;
-    call.tess_regs = meta.regs;
-    call.hs_code_va = hsCodeVA;
-    call.hs_rsrc1 = hsR1;
-    call.hs_rsrc2 = hsR2;
-    call.hs_rsrc3 = hsR3;
-    call.hs_rsrc4 = hsR4;
-    call.tess_offchip_layout = meta.tcs_offchip_layout;
-    call.tess_cp_count = static_cast<uint32_t>(cpCount);
-    call.tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
-    call.tess_patch_index_va = patchIndexBuffer
+    call.special().tess_regs = meta.regs;
+    call.special().hs_code_va = hsCodeVA;
+    call.special().hs_rsrc1 = hsR1;
+    call.special().hs_rsrc2 = hsR2;
+    call.special().hs_rsrc3 = hsR3;
+    call.special().hs_rsrc4 = hsR4;
+    call.special().tess_offchip_layout = meta.tcs_offchip_layout;
+    call.special().tess_cp_count = static_cast<uint32_t>(cpCount);
+    call.special().tess_factor_va = ts.factorBuffer.gpuAddress + ts.factorOffset;
+    call.special().tess_patch_index_va = patchIndexBuffer
         ? static_cast<GarnetNativeBuffer *>(patchIndexBuffer).gpuAddress + patchIndexOffset
         : 0ull;
-    call.tess_factor_stride = static_cast<uint32_t>(instanceStride);
-    call.tess_factor_patch_stride = meta.factor_patch_stride;
-    call.tess_factor_scale = ts.factorScale;
+    call.special().tess_factor_stride = static_cast<uint32_t>(instanceStride);
+    call.special().tess_factor_patch_stride = meta.factor_patch_stride;
+    call.special().tess_factor_scale = ts.factorScale;
 
     NSMutableArray<GarnetNativeBuffer *> *retained = [NSMutableArray array];
     [retained addObject:out];

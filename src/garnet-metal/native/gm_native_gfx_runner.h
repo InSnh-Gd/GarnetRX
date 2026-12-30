@@ -67,6 +67,56 @@ struct NativeGfxIcbExpansion {
     uint32_t ib_dw = 0u;
 };
 
+/* State of mesh, object, tile and patch draws. It is as large as everything else a draw records,
+ * so an ordinary draw carries only the pointer. */
+struct NativeGfxSpecialDraw {
+    /* Optional mesh-only draw plan and pass-1 pipeline (for >256-primitive 2-pass split). */
+    MeshDispatchPlan               mesh_plan = {};
+    MeshIndirectMultiDesc          mesh_indirect_desc = {};
+    gm_native_gfx_pipeline_state_t mesh_pass1_pipeline = {};
+
+    /* Optional object/task shader state for paired ACE+GFX gang execution. */
+    struct TaskShaderState {
+        uint64_t code_va       = 0ull;
+        uint32_t rsrc1         = 0u;
+        uint32_t rsrc2         = 0u;
+        uint32_t rsrc3         = 0u;
+        uint32_t scratch_bytes_per_wave = 0u;
+        uint32_t threads_x     = 32u;
+        uint32_t threads_y     = 1u;
+        uint32_t threads_z     = 1u;
+        bool     wave32        = true;
+    } task_shader;
+    uint32_t                       task_grid_dims[3] = {0u, 0u, 0u};
+    SmallInlineVec<uint32_t, 12>   task_user_data;
+    mesh::TaskIndirectMultiAceDesc task_indirect_desc = {};
+
+    /* Optional tile shader compute-on-GFX dispatch (NativeGfxDrawKind::TileDispatch). */
+    TilePipelinePlan    tile_plan = {};
+    TileDispatchRequest tile_req = {};
+
+    /* Optional tessellation patch draw state (TessPatches / TessIndexedPatches). */
+    TessEncodedRegs tess_regs = {};
+    uint64_t        hs_code_va = 0ull; /* 256B-aligned canonical 48-bit merged LS+HS ISA VA */
+    uint32_t        hs_rsrc1 = 0u;
+    uint32_t        hs_rsrc2 = 0u;
+    uint32_t        hs_rsrc3 = 0u;
+    uint32_t        hs_rsrc4 = 0u;
+    uint64_t        hs_ring_offsets_va = 0ull;  /* HS_0..1 (+64u): +0 TF V#, +16 offchip V# (+80u) */
+    SmallInlineVec<uint32_t, 16> hs_user_data;
+    uint32_t        tess_offchip_layout = 0u; /* Preserved at GS_4 / HS_8 (ac.tcs_offchip_layout) */
+    uint32_t        tess_cp_count = 0u;
+    uint32_t        tess_patch_start = 0u;
+    uint32_t        tess_patch_count = 0u;
+    uint64_t        tess_factor_va = 0ull;
+    uint64_t        tess_patch_index_va = 0ull;
+    /* Indirect patch draws: draw arguments built by a compute prepass; dword 5 is patchStart. */
+    uint64_t        tess_indirect_va = 0ull;
+    uint32_t        tess_factor_stride = 0u;
+    uint32_t        tess_factor_patch_stride = 0u;
+    float           tess_factor_scale = 1.0f;
+};
+
 struct NativeGfxDrawCall {
     /* ExecuteIcb: builds the expander's inputs against the live pass state. */
     std::function<bool(const gm_native_gfx_encoder_t &enc, NativeGfxIcbExpansion &out,
@@ -147,56 +197,33 @@ struct NativeGfxDrawCall {
     bool barrier_flush_db = true;
     bool barrier_sync_pfp = true;
 
-    /* Optional mesh-only draw plan and pass-1 pipeline (for >256-primitive 2-pass split). */
-    bool                           has_mesh_plan = false;
-    MeshDispatchPlan               mesh_plan = {};
-    MeshIndirectMultiDesc          mesh_indirect_desc = {};
-    bool                           has_mesh_pass1_pipeline = false;
-    gm_native_gfx_pipeline_state_t mesh_pass1_pipeline = {};
+    /* What `special()` holds is valid for a draw when its flag is set. */
+    bool has_mesh_plan = false;
+    bool has_mesh_pass1_pipeline = false;
+    bool has_task_shader = false;
+    bool has_tile_dispatch = false;
+    bool has_tess_config = false;
+    using TaskShaderState = NativeGfxSpecialDraw::TaskShaderState;
 
-    /* Optional object/task shader state for paired ACE+GFX gang execution. */
-    bool                           has_task_shader = false;
-    struct TaskShaderState {
-        uint64_t code_va       = 0ull;
-        uint32_t rsrc1         = 0u;
-        uint32_t rsrc2         = 0u;
-        uint32_t rsrc3         = 0u;
-        uint32_t scratch_bytes_per_wave = 0u;
-        uint32_t threads_x     = 32u;
-        uint32_t threads_y     = 1u;
-        uint32_t threads_z     = 1u;
-        bool     wave32        = true;
-    } task_shader;
-    uint32_t                       task_grid_dims[3] = {0u, 0u, 0u};
-    SmallInlineVec<uint32_t, 12>   task_user_data;
-    mesh::TaskIndirectMultiAceDesc task_indirect_desc = {};
+    const NativeGfxSpecialDraw &special() const {
+        static const NativeGfxSpecialDraw none;
+        return special_.ptr ? *special_.ptr : none;
+    }
+    NativeGfxSpecialDraw &special() {
+        if (!special_.ptr) special_.ptr = std::make_unique<NativeGfxSpecialDraw>();
+        return *special_.ptr;
+    }
+    bool has_special() const { return special_.ptr != nullptr; }
 
-    /* Optional tile shader compute-on-GFX dispatch (NativeGfxDrawKind::TileDispatch). */
-    bool                has_tile_dispatch = false;
-    TilePipelinePlan    tile_plan = {};
-    TileDispatchRequest tile_req = {};
-
-    /* Optional tessellation patch draw state (TessPatches / TessIndexedPatches). */
-    bool            has_tess_config = false;
-    TessEncodedRegs tess_regs = {};
-    uint64_t        hs_code_va = 0ull; /* 256B-aligned canonical 48-bit merged LS+HS ISA VA */
-    uint32_t        hs_rsrc1 = 0u;
-    uint32_t        hs_rsrc2 = 0u;
-    uint32_t        hs_rsrc3 = 0u;
-    uint32_t        hs_rsrc4 = 0u;
-    uint64_t        hs_ring_offsets_va = 0ull;  /* HS_0..1 (+64u): +0 TF V#, +16 offchip V# (+80u) */
-    SmallInlineVec<uint32_t, 16> hs_user_data;
-    uint32_t        tess_offchip_layout = 0u; /* Preserved at GS_4 / HS_8 (ac.tcs_offchip_layout) */
-    uint32_t        tess_cp_count = 0u;
-    uint32_t        tess_patch_start = 0u;
-    uint32_t        tess_patch_count = 0u;
-    uint64_t        tess_factor_va = 0ull;
-    uint64_t        tess_patch_index_va = 0ull;
-    /* Indirect patch draws: draw arguments built by a compute prepass; dword 5 is patchStart. */
-    uint64_t        tess_indirect_va = 0ull;
-    uint32_t        tess_factor_stride = 0u;
-    uint32_t        tess_factor_patch_stride = 0u;
-    float           tess_factor_scale = 1.0f;
+private:
+    struct SpecialPtr {
+        std::unique_ptr<NativeGfxSpecialDraw> ptr;
+        SpecialPtr() = default;
+        SpecialPtr(SpecialPtr &&) noexcept = default;
+        SpecialPtr &operator=(SpecialPtr &&) noexcept = default;
+        SpecialPtr(const SpecialPtr &o) : ptr(o.ptr ? std::make_unique<NativeGfxSpecialDraw>(*o.ptr) : nullptr) {}
+        SpecialPtr &operator=(const SpecialPtr &o) { return *this = SpecialPtr(o); }
+    } special_;
 };
 
 struct NativeGfxSubpassSpec {

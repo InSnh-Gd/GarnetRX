@@ -312,22 +312,22 @@ static void test_paired_ace_and_gfx_encoding() {
     NativeGfxDrawCall draw{};
     draw.kind = NativeGfxDrawKind::MeshDirect;
     draw.has_mesh_plan = true;
-    draw.mesh_plan = plan;
+    draw.special().mesh_plan = plan;
     draw.has_mesh_pass1_pipeline = true;
-    draw.mesh_pass1_pipeline = spec.initial_pipeline;
-    draw.mesh_pass1_pipeline.gs_code_va = 0x0000008001010000ull;
+    draw.special().mesh_pass1_pipeline = spec.initial_pipeline;
+    draw.special().mesh_pass1_pipeline.gs_code_va = 0x0000008001010000ull;
     draw.has_task_shader = true;
-    draw.task_shader.code_va = 0x0000008001020000ull;
-    draw.task_shader.rsrc1 = 0x30u;
-    draw.task_shader.rsrc2 = 0x40u;
-    draw.task_shader.threads_x = 32u;
-    draw.task_shader.threads_y = 1u;
-    draw.task_shader.threads_z = 1u;
-    draw.task_shader.wave32 = true;
-    draw.task_grid_dims[0] = 3u;
-    draw.task_grid_dims[1] = 1u;
-    draw.task_grid_dims[2] = 1u;
-    draw.task_user_data = {0x1111u, 0x80u, 0u, 0u, 0x2222u, 0x80u, 0x3333u, 0x80u, 0u, 0u};
+    draw.special().task_shader.code_va = 0x0000008001020000ull;
+    draw.special().task_shader.rsrc1 = 0x30u;
+    draw.special().task_shader.rsrc2 = 0x40u;
+    draw.special().task_shader.threads_x = 32u;
+    draw.special().task_shader.threads_y = 1u;
+    draw.special().task_shader.threads_z = 1u;
+    draw.special().task_shader.wave32 = true;
+    draw.special().task_grid_dims[0] = 3u;
+    draw.special().task_grid_dims[1] = 1u;
+    draw.special().task_grid_dims[2] = 1u;
+    draw.special().task_user_data = {0x1111u, 0x80u, 0u, 0u, 0x2222u, 0x80u, 0x3333u, 0x80u, 0u, 0u};
     spec.draws.push_back(draw);
 
     const uint64_t ctrl_va = 0x0000008002000000ull;
@@ -379,7 +379,7 @@ static void test_paired_ace_and_gfx_encoding() {
 
     /* Verify ACE task shader scratch > 0 fails closed honestly. */
     NativeGfxRenderPassSpec scratch_spec = spec;
-    scratch_spec.draws[0].task_shader.scratch_bytes_per_wave = 256u;
+    scratch_spec.draws[0].special().task_shader.scratch_bytes_per_wave = 256u;
     uint32_t scratch_len = 0u;
     CHECK(!encode_ace_task_pass(scratch_spec, ctrl_va, ace_ib.data(),
                                 static_cast<uint32_t>(ace_ib.size()), scratch_len, err),
@@ -387,7 +387,7 @@ static void test_paired_ace_and_gfx_encoding() {
 
     /* Verify COMPUTE_PGM_RSRC3 (0x228) is emitted even when rsrc3 == 0 (no stale carryover). */
     NativeGfxRenderPassSpec zero_rsrc3_spec = spec;
-    zero_rsrc3_spec.draws[0].task_shader.rsrc3 = 0u;
+    zero_rsrc3_spec.draws[0].special().task_shader.rsrc3 = 0u;
     uint32_t r3_len = 0u;
     CHECK(encode_ace_task_pass(zero_rsrc3_spec, ctrl_va, ace_ib.data(),
                                static_cast<uint32_t>(ace_ib.size()), r3_len, err),
@@ -534,18 +534,18 @@ static void test_ace_task_scratch_and_acquire_mem() {
     NativeGfxDrawCall draw{};
     draw.kind = NativeGfxDrawKind::MeshDirect;
     draw.has_mesh_plan = true;
-    draw.mesh_plan = plan;
+    draw.special().mesh_plan = plan;
     draw.has_task_shader = true;
-    draw.task_shader.code_va = 0x0000008001020000ull;
-    draw.task_shader.rsrc1 = 0x30u;
-    draw.task_shader.rsrc2 = 0x40u;
-    draw.task_shader.threads_x = 32u;
-    draw.task_shader.threads_y = 1u;
-    draw.task_shader.threads_z = 1u;
-    draw.task_shader.wave32 = true;
-    draw.task_grid_dims[0] = 2u;
-    draw.task_grid_dims[1] = 1u;
-    draw.task_grid_dims[2] = 1u;
+    draw.special().task_shader.code_va = 0x0000008001020000ull;
+    draw.special().task_shader.rsrc1 = 0x30u;
+    draw.special().task_shader.rsrc2 = 0x40u;
+    draw.special().task_shader.threads_x = 32u;
+    draw.special().task_shader.threads_y = 1u;
+    draw.special().task_shader.threads_z = 1u;
+    draw.special().task_shader.wave32 = true;
+    draw.special().task_grid_dims[0] = 2u;
+    draw.special().task_grid_dims[1] = 1u;
+    draw.special().task_grid_dims[2] = 1u;
     spec.draws.push_back(draw);
 
     const uint64_t ctrl_va = 0x0000008002000000ull;
@@ -604,7 +604,7 @@ static void test_ace_task_scratch_and_acquire_mem() {
               "derive multi-SKU task COMPUTE_TMPRING_SIZE");
 
         NativeGfxRenderPassSpec sp = spec;
-        sp.draws[0].task_shader.scratch_bytes_per_wave = 512u;
+        sp.draws[0].special().task_shader.scratch_bytes_per_wave = 512u;
         sp.draws.push_back(sp.draws[0]); /* Second spilling draw must not re-emit scratch regs */
         uint32_t len_s = 0u;
         CHECK(encode_ace_task_pass(sp, ctrl_va, ace_ib.data(),
@@ -623,7 +623,7 @@ static void test_ace_task_scratch_and_acquire_mem() {
 
     /* 3. Missing, unaligned, non-canonical scratch VA and zero tmpring fail closed. */
     NativeGfxRenderPassSpec fail_sp = spec;
-    fail_sp.draws[0].task_shader.scratch_bytes_per_wave = 256u;
+    fail_sp.draws[0].special().task_shader.scratch_bytes_per_wave = 256u;
     uint32_t bad_len = 0u;
     CHECK(!encode_ace_task_pass(fail_sp, ctrl_va, ace_ib.data(),
                                 static_cast<uint32_t>(ace_ib.size()), bad_len, err,

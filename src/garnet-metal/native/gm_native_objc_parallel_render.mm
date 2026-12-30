@@ -28,6 +28,7 @@ using gm::native::render_detail::RecordedDraw;
     const uint32_t textures = dst.texPool.append(src.texPool), samplers = dst.sampPool.append(src.sampPool),
                    buffers = dst.bufPool.append(src.bufPool), viewports = dst.vpPool.append(src.vpPool),
                    scissors = dst.scPool.append(src.scPool);
+    dst.stageBufs.adopt(src.stageBufs);
     const uint32_t queries = static_cast<uint32_t>(_occQueries.size());
     for (RecordedDraw &d : src.draws) {
         for (auto *r : {&d.vsTextures, &d.fsTextures, &d.objTextures}) r->offset += textures;

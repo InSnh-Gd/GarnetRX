@@ -600,10 +600,9 @@ static const void *gm_resource_root(id obj) {
 }
 
 - (void)gmStageRenderPassPrepareBlock:
-    (const gm::native::render_detail::RenderPassPrepareBlock &)capability {
+    (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)capability {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    _stagedRenderPrepares.push_back(
-        std::make_shared<gm::native::render_detail::RenderPassPrepareBlock>(capability));
+    _stagedRenderPrepares.push_back(std::move(capability));
 }
 
 - (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)

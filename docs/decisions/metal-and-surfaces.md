@@ -298,12 +298,17 @@ WindowServer starts a frame only after the previous flip has latched. On a 5K di
 - Merge passes that draw into the same Private color target again, with a barrier where a pass reads what an earlier one wrote. Passes that touch an IOSurface, write memory from a shader or read undeclared resources stay apart.
 - Recycle compressed layer memory inside WindowServer. The layers change size in every frame, so a request takes the smallest free block that wastes at most a third. The cache holds 512 MiB, as one animation cycles through more than 256 MiB.
 - Submit on the calling thread when it waits for the submission anyway. Nothing may be queued before the commit and the command buffer may not wait for an event.
+- Record less per draw and per pass. A frame at 5K records about 415 passes, and most of the driver's share was clearing and copying memory that nobody used:
+  - Draws without a new binding in between share one buffer table (`StageBufferBindings`). State of mesh, object, tile and patch draws lies behind a pointer (`NativeGfxDrawCall::special()`).
+  - The binding slots of an encoder live in the recycled `RenderEncoderPools`, so only used slots are cleared.
+  - Command buffer, submission and coalescing group share one `RenderPassPrepareBlock` instead of four copies.
+  - The recycle limits follow a real frame: 512 encoder pools with at most 64 MiB of draw records, and as many table arenas as were in flight lately (256 to 1024).
 
 ### Rejected
 - **Recycling compressed memory in applications**: it comes back with its old contents, and only the compositor is known to clear or draw every new layer first.
 - **Skipping more IOSurface seed checks**: read-only surfaces are already checked once per pass and once per group of passes. The remaining checks are first uses and writes, which must stay, and cost less than 2 % of the main thread.
 - **Merging more passes (tried, not kept)**: a restore frame at 5K has about 415 passes and 660 draws. Joining passes that rewrite one surface texture or contain a barrier, with a limit of 64 instead of 16 subpasses, cut the submissions per frame from 55 to 21 and showed no pixel differences, but no gain in frame rate: the GPU is busy for about 5 of the 12.5 ms and starts later with larger groups.
-- **Claiming an Apple GPU family**: Core Animation waits for the GPU after every 128 surface switches on devices without Apple family 3. That is its behaviour for every such GPU; a false claim would also select shaders and storage modes that this GPU does not have.
+- **Claiming an Apple GPU family**: Core Animation waits for the GPU after every 128 surface switches on devices without Apple family 3. That is its behaviour for every such GPU; a false claim would also select shaders and storage modes that this GPU does not have. Family 3 alone, reported only to WindowServer, was tried: Core Animation asks for it only for this wait and for one two-plane XR10 format. The wait of about 2 ms was gone and the frame rate was the same, because the main thread is busy with CPU work for the whole frame.
 
 ## 9. Pure-Native Background Pretranslation Opt-In Default (`GARNET_NATIVE_PRETRANSLATE=1`)
 

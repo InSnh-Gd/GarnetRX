@@ -105,6 +105,14 @@ struct PatchPrepass {
     bool indexed = false;
 };
 
+/* The buffers one shader stage sees. Draws without a new binding in between share one record. */
+struct StageBufferBindings {
+    uint64_t vas[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t lens[gm::native::mtl::kMaxBufferBindings] = {};
+    uint32_t strides[gm::native::mtl::kMaxBufferBindings] = {}; /* dynamic vertex strides */
+};
+inline constexpr StageBufferBindings kNoStageBuffers{};
+
 struct RecordedDraw {
     std::shared_ptr<gm::native::mtl::RenderIcbExec> icb; /* ExecuteIcb draws */
     GarnetNativeRenderPipelineState *pipeline = nil;
@@ -124,13 +132,9 @@ struct RecordedDraw {
     uint64_t vsBindVer = 0ull;
     uint64_t fsBindVer = 0ull;
     uint64_t objBindVer = 0ull;
-    uint64_t vsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t vsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t vsStrides[gm::native::mtl::kMaxBufferBindings] = {}; /* dynamic vertex strides */
-    uint64_t fsBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t fsBufLens[gm::native::mtl::kMaxBufferBindings] = {};
-    uint64_t objBufVAs[gm::native::mtl::kMaxBufferBindings] = {};
-    uint32_t objBufLens[gm::native::mtl::kMaxBufferBindings] = {};
+    const StageBufferBindings *vsBufs = &kNoStageBuffers; /* in RenderEncoderPools::stageBufs */
+    const StageBufferBindings *fsBufs = &kNoStageBuffers;
+    const StageBufferBindings *objBufs = &kNoStageBuffers;
     gm::native::RenderSliceRange vsTextures;
     gm::native::RenderSliceRange fsTextures;
     gm::native::RenderSliceRange objTextures;
@@ -173,6 +177,20 @@ struct StageObjectSlots {
     }
 };
 
+/* What one stage of the open encoder has bound, and the record its last draw used. */
+struct StageBufferSlots {
+    StageBindSlot slots[gm::native::mtl::kMaxBufferBindings];
+    uint32_t touched = 0u; /* slots that may hold something */
+    uint64_t recordedVer = 0ull;
+    const StageBufferBindings *recorded = nullptr;
+
+    void clear() {
+        for (; touched != 0u; touched &= touched - 1u) slots[__builtin_ctz(touched)] = {};
+        recordedVer = 0ull;
+        recorded = nullptr;
+    }
+};
+
 struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoolsHolder {
     std::vector<RecordedDraw> draws;
     gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeTexture *>> texPool;
@@ -201,6 +219,8 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
     }
 
     StageObjectSlots vsBound, fsBound, objBound;
+    StageBufferSlots vsBufSlots, fsBufSlots, objBufSlots;
+    gm::native::StablePool<StageBufferBindings> stageBufs;
     std::vector<std::pair<GarnetNativeTexture *, bool>> usedIoSurfaceTextures;
     std::vector<std::pair<GarnetNativeBuffer *, bool>> usedBuffers;
     bool usesUndeclaredTextures = false; /* useHeap:, or useResource: of a plain texture */
@@ -212,6 +232,10 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         vsBound.clear();
         fsBound.clear();
         objBound.clear();
+        vsBufSlots.clear();
+        fsBufSlots.clear();
+        objBufSlots.clear();
+        stageBufs.clear();
         texPool.clear();
         sampPool.clear();
         bufPool.clear();
@@ -328,9 +352,6 @@ struct RenderPassPrepareBlock {
     RenderPassCoalesceMeta meta;
     std::shared_ptr<RenderPassEncoderSnapshot> encoder;
     std::shared_ptr<gm::native::mtl::OcclusionQueryScratch> occlusion;
-    std::function<NSError * _Nullable(RenderPassCoalesceBlock &)> prepare;
-    std::function<NSError * _Nullable(RenderPassCoalesceBlock &,
-                                      gm::native::NativeGfxRenderPassSpec &)> append;
 };
 
 struct RenderPassRetireState {
@@ -341,13 +362,12 @@ struct RenderPassRetireState {
 };
 
 struct RenderPassCoalesceBlock {
-    RenderPassPrepareBlock capability;
+    std::shared_ptr<const RenderPassPrepareBlock> capability; /* shared with the command buffer */
     RenderPassCoalesceGroup *group = nullptr;
     std::shared_ptr<RenderPassEncoderSnapshot> encoder;
     uint32_t blockId = 0u;
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
     std::shared_ptr<RenderEncoderPools> pools;
-    RenderPassCoalesceMeta meta;
     gm::native::mtl::RenderPassSubmitCtx submitCtx;
     std::vector<gm::native::NativeTimelineSubmitWait> ioSurfaceWaits;
     std::shared_ptr<RenderPassArenaLease> lease;
@@ -434,7 +454,7 @@ struct RenderPassCoalesceGroup {
     uint64_t logVA = 0ull;
 
     /* Registers one prepared capability; the returned block is used by both helpers. */
-    RenderPassCoalesceBlock &add_block(const RenderPassPrepareBlock &prepareBlock);
+    RenderPassCoalesceBlock &add_block(std::shared_ptr<const RenderPassPrepareBlock> prepareBlock);
     RenderPassCoalesceBlock *find_block(uint32_t blockId);
     bool has_io_surface_write(GarnetNativeTexture *texture) const;
     bool has_repitched_write(GarnetNativeTexture *texture) const;
@@ -463,7 +483,7 @@ NSError * _Nullable render_coalesce_append_block(RenderPassCoalesceGroup &group,
 NSError * _Nullable render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                                                  gm::native::NativeGfxRenderPassSpec &batchSpec);
 /* Single-pass convenience path using the same prepare/append/submit helpers. */
-NSError * _Nullable render_coalesce_run_single(const RenderPassPrepareBlock &prepareBlock,
+NSError * _Nullable render_coalesce_run_single(const std::shared_ptr<const RenderPassPrepareBlock> &prepareBlock,
                                                const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
                                                gm::native::mtl::RenderPassSubmitOut &submitOut);
 /* Releases every lease, pending IOSurface write and cached encoder pool. */
@@ -528,9 +548,9 @@ using gm::native::render_detail::StageBindSlot;
     float _blendConst[4];
     bool _hasBlendConst;
 
-    StageBindSlot _vsBuffers[gm::native::mtl::kMaxBufferBindings];
-    StageBindSlot _fsBuffers[gm::native::mtl::kMaxBufferBindings];
-    StageBindSlot _objBuffers[gm::native::mtl::kMaxBufferBindings];
+    StageBindSlot *_vsBuffers; /* the slots in _pools; gone when the encoder ends */
+    StageBindSlot *_fsBuffers;
+    StageBindSlot *_objBuffers;
     uint32_t _objTgMemBytes[gm::native::mtl::kMaxBufferBindings];
     uint64_t _vsBindVer;
     uint64_t _fsBindVer;
@@ -627,7 +647,7 @@ using gm::native::render_detail::StageBindSlot;
 
 @interface GarnetNativeRenderCommandEncoder (Subpass)
 /* Captures the recorded pass as a deferred prepare/append capability. */
-- (gm::native::render_detail::RenderPassPrepareBlock)gmRenderPassPrepareBlock;
+- (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)gmRenderPassPrepareBlock;
 @end
 
 namespace gm::native::render_detail {

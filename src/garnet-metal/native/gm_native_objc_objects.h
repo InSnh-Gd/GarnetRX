@@ -171,8 +171,8 @@ struct GarnetDeviceCore {
     gm::native::StagingGenTracker stagingGenTracker;
 
     /* Render hot-path stage-table bump arena lease pool (under gfxMutex) and flat encoder pool recycling. */
-    static constexpr size_t kMaxRecycledRenderPools = 128u; /* passes recorded and not submitted yet */
-    static constexpr size_t kMaxRecycledRenderPoolBytes = 192u << 20;
+    static constexpr size_t kMaxRecycledRenderPools = 512u; /* passes recorded and not submitted yet; a 5K frame has over 400 */
+    static constexpr size_t kMaxRecycledRenderPoolBytes = 64u << 20;
     gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
     /* Its own lock: encoders are created while the submit thread holds gfxMutex for a whole pass. */
     std::mutex recycledRenderPoolMutex;
