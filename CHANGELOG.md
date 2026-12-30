@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased — `cutting-edge`]
 
 - Fixed passes that read a buffer getting old data when the vertex, mesh or tile shader of the pass before had just written it.
+- Fixed a small memory leak for every shader function created with function constants.
 
 ## [0.4.0-alpha] - 2026-12-30
 

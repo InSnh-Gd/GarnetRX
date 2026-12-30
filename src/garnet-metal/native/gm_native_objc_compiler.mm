@@ -273,6 +273,8 @@ static bool extract_function_constants_from_obj(
 
     std::vector<gm::native::mtl::FuncConstValue> vals;
     if (constantValues) {
+        /* ARC does not know that these own their result: without the attribute every array leaks. */
+        typedef id (*NewArray)(id, SEL) __attribute__((ns_returns_retained));
         SEL idxSel = sel_registerName("newIndexedConstantArray");
         SEL nomSel = sel_registerName("newNamedConstantArray");
         SEL indexPropSel = sel_registerName("index");
@@ -281,7 +283,7 @@ static bool extract_function_constants_from_obj(
         SEL dataPropSel = sel_registerName("data");
 
         if ([constantValues respondsToSelector:idxSel]) {
-            id idxArr = ((id (*)(id, SEL))objc_msgSend)(constantValues, idxSel);
+            id idxArr = ((NewArray)objc_msgSend)(constantValues, idxSel);
             if ([idxArr isKindOfClass:[NSArray class]]) {
                 for (id item in static_cast<NSArray *>(idxArr)) {
                     if (![item respondsToSelector:indexPropSel] ||
@@ -319,7 +321,7 @@ static bool extract_function_constants_from_obj(
         }
 
         if ([constantValues respondsToSelector:nomSel]) {
-            id nomArr = ((id (*)(id, SEL))objc_msgSend)(constantValues, nomSel);
+            id nomArr = ((NewArray)objc_msgSend)(constantValues, nomSel);
             if ([nomArr isKindOfClass:[NSArray class]]) {
                 for (id item in static_cast<NSArray *>(nomArr)) {
                     if (![item respondsToSelector:namePropSel] ||

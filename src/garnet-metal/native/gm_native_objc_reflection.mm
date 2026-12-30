@@ -212,7 +212,8 @@ NSArray<MTLArgument *> *air_arguments(GarnetNativeFunction *function) {
 
 id serialized(id descriptor) {
     const SEL s = sel_registerName("newSerializedDescriptor");
-    return [descriptor respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(descriptor, s) : nil;
+    typedef id (*NewDescriptor)(id, SEL) __attribute__((ns_returns_retained)); /* else it leaks */
+    return [descriptor respondsToSelector:s] ? ((NewDescriptor)objc_msgSend)(descriptor, s) : nil;
 }
 
 template <typename Make> id make_reflection(NSError **error, Make make) {
