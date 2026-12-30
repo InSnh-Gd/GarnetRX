@@ -536,6 +536,11 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
     enabled12.storagePushConstant8 = feat12.storagePushConstant8;
     enabled12.vulkanMemoryModel = feat12.vulkanMemoryModel;
     enabled12.vulkanMemoryModelDeviceScope = feat12.vulkanMemoryModelDeviceScope;
+    enabled12.descriptorIndexing = feat12.descriptorIndexing;
+    enabled12.shaderUniformBufferArrayNonUniformIndexing = feat12.shaderUniformBufferArrayNonUniformIndexing;
+    enabled12.shaderSampledImageArrayNonUniformIndexing = feat12.shaderSampledImageArrayNonUniformIndexing;
+    enabled12.shaderStorageBufferArrayNonUniformIndexing = feat12.shaderStorageBufferArrayNonUniformIndexing;
+    enabled12.shaderStorageImageArrayNonUniformIndexing = feat12.shaderStorageImageArrayNonUniformIndexing;
     VkPhysicalDeviceVulkan11Features enabled11;
     memset(&enabled11, 0, sizeof(enabled11));
     enabled11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -583,6 +588,7 @@ static bool init_physical_device(garnet_vk_instance *vk, VkPhysicalDevice phys, 
         allow_capability(dev, enabled12.storageBuffer8BitAccess, 4448u);
         allow_capability(dev, enabled12.uniformAndStorageBuffer8BitAccess, 4449u);
         allow_capability(dev, enabled12.storagePushConstant8, 4450u);
+        allow_capability(dev, enabled12.descriptorIndexing, 5301u);
         allow_capability(dev, enabled12.vulkanMemoryModel, 5345u);
         allow_capability(dev, enabled12.vulkanMemoryModelDeviceScope, 5346u);
     }

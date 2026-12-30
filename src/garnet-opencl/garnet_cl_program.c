@@ -71,7 +71,8 @@ static const char *missing_capability(const garnet_vk_device *vk, const garnet_s
             { 4434u, "UniformAndStorageBuffer16BitAccess" },     { 4435u, "StoragePushConstant16" },
             { 4441u, "VariablePointersStorageBuffer" },          { 4442u, "VariablePointers" },
             { 4448u, "StorageBuffer8BitAccess" },                { 4449u, "UniformAndStorageBuffer8BitAccess" },
-            { 4450u, "StoragePushConstant8" },                   { 5345u, "VulkanMemoryModel" },
+            { 4450u, "StoragePushConstant8" },                   { 5301u, "ShaderNonUniform" },
+            { 5345u, "VulkanMemoryModel" },
             { 5346u, "VulkanMemoryModelDeviceScope" },           { 5347u, "PhysicalStorageBufferAddresses" },
         };
         for (size_t n = 0u; n < sizeof(names) / sizeof(names[0]); ++n) {
