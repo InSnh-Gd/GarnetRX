@@ -2,7 +2,9 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #else
+#ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
+#endif
 #endif
 #include "garnet_cl_compiler.h"
 #include "garnet_cl_probe_pure.h"
