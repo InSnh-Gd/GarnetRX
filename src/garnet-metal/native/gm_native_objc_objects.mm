@@ -27,6 +27,7 @@
 #include "gm_native_dynlib_pure.h"
 #include "gm_native_icb.h"
 #include "gm_native_rt_cm_pure.h"
+#include "amd/common/ac_gpu_info.h"
 
 #include <algorithm>
 #include <atomic>

@@ -644,16 +644,16 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     let cliSet = try ChannelCLIArgs.parse(["set", "cutting-edge", "--json"])
     let cliSetBeta = try ChannelCLIArgs.parse(["set", "beta", "--json"])
     let cliCheckBeta = try ChannelCLIArgs.parse(["check", "--channel", "beta"])
-    let betaFeedJSON = """
+    let betaCliFeedJSON = """
     [
       { "tag_name": "v0.3.5", "prerelease": false, "draft": false },
       { "tag_name": "v0.3.6b1", "prerelease": true, "draft": false },
       { "tag_name": "v0.4.0-alpha", "prerelease": true, "draft": false }
     ]
     """
-    let betaPick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaFeedJSON.utf8), for: .beta)
-    let cePick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaFeedJSON.utf8), for: .cuttingEdge)
-    let stablePick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaFeedJSON.utf8), for: .stable)
+    let betaPick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaCliFeedJSON.utf8), for: .beta)
+    let cePick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaCliFeedJSON.utf8), for: .cuttingEdge)
+    let stablePick = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(betaCliFeedJSON.utf8), for: .stable)
     let betaSavedCfg = GarnetChannelConfig(channel: .beta)
     _ = try ChannelReleaseManager.saveChannelConfig(betaSavedCfg, env: chEnv)
     let betaLoadedCfg = try ChannelReleaseManager.loadChannelConfig(env: chEnv)

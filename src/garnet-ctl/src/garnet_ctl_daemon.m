@@ -98,7 +98,6 @@ static void send_status_reply(xpc_object_t msg, garnet_ctl_status_t st) {
     if (!reply) return;
     xpc_dictionary_set_int64(reply, "status", static_cast<int64_t>(st));
     xpc_connection_send_message(xpc_dictionary_get_remote_connection(msg), reply);
-    xpc_release(reply);
 }
 
 static void handle_message(xpc_object_t msg) {
