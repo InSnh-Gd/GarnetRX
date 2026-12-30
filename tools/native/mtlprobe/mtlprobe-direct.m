@@ -5,8 +5,10 @@
 // end-to-end across compute, offscreen quad, IOSurface sysdraw, and LUT paths.
 
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <stdint.h>
@@ -23,31 +25,39 @@ static uint64_t monotonic_ms(void) {
     return (t * tb.numer) / (tb.denom * 1000000ull);
 }
 
+/* GARNET_METAL_BUNDLE names the GarnetMetal binary to check without installing it. Without it the driver
+ * that macOS itself loaded is checked. Never falls back to another driver or GPU: that would report PASS
+ * for something else. */
 static id<MTLDevice> acquire_garnet_device(void) {
-    const char *bundlePath = getenv("GARNET_METAL_BUNDLE");
-    if (!bundlePath || bundlePath[0] == '\0') {
-        bundlePath = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
-    }
-    void *handle = dlopen(bundlePath, RTLD_NOW | RTLD_LOCAL);
-    if (handle) {
-        typedef id<MTLDevice> (*CreateDeviceFn)(void);
-        CreateDeviceFn fn = (CreateDeviceFn)dlsym(handle, "GarnetCreateSystemDefaultDevice");
-        if (fn) {
-            id<MTLDevice> dev = fn();
-            if (dev) return dev;
+    const char *path = getenv("GARNET_METAL_BUNDLE");
+    if (!path || path[0] == '\0') {
+        for (id<MTLDevice> dev in MTLCopyAllDevices()) {
+            Class cls = NSClassFromString(@"GarnetDevice");
+            if (cls && [(id)dev isKindOfClass:cls]) return dev;
         }
+        fprintf(stderr, "mtlprobe-direct: macOS lists no Garnet device\n");
+        return nil;
     }
-
-    NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
-    for (id<MTLDevice> dev in devices) {
-        NSString *name = dev.name ?: @"";
-        if ([name rangeOfString:@"Garnet" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [name rangeOfString:@"Radeon" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [name rangeOfString:@"AMD" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            return dev;
-        }
+    if (!dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
+        fprintf(stderr, "mtlprobe-direct: dlopen %s: %s\n", path, dlerror());
+        return nil;
     }
-    return MTLCreateSystemDefaultDevice();
+    Class cls = NSClassFromString(@"GarnetDevice");
+    Dl_info where;
+    if (!cls || !dladdr((__bridge const void *)cls, &where) || strcmp(where.dli_fname, path) != 0) {
+        fprintf(stderr, "mtlprobe-direct: GarnetDevice does not come from %s\n", path);
+        return nil;
+    }
+    const io_service_t port =
+        IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("GarnetAccelerator"));
+    if (!port) {
+        fprintf(stderr, "mtlprobe-direct: GarnetAccelerator service not found\n");
+        return nil;
+    }
+    /* As the Metal framework does: principal class + accelerator port. */
+    id raw = ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("alloc"));
+    return ((id<MTLDevice> (*)(id, SEL, uint32_t))objc_msgSend)(
+        raw, sel_registerName("initWithAcceleratorPort:"), port);
 }
 
 static id<MTLLibrary> compile_msl(id<MTLDevice> device, NSString *source) {

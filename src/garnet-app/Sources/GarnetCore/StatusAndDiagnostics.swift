@@ -3682,11 +3682,7 @@ public enum VerifyManager {
         let probeRes = env.runner.run(
             probeURL.path,
             arguments: ["selfcheck"],
-            environment: [
-                "RDNA4_METAL_BUNDLE": bundleURL.path,
-                "GARNET_ALLOW": "1",
-                "GARNET_TEST_INPROC": "1"
-            ]
+            environment: ["GARNET_ALLOW": "1"]
         )
         let scParsed = parseSelfcheckOutput(probeRes.stdout)
         let probeOk = probeRes.exitCode == 0 && scParsed.allPassed
