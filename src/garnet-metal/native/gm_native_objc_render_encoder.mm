@@ -746,9 +746,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             5, @"setVertexTexture requires GarnetNativeTexture or nil")];
         return;
     }
-    _vsTextures[index] = static_cast<GarnetNativeTexture *>(texture);
-    if (texture) _vsTexMask[index >> 6] |= (1ull << (index & 63u));
-    else _vsTexMask[index >> 6] &= ~(1ull << (index & 63u));
+    _pools->vsBound.set(static_cast<GarnetNativeTexture *>(texture), index);
     ++_vsBindVer;
 }
 - (void)setVertexSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
@@ -763,9 +761,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             5, @"setVertexSamplerState requires GarnetNativeSamplerState or nil")];
         return;
     }
-    _vsSamplers[index] = static_cast<GarnetNativeSamplerState *>(sampler);
-    if (sampler) _vsSampMask |= static_cast<uint16_t>(1u << index);
-    else _vsSampMask &= static_cast<uint16_t>(~(1u << index));
+    _pools->vsBound.set(static_cast<GarnetNativeSamplerState *>(sampler), index);
     ++_vsBindVer;
 }
 
@@ -792,9 +788,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             5, @"setFragmentTexture requires GarnetNativeTexture or nil")];
         return;
     }
-    _fsTextures[index] = static_cast<GarnetNativeTexture *>(texture);
-    if (texture) _fsTexMask[index >> 6] |= (1ull << (index & 63u));
-    else _fsTexMask[index >> 6] &= ~(1ull << (index & 63u));
+    _pools->fsBound.set(static_cast<GarnetNativeTexture *>(texture), index);
     ++_fsBindVer;
 }
 - (void)setFragmentSamplerState:(nullable id)sampler atIndex:(NSUInteger)index {
@@ -809,9 +803,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             5, @"setFragmentSamplerState requires GarnetNativeSamplerState or nil")];
         return;
     }
-    _fsSamplers[index] = static_cast<GarnetNativeSamplerState *>(sampler);
-    if (sampler) _fsSampMask |= static_cast<uint16_t>(1u << index);
-    else _fsSampMask &= static_cast<uint16_t>(~(1u << index));
+    _pools->fsBound.set(static_cast<GarnetNativeSamplerState *>(sampler), index);
     ++_fsBindVer;
 }
 
@@ -1111,9 +1103,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             5, @"setObjectTexture requires GarnetNativeTexture or nil")];
         return;
     }
-    _objTextures[index] = static_cast<GarnetNativeTexture *>(texture);
-    if (texture) _objTexMask[index >> 6] |= (1ull << (index & 63u));
-    else _objTexMask[index >> 6] &= ~(1ull << (index & 63u));
+    _pools->objBound.set(static_cast<GarnetNativeTexture *>(texture), index);
     ++_objBindVer;
 }
 - (void)setObjectTextures:(const id _Nullable __unsafe_unretained * _Nullable)textures
@@ -1141,9 +1131,7 @@ static gm_native_gfx_depth_stencil_state_t default_depth_stencil_state() {
             5, @"setObjectSamplerState requires GarnetNativeSamplerState or nil")];
         return;
     }
-    _objSamplers[index] = static_cast<GarnetNativeSamplerState *>(sampler);
-    if (sampler) _objSampMask |= static_cast<uint16_t>(1u << index);
-    else _objSampMask &= static_cast<uint16_t>(~(1u << index));
+    _pools->objBound.set(static_cast<GarnetNativeSamplerState *>(sampler), index);
     ++_objBindVer;
 }
 - (void)setObjectSamplerStates:(const id _Nullable __unsafe_unretained * _Nullable)samplers
@@ -1561,11 +1549,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             }
         }
     };
-    copyTexMask(_vsTexMask, _vsTextures, d.vsTextures);
-    copyTexMask(_fsTexMask, _fsTextures, d.fsTextures);
+    copyTexMask(_pools->vsBound.texMask, _pools->vsBound.textures, d.vsTextures);
+    copyTexMask(_pools->fsBound.texMask, _pools->fsBound.textures, d.fsTextures);
     d.objTextures = _pools->texPool.begin_slice();
     if (hasObj) {
-        copyTexMask(_objTexMask, _objTextures, d.objTextures);
+        copyTexMask(_pools->objBound.texMask, _pools->objBound.textures, d.objTextures);
     }
     auto copySampMask = [&](uint16_t mask,
                             GarnetNativeSamplerState * __strong const *arr,
@@ -1576,11 +1564,11 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
             if (arr[i]) _pools->sampPool.push(std::make_pair(i, arr[i]), dst);
         }
     };
-    copySampMask(_vsSampMask, _vsSamplers, d.vsSamplers);
-    copySampMask(_fsSampMask, _fsSamplers, d.fsSamplers);
+    copySampMask(_pools->vsBound.sampMask, _pools->vsBound.samplers, d.vsSamplers);
+    copySampMask(_pools->fsBound.sampMask, _pools->fsBound.samplers, d.fsSamplers);
     d.objSamplers = _pools->sampPool.begin_slice();
     if (hasObj) {
-        copySampMask(_objSampMask, _objSamplers, d.objSamplers);
+        copySampMask(_pools->objBound.sampMask, _pools->objBound.samplers, d.objSamplers);
     }
 }
 

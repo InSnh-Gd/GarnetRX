@@ -145,6 +145,34 @@ struct RecordedDraw {
     gm::native::RenderSliceRange extraScissors;
 };
 
+/* Textures and samplers one shader stage has bound. An encoder uses few of the slots, so the
+ * masks say which ones to copy and to release. */
+struct StageObjectSlots {
+    GarnetNativeTexture *textures[gm::native::mtl::kGfx12MaxTexBindings] = {};
+    GarnetNativeSamplerState *samplers[gm::native::mtl::kGfx12MaxSamplerBindings] = {};
+    uint64_t texMask[2] = {};
+    uint16_t sampMask = 0u;
+    static_assert(gm::native::mtl::kGfx12MaxTexBindings == 128u && gm::native::mtl::kGfx12MaxSamplerBindings == 16u);
+
+    void set(GarnetNativeTexture *texture, NSUInteger index) {
+        textures[index] = texture;
+        const uint64_t bit = 1ull << (index & 63u);
+        texMask[index >> 6] = texture ? (texMask[index >> 6] | bit) : (texMask[index >> 6] & ~bit);
+    }
+    void set(GarnetNativeSamplerState *sampler, NSUInteger index) {
+        samplers[index] = sampler;
+        const uint32_t bit = 1u << index;
+        sampMask = static_cast<uint16_t>(sampler ? (sampMask | bit) : (sampMask & ~bit));
+    }
+    void clear() {
+        for (uint32_t w = 0u; w < 2u; ++w)
+            for (; texMask[w] != 0ull; texMask[w] &= texMask[w] - 1ull)
+                textures[w * 64u + static_cast<uint32_t>(__builtin_ctzll(texMask[w]))] = nil;
+        for (; sampMask != 0u; sampMask = static_cast<uint16_t>(sampMask & (sampMask - 1u)))
+            samplers[__builtin_ctz(sampMask)] = nil;
+    }
+};
+
 struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoolsHolder {
     std::vector<RecordedDraw> draws;
     gm::native::FlatSlicePool<std::pair<uint32_t, GarnetNativeTexture *>> texPool;
@@ -168,6 +196,7 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
         usedBuffers.reserve(16u);
     }
 
+    StageObjectSlots vsBound, fsBound, objBound;
     std::vector<std::pair<GarnetNativeTexture *, bool>> usedIoSurfaceTextures;
     std::vector<std::pair<GarnetNativeBuffer *, bool>> usedBuffers;
     bool usesUndeclaredTextures = false; /* useHeap:, or useResource: of a plain texture */
@@ -176,6 +205,9 @@ struct RenderEncoderPools : gm::native::mtl::GarnetDeviceCore::RecycledRenderPoo
     void clear_keep_capacity() {
         touchedBytes = std::max(touchedBytes, draws.size() * (sizeof(RecordedDraw) + sizeof(gm::native::NativeGfxDrawCall)));
         draws.clear();
+        vsBound.clear();
+        fsBound.clear();
+        objBound.clear();
         texPool.clear();
         sampPool.clear();
         bufPool.clear();
@@ -491,12 +523,6 @@ using gm::native::render_detail::StageBindSlot;
     StageBindSlot _fsBuffers[gm::native::mtl::kMaxBufferBindings];
     StageBindSlot _objBuffers[gm::native::mtl::kMaxBufferBindings];
     uint32_t _objTgMemBytes[gm::native::mtl::kMaxBufferBindings];
-    GarnetNativeTexture *_vsTextures[gm::native::mtl::kGfx12MaxTexBindings];
-    GarnetNativeTexture *_fsTextures[gm::native::mtl::kGfx12MaxTexBindings];
-    GarnetNativeTexture *_objTextures[gm::native::mtl::kGfx12MaxTexBindings];
-    GarnetNativeSamplerState *_vsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
-    GarnetNativeSamplerState *_fsSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
-    GarnetNativeSamplerState *_objSamplers[gm::native::mtl::kGfx12MaxSamplerBindings];
     uint64_t _vsBindVer;
     uint64_t _fsBindVer;
     uint64_t _objBindVer;
@@ -529,12 +555,6 @@ using gm::native::render_detail::StageBindSlot;
     uint32_t _fsBufMask;
     uint32_t _objBufMask;
     uint32_t _vsStrideMask;
-    uint64_t _vsTexMask[2];
-    uint64_t _fsTexMask[2];
-    uint64_t _objTexMask[2];
-    uint16_t _vsSampMask;
-    uint16_t _fsSampMask;
-    uint16_t _objSampMask;
     gm_native_gfx_pipeline_state_t _cachedPsoState;
     bool _cachedPsoValid;
     bool _cachedPsoRasterDiscard;

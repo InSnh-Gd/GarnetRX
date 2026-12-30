@@ -37,10 +37,16 @@ inline constexpr uint32_t kGfx12IsaCodeEnd          = 0xBF9F0000u;
  * normal client cannot fail merely by compiling its bounded pipeline set. */
 inline constexpr uint64_t kDefaultCodeHeapBytes     = 32ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDefaultVramRecycleCap    = 256ull * 1024ull * 1024ull;
+/* Layers of a 5K desktop take about 60 MiB each; an animation cycles through more than 256 MiB. */
+inline constexpr uint64_t kWsVramRecycleCap         = 512ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDefaultGttRecycleCap     = 128ull * 1024ull * 1024ull;
 inline constexpr uint64_t kWsGttRecycleCap          = 128ull * 1024ull * 1024ull;
 inline constexpr uint64_t kMaxRecycleBlockBytes     = 256ull * 1024ull * 1024ull;
 inline constexpr uint64_t kRecycleIdleReapNs        = 15ull * 1000ull * 1000ull * 1000ull;
+
+inline constexpr uint64_t default_vram_recycle_cap(bool is_window_server) {
+    return is_window_server ? kWsVramRecycleCap : kDefaultVramRecycleCap;
+}
 
 inline constexpr uint64_t default_gtt_recycle_cap(bool is_window_server) {
     return is_window_server ? kWsGttRecycleCap : kDefaultGttRecycleCap;

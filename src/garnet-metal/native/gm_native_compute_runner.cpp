@@ -428,7 +428,7 @@ bool NativeComputeRunner::init(std::string &out_error) {
             return sr.ok;
         };
         impl_->recycle_pool = std::make_unique<PureVramRecyclePool>(
-            pool_ops, kDefaultVramRecycleCap,
+            pool_ops, default_vram_recycle_cap(native_process_is_window_server()),
             default_gtt_recycle_cap(native_process_is_window_server()));
         /* The compositor creates and drops its layer surfaces in every animation frame. */
         impl_->recycle_pool->set_recycle_dcc(native_process_is_window_server());
