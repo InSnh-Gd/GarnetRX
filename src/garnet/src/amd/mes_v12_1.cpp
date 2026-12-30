@@ -571,8 +571,8 @@ kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe 
             if ((apiVal & 0xFFFFFFFFull) == fence_value) {
                 return kIOReturnSuccess;
             }
-            MES_LOG("submit_pkt: pipe %u API failed (api=%#llx want=%#llx)",
-                    p, (unsigned long long)apiVal, (unsigned long long)fence_value);
+            MES_LOG("submit_pkt: pipe %u API failed (op=%u api=%#llx want=%#llx)",
+                    p, (frame[0] >> 4) & 0xFFu, (unsigned long long)apiVal, (unsigned long long)fence_value);
             return kIOReturnError;
         }
         if (pcie_link_lost(dev)) return kIOReturnNotAttached;
