@@ -332,18 +332,94 @@ static int test_memory_bar_recycle_and_heap() {
         CHECK(st.gtt_cached_bytes == (128ull << 20));
         CHECK(st.cap_evictions >= 1u);
 
-        /* Idle recycle entries are released by the next pool sweep. */
+        /* Idle recycle entries survive >2 s under the default 15 s reap threshold
+         * and reap once past the configured threshold; free_bo always runs with mu_ unlocked. */
+        static_assert(kRecycleIdleReapNs == 15ull * 1000ull * 1000ull * 1000ull,
+                      "default idle reap threshold must be 15 s");
         PureVramRecyclePool idle_pool(mock.ops(), 1ull << 20, 1ull << 20);
         NativeBo idle_bo = {};
         CHECK(idle_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
                                 false, 1u, false, idle_bo, &reused, err));
+        const uint64_t idle_va = idle_bo.gpu_va;
         idle_pool.recycle(idle_bo);
         std::this_thread::sleep_for(std::chrono::milliseconds(2100));
-        NativeBo after_idle = {};
+        NativeBo after_pause = {};
         CHECK(idle_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
-                                false, 1u, false, after_idle, &reused, err));
-        CHECK(!reused && idle_pool.stats().idle_evictions >= 1u);
-        idle_pool.recycle(after_idle);
+                                false, 1u, false, after_pause, &reused, err));
+        CHECK(reused && after_pause.gpu_va == idle_va && idle_pool.stats().idle_evictions == 0u);
+        idle_pool.recycle(after_pause);
+
+        struct ReentrantFreeCtx {
+            MockMemBackend *inner = nullptr;
+            PureVramRecyclePool *pool = nullptr;
+            uint32_t free_calls = 0u;
+            uint32_t reentrant_acquires = 0u;
+            bool in_reentrant = false;
+            bool ok = true;
+        };
+        ReentrantFreeCtx rctx{&mock, nullptr, 0u, 0u, false, true};
+        NativeMemBackendOps reentrant_ops{};
+        reentrant_ops.ctx = &rctx;
+        reentrant_ops.alloc_bo = [](void *c, uint64_t sz, uint64_t al, MemDomain dom,
+                                    uint64_t vm, bool map, NativeBo *out, std::string *e) {
+            auto *rc = static_cast<ReentrantFreeCtx *>(c);
+            return rc->inner->ops().alloc_bo(rc->inner, sz, al, dom, vm, map, out, e);
+        };
+        reentrant_ops.zero_bo = [](void *c, NativeBo *bo) {
+            auto *rc = static_cast<ReentrantFreeCtx *>(c);
+            return rc->inner->ops().zero_bo(rc->inner, bo);
+        };
+        reentrant_ops.free_bo = [](void *c, NativeBo *bo) {
+            auto *rc = static_cast<ReentrantFreeCtx *>(c);
+            ++rc->free_calls;
+            if (rc->pool && !rc->in_reentrant) {
+                rc->in_reentrant = true;
+                const RecyclePoolStats snap = rc->pool->stats();
+                (void)snap;
+                NativeBo probe = {};
+                bool probe_reused = false;
+                std::string perr;
+                if (rc->pool->acquire(4096ull, kPageBytes, MemDomain::Vram,
+                                      kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+                                      false, 7u, false, probe, &probe_reused, perr)) {
+                    ++rc->reentrant_acquires;
+                    rc->inner->ops().free_bo(rc->inner, &probe);
+                } else {
+                    rc->ok = false;
+                }
+                rc->in_reentrant = false;
+            }
+            rc->inner->ops().free_bo(rc->inner, bo);
+        };
+
+        PureVramRecyclePool unlocked_pool(reentrant_ops, 64ull * 1024ull, 64ull * 1024ull,
+                                          50ull * 1000ull * 1000ull);
+        rctx.pool = &unlocked_pool;
+
+        /* Cap eviction via recycle() must destroy victims with mu_ unlocked. */
+        NativeBo cap_a = {}, cap_b = {};
+        CHECK(unlocked_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
+                                    false, 1u, false, cap_a, &reused, err));
+        CHECK(unlocked_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
+                                    false, 1u, false, cap_b, &reused, err));
+        unlocked_pool.recycle(cap_a);
+        unlocked_pool.recycle(cap_b);
+        CHECK(unlocked_pool.stats().cap_evictions == 1u && rctx.free_calls >= 1u &&
+              rctx.reentrant_acquires >= 1u && rctx.ok);
+
+        /* Idle reap past threshold must destroy victims with mu_ unlocked. */
+        std::this_thread::sleep_for(std::chrono::milliseconds(70));
+        NativeBo after_reap = {};
+        CHECK(unlocked_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
+                                    false, 1u, false, after_reap, &reused, err));
+        CHECK(!reused && unlocked_pool.stats().idle_evictions >= 1u && rctx.ok);
+        unlocked_pool.recycle(after_reap);
+
+        /* flush_all() / flush_domain() must also destroy victims with mu_ unlocked. */
+        const uint32_t frees_before_flush = rctx.free_calls;
+        unlocked_pool.flush_all();
+        CHECK(rctx.free_calls > frees_before_flush && rctx.ok);
+        rctx.pool = nullptr;
 
         /* 1c. NativeHeap (MTLHeap): 256B linear, 64 KiB SW_64KB_2D tiled, makeAliasable & useHeap gate. */
         NativeBo heap_bo = {};

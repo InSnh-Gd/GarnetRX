@@ -938,31 +938,30 @@ void NativeComputeRunner::free_kext_bo_handle(uint32_t kms_handle) {
 #endif
 }
 
-bool NativeComputeRunner::call_kext_struct(uint32_t selector,
-                                           const void *in_buf,
-                                           size_t in_size,
-                                           void *out_buf,
-                                           size_t *io_out_size,
-                                           std::string &out_error) {
+std::shared_ptr<void> NativeComputeRunner::retain_kext_session() const {
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!initialized_ || !impl_ || !impl_->drm_dev) return {};
+    return impl_->device_owner;
+#else
+    return {};
+#endif
+}
+
+bool NativeComputeRunner::call_kext_struct_detached(const std::shared_ptr<void> &session,
+                                                    uint32_t selector, const void *in_buf,
+                                                    size_t in_size, void *out_buf,
+                                                    size_t *io_out_size, std::string &out_error) {
 #if !defined(__APPLE__) || !defined(HAVE_AMDGPU_DARWIN)
-    (void)selector; (void)in_buf; (void)in_size; (void)out_buf; (void)io_out_size;
+    (void)session; (void)selector; (void)in_buf; (void)in_size; (void)out_buf; (void)io_out_size;
     out_error = "call_kext_struct requires macOS Darwin kext";
     return false;
 #else
-    if (!initialized_ || !impl_ || !impl_->drm_dev) {
-        out_error = "runner not initialized for kext call";
-        return false;
-    }
-    struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr);
-    if (!k) {
-        out_error = "Darwin kext handle unavailable";
-        return false;
-    }
-    const int rc = acd_kext_call(k, selector,
-                                 nullptr, 0u,
-                                 in_buf, in_size,
-                                 nullptr, nullptr,
-                                 out_buf, io_out_size);
+    auto *dev = static_cast<ac_drm_device *>(session.get());
+    if (!dev) { out_error = "runner not initialized for kext call"; return false; }
+    struct acd_kext *k = ac_drm_darwin_kext(dev, nullptr);
+    if (!k) { out_error = "Darwin kext handle unavailable"; return false; }
+    const int rc = acd_kext_call(k, selector, nullptr, 0u, in_buf, in_size,
+                                 nullptr, nullptr, out_buf, io_out_size);
     if (rc != 0) {
         char msg[96];
         std::snprintf(msg, sizeof(msg), "acd_kext_call(sel=%u) failed: %d", selector, rc);

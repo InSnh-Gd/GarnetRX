@@ -612,10 +612,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
             };
             bool admitted = false;
             const bool cacheEnabled = ioaccel_vram_cache_enabled_for_process();
-            core->ioAccelVramCache.set_enabled(cacheEnabled);
-            core->ioAccelVramCache.set_cap_bytes(
-                gm::native::native_ioaccel_vram_cache_byte_cap_for_vram(
-                    core->memoryLimits.dedicated, isWs));
+            std::call_once(core->ioAccelVramCacheInitOnce, [&]() {
+                core->ioAccelVramCache.set_enabled(cacheEnabled);
+                core->ioAccelVramCache.set_cap_bytes(
+                    gm::native::native_ioaccel_vram_cache_byte_cap_for_vram(
+                        core->memoryLimits.dedicated, isWs));
+            });
             const bool negHit = core->ioAccelNegCache.contains(
                 iosDesc.iosurface_id, iosDesc.width, iosDesc.height, iosDesc.bytes_per_row,
                 usageKey, nowNs);
@@ -2191,6 +2193,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     size_t outSz = sizeof(outRec);
     std::string serr;
     bool ok = false;
+    std::shared_ptr<void> kextSession;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner && _core->runner->is_initialized()) {
+            kextSession = _core->runner->retain_kext_session();
+        }
+    }
     uint32_t retryFlags[3] = {};
     const size_t retryCount = gm::native::ioaccel_sync_retry_flag_sequence(inRec.flags, retryFlags);
     for (size_t attempt = 0u; attempt < retryCount; ++attempt) {
@@ -2198,15 +2207,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         outRec = {};
         outSz = sizeof(outRec);
         serr.clear();
-        {
-            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
-            if (_core->runner && _core->runner->is_initialized()) {
-                ok = _core->runner->call_kext_struct(
-                    gm::native::kIoAccelResSyncStateSelector,
-                    &inRec, sizeof(inRec), &outRec, &outSz, serr);
-            } else {
-                ok = false;
-            }
+        if (kextSession) {
+            ok = gm::native::NativeComputeRunner::call_kext_struct_detached(
+                kextSession, gm::native::kIoAccelResSyncStateSelector,
+                &inRec, sizeof(inRec), &outRec, &outSz, serr);
+        } else {
+            ok = false;
         }
         if (ok && outSz == sizeof(outRec) && outRec.status == 0u) break;
         if (!selector60_bad_argument(ok, outRec.status, serr)) break;
@@ -2272,13 +2278,17 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     size_t outSz = sizeof(outRec);
     std::string serr;
     bool ok = false;
+    std::shared_ptr<void> kextSession;
     {
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (_core->runner && _core->runner->is_initialized()) {
-            ok = _core->runner->call_kext_struct(
-                gm::native::kIoAccelResSyncStateSelector,
-                &inRec, sizeof(inRec), &outRec, &outSz, serr);
+            kextSession = _core->runner->retain_kext_session();
         }
+    }
+    if (kextSession) {
+        ok = gm::native::NativeComputeRunner::call_kext_struct_detached(
+            kextSession, gm::native::kIoAccelResSyncStateSelector,
+            &inRec, sizeof(inRec), &outRec, &outSz, serr);
     }
     if (!ok || outSz != sizeof(outRec) || outRec.status != 0u) {
         if (error) {

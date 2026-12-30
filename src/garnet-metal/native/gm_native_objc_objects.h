@@ -134,6 +134,7 @@ struct GarnetDeviceCore {
     gm::native::NativeSurfaceContext surfaceCtx;
     bool surfaceCtxReady = false;
     gm::native::NativeIoAccelNegCache ioAccelNegCache;
+    std::once_flag ioAccelVramCacheInitOnce;
     gm::native::NativeIoAccelVramCache ioAccelVramCache;
     gm::native::NativeHostImportCache hostImportCache;
     std::mutex ioAccelAnchorMutex;
