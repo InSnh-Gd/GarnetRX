@@ -1305,6 +1305,7 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           hw.adds[0].process_va_end == GARNET_UMQ_PROCESS_VA_END_PFN &&
           hw.adds[0].process_quantum == GARNET_UMQ_PROCESS_QUANTUM_US &&
           hw.adds[0].gang_quantum == GARNET_UMQ_GANG_QUANTUM_US &&
+          hw.adds[0].gang_quantum <= 1000ull && // an idle queue must not hold its slot for long
           hw.adds[0].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL &&
           gart.mapped.size() == 2u &&
           gart.mapped[FakeUmqGart::kBaseMc] == ctrl0a.wptrPhysPage &&
