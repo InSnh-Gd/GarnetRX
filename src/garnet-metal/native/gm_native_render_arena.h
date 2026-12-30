@@ -20,35 +20,91 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace gm::native {
 
-/* Memory that a recycled pool keeps between uses. One large pass touches megabytes, the pools are
- * handed out in no fixed order, and so in time every one of them would hold that much. */
-struct PoolHighWater {
-    static constexpr uint32_t kWindow = 64u;
-    static constexpr size_t kKeepBytes = 256u << 10;
+/* The draws of one pass. Most passes have a few, and one in a frame has hundreds. Recycled pools are
+ * handed out in no fixed order, so in time each of them would hold the memory of the large pass.
+ * A list therefore keeps room for kFew entries only and borrows the rest from lists shared by the
+ * process, of which as many exist as large passes were recorded at once. */
+template <typename T>
+class DrawList : public std::vector<T> {
+    using Base = std::vector<T>;
 
-    size_t touched = 0u;
+public:
+    static constexpr size_t kFew = 32u;
+    static constexpr size_t kMany = 1024u;
+    static constexpr size_t kMaxShared = 16u;
 
-    /* Call after a use that wrote `bytes` from the start of the pool. True: return the memory now,
-     * because no use of the last window needed a quarter of what is resident. */
-    bool note(size_t bytes) {
-        touched = std::max(touched, bytes);
-        recent_ = std::max(recent_, bytes);
-        if (++uses_ < kWindow) return false;
-        const bool shrink = touched > kKeepBytes && recent_ < touched / 4u;
-        if (shrink) touched = 0u;
-        uses_ = 0u;
-        recent_ = 0u;
-        return shrink;
+    DrawList() = default;
+    DrawList(const DrawList &) = delete;
+    DrawList &operator=(const DrawList &) = delete;
+    ~DrawList() { clear(); }
+
+    template <typename... Args>
+    T &emplace_back(Args &&...args) {
+        if (Base::size() == Base::capacity()) grow();
+        return Base::emplace_back(std::forward<Args>(args)...);
+    }
+    void push_back(const T &value) { (void)emplace_back(value); }
+    void push_back(T &&value) { (void)emplace_back(std::move(value)); }
+
+    void clear() {
+        Base::clear();
+        if (Base::capacity() <= kFew) return;
+        Shared &pool = shared();
+        {
+            std::lock_guard<std::mutex> lock(pool.mutex);
+            if (Base::capacity() <= 4u * kMany && pool.idle.size() < kMaxShared)
+                pool.idle.push_back(std::move(static_cast<Base &>(*this)));
+        }
+        Base().swap(*this);
+        Base::swap(few_);
+    }
+
+    static size_t shared_count() {
+        std::lock_guard<std::mutex> lock(shared().mutex);
+        return shared().idle.size();
     }
 
 private:
-    size_t recent_ = 0u;
-    uint32_t uses_ = 0u;
+    struct Shared {
+        std::mutex mutex;
+        std::vector<Base> idle;
+    };
+    /* Never destroyed: encoders can outlive static destructors. */
+    static Shared &shared() {
+        static Shared *const pool = new Shared();
+        return *pool;
+    }
+
+    void grow() {
+        if (Base::capacity() == 0u) {
+            if (few_.capacity() != 0u) Base::swap(few_);
+            else Base::reserve(kFew);
+            return;
+        }
+        if (Base::capacity() > kFew) return; /* std::vector doubles it */
+        Base many;
+        {
+            std::lock_guard<std::mutex> lock(shared().mutex);
+            if (!shared().idle.empty()) {
+                many = std::move(shared().idle.back());
+                shared().idle.pop_back();
+            }
+        }
+        many.reserve(kMany);
+        for (T &value : *this) many.push_back(std::move(value));
+        Base::clear();
+        few_ = std::move(static_cast<Base &>(*this));
+        Base::operator=(std::move(many));
+    }
+
+    Base few_;
 };
 
 /* -------------------------------------------------------------------------

@@ -161,7 +161,6 @@ struct GarnetDeviceCore {
     /* Base type for render-encoder flat pool recycling. */
     struct RecycledRenderPoolsHolder {
         virtual ~RecycledRenderPoolsHolder() = default;
-        gm::native::PoolHighWater drawBytes; /* resident draw records */
     };
 
     /* Bounded FIFO chunked staging ring for small setBytes: slices (reclaimed after retire_seq). */
@@ -172,17 +171,13 @@ struct GarnetDeviceCore {
 
     /* Render hot-path stage-table bump arena lease pool (under gfxMutex) and flat encoder pool recycling. */
     static constexpr size_t kMaxRecycledRenderPools = 512u; /* passes recorded and not submitted yet; a 5K frame has over 400 */
-    static constexpr size_t kMaxRecycledRenderPoolBytes = 64u << 20;
     gm::native::AsyncRenderArenaLeasePool<gm::native::NativeBo> renderArenaPool;
     /* Its own lock: encoders are created while the submit thread holds gfxMutex for a whole pass. */
     std::mutex recycledRenderPoolMutex;
     std::vector<std::shared_ptr<RecycledRenderPoolsHolder>> recycledRenderPools;
-    size_t recycledRenderPoolBytes = 0u;
     void recycle_render_pools(std::shared_ptr<RecycledRenderPoolsHolder> pools) {
         std::lock_guard<std::mutex> lock(recycledRenderPoolMutex);
-        if (!pools || recycledRenderPools.size() >= kMaxRecycledRenderPools ||
-            pools->drawBytes.touched > kMaxRecycledRenderPoolBytes - recycledRenderPoolBytes) return;
-        recycledRenderPoolBytes += pools->drawBytes.touched;
+        if (!pools || recycledRenderPools.size() >= kMaxRecycledRenderPools) return;
         recycledRenderPools.push_back(std::move(pools));
     }
     std::shared_ptr<RecycledRenderPoolsHolder> take_recycled_render_pools() {
@@ -190,7 +185,6 @@ struct GarnetDeviceCore {
         if (recycledRenderPools.empty()) return nullptr;
         auto pools = std::move(recycledRenderPools.back());
         recycledRenderPools.pop_back();
-        recycledRenderPoolBytes -= pools->drawBytes.touched;
         return pools;
     }
 

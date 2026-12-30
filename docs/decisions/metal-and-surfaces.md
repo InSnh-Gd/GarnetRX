@@ -302,7 +302,8 @@ WindowServer starts a frame only after the previous flip has latched. On a 5K di
   - Draws without a new binding in between share one buffer table (`StageBufferBindings`). State of mesh, object, tile and patch draws lies behind a pointer (`NativeGfxDrawCall::special()`).
   - The binding slots of an encoder live in the recycled `RenderEncoderPools`, so only used slots are cleared.
   - Command buffer, submission and coalescing group share one `RenderPassPrepareBlock` instead of four copies.
-  - The recycle limits follow a real frame: 512 encoder pools with at most 64 MiB of draw records, and as many table arenas as were in flight lately (256 to 1024).
+  - One pass of a frame has about 500 draws, the others a few. Pools keep room for 32 draws and borrow larger lists from a shared store (`DrawList`). With room for 1024 in every pool, the large pass reached all pools in time and WindowServer kept 200 MB of draw records.
+  - The recycle limits follow a real frame: 512 encoder pools, and as many table arenas as were in flight lately (256 to 1024).
 
 ### Rejected
 - **Recycling compressed memory in applications**: it comes back with its old contents, and only the compositor is known to clear or draw every new layer first.
