@@ -2312,7 +2312,7 @@ struct GarnetCoreTestsRunner {
         try writeDummyAnchorInjector(at: payloadDir.appendingPathComponent("optional/GarnetAnchorInjector.kext"))
         let amfiPayloadDir = payloadDir.appendingPathComponent("optional/AMFIAnchor.kext/Contents/MacOS")
         try fm.createDirectory(at: amfiPayloadDir, withIntermediateDirectories: true)
-        try Data("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.b00t0x.AMFIAnchor</string></dict></plist>".utf8)
+        try Data("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.b00t0x.AMFIAnchor</string><key>CFBundleExecutable</key><string>AMFIAnchor</string><key>CFBundleVersion</key><string>0.1.0</string></dict></plist>".utf8)
             .write(to: payloadDir.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
         try Data("amfianchor-bin".utf8).write(to: amfiPayloadDir.appendingPathComponent("AMFIAnchor"))
 
@@ -5300,7 +5300,7 @@ struct GarnetCoreTestsRunner {
         try writePlist(["CFBundleIdentifier": "org.garnet.pcibarcompat"], to: payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Info.plist"))
         try Data("compat".utf8).write(to: compatDir.appendingPathComponent("GarnetPCIBarCompat"))
         try writePlist(["CFBundleIdentifier": "org.garnet.anchor-injector"], to: injDir.appendingPathComponent("Info.plist"))
-        try writePlist(["CFBundleIdentifier": "org.b00t0x.AMFIAnchor"], to: payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
+        try writePlist(["CFBundleIdentifier": "org.b00t0x.AMFIAnchor", "CFBundleExecutable": "AMFIAnchor", "CFBundleVersion": "0.1.0"], to: payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
         try Data("amfi".utf8).write(to: amfiDir.appendingPathComponent("AMFIAnchor"))
 
         // 1. Refuses AuxKC kext lacking GarnetBootKCLateBind=true or linking SysKC IOGraphicsFamily / IOAcceleratorFamily2 / Lilu
@@ -5880,7 +5880,7 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: amfiDir, withIntermediateDirectories: true)
         try writePlist(["CFBundleIdentifier": "org.garnet.pcibarcompat"], to: payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Info.plist"))
         try Data("compat".utf8).write(to: compatDir.appendingPathComponent("GarnetPCIBarCompat"))
-        try writePlist(["CFBundleIdentifier": "org.b00t0x.AMFIAnchor"], to: payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
+        try writePlist(["CFBundleIdentifier": "org.b00t0x.AMFIAnchor", "CFBundleExecutable": "AMFIAnchor", "CFBundleVersion": "0.1.0"], to: payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
         try Data("amfi".utf8).write(to: amfiDir.appendingPathComponent("AMFIAnchor"))
         let freshSKID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         try writeDummyAnchorInjector(at: payload.appendingPathComponent("optional/GarnetAnchorInjector.kext"), skidHex: freshSKID)
