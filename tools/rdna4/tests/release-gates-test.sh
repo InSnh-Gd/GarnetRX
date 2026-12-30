@@ -60,6 +60,8 @@ mkdir -p "$pgo_dir"
 expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 0 off 0
 expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 0 generate 0
 expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 1 "" 0
+[ "$(resolve_release_pgo_mode 1 0 "" 0 GARNET_METAL_PGO)" = use ]
+expect_fail "requires GARNET_METAL_PGO=use" resolve_release_pgo_mode 1 0 off 0 GARNET_METAL_PGO
 expect_fail "m2vrt.profdata" verify_release_pgo_profdata 1 use "$pgo_dir" 0
 : > "$pgo_dir/m2vrt.profdata"
 expect_fail "m2vrt.profdata" verify_release_pgo_profdata 1 use "$pgo_dir" 0

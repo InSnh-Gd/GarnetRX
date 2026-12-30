@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Fixed passes that read a buffer getting old data when the vertex, mesh or tile shader of the pass before had just written it.
 - Fixed a small memory leak for every shader function created with function constants.
+- Release builds of the Metal driver are now optimized with a profile of real shader compiles and Metal workloads.
 
 ## [0.4.0-alpha] - 2026-12-30
 

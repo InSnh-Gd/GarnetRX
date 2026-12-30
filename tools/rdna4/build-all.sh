@@ -8,6 +8,7 @@ fail() { printf 'build-all.sh: %s\n' "$*" >&2; exit 1; }
 [ "${GARNET_BUILD_ALL_LIB_ONLY:-0}" = 1 ] || { [ "$#" -eq 1 ] && [ -n "$1" ]; } || fail 'Usage: build-all.sh OUT_DIR'
 repo=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd -P)
 . "$repo/tools/rdna4/dep-common.sh"
+. "$repo/tools/rdna4/pgo-common.sh"
 dep_reject_retired
 helper="$repo/tools/rdna4/build_identity.py"
 normalize_input_label() {
@@ -166,7 +167,7 @@ verify_release_recover_efi_policy() {
     fi
 }
 resolve_release_pgo_mode() {
-    local release_mode=$1 baseline=$2 requested=${3:-} allow_no=${4:-0}
+    local release_mode=$1 baseline=$2 requested=${3:-} allow_no=${4:-0} var_name=${5:-GARNET_PGO}
     case "$allow_no" in
         0|1) ;;
         *) fail "GARNET_ALLOW_NO_PGO must be 0 or 1: $allow_no" ;;
@@ -187,10 +188,10 @@ resolve_release_pgo_mode() {
     fi
     case "$requested" in
         off|generate|use) ;;
-        *) fail "GARNET_PGO must be off, generate, or use: $requested" ;;
+        *) fail "$var_name must be off, generate, or use: $requested" ;;
     esac
     if [ "$release_mode" = 1 ] && [ "$requested" != use ] && [ "$allow_no" != 1 ]; then
-        fail "RDNA4_RELEASE=1 requires GARNET_PGO=use (got $requested; set GARNET_ALLOW_NO_PGO=1 only for explicit dev/CI opt-out)"
+        fail "RDNA4_RELEASE=1 requires $var_name=use (got $requested; set GARNET_ALLOW_NO_PGO=1 only for explicit dev/CI opt-out)"
     fi
     printf '%s\n' "$requested"
 }
@@ -1258,10 +1259,24 @@ GARNET_LTO_MODE=$(resolve_opt_lto_passthrough "$GARNET_OPT_BASELINE" "${GARNET_L
 if [ "$GARNET_METAL_BACKEND" = m2v ]; then
     GARNET_PGO=$(resolve_release_pgo_mode "$RDNA4_RELEASE" "$GARNET_OPT_BASELINE" "${GARNET_PGO:-}" "$GARNET_ALLOW_NO_PGO")
     verify_release_pgo_profdata "$RDNA4_RELEASE" "$GARNET_PGO" "${GARNET_PGO_DIR:-}" "$GARNET_ALLOW_NO_PGO"
+    GARNET_METAL_PGO=$(resolve_opt_pgo_mode GARNET_METAL_PGO "$GARNET_OPT_BASELINE" "${GARNET_METAL_PGO:-off}")
 else
     GARNET_PGO=off
+    GARNET_METAL_PGO=$(resolve_release_pgo_mode "$RDNA4_RELEASE" "$GARNET_OPT_BASELINE" "${GARNET_METAL_PGO:-}" \
+        "$GARNET_ALLOW_NO_PGO" GARNET_METAL_PGO)
+    if [ "$GARNET_METAL_PGO" != off ]; then
+        # Both are needed to train a profile or to check that a given one still fits.
+        require_dir 'GARNET_MESA_SRC (required for GARNET_METAL_PGO)' "${GARNET_MESA_SRC:-}"
+        [ "$GARNET_METAL_PGO" != generate ] || fail 'GARNET_METAL_PGO=generate builds a training bundle; use tools/rdna4/train-pgo-native-metal.sh'
+        if [ -n "${GARNET_METAL_PGO_DIR:-}" ]; then
+            garnet_pgo_verify_identity "$GARNET_METAL_PGO_DIR" "$repo" "$GARNET_MESA_SRC" "$GARNET_NATIVEMETAL_SRC" \
+                || fail 'GARNET_METAL_PGO_DIR does not fit this build (unset it to train a new profile)'
+            GARNET_METAL_PGO_DIR=$(cd "$GARNET_METAL_PGO_DIR" && pwd -P)
+        elif [ -n "${GARNET_MESA_BUILD_DIR:-}" ]; then
+            fail 'GARNET_MESA_BUILD_DIR cannot match a newly trained profile; unset it, or set GARNET_METAL_PGO_DIR to the profile it was built with'
+        fi
+    fi
 fi
-GARNET_METAL_PGO=$(resolve_opt_pgo_mode GARNET_METAL_PGO "$GARNET_OPT_BASELINE" "${GARNET_METAL_PGO:-off}")
 # build.sh consumes a whitespace-separated flag string, without shell re-parsing.
 read -r -a vk_flags <<< "$RDNA4_VK_INC"
 [ "${#vk_flags[@]}" -gt 0 ] || fail 'RDNA4_VK_INC must contain Vulkan include flags'
@@ -1614,6 +1629,14 @@ if [ "$GARNET_BUILD_SMC" = 1 ]; then
     make -C "$repo/src/garnet-smc" all "MKSDK=$MKSDK" "BUILD=$work/smc" SIGN=1 >&2
 fi
 if [ "$GARNET_METAL_BACKEND" = native ]; then
+    if [ "$GARNET_METAL_PGO" = use ] && [ -z "${GARNET_METAL_PGO_DIR:-}" ]; then
+        printf 'build-all.sh: training the GarnetMetal.bundle profile\n' >&2
+        GARNET_METAL_PGO_DIR=$(GARNET_ALLOW_NO_FSR3="$GARNET_ALLOW_NO_FSR3" GARNET_ALLOW_NO_BVH8="$GARNET_ALLOW_NO_BVH8" \
+            GARNET_LTO_MODE="$GARNET_LTO_MODE" GARNET_MESA_SRC="$GARNET_MESA_SRC" \
+            GARNET_NATIVEMETAL_SRC="$GARNET_NATIVEMETAL_SRC" \
+            bash "$repo/tools/rdna4/train-pgo-native-metal.sh" "$work/native-metal-pgo")
+    fi
+    export GARNET_METAL_PGO GARNET_METAL_PGO_DIR="${GARNET_METAL_PGO_DIR:-}"
     mesa_nir_aco_dir="${GARNET_MESA_BUILD_DIR:-}"
     if [ -z "$mesa_nir_aco_dir" ]; then
         GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
@@ -2365,6 +2388,9 @@ fi
     printf 'GARNET_LTO_MODE=%s\n' "${GARNET_LTO_MODE:-thin}"
     printf 'GARNET_PGO=%s\n' "${GARNET_PGO:-off}"
     printf 'GARNET_METAL_PGO=%s\n' "${GARNET_METAL_PGO:-off}"
+    if [ "$GARNET_METAL_BACKEND" = native ] && [ "$GARNET_METAL_PGO" = use ]; then
+        printf 'GARNET_METAL_PROFDATA_SHA256=%s\n' "$(shasum -a 256 "$GARNET_METAL_PGO_DIR/$GARNET_NATIVE_PROFDATA_NAME" | cut -d' ' -f1)"
+    fi
     if [ -n "${GARNET_FFX_SDK:-}" ]; then
         printf 'BUILD_METAL_FSR3=builtin-hlsl\n'
     else

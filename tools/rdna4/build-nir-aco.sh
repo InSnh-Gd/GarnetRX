@@ -11,8 +11,11 @@
 #   GARNET_MESA_SRC           Fallback Mesa source path if only OUT_DIR is given.
 #   GARNET_MESA_BUILD_MODE    Default build mode (both|release|debug). Default: both.
 #   GARNET_OPT_BASELINE=0|1   Omit -march=x86-64-v3 on x86_64 release builds.
+#   GARNET_METAL_PGO=off|generate|use  PGO mode of the release archives (default: off).
+#   GARNET_METAL_PGO_DIR=<dir>         Holds native-metal.profdata when GARNET_METAL_PGO=use.
 #   MESON / NINJA             Optional meson / ninja binary overrides.
 set -euo pipefail
+. "$(cd "$(dirname "$0")" && pwd -P)/pgo-common.sh"
 
 MESON_BIN="${MESON:-meson}"
 NINJA_BIN="${NINJA:-ninja}"
@@ -64,6 +67,16 @@ case "$MODE" in
         exit 1
         ;;
 esac
+
+PGO_MODE="${GARNET_METAL_PGO:-off}"
+[ "${GARNET_OPT_BASELINE:-0}" != "1" ] || PGO_MODE=off
+garnet_pgo_set_flags "$PGO_MODE" "${GARNET_METAL_PGO_DIR:-}/$GARNET_NATIVE_PROFDATA_NAME"
+if [ "$PGO_MODE" != off ]; then
+    case "$("${CC:-cc}" --version 2>/dev/null)" in
+        *clang*) ;;
+        *) echo "error: GARNET_METAL_PGO=$PGO_MODE needs Clang, but CC is ${CC:-cc}" >&2; exit 1 ;;
+    esac
+fi
 
 SRC=$(cd "$SRC" && pwd -P)
 mkdir -p "$OUT"
@@ -274,13 +287,22 @@ for mode in "${MODES[@]}"; do
     rm -rf "$bdir"
 
     MESON_OPT_ARGS=()
-    if [ "$mode" = "release" ] && [ "${GARNET_OPT_BASELINE:-0}" != "1" ] && [ "$UNAME_M" = "x86_64" ]; then
-        MESON_OPT_ARGS+=("-Dc_args=['-march=x86-64-v3']" "-Dcpp_args=['-march=x86-64-v3']")
+    if [ "$mode" = "release" ] && [ "${GARNET_OPT_BASELINE:-0}" != "1" ]; then
+        opt_cflags=("${PGO_CFLAGS[@]+"${PGO_CFLAGS[@]}"}")
+        [ "$UNAME_M" != "x86_64" ] || opt_cflags+=(-march=x86-64-v3)
+        if [ "${#opt_cflags[@]}" -gt 0 ]; then
+            meson_list=$(printf "'%s'," "${opt_cflags[@]}")
+            MESON_OPT_ARGS+=("-Dc_args=[${meson_list%,}]" "-Dcpp_args=[${meson_list%,}]")
+        fi
+        if [ "${#PGO_LDFLAGS[@]}" -gt 0 ]; then
+            meson_list=$(printf "'%s'," "${PGO_LDFLAGS[@]}")
+            MESON_OPT_ARGS+=("-Dc_link_args=[${meson_list%,}]" "-Dcpp_link_args=[${meson_list%,}]")
+        fi
     fi
 
     "$MESON_BIN" setup "$bdir" "$SRC" \
         -Dbuildtype="$mode" \
-        "${MESON_OPT_ARGS[@]}" \
+        "${MESON_OPT_ARGS[@]+"${MESON_OPT_ARGS[@]}"}" \
         "${EXTRA_PLATFORM_MESON_ARGS[@]}" \
         -Dgallium-drivers= \
         -Dvulkan-drivers=amd \
@@ -357,6 +379,10 @@ for mode in "${MODES[@]}"; do
             echo "Debug validation proof PASS: nir_validate_shader is a real symbol in libnir.a"
         fi
     fi
+
+    pgo_tag=off
+    [ "$mode" != "release" ] || pgo_tag=$(garnet_pgo_tag "$PGO_MODE" "${GARNET_METAL_PGO_DIR:-}/$GARNET_NATIVE_PROFDATA_NAME")
+    printf '%s\n' "$pgo_tag" > "$bdir/garnet_mesa_pgo.txt"
 
     # Write ordered archive manifest for downstream linkers.
     {

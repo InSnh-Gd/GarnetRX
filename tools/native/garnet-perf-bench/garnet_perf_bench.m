@@ -118,6 +118,12 @@ static int cmd_set_refresh(double targetHz) {
 }
 
 static id<MTLDevice> pick_garnet_device(void) {
+    /* Measure a bundle that was built but not installed. */
+    const char *path = getenv("GARNET_TEST_BUNDLE");
+    if (path) {
+        NSBundle *bundle = [NSBundle bundleWithPath:@(path)];
+        return [bundle load] ? [[bundle classNamed:@"GarnetDevice"] new] : nil;
+    }
     NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
     for (id<MTLDevice> d in devs) {
         NSString *name = d.name ?: @"";

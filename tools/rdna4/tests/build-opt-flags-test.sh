@@ -253,4 +253,55 @@ if command -v zsh >/dev/null 2>&1; then
     grep -Fq "PGO_MODE=generate PGO_COMPILE=-fprofile-instr-generate=$zsh_new_pgo/profraw/metal-%p-%m.profraw PGO_LINK=-fprofile-instr-generate" <<< "$out"
 fi
 
-printf 'BUILD_OPT_FLAGS_TEST PASS (20 cases)\n'
+# 21. Native bundle PGO: flags per mode, never in debug or baseline builds, and use needs a profile
+native_dry() { env "$@" GARNET_NATIVEMETAL_SRC=/nonexistent bash "$repo/tools/rdna4/build-native-metal.sh" --dry-run --out-dir "$out_dir/native" --mode "${native_mode:-release}"; }
+out=$(native_dry GARNET_METAL_PGO=generate)
+grep -Fq 'PGO_MODE=generate' <<< "$out"
+grep -Fq -- '-fprofile-generate' <<< "$out"
+out=$(native_dry GARNET_METAL_PGO=generate GARNET_OPT_BASELINE=1)
+grep -Fq 'PGO_MODE=off' <<< "$out"
+out=$(native_mode=debug native_dry GARNET_METAL_PGO=generate)
+grep -Fq 'PGO_MODE=off' <<< "$out"
+native_pgo="$work/native-pgo"
+mkdir -p "$native_pgo"
+if native_dry GARNET_METAL_PGO=use GARNET_METAL_PGO_DIR="$native_pgo" >"$work/err" 2>&1; then
+    echo "FAIL: GARNET_METAL_PGO=use without native-metal.profdata unexpectedly succeeded" >&2
+    exit 1
+fi
+printf 'stub\n' > "$native_pgo/native-metal.profdata"
+out=$(native_dry GARNET_METAL_PGO=use GARNET_METAL_PGO_DIR="$native_pgo")
+grep -Fq -- "-fprofile-use=$native_pgo/native-metal.profdata" <<< "$out"
+
+# 22. A trained profile is refused once the compiler, runtime or Mesa sources change
+(
+    . "$repo/tools/rdna4/pgo-common.sh"
+    src="$work/pgo-src"
+    mkdir -p "$src/bin" "$src/repo/src/garnet-metal/native" "$src/repo/src/garnet-metal/core" "$src/nm/air/compiler" "$src/nm/amd/compiler" "$src/mesa"
+    printf '#!/bin/sh\necho "clang version ${FAKE_CLANG:-1}"\n' > "$src/bin/clang++"
+    chmod 755 "$src/bin/clang++"
+    PATH="$src/bin:$PATH"
+    printf 'int a;\n' | tee "$src/repo/src/garnet-metal/native/a.mm" "$src/nm/amd/compiler/b.cpp" > "$src/mesa/c.c"
+    git -C "$src/mesa" init -q
+    git -C "$src/mesa" add c.c
+    git -C "$src/mesa" -c user.name=t -c user.email=t@example.invalid commit -qm c
+    check() { garnet_pgo_verify_identity "$native_pgo" "$src/repo" "$src/mesa" "$src/nm" 2>/dev/null; }
+    refused() { if check; then echo "FAIL: stale profile accepted after changing $1" >&2; exit 1; fi; }
+    refused "nothing (no identity file)"
+    garnet_pgo_identity "$src/repo" "$src/mesa" "$src/nm" > "$native_pgo/native-metal.identity"
+    check || { echo "FAIL: matching profile refused" >&2; exit 1; }
+    FAKE_CLANG=2 refused "clang"
+    for f in repo/src/garnet-metal/native/a.mm nm/amd/compiler/b.cpp mesa/c.c; do
+        cp "$src/$f" "$src/saved"
+        printf 'int b;\n' >> "$src/$f"
+        refused "$f"
+        cp "$src/saved" "$src/$f"
+    done
+    check || { echo "FAIL: profile refused after restoring the sources" >&2; exit 1; }
+
+    # The profile with few counts is weighted up to the total of the other.
+    printf '#!/bin/sh\n[ "$1" = show ] && { [ "$3" = big ] && echo "Total count: 1000" || echo "Total count: 10"; exit 0; }\necho "$@"\n' > "$src/bin/profdata"
+    chmod 755 "$src/bin/profdata"
+    [ "$(garnet_pgo_merge_balanced profdata big small out)" = 'merge -o out -weighted-input=1,big -weighted-input=100,small' ]
+)
+
+printf 'BUILD_OPT_FLAGS_TEST PASS (22 cases)\n'

@@ -6,6 +6,11 @@
 - Release CI results are read with `gh run list` and fail closed; no workflow is triggered or re-run. Tagging before CI finishes therefore needs a manual re-run.
 - `0.3.2`: `clspv` ships in the release payload because `libgarnetopencl.dylib` cannot compile OpenCL C without it, and release builds run only the root-owned copy in `/Library/Application Support/Garnet/bin`. It adds about 63 MB installed and 15 MB compressed (measured on Linux). Rejected: asking users to build it, which needs a full LLVM build and would drop the patch.
 - `0.3.2`: the `clspv` patch is part of the build identity. Unpatched, it compiles some byte reads of 32-bit data wrongly without a message, so a prebuilt binary must name the patch in its `.garnet-rev`.
+- `0.4.0`: release builds of the native `GarnetMetal.bundle` and its Mesa archives use a Clang profile (`GARNET_METAL_PGO=use`). `build-all.sh` trains it during the build, or takes one through `GARNET_METAL_PGO_DIR`; `GARNET_ALLOW_NO_PGO=1` is the only way around it. Training needs macOS and an RDNA 4 GPU, and loads the instrumented bundle from the build directory without installing it.
+  - A profile is accepted only for the exact Mesa, compiler and runtime sources and the clang version that produced it. Clang drops the counts of a changed function without failing, so an old profile would lose its effect unnoticed.
+  - The shader compiler profile and the GPU workload profile are merged with equal total weight. Compiling executes billions of counted blocks and encoding far fewer, so a plain merge would mark the encoding paths as cold.
+  - Measured on Linux with clang 21: compiling system shaders that were not trained on takes 4 to 6 % less CPU time, and 403 of 403 compute kernels compile to the same machine code. The effect on encoding and on Apple clang is `UNTESTED / RELEASE-BLOCKING`.
+  - Rejected: a profile stored in the repository, because every source change makes it stale; and training in WindowServer, whose sandbox cannot write profiles.
 
 ## 2. Installer and Recovery (`0.3.1`)
 

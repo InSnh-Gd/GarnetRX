@@ -34,6 +34,9 @@
 #   GARNET_ALLOW_NO_FSR3=1    Allow a release build without MetalFX support / fsr3_gfx12.gmnirb1
 #   GARNET_OPT_BASELINE=0|1   Omit -march=x86-64-v3 and ThinLTO when 1
 #   GARNET_LTO_MODE=off|thin|full  Override LTO mode (default: thin unless baseline=1)
+#   GARNET_METAL_PGO=off|generate|use  Clang PGO of the bundle and its Mesa archives (default: off).
+#                             generate builds an instrumented bundle for train-pgo-native-metal.sh only.
+#   GARNET_METAL_PGO_DIR=<dir>  Trained profile (native-metal.profdata + native-metal.identity) for use
 #   GARNET_SIGN_CA_DIR=<dir>  Optional AMFIAnchor CA signing directory
 #   GARNET_BUILD_UUID=<hex>   Optional 32-hex build UUID for Contents/Resources/garnet-abi
 #   SIGN=0|1                  Sign bundle (default: 1 on Darwin)
@@ -41,6 +44,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)"
+. "${SCRIPT_DIR}/pgo-common.sh"
 
 fail() {
     printf 'build-native-metal.sh: ERROR: %s\n' "$*" >&2
@@ -212,6 +216,14 @@ resolve_mesa_archives() {
     fi
 
     [ "${#MESA_ARCHIVES[@]}" -ge 9 ] || fail "resolved too few Mesa static archives (${#MESA_ARCHIVES[@]})"
+}
+
+# The Mesa archives must carry the same profile as the bundle they are linked into.
+verify_mesa_pgo_tag() {
+    local bdir="$1" want="$2" have="off"
+    [ ! -f "${bdir}/garnet_mesa_pgo.txt" ] || have="$(cat "${bdir}/garnet_mesa_pgo.txt")"
+    [ "${have}" = "${want}" ] ||
+        fail "Mesa archives in ${bdir} have PGO state '${have}', the bundle needs '${want}'; rebuild them with build-nir-aco.sh"
 }
 
 collect_nativemetal_sources() {
@@ -545,9 +557,14 @@ fi
 
 BASELINE="${GARNET_OPT_BASELINE:-0}"
 LTO_MODE="${GARNET_LTO_MODE:-thin}"
+PGO_MODE="${GARNET_METAL_PGO:-off}"
 if [ "${BASELINE}" = "1" ] || [ "${BUILD_MODE}" = "debug" ]; then
     LTO_MODE="off"
+    PGO_MODE="off"
 fi
+PGO_DIR="${GARNET_METAL_PGO_DIR:-}"
+PGO_PROFDATA="${PGO_DIR}/${GARNET_NATIVE_PROFDATA_NAME}"
+garnet_pgo_set_flags "${PGO_MODE}" "${PGO_PROFDATA}" || exit 1
 SIGN="${SIGN:-1}"
 
 OPT_FLAGS=()
@@ -574,9 +591,11 @@ case "${LTO_MODE}" in
     *) fail "invalid GARNET_LTO_MODE='${LTO_MODE}' (expected off|thin|full)" ;;
 esac
 
+OPT_FLAGS+=("${PGO_CFLAGS[@]+"${PGO_CFLAGS[@]}"}")
+
 if [ "${DRY_RUN}" = "1" ]; then
-    printf 'MODE=%s BASELINE=%s LTO_MODE=%s VISIBILITY=-fvisibility=hidden EXPORT_LIST=GarnetDevice_only\n' \
-        "${BUILD_MODE}" "${BASELINE}" "${LTO_MODE}"
+    printf 'MODE=%s BASELINE=%s LTO_MODE=%s PGO_MODE=%s VISIBILITY=-fvisibility=hidden EXPORT_LIST=GarnetDevice_only\n' \
+        "${BUILD_MODE}" "${BASELINE}" "${LTO_MODE}" "${PGO_MODE}"
     printf 'FSR3_SDK=%s VT_LIB=%s BVH8_BUNDLE=%s FSR3_BUNDLE=%s\n' \
         "${FSR3_SDK:-none}" "${VT_LIB:-none}" "${BVH8_BUNDLE:-none}" "${FSR3_BUNDLE:-none}"
     printf 'OPT_FLAGS=%s\n' "${OPT_FLAGS[*]}"
@@ -593,10 +612,14 @@ MESA_BUILD_DIR="$(cd "${MESA_BUILD_DIR}" && pwd -P)"
 NATIVEMETAL_SRC="$(cd "${NATIVEMETAL_SRC}" && pwd -P)"
 
 resolve_mesa_archives "${MESA_BUILD_DIR}"
+if [ "${PGO_MODE}" = "use" ]; then
+    garnet_pgo_verify_identity "${PGO_DIR}" "${REPO_ROOT}" "${MESA_SRC}" "${NATIVEMETAL_SRC}" || exit 1
+fi
+verify_mesa_pgo_tag "${MESA_BUILD_DIR}" "$(garnet_pgo_tag "${PGO_MODE}" "${PGO_PROFDATA}")"
 collect_nativemetal_sources "${NATIVEMETAL_SRC}"
 collect_garnet_native_sources
 
-for cmd in clang clang++ python3 strip nm codesign tar; do
+for cmd in clang clang++ python3 strip nm otool codesign tar; do
     command -v "${cmd}" >/dev/null 2>&1 || fail "required tool not found: ${cmd}"
 done
 
@@ -745,6 +768,17 @@ for pid in "${pids[@]+"${pids[@]}"}"; do
     wait "${pid}"
 done
 
+if [ "${PGO_MODE}" = "generate" ]; then
+    echo "=== Linking the offline shader compiler used for training ==="
+    compile_unit "${NATIVEMETAL_SRC}/amd/tests/test_corpus_and_oracle.cpp" "${STAGE_ROOT}/corpus.o" \
+        "${MESA_INC_FLAGS[@]}" "${NM_INC_FLAGS[@]}"
+    mkdir -p "${OUT_DIR}"
+    clang++ -arch x86_64 -mmacosx-version-min=12.0 \
+        "${LTO_LINK_FLAGS[@]+"${LTO_LINK_FLAGS[@]}"}" "${PGO_LDFLAGS[@]}" "-Wl,-dead_strip" \
+        "${STAGE_ROOT}/corpus.o" "${OBJ_DIR}"/nm_*.o "${MESA_ARCHIVES[@]}" \
+        -framework IOKit -framework CoreFoundation -lpthread -lz -o "${OUT_DIR}/compile-corpus"
+fi
+
 echo "=== Linking pure-native GarnetMetal.bundle (zero libvtn / zero RADV / zero m2vrt) ==="
 LINK_OBJS=("${OBJ_DIR}"/*.o)
 clang++ \
@@ -753,6 +787,7 @@ clang++ \
     -bundle \
     -fvisibility=hidden \
     "${LTO_LINK_FLAGS[@]+"${LTO_LINK_FLAGS[@]}"}" \
+    "${PGO_LDFLAGS[@]+"${PGO_LDFLAGS[@]}"}" \
     "-Wl,-dead_strip" \
     "-Wl,-exported_symbols_list,${EXPORTS_FILE}" \
     "-Wl,-map,${LINK_MAP}" \
@@ -822,7 +857,14 @@ python3 "${REPO_ROOT}/tools/rdna4/build_identity.py" garnet-abi \
     --out "${BUNDLE}/Contents/Resources/garnet-abi" >/dev/null
 
 # Check the final exports before signing.
+# clang exports a few profile runtime symbols from an instrumented bundle.
 nm -gjU "${BUNDLE}/Contents/MacOS/GarnetMetal" | LC_ALL=C sort > "${STAGE_ROOT}/actual.exports"
+if [ "${PGO_MODE}" = "generate" ]; then
+    grep '^_OBJC_' "${STAGE_ROOT}/actual.exports" > "${STAGE_ROOT}/objc.exports"
+    mv "${STAGE_ROOT}/objc.exports" "${STAGE_ROOT}/actual.exports"
+elif otool -l "${BUNDLE}/Contents/MacOS/GarnetMetal" | grep -q '__llvm_prf'; then
+    fail "the bundle contains profiling counters; rebuild the Mesa archives with GARNET_METAL_PGO=${PGO_MODE}"
+fi
 cmp "${EXPORTS_FILE}" "${STAGE_ROOT}/actual.exports" || fail "unexpected GarnetMetal exports"
 
 xattr -cr "${BUNDLE}" 2>/dev/null || true
@@ -843,6 +885,11 @@ mkdir -p "${OUT_DIR}"
 rm -rf "${OUT_DIR}/GarnetMetal.bundle" "${OUT_DIR}/GarnetMetal.bundle.tar"
 cp "${LINK_MAP}" "${OUT_DIR}/GarnetMetal.link.map"
 cp -R "${BUNDLE}" "${OUT_DIR}/GarnetMetal.bundle"
+if [ "${PGO_MODE}" = "generate" ]; then
+    # No tar: installers take the tar, and an instrumented bundle is for training only.
+    echo "Instrumented GarnetMetal.bundle for training -> ${OUT_DIR}/GarnetMetal.bundle"
+    exit 0
+fi
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "${OUT_DIR}/GarnetMetal.bundle.tar" -C "${STAGE_ROOT}" GarnetMetal.bundle
 
 echo "Pure-native GarnetMetal.bundle built and verified -> ${OUT_DIR}/GarnetMetal.bundle"
