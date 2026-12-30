@@ -6,6 +6,7 @@
                OpCapability StorageBuffer16BitAccess
                OpCapability VariablePointers
                OpCapability VariablePointersStorageBuffer
+               OpCapability ShaderNonUniform
                OpCapability VulkanMemoryModel
                OpMemoryModel Logical Vulkan
                OpEntryPoint GLCompute %main "caps"
