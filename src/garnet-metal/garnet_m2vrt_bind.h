@@ -529,6 +529,16 @@ static inline int rdna4x_v4_vertex_descriptor_validate(const rdna4x_v4_vertex_de
     return 0;
 }
 
+/* Return 1 if vertex buffer layouts should be forwarded to metal2vulkan, or 0
+ * when both the descriptor has zero valid attributes and the vertex function
+ * declares no [[stage_in]] inputs (vertex-pulling shaders such as Blender
+ * gpu_shader_3D_polyline_smooth_color). Preserves strict check_layouts() for
+ * all shaders that use stage-in or declare any vertex attribute. */
+static inline int rdna4x_v4_should_forward_vertex_layouts(uint32_t attribute_count,
+                                                          int vs_has_stage_in) {
+    return (attribute_count > 0u || vs_has_stage_in != 0) ? 1 : 0;
+}
+
 static inline int rdna4x_v4_init_stage_compile_options(rdna4x_v4_compile_options_t *opts,
                                                        uint32_t flags,
                                                        const rdna4x_v4_vertex_descriptor_t *stage_input) {
