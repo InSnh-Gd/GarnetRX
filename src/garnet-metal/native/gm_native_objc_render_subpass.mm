@@ -261,6 +261,7 @@ template <typename SkipSeedFn, typename FullOverwriteFn, typename WriteBeginFn>
 void sync_sampled_render_surfaces_with_skip(
     const RenderEncoderPools &pools,
     const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
+    RenderPassCoalesceGroup *group,
     bool &ioAccelNeedsGl2Inv,
     std::vector<gm::native::NativeTimelineSubmitWait> &extraWaits,
     SkipSeedFn &&skipSeed,
@@ -305,7 +306,7 @@ void sync_sampled_render_surfaces_with_skip(
         }
         if (isWrite) {
             onWrite(root);
-        } else {
+        } else if (!group || !group->can_skip_readonly_ioaccel_sync(utex)) {
             uint64_t ftok = 0ull, fval = 0ull;
             [utex gmBeginIoSurfaceUse:NO
                             overwrite:NO
@@ -314,6 +315,7 @@ void sync_sampled_render_surfaces_with_skip(
             if (ftok != 0ull && fval != 0ull && submitCtx.on_iosurface_fence) {
                 submitCtx.on_iosurface_fence(ftok, fval, extraWaits);
             }
+            if (group) group->note_synced_readonly_ioaccel_root(utex);
         }
         if ([root gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
     }
@@ -348,13 +350,16 @@ void sync_sampled_render_surfaces_with_skip(
             }
             if ([stex gmHasIoSurface]) {
                 if (submitCtx.on_iosurface_use) submitCtx.on_iosurface_use(stex, false);
-                uint64_t ftok = 0ull, fval = 0ull;
-                [stex gmBeginIoSurfaceUse:NO
-                                overwrite:NO
-                            outFenceToken:&ftok
-                            outFenceValue:&fval];
-                if (ftok != 0ull && fval != 0ull && submitCtx.on_iosurface_fence) {
-                    submitCtx.on_iosurface_fence(ftok, fval, extraWaits);
+                if (!group || !group->can_skip_readonly_ioaccel_sync(stex)) {
+                    uint64_t ftok = 0ull, fval = 0ull;
+                    [stex gmBeginIoSurfaceUse:NO
+                                    overwrite:NO
+                                outFenceToken:&ftok
+                                outFenceValue:&fval];
+                    if (ftok != 0ull && fval != 0ull && submitCtx.on_iosurface_fence) {
+                        submitCtx.on_iosurface_fence(ftok, fval, extraWaits);
+                    }
+                    if (group) group->note_synced_readonly_ioaccel_root(stex);
                 }
                 if ([stex gmConsumeIoAccelNeedsGl2Inv]) ioAccelNeedsGl2Inv = true;
             }
@@ -655,7 +660,7 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
     }
 
     sync_sampled_render_surfaces_with_skip(
-        pools, block.submitCtx, ioAccelNeedsGl2Inv, block.ioSurfaceWaits,
+        pools, block.submitCtx, block.group, ioAccelNeedsGl2Inv, block.ioSurfaceWaits,
         [&](GarnetNativeTexture *texture) {
             return block_has_io_write(block, texture) ||
                    block_has_repitched_write(block, texture) ||
@@ -2038,6 +2043,54 @@ bool RenderPassCoalesceGroup::has_repitched_write(GarnetNativeTexture *texture) 
     return false;
 }
 
+bool RenderPassCoalesceGroup::has_any_block_io_write_or_alias(
+    GarnetNativeTexture *texture) const {
+    if (!texture) return false;
+    if (has_io_surface_write(texture) || has_repitched_write(texture)) return true;
+    GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
+    const uint64_t aliasKey = [root gmIoSurfaceAliasKey];
+    for (const auto &block : blocks) {
+        if (!block) continue;
+        if (block_has_io_write(*block, root) || block_has_repitched_write(*block, root)) {
+            return true;
+        }
+        for (GarnetNativeTexture *written : block->meta.writtenTextures) {
+            if (!written) continue;
+            GarnetNativeTexture *wRoot = [written gmRootTexture] ?: written;
+            if (wRoot == root) return true;
+            if (aliasKey != 0ull && [wRoot gmIoSurfaceAliasKey] == aliasKey) return true;
+        }
+        if (aliasKey != 0ull && block->meta.has_io_surface_write(aliasKey)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RenderPassCoalesceGroup::can_skip_readonly_ioaccel_sync(
+    GarnetNativeTexture *texture) const {
+    if (!texture) return false;
+    GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
+    if (![root gmIsIoAccelVram] || [root gmIsRepitchedShadow] ||
+        [texture gmIsRepitchedShadow]) {
+        return false;
+    }
+    if (has_any_block_io_write_or_alias(root)) return false;
+    return syncedReadOnlyIoAccelRoots.contains((__bridge const void *)root);
+}
+
+void RenderPassCoalesceGroup::note_synced_readonly_ioaccel_root(
+    GarnetNativeTexture *texture) {
+    if (!texture) return;
+    GarnetNativeTexture *root = [texture gmRootTexture] ?: texture;
+    if (![root gmIsIoAccelVram] || [root gmIsRepitchedShadow] ||
+        [texture gmIsRepitchedShadow]) {
+        return;
+    }
+    if (has_any_block_io_write_or_alias(root)) return;
+    (void)syncedReadOnlyIoAccelRoots.insert((__bridge const void *)root);
+}
+
 void RenderPassCoalesceGroup::adopt_io_surface_writes(RenderPassCoalesceBlock &block) {
     for (GarnetNativeTexture *texture : block.ioSurfaceWrites) {
         if (!texture) continue;
@@ -2105,6 +2158,7 @@ void RenderPassCoalesceGroup::clear() {
     ioSurfaceWrites.clear();
     ioSurfaceFullOverwrites.clear();
     repitchedWrites.clear();
+    syncedReadOnlyIoAccelRoots.clear();
     sharedCtx = {};
     submitOut = {};
     core.reset();
@@ -2121,10 +2175,17 @@ void RenderPassCoalesceGroup::clear() {
 NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                                       gm::native::NativeGfxRenderPassSpec &batchSpec) {
     using namespace gm::native::mtl;
+    InlinePtrDedupSet<32u> retainedSeen;
+    auto retainUnique = [&](id object) {
+        if (!object) return;
+        if (retainedSeen.insert((__bridge const void *)object)) {
+            group.submitOut.retained_objects.push_back(object);
+        }
+    };
     for (const auto &block : group.blocks) {
         if (!block) continue;
         for (id object : block->retainedObjects) {
-            if (object) group.submitOut.retained_objects.push_back(object);
+            retainUnique(object);
         }
     }
     const gm::native::mtl::RenderPassSubmitCtx &submitCtx = group.sharedCtx;
@@ -2205,8 +2266,7 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                 for (const auto &block : group.blocks) {
                     for (const auto &sample : block->allSamples) {
                         if (!sample.sampleBuffer) continue;
-                        group.submitOut.retained_objects.push_back(
-                            sample.sampleBuffer);
+                        retainUnique(sample.sampleBuffer);
                         if (result.ok && gfxSeq != 0ull) {
                             [sample.sampleBuffer
                                 gmMarkSlotSampled:sample.sampleIndex
@@ -2217,30 +2277,28 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                     const auto &enc = *block->encoder;
                     for (const auto &ct : enc.colors) {
                         if (!ct.enabled) continue;
-                        if (ct.texture) group.submitOut.retained_objects.push_back(ct.texture);
-                        if (ct.needsResolve && ct.resolveTexture) {
-                            group.submitOut.retained_objects.push_back(ct.resolveTexture);
+                        retainUnique(ct.texture);
+                        if (ct.needsResolve) {
+                            retainUnique(ct.resolveTexture);
                         }
                     }
-                    if (enc.depthTex) group.submitOut.retained_objects.push_back(enc.depthTex);
-                    if (enc.stencilTex) group.submitOut.retained_objects.push_back(enc.stencilTex);
+                    retainUnique(enc.depthTex);
+                    retainUnique(enc.stencilTex);
                     if (!block->pools) continue;
                     for (const auto &rd : block->pools->draws) {
-                        if (rd.pipeline) group.submitOut.retained_objects.push_back(rd.pipeline);
-                        if (rd.meshPipeline) group.submitOut.retained_objects.push_back(rd.meshPipeline);
-                        if (rd.tilePipeline) group.submitOut.retained_objects.push_back(rd.tilePipeline);
+                        retainUnique(rd.pipeline);
+                        retainUnique(rd.meshPipeline);
+                        retainUnique(rd.tilePipeline);
                         const uint32_t bc = block->pools->bufPool.slice_count(rd.retainedBuffers);
                         const auto *bp = block->pools->bufPool.slice_data(rd.retainedBuffers);
                         for (uint32_t i = 0u; i < bc; ++i) {
-                            if (bp[i]) group.submitOut.retained_objects.push_back(bp[i]);
+                            retainUnique(bp[i]);
                         }
                         auto retainTex = [&](gm::native::RenderSliceRange rng) {
                             const uint32_t tc = block->pools->texPool.slice_count(rng);
                             const auto *tp = block->pools->texPool.slice_data(rng);
                             for (uint32_t i = 0u; i < tc; ++i) {
-                                if (tp[i].second) {
-                                    group.submitOut.retained_objects.push_back(tp[i].second);
-                                }
+                                retainUnique(tp[i].second);
                             }
                         };
                         retainTex(rd.vsTextures);
@@ -2250,9 +2308,7 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                             const uint32_t sc = block->pools->sampPool.slice_count(rng);
                             const auto *sp = block->pools->sampPool.slice_data(rng);
                             for (uint32_t i = 0u; i < sc; ++i) {
-                                if (sp[i].second) {
-                                    group.submitOut.retained_objects.push_back(sp[i].second);
-                                }
+                                retainUnique(sp[i].second);
                             }
                         };
                         retainSamp(rd.vsSamplers);
