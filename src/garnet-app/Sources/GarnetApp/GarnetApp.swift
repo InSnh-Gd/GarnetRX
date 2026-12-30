@@ -49,17 +49,8 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
             guard let route = GarnetURLRoute.parse(url) else { continue }
             switch route {
             case .openTab(let tabName):
-                switch tabName {
-                case "overview": model.selectedTab = .overview
-                case "cooling": model.selectedTab = .cooling
-                case "display": model.selectedTab = .display
-                case "apps": model.selectedTab = .apps
-                case "vulkan": model.selectedTab = .vulkan
-                case "metalfx": model.selectedTab = .metalfx
-                case "install": model.selectedTab = .install
-                case "opencore": model.selectedTab = .opencore
-                case "diagnostics": model.selectedTab = .diagnostics
-                default: break
+                if let section = GarnetSection(rawValue: tabName) {
+                    model.selectedSection = section
                 }
                 window?.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
