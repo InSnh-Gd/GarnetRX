@@ -650,6 +650,11 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
             out_error = "guard band emission failed";
             return false;
         }
+        if (d.kind != NativeGfxDrawKind::Barrier && d.kind != NativeGfxDrawKind::ColorTargets &&
+            !gm_native_gfx_encoder_emit_binning(&enc)) {
+            out_error = "primitive binning state emission failed";
+            return false;
+        }
 
         bool ok = false;
         switch (d.kind) {
@@ -1001,6 +1006,9 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
 
     gm_native_gfx_encoder_t enc;
     gm_native_gfx_encoder_init(&enc, &chain, &hazard, &eff_wa);
+    if (preamble_cfg != nullptr)
+        gm_native_gfx_encoder_configure_binning(&enc, preamble_cfg->max_render_backends,
+                                                preamble_cfg->num_tcc_blocks);
 
     if (spec.emit_preamble && preamble_cfg != nullptr) {
         if (!gm_native_gfx_emit_preamble(&chain, preamble_cfg, nullptr)) {
@@ -1512,6 +1520,7 @@ bool NativeGfxRunner::init([[maybe_unused]] uint64_t border_color_va, std::strin
     preamble_cfg_.max_render_backends = impl_->rad_info.max_render_backends
                                             ? impl_->rad_info.max_render_backends
                                             : (gpu_profile_.num_se * 4u);
+    preamble_cfg_.num_tcc_blocks = impl_->rad_info.num_tcc_blocks;
     preamble_cfg_.tile_steering_override = impl_->rad_info.pa_sc_tile_steering_override;
     preamble_cfg_.allow_big_page = impl_->rad_info.discardable_allows_big_page;
     preamble_cfg_.wa = gm_native_gfx12_default_wa_config(impl_->rad_info.pfp_fw_version);

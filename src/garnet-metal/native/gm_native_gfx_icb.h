@@ -70,6 +70,7 @@ inline bool build_gfx_icb_state_block(const gm_native_gfx_encoder_t &live,
              ? gm_native_gfx_encoder_bind_baked_pipeline(enc.get(), &pipeline, baked)
              : gm_native_gfx_encoder_set_pipeline(enc.get(), &pipeline)) &&
         color_ok &&
+        gm_native_gfx_encoder_emit_binning(enc.get()) &&
         gm_native_gfx_encoder_flush_pending(enc.get());
     if (!ok || chain->overflowed || chain->active_chunk != 0u)
         return false;

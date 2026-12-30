@@ -10,6 +10,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_GFX_STATE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_GFX_STATE_H
 
+#include "gm_native_gfx_binning_pure.h"
 #include "gm_native_gfx_pure.h"
 
 #include <math.h>
@@ -449,6 +450,7 @@ typedef struct gm_native_gfx_encoder {
     uint32_t pso_shader_mask;
     uint32_t pass_color_enable_mask;
     bool     pass_msaa_enable;
+    gm_native_gfx_binning_state_t binning; /* Inputs collected by the state setters below */
 
     /* Telemetry counters */
     uint32_t ctx_reg_writes;
@@ -715,6 +717,27 @@ static inline bool gm_native_gfx_set_ctx_reg(gm_native_gfx_encoder_t *enc,
     }
     enc->ctx_reg_writes++;
     return true;
+}
+
+/* Binning needs the cache geometry of the chip; without it the preamble's disabled value stays. */
+static inline void gm_native_gfx_encoder_configure_binning(gm_native_gfx_encoder_t *enc,
+                                                           uint32_t render_backends,
+                                                           uint32_t tcc_blocks) {
+    enc->binning.render_backends = render_backends;
+    enc->binning.tcc_blocks = tcc_blocks;
+    enc->binning.enabled = render_backends != 0u && tcc_blocks != 0u && gm_native_hw_binning_enabled();
+    enc->binning.dirty = true;
+}
+
+/* Call before each draw, after its targets, depth state and pipeline are set. */
+static inline bool gm_native_gfx_encoder_emit_binning(gm_native_gfx_encoder_t *enc) {
+    if (!enc->binning.enabled)
+        return true;
+    if (enc->binning.dirty) {
+        enc->binning.cntl_0 = gm_native_gfx_binning_cntl_0(&enc->binning);
+        enc->binning.dirty = false;
+    }
+    return gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028C44_PA_SC_BINNER_CNTL_0, enc->binning.cntl_0);
 }
 
 static inline bool gm_native_gfx_set_ctx_reg_seq(gm_native_gfx_encoder_t *enc,
@@ -1680,6 +1703,8 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         enc->pass_hiz_size_xy = 0u;
         enc->pass_hiz_gpu_va = 0ull;
         enc->pass_hiz_meta_va = 0ull;
+        enc->binning.has_ds_target = false;
+        enc->binning.dirty = true;
         gm_native_gfx_encoder_begin_batch(enc);
         const uint32_t inv[2] = { 0u, GM_NATIVE_DB_STENCIL_INFO_TILE_DISABLE };
         const bool ok =
@@ -1726,6 +1751,11 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
     }
     /* A stencil plane of its own texture comes with a depth format without stencil. */
     if (dt->stencil_gpu_va != 0ull) s_fmt = GM_NATIVE_DB_STENCIL_FMT_8;
+    enc->binning.has_ds_target = true;
+    enc->binning.has_depth_plane = z_fmt != GM_NATIVE_DB_Z_FMT_INVALID;
+    enc->binning.has_stencil_plane = s_fmt != GM_NATIVE_DB_STENCIL_FMT_INVALID;
+    enc->binning.ds_samples = dt->sample_count > 1u ? dt->sample_count : 1u;
+    enc->binning.dirty = true;
 
     /* Validate HiZ surface & apply hardware guards (GARNET_NATIVE_HIZ=0, chip_rev==0). */
     const bool want_hiz = dt->hiz_enabled && enc->enable_hiz && !enc->wa.is_chip_rev_0 &&
@@ -2002,6 +2032,10 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
     enc->pass_depth_write_enable = ds->depth_write_enable;
     enc->pass_stencil_enabled = ds->stencil_enable;
     enc->pass_late_z = late_z;
+    enc->binning.db_shader_control = db_shader_cntl;
+    enc->binning.depth_test = ds->depth_test_enable;
+    enc->binning.stencil_test = ds->stencil_enable;
+    enc->binning.dirty = true;
     ok = gm_native_gfx_apply_hiz_wa_if_needed(enc);
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
@@ -2096,6 +2130,8 @@ static inline bool gm_native_gfx_emit_blend_regs(
                                       cb_global, global_cnt);
     if (ok) {
         enc->pass_dual_source_blend = dual_source;
+        enc->binning.color_write_mask = target_mask;
+        enc->binning.dirty = true;
     }
     return ok;
 }
@@ -2293,6 +2329,12 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         return false;
 
     enc->pass_color_enable_mask = target_enable_mask;
+    for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
+        const bool bound = (target_enable_mask & (1u << i)) != 0u;
+        enc->binning.color_bytes[i] = bound ? gm_native_cb_format_bytes(info_regs[i] & 0x1Fu) : 0u;
+        enc->binning.color_samples[i] = bound ? (uint8_t)targets[i].sample_count : 0u;
+    }
+    enc->binning.dirty = true;
     return true;
 }
 
@@ -2748,6 +2790,9 @@ static inline bool gm_native_gfx_encoder_bind_baked_pipeline(
 
     enc->pso_shader_mask = baked->cb_shader_mask;
     enc->pso_shader_mask_valid = true;
+    enc->binning.has_ps = baked->has_ps;
+    enc->binning.ps_iter_samples = pso && pso->sample_shading ? pso->raster_samples : 1u;
+    enc->binning.dirty = true;
     if (pso)
         enc->pass_pipeline_exports_vrs = pso->has_vrs_export;
     if (pso) {
@@ -2957,6 +3002,9 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
     if (!gm_native_gfx_encoder_end_batch(enc) || !ok)
         return false;
 
+    enc->binning.has_ps = has_ps;
+    enc->binning.ps_iter_samples = pso->sample_shading ? pso->raster_samples : 1u;
+    enc->binning.dirty = true;
     enc->pass_pipeline_exports_vrs = pso->has_vrs_export;
     return true;
 }

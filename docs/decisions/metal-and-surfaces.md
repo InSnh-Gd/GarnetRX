@@ -221,6 +221,15 @@ The system OpenGL renderer hands over shaders in a private form that only macOS'
 - **What counts as progress**: the retired sequence numbers of this process's graphics and compute rings. The SDMA ring has no such number, so its waits use the plain limit.
 - **After a failed wait**: the command buffer reports an error at once. Its memory is released when its work has retired, which is checked after 2 s and then at growing intervals of up to 64 s.
 
+## Primitive binning in the native backend
+
+- **Decision**: Primitive binning is on for GFX12 render passes. `GARNET_NATIVE_HW_BINNING=0` turns it off. The native backend had left it off without a recorded reason.
+- **Why**: RADV and radeonsi both turn it on by default for discrete GFX12 GPUs. It lets the color and depth caches work on one screen tile at a time.
+- **Selection**: The same rules as `radv_should_enable_binning()` and `radv_gfx10_compute_bin_size()` in Mesa. The bin size follows from the render backends, the L2 slices, the bytes per pixel of the written color targets and the depth and stencil tests. Binning is off for draws whose pixel shader can drop samples that an early depth test could already have rejected (discard, sample mask or alpha to coverage).
+- **State changes**: Each bin holds one context state and one persistent state, as in Mesa, because higher values hang GFX10 and later at random. RADV sends `BREAK_BATCH` only for higher values, so the native backend does not send it. `FLUSH_ON_BINNING_TRANSITION` handles switching between on and off.
+- **Alternative**: radeonsi turns binning off for those shaders only when the draw can also write a depth buffer, so passes without depth keep it. Mesa calls this an efficiency rule. The native backend follows RADV.
+- **Measured** on Navi 44, 600 large triangles at 5120x2880 into `RGBA16Float`: stencil 6.9 to 3.5 ms, depth 3.2 to 2.2 ms, blending 5.7 to 4.1 ms, two targets 5.2 to 3.6 ms, 4x MSAA 27.8 to 21.1 ms. Draws that keep it off (discard, depth export, alpha to coverage) take the same time. `test-primitive-binning.m` compares pixels and occlusion counts with binning on and off. Navi 48 is not measured.
+
 ## Native-first command coalescing, SDMA kernel timelines, and bounded IOSurface caches
 
 - **Decision**:
@@ -257,6 +266,7 @@ The linear `RGBA16Float` backing covers sampling, filtering, blending, render ta
 2. Add a NIR texture-read/image-load lowering pass decoding `(u - 384) / 510` (+ signed-reflection sRGB EOTF) for raw packed XR10 descriptors, or dispatch internal compute pack/unpack shaders on `copyFromBuffer:toTexture:` / `copyFromTexture:toBuffer:`.
 
 ## Change Log
+- `2026-12-30`: Turned on GFX12 primitive binning in the native backend with the selection rules of RADV.
 - `2026-12-30`: Replaced broken `'w30r'` -> PQ `BGR10A2Unorm` mis-mapping with accurate Apple XR10 (`BGRA10_XR` 552, `BGRA10_XR_sRGB` 553, `BGR10_XR` 554, `BGR10_XR_sRGB` 555) support backed by linear `RGBA16Float` on GFX12, XR10 <-> FP16 boundary transcoding, and pure-integer DisplayPipe fallback conversion.
 - `2026-12-26`: Documented native-first single-IB render-pass coalescing, full-stack SDMA 7.0 kernel timelines + 1 MiB Compute UMQ blit threshold, bounded `std::shared_ptr` `ioaccel_vram`/`host_import` caches with strict 256B GFX12 planar alignment, and `> 65,535` Y/Z direct/indirect compute dispatch support.
 - `2026-12-24`: The native backend decides what WindowServer gets in one place (`gm_native_ws_policy.h`). Tessellation, mesh and object shaders, tile shaders, visible function tables, dynamic libraries, binary archives, no-copy buffers and the disk ISA cache are on there; asynchronous render, commit hold and zero-copy IOSurfaces stay off until the display ordering is verified. Live verification in WindowServer is outstanding.

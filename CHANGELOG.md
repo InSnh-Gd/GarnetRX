@@ -45,6 +45,7 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - `garnetctl telemetry` reports video memory again instead of 0.
 - `garnet-shader-prewarm` now works when the installer runs it as root, and writes its cache.
 - Split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD macOS x86_64 CPUs and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.
+- Rendering with much overdraw is faster at high resolutions, by up to half in a stencil test at 5K: Metal now uses the primitive binning hardware of the GPU. `GARNET_NATIVE_HW_BINNING=0` turns it off.
 
 ## [0.3.2] - 2026-12-29
 

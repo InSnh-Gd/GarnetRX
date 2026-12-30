@@ -1681,6 +1681,7 @@ typedef struct gm_native_gfx12_preamble_config {
     uint64_t                    gfx_scratch_va;        /* 256B aligned GFX scratch ring VA (0 if unused) */
     uint32_t                    gfx_scratch_bpw;       /* Scratch bytes per wave (0 if unused) */
     uint32_t                    max_render_backends;   /* e.g. 8 (Navi 44) or 16 (Navi 48) */
+    uint32_t                    num_tcc_blocks;        /* e.g. 16 or 32; 0 = unknown, no primitive binning */
     uint32_t                    tile_steering_override;/* PA_SC_TILE_STEERING_OVERRIDE */
     bool                        allow_big_page;        /* SPI_ATTRIBUTE_RING_SIZE.BIG_PAGE */
     gm_native_gfx12_wa_config_t wa;

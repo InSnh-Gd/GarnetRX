@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -2122,6 +2123,243 @@ static int test_smart_gfx12_pass_barriers_and_scopes(void) {
     return 0;
 }
 
+/* Value of a context register at each DRAW_INDEX_AUTO of an IB chunk. */
+static std::vector<uint32_t> ctx_reg_at_draws(const gm_native_gfx_ib_chunk_t &chunk, uint32_t reg) {
+    std::vector<uint32_t> out;
+    gm_native_gfx_ib_oracle_t oracle;
+    gm_native_oracle_init(&oracle);
+    for (uint32_t at = 0u; at < chunk.len_dw;) {
+        const uint32_t hdr = chunk.buf[at];
+        const bool one_dw = (hdr >> 30) != 3u ||
+                            (((hdr >> 8) & 0xFFu) == GM_NATIVE_PM4_OP_NOP && ((hdr >> 16) & 0x3FFFu) == 0x3FFFu);
+        const uint32_t len = one_dw ? 1u : 2u + ((hdr >> 16) & 0x3FFFu);
+        if (!gm_native_oracle_parse_chunk(&oracle, chunk.buf + at, len, nullptr, nullptr))
+            return {};
+        if (!one_dw && ((hdr >> 8) & 0xFFu) == GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO) {
+            uint32_t v = 0xDEADBEEFu;
+            (void)gm_native_oracle_get_reg(&oracle, reg, &v);
+            out.push_back(v);
+        }
+        at += len;
+    }
+    return out;
+}
+
+/* PA_SC_BINNER_CNTL_0 words assembled from the gfx12.json fields and the sizes radv computes. */
+constexpr uint32_t kBinOff     = 0x19FC0123u;
+constexpr uint32_t kBin128x128 = 0x19FC0120u;
+constexpr uint32_t kBin256x128 = 0x19FC0130u;
+constexpr uint32_t kBin256x256 = 0x19FC01B0u;
+constexpr uint32_t kBin512x256 = 0x19FC01C0u;
+constexpr uint32_t kBin512x512 = 0x19FC0240u;
+
+static int test_primitive_binning_register_values(void) {
+    ++g_tests_run;
+    CHECK(GM_NATIVE_PA_SC_BINNER_CNTL_0_DISABLED == kBinOff);
+
+    /* 8 render backends with 16 L2 slices, 16 with 32, and 16 with 24. */
+    struct Chip { uint32_t rb, tcc; };
+    const Chip chips[] = {{8u, 16u}, {16u, 32u}, {16u, 24u}};
+    struct Case {
+        uint32_t targets, fmt, samples, iter;
+        int depth; /* -1 no attachment, else bit 0 depth test, bit 1 stencil test */
+        uint32_t ds_samples;
+        uint32_t want_small, want_large;
+    };
+    const Case cases[] = {
+        {0u, 0u, 1u, 1u, -1, 1u, kBin512x256, kBin512x512},
+        {1u, GM_NATIVE_CB_FMT_8_8_8_8, 1u, 1u, -1, 1u, kBin256x128, kBin256x256},
+        {1u, GM_NATIVE_CB_FMT_16_16_16_16, 1u, 1u, -1, 1u, kBin128x128, kBin256x128},
+        {1u, GM_NATIVE_CB_FMT_32_32_32_32, 1u, 1u, -1, 1u, kBin128x128, kBin128x128},
+        {8u, GM_NATIVE_CB_FMT_32_32_32_32, 1u, 1u, -1, 1u, kBin128x128, kBin128x128},
+        {1u, GM_NATIVE_CB_FMT_8_8_8_8, 4u, 1u, -1, 1u, kBin128x128, kBin256x128},
+        {1u, GM_NATIVE_CB_FMT_8_8_8_8, 4u, 4u, -1, 1u, kBin128x128, kBin128x128},
+        {1u, GM_NATIVE_CB_FMT_8_8_8_8, 1u, 1u, 0, 1u, kBin256x128, kBin256x256},
+        {1u, GM_NATIVE_CB_FMT_8_8_8_8, 1u, 1u, 1, 1u, kBin128x128, kBin256x128},
+        {0u, 0u, 1u, 1u, 3, 1u, kBin128x128, kBin256x128},
+        {0u, 0u, 1u, 1u, 3, 4u, kBin128x128, kBin128x128},
+    };
+    for (const Chip &chip : chips) {
+        for (const Case &c : cases) {
+            gm_native_gfx_binning_state_t s = {};
+            s.render_backends = chip.rb;
+            s.tcc_blocks = chip.tcc;
+            s.has_ps = true;
+            s.ps_iter_samples = c.iter;
+            s.db_shader_control = GM_NATIVE_DB_SC_ALPHA_TO_MASK_DIS;
+            for (uint32_t i = 0u; i < c.targets; ++i) {
+                s.color_bytes[i] = gm_native_cb_format_bytes(c.fmt);
+                s.color_samples[i] = static_cast<uint8_t>(c.samples);
+                s.color_write_mask |= 0xFu << (4u * i);
+            }
+            s.has_ds_target = s.has_depth_plane = s.has_stencil_plane = c.depth >= 0;
+            s.depth_test = c.depth > 0 && (c.depth & 1) != 0;
+            s.stencil_test = c.depth > 0 && (c.depth & 2) != 0;
+            s.ds_samples = c.ds_samples;
+            CHECK(gm_native_gfx_binning_cntl_0(&s) == (chip.rb == 8u ? c.want_small : c.want_large));
+            s.color_write_mask = 0u; /* attachments that no draw writes do not count */
+            if (c.depth < 0)
+                CHECK(gm_native_gfx_binning_cntl_0(&s) == (chip.rb == 8u ? kBin512x256 : kBin512x512));
+        }
+    }
+
+    /* Off exactly for a shader that can drop samples an early test could have rejected. */
+    gm_native_gfx_binning_state_t s = {};
+    s.render_backends = 8u;
+    s.tcc_blocks = 16u;
+    s.has_ps = true;
+    s.ps_iter_samples = 1u;
+    const uint32_t a2m_off = GM_NATIVE_DB_SC_ALPHA_TO_MASK_DIS;
+    struct Kill { uint32_t sc; bool off; };
+    const Kill kills[] = {
+        {a2m_off, false},
+        {a2m_off | GM_NATIVE_DB_SC_KILL_EN, true},
+        {a2m_off | GM_NATIVE_DB_SC_MASK_EXPORT_EN, true},
+        {0u, true}, /* alpha to coverage */
+        {a2m_off | GM_NATIVE_DB_SC_KILL_EN | GM_NATIVE_DB_SC_Z_EXPORT_EN, false},
+        {a2m_off | GM_NATIVE_DB_SC_KILL_EN | GM_NATIVE_DB_SC_Z_EXPORT_EN | GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER, true},
+        {a2m_off | GM_NATIVE_DB_SC_KILL_EN | GM_NATIVE_DB_SC_Z_EXPORT_EN | GM_NATIVE_DB_SC_CONSERVATIVE_Z_EXPORT(1u), true},
+        {a2m_off | GM_NATIVE_DB_SC_Z_EXPORT_EN | GM_NATIVE_DB_SC_CONSERVATIVE_Z_EXPORT(2u), false},
+    };
+    for (const Kill &k : kills) {
+        s.has_ps = true;
+        s.db_shader_control = k.sc;
+        CHECK((gm_native_gfx_binning_cntl_0(&s) == kBinOff) == k.off);
+        s.has_ps = false; /* depth-only draws always bin */
+        CHECK(gm_native_gfx_binning_cntl_0(&s) == kBin512x256);
+    }
+    return 0;
+}
+
+static int test_primitive_binning_in_render_pass(void) {
+    using namespace gm::native;
+    ++g_tests_run;
+
+    gm_native_gfx12_preamble_config_t pre = {};
+    CHECK(gm_native_gpu_profile_from_geometry(&pre.gpu_profile, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u));
+    pre.attr_ring_va = 0x0000000200000000ull;
+    pre.address32_hi = 0x00000002u;
+    pre.border_color_va = 0x0000000201000000ull;
+    pre.max_render_backends = 8u;
+    pre.num_tcc_blocks = 16u;
+    pre.wa = gm_native_gfx12_default_wa_config(2680u);
+
+    gm_native_gfx_color_target_t ct = {};
+    ct.enabled = true;
+    ct.gpu_va = 0x10000000ull;
+    ct.format = GM_NATIVE_FMT_BGRA8_UNORM;
+    ct.width = ct.height = 256u;
+    ct.depth = ct.sample_count = 1u;
+    ct.blend.write_mask = 0xFu;
+
+    NativeGfxRenderPassSpec spec;
+    spec.screen_scissor = {0u, 0u, 256u, 256u};
+    spec.initial_viewport = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f, true};
+    spec.initial_scissor = {0u, 0u, 256u, 256u};
+    spec.initial_raster = gm_native_gfx_default_metal_raster_state();
+    spec.initial_depth_stencil.depth_compare_func = GM_NATIVE_CMP_ALWAYS;
+    spec.initial_pipeline = make_basic_pipeline(false);
+    spec.color_targets.push_back(ct);
+    spec.validate_with_oracle = true;
+
+    NativeGfxDrawCall draw;
+    draw.kind = NativeGfxDrawKind::Auto;
+    draw.prim_type = GM_NATIVE_PRIM_TRILIST;
+    draw.vertex_count = 3u;
+    draw.instance_count = 1u;
+
+    NativeGfxDrawCall discards = draw;
+    discards.has_depth_stencil = true;
+    discards.depth_stencil = spec.initial_depth_stencil;
+    discards.depth_stencil.ps_uses_discard = true;
+    NativeGfxDrawCall opaque = draw;
+    opaque.has_depth_stencil = true;
+    opaque.depth_stencil = spec.initial_depth_stencil;
+    NativeGfxDrawCall masked = draw; /* writes no color: a bigger bin fits */
+    masked.has_color_blends = true;
+    masked.color_blends[0].write_mask = 0u;
+    NativeGfxDrawCall wide;
+    wide.kind = NativeGfxDrawKind::ColorTargets;
+    auto wide_targets = std::make_shared<std::vector<gm_native_gfx_color_target_t>>(1u, ct);
+    (*wide_targets)[0].format = GM_NATIVE_FMT_RGBA16_FLOAT;
+    wide.color_targets = wide_targets;
+    spec.draws = {draw, draw, discards, opaque, draw, masked, wide, draw};
+
+    std::vector<uint32_t> ib;
+    auto encode = [&](NativeGfxSubmitResult &res, std::vector<uint32_t> &at_draws) {
+        std::vector<uint32_t> buf(8192u, 0u);
+        gm_native_gfx_ib_chain_t chain = {};
+        gm_native_gfx_ib_chain_init(&chain, 2048u);
+        if (!gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x20000000ull,
+                                              static_cast<uint32_t>(buf.size())) ||
+            !encode_gfx_render_pass(spec, &pre, chain, res) || !res.ok || chain.active_chunk != 0u)
+            return false;
+        at_draws = ctx_reg_at_draws(chain.chunks[0], GM_NATIVE_R_028C44_PA_SC_BINNER_CNTL_0);
+        ib.assign(buf.begin(), buf.begin() + chain.chunks[0].len_dw);
+        return res.oracle.malformed_packets == 0u && res.oracle.out_of_range_regs == 0u;
+    };
+    auto writes = [](const NativeGfxSubmitResult &res) {
+        for (uint32_t i = 0u; i < res.oracle.reg_count; ++i)
+            if (res.oracle.regs[i].reg_addr == GM_NATIVE_R_028C44_PA_SC_BINNER_CNTL_0)
+                return res.oracle.regs[i].write_count;
+        return 0u;
+    };
+
+    unsetenv("GARNET_NATIVE_HW_BINNING");
+    NativeGfxSubmitResult res;
+    std::vector<uint32_t> seen;
+    CHECK(encode(res, seen));
+    const std::vector<uint32_t> want = {kBin256x128, kBin256x128, kBinOff, kBin256x128,
+                                        kBin256x128, kBin512x256, kBin128x128};
+    CHECK(seen == want);
+    CHECK(writes(res) == 1u + 5u); /* the preamble, then only when the value changes */
+
+    /* The kill switch and a chip of unknown cache geometry leave the preamble's value alone. */
+    setenv("GARNET_NATIVE_HW_BINNING", "0", 1);
+    CHECK(encode(res, seen));
+    unsetenv("GARNET_NATIVE_HW_BINNING");
+    CHECK(seen == std::vector<uint32_t>(7u, kBinOff));
+    CHECK(writes(res) == 1u);
+    const std::vector<uint32_t> killed = ib;
+    pre.num_tcc_blocks = 0u;
+    CHECK(encode(res, seen));
+    CHECK(ib == killed);
+    pre.num_tcc_blocks = 16u;
+
+    /* Depth attachment, sample shading and a pipeline without a pixel shader reach the register. */
+    pre.max_render_backends = 16u;
+    pre.num_tcc_blocks = 32u;
+    spec.has_depth_target = true;
+    spec.depth_target.z_gpu_va = 0x11000000ull;
+    spec.depth_target.format = GM_NATIVE_FMT_DEPTH32_FLOAT;
+    spec.depth_target.width = spec.depth_target.height = 256u;
+    spec.depth_target.sample_count = 1u;
+    spec.depth_target.z_swizzle_mode = 3u;
+    NativeGfxDrawCall tests_depth = opaque;
+    tests_depth.depth_stencil.depth_test_enable = true;
+    NativeGfxDrawCall tests_absent_stencil = opaque;
+    tests_absent_stencil.depth_stencil.stencil_enable = true;
+    spec.draws = {draw, tests_depth, tests_absent_stencil};
+    CHECK(encode(res, seen));
+    CHECK((seen == std::vector<uint32_t>{kBin256x256, kBin256x128, kBin256x256}));
+
+    spec.has_depth_target = false;
+    spec.color_targets[0].sample_count = 4u;
+    spec.initial_pipeline.raster_samples = 4u;
+    NativeGfxDrawCall per_sample = draw;
+    per_sample.has_pipeline = true;
+    per_sample.pipeline = spec.initial_pipeline;
+    per_sample.pipeline.sample_shading = true;
+    NativeGfxDrawCall no_ps = discards;
+    no_ps.has_pipeline = true;
+    no_ps.pipeline = spec.initial_pipeline;
+    no_ps.pipeline.ps_code_va = 0ull;
+    spec.draws = {draw, per_sample, no_ps};
+    CHECK(encode(res, seen));
+    CHECK((seen == std::vector<uint32_t>{kBin256x128, kBin128x128, kBin256x128}));
+    return 0;
+}
+
 static int test_render_pass_coalesce_break_decisions(void) {
     ++g_tests_run;
 
@@ -2645,6 +2883,10 @@ int main() {
     if (test_pixel_shader_side_effects() != 0)
         return 1;
     if (test_guard_band_of_wide_primitives() != 0)
+        return 1;
+    if (test_primitive_binning_register_values() != 0)
+        return 1;
+    if (test_primitive_binning_in_render_pass() != 0)
         return 1;
     if (test_render_pass_coalesce_break_decisions() != 0)
         return 1;

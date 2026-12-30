@@ -1485,6 +1485,26 @@ void test_expanded_slot_matches_normal_draw() {
                    has_target0_base && has_target1_base,
                "color-map rebind flushes color cache, emits targets, and fits ICB state budget");
 
+        /* Every command selects primitive binning for its own pipeline: off for one that discards. */
+        for (const bool discards : {false, true}) {
+            gm_native_gfx_encoder_t binned = live;
+            gm_native_gfx_encoder_configure_binning(&binned, 8u, 16u);
+            gm_native_gfx_depth_stencil_state_t pso_ds = ds;
+            pso_ds.ps_uses_discard = discards;
+            GfxIcbStateBlock b;
+            EXPECT(build_gfx_icb_state_block(binned, pso, &baked, raster, pso_ds, blends, b, mapped, 8u),
+                   "state block with binning");
+            gm_native_gfx_ib_oracle_t oracle;
+            gm_native_oracle_init(&oracle);
+            uint32_t binner = 0u;
+            EXPECT(gm_native_oracle_parse_chunk(&oracle, b.dwords.data(),
+                                                static_cast<uint32_t>(b.dwords.size()), nullptr, nullptr) &&
+                       gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C44_PA_SC_BINNER_CNTL_0, &binner) &&
+                       binner == (discards ? 0x19FC0123u : 0x19FC0120u) &&
+                       b.state_dw <= kNativeIcbMaxStateDwords,
+                   "state block carries the binning state of its pipeline");
+        }
+
         NativeIcbRenderPsoMirror entry = make_valid_render_pso(false, 2u, 2u);
         entry.flags = NATIVE_ICB_RPSO_VALID | NATIVE_ICB_RPSO_HAS_PS |
                       (block.post_draw_bop ? NATIVE_ICB_RPSO_POST_DRAW_BOP : 0u);
