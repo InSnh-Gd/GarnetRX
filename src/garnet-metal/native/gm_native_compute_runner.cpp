@@ -430,6 +430,8 @@ bool NativeComputeRunner::init(std::string &out_error) {
         impl_->recycle_pool = std::make_unique<PureVramRecyclePool>(
             pool_ops, kDefaultVramRecycleCap,
             default_gtt_recycle_cap(native_process_is_window_server()));
+        /* The compositor creates and drops its layer surfaces in every animation frame. */
+        impl_->recycle_pool->set_recycle_dcc(native_process_is_window_server());
     }
     return true;
 #endif
@@ -673,16 +675,42 @@ bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
         true, false, allow_dcc, device_has_gfx12_dcc(), false, size_bytes, eff_align);
     if (dcc_plan.allow_dcc) {
         const uint64_t dcc_flags = AMDGPU_GEM_CREATE_NO_CPU_ACCESS | AMDGPU_GEM_CREATE_GFX12_DCC;
-        if (alloc_internal_bo(dcc_plan.alloc_size, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
+        NativeBo reused{};
+        uint64_t dcc_size = dcc_plan.alloc_size;
+        if (impl_ && impl_->recycle_pool && impl_->recycle_pool->recycles_dcc())
+            dcc_size = PureVramRecyclePool::dcc_class_size(dcc_size);
+        if (impl_ && impl_->recycle_pool &&
+            impl_->recycle_pool->reuse_dcc(dcc_size, dcc_plan.alignment, vm_flags, owner_id, reused)) {
+            out_buf.gpu_va = reused.gpu_va;
+            out_buf.size = reused.size;
+            out_buf.kms_handle = reused.kms_handle;
+            out_buf.bo_opaque = reused.bo_opaque;
+            out_buf.va_opaque = reused.va_opaque;
+            out_buf.is_vram = out_buf.has_gfx12_dcc = out_buf.is_pool_eligible = true;
+            out_buf.owner_id = owner_id;
+            out_buf.vm_flags = vm_flags;
+            out_buf.phys_align = dcc_plan.alignment;
+            live_ranges_.add(out_buf.gpu_va, out_buf.size);
+            return true;
+        }
+        auto tag_recyclable = [&] {
+            out_buf.is_pool_eligible = out_buf.has_gfx12_dcc && out_buf.kms_handle != 0u;
+            out_buf.owner_id = owner_id;
+            out_buf.vm_flags = vm_flags;
+            out_buf.phys_align = dcc_plan.alignment;
+        };
+        if (alloc_internal_bo(dcc_size, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
                               dcc_plan.alignment, false, out_buf, out_error, dcc_flags)) {
+            tag_recyclable();
             return true;
         }
         const std::string dcc_error = out_error;
         reclaim_retired_scratch_bos();
         reclaim_deferred_buffers();
         flush_recycle_pool();
-        if (alloc_internal_bo(dcc_plan.alloc_size, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
+        if (alloc_internal_bo(dcc_size, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
                               dcc_plan.alignment, false, out_buf, out_error, dcc_flags)) {
+            tag_recyclable();
             return true;
         }
         if (out_error.empty()) out_error = dcc_error;
@@ -940,7 +968,10 @@ void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
         client_resource_bytes_ -= std::min(client_resource_bytes_, buf.size);
         buf.is_client_resource = false;
     }
-    if (impl_ && impl_->recycle_pool && native_buffer_is_recycle_eligible(buf)) {
+    const bool recycle_dcc = impl_ && impl_->recycle_pool && impl_->recycle_pool->recycles_dcc() &&
+                             buf.has_gfx12_dcc && buf.is_pool_eligible && buf.gpu_va != 0ull &&
+                             buf.size <= kMaxRecycleBlockBytes;
+    if (impl_ && impl_->recycle_pool && (recycle_dcc || native_buffer_is_recycle_eligible(buf))) {
         NativeBo bo{};
         bo.gpu_va = buf.gpu_va;
         bo.size = buf.size;
@@ -953,6 +984,8 @@ void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
         bo.owner_id = buf.owner_id;
         bo.cpu_mapped = (buf.cpu != nullptr);
         bo.zeroed = false;
+        bo.has_gfx12_dcc = buf.has_gfx12_dcc;
+        bo.phys_align = buf.phys_align;
         live_ranges_.remove(bo.gpu_va);
         impl_->recycle_pool->recycle(bo);
         buf = {};

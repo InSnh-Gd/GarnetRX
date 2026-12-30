@@ -337,6 +337,37 @@ static int test_memory_bar_recycle_and_heap() {
         static_assert(kRecycleIdleReapNs == 15ull * 1000ull * 1000ull * 1000ull,
                       "default idle reap threshold must be 15 s");
         PureVramRecyclePool idle_pool(mock.ops(), 1ull << 20, 1ull << 20);
+        /* Compressed textures: reused only when enabled and for an exact match. */
+        {
+            PureVramRecyclePool dcc_pool(mock.ops(), 8ull << 20, 1ull << 20);
+            NativeBo d{}, got{};
+            std::string derr;
+            const uint64_t size = 3ull * 262144ull, align = 262144ull, flags = 3ull;
+            auto make = [&] {
+                CHECK(dcc_pool.acquire(1ull << 20, 4096ull, MemDomain::Vram, flags, false, 9ull, false, d, nullptr, derr));
+                d.has_gfx12_dcc = true; d.size = size; d.phys_align = align; d.vm_flags = flags;
+            };
+            make();
+            dcc_pool.recycle(d);
+            CHECK(!dcc_pool.reuse_dcc(size, align, flags, 9ull, got) && dcc_pool.stats().vram_cached_bytes == 0ull);
+            dcc_pool.set_recycle_dcc(true);
+            make();
+            const uint64_t va = d.gpu_va;
+            dcc_pool.recycle(d);
+            CHECK(dcc_pool.stats().vram_cached_bytes == size);
+            CHECK(!dcc_pool.reuse_dcc(size, align, flags, 8ull, got)); /* another owner */
+            CHECK(!dcc_pool.reuse_dcc(size, 65536ull, flags, 9ull, got));
+            CHECK(!dcc_pool.reuse_dcc(size + 262144ull, align, flags, 9ull, got));
+            CHECK(PureVramRecyclePool::dcc_class_size(size) == size);
+            CHECK(PureVramRecyclePool::dcc_class_size((33ull << 20) + 1ull) == 36ull << 20);
+            CHECK(PureVramRecyclePool::dcc_class_size((256ull << 20) + 4096ull) == (256ull << 20) + 4096ull);
+            /* An ordinary allocation never gets compressed memory. */
+            CHECK(dcc_pool.acquire(1ull << 20, 4096ull, MemDomain::Vram, flags, false, 9ull, false, d, nullptr, derr));
+            CHECK(!d.has_gfx12_dcc && d.gpu_va != va);
+            dcc_pool.recycle(d);
+            CHECK(dcc_pool.reuse_dcc(size, align, flags, 9ull, got) && got.gpu_va == va && got.has_gfx12_dcc);
+            dcc_pool.recycle(got);
+        }
         NativeBo idle_bo = {};
         CHECK(idle_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,
                                 false, 1u, false, idle_bo, &reused, err));

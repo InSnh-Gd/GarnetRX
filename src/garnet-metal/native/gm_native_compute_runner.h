@@ -103,6 +103,7 @@ struct NativeBuffer {
     bool     is_client_resource = false; /* counted in currentAllocatedSize */
     uint64_t owner_id = 0ull;
     uint64_t vm_flags = 0ull;
+    uint64_t phys_align = 0ull; /* only kept for DCC memory */
     uint64_t mapped_va = 0ull;
     uint64_t mapped_size = 0ull;
 };

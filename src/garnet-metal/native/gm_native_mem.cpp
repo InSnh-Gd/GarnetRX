@@ -411,7 +411,7 @@ bool PureVramRecyclePool::acquire(uint64_t size_bytes,
 
             for (auto it = q.begin(); it != q.end(); ++it) {
                 const NativeBo &b = it->bo;
-                if (b.domain == domain &&
+                if (b.domain == domain && !b.has_gfx12_dcc &&
                     b.vm_flags == vm_flags &&
                     b.cpu_mapped == cpu_map &&
                     (b.gpu_va & (eff_align - 1ull)) == 0ull) {
@@ -581,6 +581,42 @@ void PureVramRecyclePool::evict_oldest_locked(MemDomain domain,
     }
 }
 
+uint64_t PureVramRecyclePool::dcc_class_size(uint64_t size_bytes) {
+    const uint64_t bucket = bucket_size_for(size_bytes);
+    if (size_bytes > kMaxRecycleBlockBytes)
+        return size_bytes;
+    return align_up_u64(size_bytes, std::max<uint64_t>(kDccMinAlignBytes, bucket / 16ull));
+}
+
+bool PureVramRecyclePool::reuse_dcc(uint64_t size_bytes, uint64_t alignment, uint64_t vm_flags,
+                                    uint64_t owner_id, NativeBo &out_bo) {
+    out_bo = {};
+    const uint32_t bidx = bucket_index_for(bucket_size_for(size_bytes));
+    if (!recycle_dcc_ || bidx >= kNumBuckets)
+        return false;
+    std::vector<NativeBo> reaped;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        reap_idle_locked(monotonic_now_ns(), reaped);
+        auto &q = vram_buckets_[bidx];
+        for (auto it = q.begin(); it != q.end(); ++it) {
+            const NativeBo &b = it->bo;
+            if (b.has_gfx12_dcc && b.size == size_bytes && b.phys_align == alignment &&
+                b.vm_flags == vm_flags && b.owner_id == owner_id) {
+                out_bo = b;
+                q.erase(it);
+                vram_cached_bytes_ -= out_bo.size;
+                stats_.total_acquires++;
+                stats_.same_owner_hits++;
+                break;
+            }
+        }
+    }
+    for (auto &victim : reaped)
+        destroy_bo(victim);
+    return out_bo.gpu_va != 0ull;
+}
+
 void PureVramRecyclePool::recycle(NativeBo &bo) {
     if (bo.gpu_va == 0ull || bo.size == 0ull) {
         bo = {};
@@ -590,12 +626,13 @@ void PureVramRecyclePool::recycle(NativeBo &bo) {
     /* Mark dirty: client may have written arbitrary data to this BO. */
     bo.zeroed = false;
 
-    const uint32_t bidx = bucket_index_for(bo.size);
+    const uint32_t bidx = bucket_index_for(bo.has_gfx12_dcc ? bucket_size_for(bo.size) : bo.size);
     const bool is_vram = (bo.domain == MemDomain::Vram);
     const bool is_gtt = (bo.domain == MemDomain::Gtt);
     const uint64_t cap = is_vram ? vram_cap_bytes_ : (is_gtt ? gtt_cap_bytes_ : 0ull);
 
-    if (bidx >= kNumBuckets || (!is_vram && !is_gtt) || bo.size > cap || bo.has_gfx12_dcc) {
+    if (bidx >= kNumBuckets || (!is_vram && !is_gtt) || bo.size > cap ||
+        (bo.has_gfx12_dcc && !recycle_dcc_)) {
         destroy_bo(bo);
         std::lock_guard<std::mutex> lock(mu_);
         stats_.direct_frees++;

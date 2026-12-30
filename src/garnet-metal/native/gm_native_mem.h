@@ -709,6 +709,7 @@ struct NativeBo {
     MemDomain domain      = MemDomain::None;
     uint64_t  vm_flags    = 0;
     uint64_t  owner_id    = 0;
+    uint64_t  phys_align  = 0; /* only kept for DCC memory */
     bool      cpu_mapped    = false;
     bool      zeroed        = false;
     bool      has_gfx12_dcc = false;
@@ -799,6 +800,18 @@ public:
      */
     void recycle(NativeBo &bo);
 
+    /*
+     * Keep compressed (DCC) textures for reuse too. Only for a process whose clients draw or
+     * clear a new texture before they sample it: the memory comes back with its old contents.
+     */
+    void set_recycle_dcc(bool enable) { recycle_dcc_ = enable; }
+    bool recycles_dcc() const { return recycle_dcc_; }
+    /* Layers that change size a little from frame to frame share a size class (at most 1/8 larger). */
+    static uint64_t dcc_class_size(uint64_t size_bytes);
+    /* A cached DCC BO of exactly this size, alignment, mapping and owner, or false. */
+    bool reuse_dcc(uint64_t size_bytes, uint64_t alignment, uint64_t vm_flags, uint64_t owner_id,
+                   NativeBo &out_bo);
+
     /* Evict and free all cached blocks (e.g. on OOM, device teardown, or system sleep). */
     void flush_all();
     void flush_domain(MemDomain domain);
@@ -826,6 +839,7 @@ private:
     uint64_t vram_cap_bytes_ = kDefaultVramRecycleCap;
     uint64_t gtt_cap_bytes_  = kDefaultGttRecycleCap;
     uint64_t idle_reap_ns_   = kRecycleIdleReapNs;
+    bool recycle_dcc_        = false; /* set once, before the first use */
 
     mutable std::mutex mu_;
     std::deque<Entry> vram_buckets_[kNumBuckets];
