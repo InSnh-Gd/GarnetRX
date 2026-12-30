@@ -1341,6 +1341,9 @@ if [ "$has_shader_prewarm" -eq 1 ]; then
     record_path "$support/garnet-shader-prewarm"
 fi
 if [ "$has_vulkan_radv" -eq 1 ]; then
+    if [ ! -e "$GARNET_VULKAN_BUNDLE_PATH" ] && [ ! -L "$GARNET_VULKAN_BUNDLE_PATH" ]; then
+        record_path "$GARNET_VULKAN_BUNDLE_PATH"
+    fi
     record_path "$GARNET_SHARED_RADV_PATH"
     record_path "$GARNET_VULKAN_BUNDLE_PATH/Contents/Info.plist"
 fi
@@ -1961,10 +1964,16 @@ run_post_install_shader_prewarm() {
         return 0
     fi
     local prewarm_out=""
-    if prewarm_out=$("$prewarm_bin" --cache-dir "$target_dir" 2>&1); then
+    if prewarm_out=$( (umask 022 && exec "$prewarm_bin" --cache-dir "$target_dir") 2>&1 ); then
         [ -n "$prewarm_out" ] && note "prewarm: $prewarm_out"
     else
         note "WARN: shader precompilation did not complete (${prewarm_out:-exit non-zero}); continuing (run garnetctl prewarm-shaders after reboot)"
+    fi
+    if [ -d "$target_dir" ] && [ ! -L "$target_dir" ]; then
+        chmod 0755 "$target_dir" 2>/dev/null || true
+    fi
+    if [ -d "$target_dir/grba-v4" ] && [ ! -L "$target_dir/grba-v4" ]; then
+        find -P "$target_dir/grba-v4" \( -type d -o -type f \) -exec chmod a+rX {} + 2>/dev/null || true
     fi
     return 0
 }

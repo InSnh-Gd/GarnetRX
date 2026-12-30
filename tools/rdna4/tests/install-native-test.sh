@@ -1829,6 +1829,7 @@ case_vulkan_rollback() {
     expect_failure 'Installation failed (exit 9)' deploy install
     unset RDNA4_DEPLOY_STUB_FAIL
     check rollback 'Library/Application Support/Garnet/backups'
+    [ ! -e "$base/root/Library/GPUBundles/GarnetVulkan.bundle" ]
     [ ! -e "$base/root/Library/Vulkan/icd.d/radeon_icd.x86_64.json" ]
     [ ! -L "$base/root/usr/local/share/vulkan/icd.d/radeon_icd.x86_64.json" ]
     [ ! -L "$base/root/usr/local/lib/libvulkan.1.dylib" ]
@@ -2765,7 +2766,21 @@ case_post_install_shader_prewarm() {
     local mock_fail="$base/mock-prewarm-fail"
     cat > "$mock_ok" <<'SH'
 #!/bin/sh
-printf '%s\n' "$*" >> "$MOCK_PREWARM_LOG"
+printf 'umask=%s %s\n' "$(umask)" "$*" >> "$MOCK_PREWARM_LOG"
+cache_dir=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--cache-dir" ]; then
+        cache_dir="$arg"
+    fi
+    prev="$arg"
+done
+if [ -n "$cache_dir" ]; then
+    mkdir -p "$cache_dir/grba-v4/part0"
+    printf 'GRBA' > "$cache_dir/grba-v4/part0/sample.grba"
+    chmod 0700 "$cache_dir/grba-v4" "$cache_dir/grba-v4/part0"
+    chmod 0600 "$cache_dir/grba-v4/part0/sample.grba"
+fi
 printf 'garnet-shader-prewarm status=ok planned=23 compiled=23 failed=0\n'
 exit 0
 SH
@@ -2777,12 +2792,30 @@ exit 1
 SH
     chmod 755 "$mock_ok" "$mock_fail"
 
-    # 1. Normal install invokes the post-install prewarm hook and creates the cache dir.
+    # 1. Normal install invokes the post-install prewarm hook under umask 022 and normalizes cache modes.
     MOCK_PREWARM_LOG="$prewarm_log" GARNET_SHADER_PREWARM_BIN="$mock_ok" deploy install
-    [ -d "$base/root/Library/Application Support/Garnet/cache/pso-prewarm" ]
+    local pdir="$base/root/Library/Application Support/Garnet/cache/pso-prewarm"
+    [ -d "$pdir" ]
+    grep -Fq 'umask=0022 ' "$prewarm_log"
     grep -Fq -- '--cache-dir ' "$prewarm_log"
     grep -Fq '/Library/Application Support/Garnet/cache/pso-prewarm' "$prewarm_log"
     grep -Fq 'prewarm: garnet-shader-prewarm status=ok' "$base/output"
+    python3 -c '
+import os, stat, sys
+p = sys.argv[1]
+for rel, want in (("", 0o755), ("grba-v4", 0o755), ("grba-v4/part0", 0o755), ("grba-v4/part0/sample.grba", 0o644)):
+    full = os.path.join(p, rel) if rel else p
+    got = stat.S_IMODE(os.lstat(full).st_mode)
+    assert got == want, (full, oct(got), oct(want))
+' "$pdir"
+
+    # 1b. Uninstall reports and removes cache/pso-prewarm.
+    before_check
+    deploy uninstall --check
+    assert_check_unchanged
+    grep -Fq "REMOVE=$pdir" "$base/output"
+    deploy uninstall
+    [ ! -e "$pdir" ] && [ ! -L "$pdir" ]
 
     # 2. GARNET_SKIP_SHADER_PREWARM=1 skips the hook cleanly.
     : > "$prewarm_log"

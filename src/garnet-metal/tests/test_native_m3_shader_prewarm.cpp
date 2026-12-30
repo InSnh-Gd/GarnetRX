@@ -320,17 +320,77 @@ void test_readonly_prewarm_tier_and_user_precedence() {
     check(ro_navi44.get(k_sym, out) == CacheStatus::SymlinkRefused,
           "symlink entry in prewarm dir refused with SymlinkRefused");
 
-    /* 7. Build identity ignores prewarm-only env vars */
+    /* 7. Build identity ignores runtime/cache-control and prewarm-only env vars. */
+    const char *const kIgnoredEnvVars[] = {
+        "GARNET_ALLOW",
+        "GARNET_NATIVE_DISK_CACHE",
+        "GARNET_NATIVE_DISK_CACHE_DIR",
+        "GARNET_PSO_PREWARM_WRITE",
+        "GARNET_PSO_PREWARM_DIR",
+        "GARNET_SKIP_SHADER_PREWARM",
+        "GARNET_SHADER_PREWARM_BIN",
+    };
+    for (const char *var : kIgnoredEnvVars) {
+        ::unsetenv(var);
+    }
     const std::string id_base = native_disk_cache_build_identity();
+    PrewarmPsoDiskCache part_base;
+    check(part_base.init_writable(tmp + "/part-base", navi44, id_base, err),
+          "init prewarm cache with base build identity");
+
+    ::setenv("GARNET_ALLOW", "1", 1);
+    ::setenv("GARNET_NATIVE_DISK_CACHE", "0", 1);
+    ::setenv("GARNET_NATIVE_DISK_CACHE_DIR", "/tmp/alt-cache", 1);
     ::setenv("GARNET_PSO_PREWARM_WRITE", "1", 1);
     ::setenv("GARNET_PSO_PREWARM_DIR", "/tmp/some-dir", 1);
     ::setenv("GARNET_SKIP_SHADER_PREWARM", "1", 1);
+    ::setenv("GARNET_SHADER_PREWARM_BIN", "/tmp/garnet-shader-prewarm", 1);
     const std::string id_with_prewarm_env = native_disk_cache_build_identity();
-    ::unsetenv("GARNET_PSO_PREWARM_WRITE");
-    ::unsetenv("GARNET_PSO_PREWARM_DIR");
-    ::unsetenv("GARNET_SKIP_SHADER_PREWARM");
+    PrewarmPsoDiskCache part_env;
+    check(part_env.init_writable(tmp + "/part-base", navi44, id_with_prewarm_env, err),
+          "init prewarm cache with runtime/prewarm env vars");
+    for (const char *var : kIgnoredEnvVars) {
+        ::unsetenv(var);
+    }
     check(id_base == id_with_prewarm_env,
-          "native_disk_cache_build_identity ignores GARNET_PSO_PREWARM_* and GARNET_SKIP_SHADER_PREWARM");
+          "native_disk_cache_build_identity ignores GARNET_ALLOW, GARNET_NATIVE_DISK_CACHE*, and prewarm env vars");
+    check(part_base.partition_dir() == part_env.partition_dir(),
+          "prewarm partition dir is identical with/without GARNET_ALLOW=1 and GARNET_NATIVE_DISK_CACHE=0");
+
+    /* Verify an entry written with runtime/prewarm env vars is hit by a clean reader. */
+    const Sha256Digest k_env_match = Sha256::hash_bytes("env-match", 9u);
+    const IsaCacheEntry e_env_match = make_entry(k_env_match, 12u, 7u, 0x303u);
+    check(part_env.put(e_env_match, &err) == CacheStatus::Ok, "put entry under runtime/prewarm env");
+    PrewarmPsoDiskCache ro_clean;
+    check(ro_clean.init_readonly(tmp + "/part-base", navi44, id_base, err),
+          "clean ro prewarm reader opens partition written with GARNET_ALLOW=1");
+    IsaCacheEntry matched_out{};
+    check(ro_clean.get(k_env_match, matched_out) == CacheStatus::Ok,
+          "clean ro prewarm reader hits entry written with GARNET_ALLOW=1 and GARNET_NATIVE_DISK_CACHE=0");
+
+    /* 8. PrewarmPsoDiskCache enforces 0755 dirs and 0644 files even under umask(0077). */
+    const std::string umask_root = tmp + "/umask077-prewarm";
+    const mode_t saved_umask = ::umask(0077);
+    PrewarmPsoDiskCache umask_writer;
+    const bool umask_init_ok = umask_writer.init_writable(umask_root, navi44, id_base, err);
+    const Sha256Digest k_umask = Sha256::hash_bytes("umask077-entry", 14u);
+    const IsaCacheEntry e_umask = make_entry(k_umask, 12u, 7u, 0x404u);
+    const CacheStatus umask_put_st =
+        umask_init_ok ? umask_writer.put(e_umask, &err) : CacheStatus::InvalidArg;
+    ::umask(saved_umask);
+    check(umask_init_ok, "prewarm writer init succeeds under umask(0077)");
+    check(umask_put_st == CacheStatus::Ok, "prewarm writer put succeeds under umask(0077)");
+
+    struct stat v4_st{}, part_st{}, file_st{};
+    check(::lstat((umask_root + "/grba-v4").c_str(), &v4_st) == 0 &&
+              (v4_st.st_mode & 0777) == 0755,
+          "grba-v4 directory has mode 0755 under umask(0077)");
+    check(::lstat(umask_writer.partition_dir().c_str(), &part_st) == 0 &&
+              (part_st.st_mode & 0777) == 0755,
+          "grba-v4 partition directory has mode 0755 under umask(0077)");
+    check(::lstat(umask_writer.entry_path(k_umask).c_str(), &file_st) == 0 &&
+              (file_st.st_mode & 0777) == 0644,
+          "grba-v4 .grba entry file has mode 0644 under umask(0077)");
 
     remove_tree(tmp);
 }
