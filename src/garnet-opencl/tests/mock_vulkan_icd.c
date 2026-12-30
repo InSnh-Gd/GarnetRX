@@ -376,6 +376,8 @@ static VKAPI_ATTR void VKAPI_CALL mock_vkGetPhysicalDeviceFeatures2(VkPhysicalDe
             f12->uniformAndStorageBuffer8BitAccess = VK_TRUE;
             f12->vulkanMemoryModel = VK_TRUE;
             f12->vulkanMemoryModelDeviceScope = VK_TRUE;
+            f12->descriptorIndexing = VK_TRUE;
+            f12->shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
         } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
             VkPhysicalDeviceVulkan11Features *f11 = (VkPhysicalDeviceVulkan11Features *)next;
             f11->storageBuffer16BitAccess = VK_TRUE;
