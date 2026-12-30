@@ -65,6 +65,7 @@ GM_ENCODER_SPI
 @implementation GarnetNativeCommandBuffer (BaseSpi)
 - (void)commitWithDeadline:(uint64_t)deadline { [self commit]; }
 - (BOOL)commitAndWaitUntilSubmittedWithDeadline:(uint64_t)deadline {
+    self.gmCallerWaitsForSubmit = YES;
     [self commit];
     [self waitUntilScheduled];
     return YES;

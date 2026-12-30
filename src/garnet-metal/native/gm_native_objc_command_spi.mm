@@ -135,6 +135,7 @@ static char gm_finish_key;
 }
 
 - (BOOL)commitAndWaitUntilSubmitted {
+    self.gmCallerWaitsForSubmit = YES;
     [self commit];
     /* Surfaces the CPU stages are only current after retirement, when scheduling is reported. */
     [self waitUntilScheduled];

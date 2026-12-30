@@ -288,6 +288,14 @@ inline bool native_inline_commit_enabled(bool is_ws, const char *async_commit_en
     return true;
 }
 
+/* A commit runs on the calling thread when that is the default or when the caller waits for the
+ * submission anyway. Never past work that is still queued for the submit thread, nor when the
+ * command buffer itself waits for an event. */
+inline bool native_commit_runs_inline(bool inline_default, bool caller_waits, uint64_t async_pending,
+                                      bool has_encoded_waits) {
+    return (inline_default || caller_waits) && async_pending == 0ull && !has_encoded_waits;
+}
+
 /* Determine whether a CPU-accessible buffer bound to a compute dispatch may be
  * written (requiring IB-end GL2_WB). Fails closed (returns true) when no access
  * metadata matches the buffer. */

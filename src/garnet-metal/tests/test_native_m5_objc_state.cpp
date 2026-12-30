@@ -657,6 +657,11 @@ static void test_inline_commit_and_shared_write_detection() {
     assert(!native_inline_commit_enabled(false, "1"));
     assert(!native_inline_commit_enabled(true, nullptr));
     assert(!native_inline_commit_enabled(true, "0"));
+    assert(!native_commit_runs_inline(false, false, 0ull, false));
+    assert(native_commit_runs_inline(false, true, 0ull, false));
+    assert(native_commit_runs_inline(true, false, 0ull, false));
+    assert(!native_commit_runs_inline(true, true, 1ull, false));
+    assert(!native_commit_runs_inline(true, true, 0ull, true));
 
     /* Buffer write detection: RO Shared buffers return false, RW/untracked fail closed (true). */
     const uint64_t kBase = 0x100000000ull;

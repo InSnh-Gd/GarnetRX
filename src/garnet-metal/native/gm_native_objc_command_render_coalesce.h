@@ -67,6 +67,9 @@ struct PendingAsyncCompletion {
     std::vector<GarnetNativeTexture *> iosurfaceWriteSyncTextures;
     std::vector<GarnetNativeTexture *> repitchedWriteSyncTextures;
     std::vector<std::shared_ptr<gm::native::NativeTimelineEvent>> importedWaitTimelines;
+    /* The submitted batches. Freeing them takes a while, so it waits until the thread that
+     * committed has been told that they are scheduled. */
+    std::shared_ptr<void> spentBatches;
     bool hasUnpublishedIoSurfaceWrite = false;
     uint64_t timeoutNS = process_gpu_wait_limit_ns();
     double firstSubmitTime = 0.0; /* CACurrentMediaTime(), 0 before the first submission */

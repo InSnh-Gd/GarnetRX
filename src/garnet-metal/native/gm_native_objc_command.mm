@@ -353,9 +353,9 @@ static const void *gm_resource_root(id obj) {
         std::lock_guard<std::mutex> lock(_seqMutex);
         [self gmFlushHeldLocked];
         if (cb && _execQueue) {
-            runInline = kInlineCommit &&
-                        _asyncExecPending.load(std::memory_order_acquire) == 0ull &&
-                        ![cb gmHasEncodedWaits];
+            runInline = gm::native::mtl::native_commit_runs_inline(
+                kInlineCommit, cb.gmCallerWaitsForSubmit,
+                _asyncExecPending.load(std::memory_order_acquire), [cb gmHasEncodedWaits]);
             if (!runInline) {
                 gm::native::mtl::profile_note_commit(false);
                 [cb gmEnqueueOnExecQueue:_execQueue];
@@ -3089,7 +3089,7 @@ static const void *gm_resource_root(id obj) {
         poisonAllRemaining(work.size(), ke);
         return ke;
     }
-
+    outPending.spentBatches = std::make_shared<std::vector<gm::native::mtl::ExecBatch>>(std::move(work));
     return nil;
 }
 
@@ -3323,6 +3323,7 @@ static bool cached_commit_hold_env_ready() {
     if (!scheduleAtRetire) {
         [self gmFireScheduledHandlers];
     }
+    pending.spentBatches.reset();
 
     if (gm::native::native_sync_submit_enabled()) {
         NSError *waitErr = [self gmWaitTickets:pending.tickets timeoutNS:pending.timeoutNS];

@@ -637,6 +637,8 @@ __attribute__((visibility("hidden")))
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
 /* An encodeWaitForEvent: is already part of this command buffer. */
 - (BOOL)gmHasEncodedWaits;
+/* Set by the calls that commit and then wait for the submission. */
+@property (nonatomic) BOOL gmCallerWaitsForSubmit;
 - (void)gmAppendRenderPassBatch:(NSError * _Nullable (^)(const gm::native::mtl::RenderPassSubmitCtx &,
                                                            gm::native::mtl::RenderPassSubmitOut &))block
                    hasTaskDraws:(BOOL)hasTaskDraws;

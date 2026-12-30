@@ -40,6 +40,8 @@ Active pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime development b
 - Window animations send about a third as many GPU submissions: WindowServer now joins render passes that draw into the same private texture again.
 - WindowServer reuses the memory of its compressed layer textures instead of allocating it in the kernel in every animation frame.
 - Fixed render passes that write memory from a pixel shader, or read textures through a heap or argument buffer, possibly running before the pass they depend on had finished.
+- Closing Show Desktop runs smoother on a 5K display, about 74 instead of 58 frames per second: WindowServer submits its work without changing threads, and copies, clears and frees less for each pass.
+- Fixed a texture made from a buffer with unaligned rows losing what the GPU wrote to it when a later pass of the same command buffer read it. Each such read also stalled for 0.2 seconds.
 - `garnetctl telemetry` reports video memory again instead of 0.
 - `garnet-shader-prewarm` now works when the installer runs it as root, and writes its cache.
 - Split large write-combined BAR0 uploads into 256 KiB chunks on AuthenticAMD macOS x86_64 CPUs and added an SSE4.1 `MOVNTDQA` streaming read fallback when SDMA readback is unavailable.
