@@ -272,6 +272,20 @@ The linear `RGBA16Float` backing covers sampling, filtering, blending, render ta
 - **Cost**: The first allocations after a release take new memory instead of the block just released, within the limit of the pool.
 - **Alternative**: Clearing when a block is released. Rejected: a release can happen inside a submit, and memory that nobody asks for again would be cleared too.
 
+## Clearing recycled Shared and Managed buffers
+
+- **Status**: Accepted
+- **Date**: 2026-12-31
+
+### Context
+Metal defines that `newBufferWithLength:` returns cleared memory. The kernel clears new memory, but the recycle pool returned blocks of the same process with their old contents. Only Private buffers were cleared.
+
+### Decision
+Clear on the CPU when an app creates a buffer without contents and its memory was used before (`NativeBuffer::is_stale`). Buffers with initial contents, new memory and the driver's own allocations cost nothing extra.
+
+### Rejected
+- **Clearing in the pool for every caller**: the driver allocates staging and table memory there and overwrites it anyway.
+
 ## Compositor frame cost: merged passes, recycled layers, inline submits
 
 - **Status**: Accepted

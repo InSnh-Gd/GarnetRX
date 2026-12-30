@@ -598,13 +598,15 @@ bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
     if (!mtype_uc && impl_ && impl_->recycle_pool && size_bytes > 0ull && size_bytes <= kMaxRecycleBlockBytes) {
         NativeBo bo{};
         const MemDomain primary = prefer_vram ? MemDomain::Vram : MemDomain::Gtt;
+        bool reused = false;
         bool ok = impl_->recycle_pool->acquire(
-            size_bytes, eff_align, primary, vm_flags, true, owner_id, false, bo, nullptr, out_error);
+            size_bytes, eff_align, primary, vm_flags, true, owner_id, false, bo, &reused, out_error);
         if (!ok && prefer_vram) {
             ok = impl_->recycle_pool->acquire(
-                size_bytes, eff_align, MemDomain::Gtt, vm_flags, true, owner_id, false, bo, nullptr, out_error);
+                size_bytes, eff_align, MemDomain::Gtt, vm_flags, true, owner_id, false, bo, &reused, out_error);
         }
         if (!ok) return false;
+        out_buf.is_stale = reused && !bo.zeroed;
         out_buf.gpu_va = bo.gpu_va;
         out_buf.mapped_va = bo.gpu_va;
         out_buf.mapped_size = bo.size;

@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased — `cutting-edge`]
 
 - Fixed windows and animations becoming slow after the Mac had been in use for a while. Background processes such as the icon service kept every small surface they had drawn, until a kernel table shared by all programs was full; from then on the CPU copied each window and each displayed frame. The surface caches are now limited by count and age, the table holds four times as many surfaces, and a surface that cannot get shared video memory is used in place instead of copied.
+- Fixed new Metal buffers sometimes holding the contents of a buffer the program had released before. Metal defines them as zero.
 - Fixed passes that read a buffer getting old data when the vertex, mesh or tile shader of the pass before had just written it.
 - Fixed a small memory leak for every shader function created with function constants.
 - WindowServer no longer keeps up to 192 MB of recording memory after window animations; it grew by a few MB per animation.

@@ -1026,6 +1026,7 @@ static bool probe_host_range_readonly(const void *ptr,
         }
     }
 
+    bool cpuWroteInit = bytes != nullptr;
     if (bytes && _bo.cpu) {
         _hasCpuInitBytes = true;
         if (_bo.is_vram) {
@@ -1037,12 +1038,16 @@ static bool probe_host_range_readonly(const void *ptr,
         if (dualCopyOn) {
             _managedState.record_cpu_dirty_range(0ull, static_cast<uint64_t>(length));
         }
+    } else if (_bo.cpu && (_bo.is_stale || _vramBo.is_stale)) {
+        gm::native::clear_stale_buffer(_bo, length); /* a new buffer reads as zero */
+        cpuWroteInit = true;
+        if (dualCopyOn) _managedState.record_cpu_dirty_range(0ull, static_cast<uint64_t>(length));
     }
 
     _core = std::move(core);
     if (!dec.is_private && _core) {
         _core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
-        if (bytes) {
+        if (cpuWroteInit) {
             /* Recycled MTYPE_NC VAs carry no GEM_VA ioctl; invalidate GL2 before GPU reads. */
             _core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
         }
@@ -1911,6 +1916,7 @@ static bool probe_host_range_readonly(const void *ptr,
             !newBo.is_vram && newBo.gpu_va != 0ull && newBo.cpu != nullptr) {
             std::lock_guard<std::mutex> lock(_managedMu);
             if (eligibleLocked()) {
+                if (newBo.is_stale) gm::native::clear_stale_buffer(newBo, _logicalLength, dstOffset, copySize);
                 _core->runner->count_client_resource(newBo);
                 oldBo = _bo;
                 _bo = newBo;

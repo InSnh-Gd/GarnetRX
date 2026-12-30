@@ -101,12 +101,23 @@ struct NativeBuffer {
     bool     is_read_only = false;
     bool     has_gfx12_dcc = false;
     bool     is_client_resource = false; /* counted in currentAllocatedSize */
+    bool     is_stale = false; /* recycled and not cleared; new memory comes cleared from the kernel */
     uint64_t owner_id = 0ull;
     uint64_t vm_flags = 0ull;
     uint64_t phys_align = 0ull; /* only kept for DCC memory */
     uint64_t mapped_va = 0ull;
     uint64_t mapped_size = 0ull;
 };
+
+/* Zeroes the first `bytes` of a recycled buffer, except for a range that is about to be written. */
+inline void clear_stale_buffer(NativeBuffer &buf, uint64_t bytes, uint64_t skip_offset = 0ull,
+                               uint64_t skip_bytes = 0ull) {
+    auto *dst = static_cast<uint8_t *>(buf.cpu);
+    std::memset(dst, 0, static_cast<size_t>(skip_offset));
+    std::memset(dst + skip_offset + skip_bytes, 0, static_cast<size_t>(bytes - skip_offset - skip_bytes));
+    if (buf.is_vram) flush_write_combined_store_fence();
+    buf.is_stale = false;
+}
 
 inline bool native_buffer_is_recycle_eligible(const NativeBuffer &buf) {
     return buf.is_pool_eligible &&

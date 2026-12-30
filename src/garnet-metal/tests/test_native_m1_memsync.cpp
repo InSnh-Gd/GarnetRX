@@ -27,6 +27,7 @@
 #endif
 
 #include "native/gm_native_cache.h"
+#include "native/gm_native_compute_runner.h"
 #include "native/gm_native_hazard.h"
 #include "native/gm_native_mem.h"
 #include "native/gm_native_surface.h"
@@ -261,6 +262,18 @@ static int test_memory_bar_recycle_and_heap() {
         const uint64_t orig_va = b1.gpu_va;
         mgr.free_resource(b1);
 
+        {
+            uint8_t mem[64];
+            std::memset(mem, 0xAB, sizeof(mem));
+            NativeBuffer stale{};
+            stale.cpu = mem;
+            stale.is_stale = true;
+            clear_stale_buffer(stale, 48u, 8u, 16u);
+            bool ok = !stale.is_stale;
+            for (unsigned i = 0u; i < 64u; ++i)
+                ok = ok && mem[i] == ((i >= 8u && i < 24u) || i >= 48u ? 0xABu : 0u);
+            CHECK(ok);
+        }
         /* Same-owner reuse skips re-zeroing when require_zeroed=false. */
         NativeBo b_same = {};
         const uint64_t z_before_same = mock.zero_calls;

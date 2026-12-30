@@ -340,6 +340,43 @@ static void test_long_chain(void) {
 }
 
 /* Every command buffer waits, so that no driver can merge several uploads into one. */
+/* Metal clears a new buffer, also when its memory was used before. CPU and GPU see the zeros. */
+static void test_new_buffer_is_clear(void) {
+    const MTLResourceOptions modes[] = {MTLResourceStorageModeShared, MTLResourceStorageModeManaged,
+                                        MTLResourceStorageModePrivate,
+                                        MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined};
+    const NSUInteger sizes[] = {4096, 64 << 10, 1 << 20};
+    for (int m = 0; m < 4; ++m) for (int k = 0; k < 3; ++k) {
+        const NSUInteger bytes = sizes[k];
+        for (int round = 0; round < 8; ++round) @autoreleasepool {
+            id<MTLBuffer> used = buffer(bytes, modes[m]);
+            id<MTLCommandBuffer> cb = [q1 commandBuffer];
+            id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+            [e fillBuffer:used range:NSMakeRange(0, bytes) value:0xAB];
+            [e endEncoding];
+            [cb commit];
+            CHECK(finish(cb), "fill failed");
+        }
+        for (int round = 0; round < 8; ++round) @autoreleasepool {
+            id<MTLBuffer> fresh = buffer(bytes, modes[m]), copy = buffer(bytes, MTLResourceStorageModeShared);
+            const uint32_t *cpu = m == 2 ? NULL : fresh.contents;
+            NSUInteger bad = 0;
+            for (NSUInteger i = 0; cpu && i < bytes / 4; i += 61) bad += cpu[i] != 0;
+            id<MTLCommandBuffer> cb = [q1 commandBuffer];
+            id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+            [e copyFromBuffer:fresh sourceOffset:0 toBuffer:copy destinationOffset:0 size:bytes];
+            [e endEncoding];
+            [cb commit];
+            CHECK(finish(cb), "copy failed");
+            const uint32_t *gpu = copy.contents;
+            NSUInteger badGpu = 0;
+            for (NSUInteger i = 0; i < bytes / 4; i += 61) badGpu += gpu[i] != 0;
+            CHECK(bad == 0 && badGpu == 0, "mode %d size %lu: %lu words (CPU) and %lu (GPU) hold old data",
+                  m, (unsigned long)bytes, (unsigned long)bad, (unsigned long)badGpu);
+        }
+    }
+}
+
 static void bench(void) {
     for (NSUInteger n = 65536; n <= 4194304; n *= 8) {
         id<MTLBuffer> src = buffer(n * 4, MTLResourceStorageModeManaged), dst = buffer(n * 4, MTLResourceStorageModeManaged);
@@ -387,7 +424,7 @@ int main(int argc, char **argv) {
             {"compute", test_compute}, {"order", test_order_in_command_buffer}, {"partial", test_partial_upload},
             {"unwritten", test_sync_without_gpu_writes}, {"render", test_render}, {"queues", test_two_queues},
             {"event", test_event_between_queues}, {"mutual", test_queues_wait_for_each_other}, {"behind", test_sync_behind_wait},
-            {"newer", test_newer_upload_from_other_queue}, {"chain", test_long_chain}, {"bench", bench},
+            {"newer", test_newer_upload_from_other_queue}, {"chain", test_long_chain}, {"clear", test_new_buffer_is_clear}, {"bench", bench},
         };
         for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
             if (argc > 1 && strcmp(argv[1], tests[i].name) != 0) continue;
