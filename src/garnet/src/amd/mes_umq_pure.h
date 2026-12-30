@@ -44,7 +44,9 @@ extern "C" {
 #define GARNET_UMQ_USER_VA_MAX            0x0000800000000000ull
 #define GARNET_UMQ_PROCESS_VA_END_PFN     ((1ull << 36) - 1ull) /* 48-bit GFX12 user PFN ceiling */
 #define GARNET_UMQ_PROCESS_QUANTUM_US     100000ull             /* 100 ms default MES process quantum */
-#define GARNET_UMQ_GANG_QUANTUM_US        10000ull              /* 10 ms default MES gang quantum */
+/* When more queues are in use than the hardware has slots, a queue that ran out of work keeps
+ * its slot until this ends. With 10000 that held up running work for 5 ms each time. */
+#define GARNET_UMQ_GANG_QUANTUM_US        1000ull
 #define GARNET_UMQ_VM_CONTEXT_CNTL        0x00000007u           /* ENABLE=1 | DEPTH=3 (4-level) | BLK=0 | RETRY=0 */
 #define GARNET_UMQ_MAX_PINNED_BOS         4u                    /* ring, rptr, wptr, optional eop */
 #define GARNET_UMQ_SLOT_NONE              0xFFFFFFFFu
