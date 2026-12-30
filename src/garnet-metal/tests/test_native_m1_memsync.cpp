@@ -367,6 +367,12 @@ static int test_memory_bar_recycle_and_heap() {
             dcc_pool.recycle(d);
             CHECK(dcc_pool.reuse_dcc(size, align, flags, 9ull, got) && got.gpu_va == va && got.has_gfx12_dcc);
             dcc_pool.recycle(got);
+            /* A smaller request takes the cached BO only while little of it is wasted. */
+            CHECK(!dcc_pool.reuse_dcc(size / 2ull, align, flags, 9ull, got));
+            const uint64_t cached = dcc_pool.stats().vram_cached_bytes;
+            CHECK(dcc_pool.reuse_dcc(size - size / 8ull, align, flags, 9ull, got) && got.gpu_va == va &&
+                  got.size == size && dcc_pool.stats().vram_cached_bytes == cached - size);
+            dcc_pool.recycle(got);
         }
         NativeBo idle_bo = {};
         CHECK(idle_pool.acquire(64ull * 1024ull, kPageBytes, MemDomain::Vram, vram_vm,

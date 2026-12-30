@@ -814,7 +814,7 @@ public:
     bool recycles_dcc() const { return recycle_dcc_; }
     /* Layers that change size a little from frame to frame share a size class (at most 1/8 larger). */
     static uint64_t dcc_class_size(uint64_t size_bytes);
-    /* A cached DCC BO of exactly this size, alignment, mapping and owner, or false. */
+    /* A cached DCC BO of this alignment, mapping and owner that holds size_bytes (at most 1/3 larger), or false. */
     bool reuse_dcc(uint64_t size_bytes, uint64_t alignment, uint64_t vm_flags, uint64_t owner_id,
                    NativeBo &out_bo);
 

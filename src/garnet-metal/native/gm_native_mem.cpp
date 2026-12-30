@@ -591,25 +591,35 @@ uint64_t PureVramRecyclePool::dcc_class_size(uint64_t size_bytes) {
 bool PureVramRecyclePool::reuse_dcc(uint64_t size_bytes, uint64_t alignment, uint64_t vm_flags,
                                     uint64_t owner_id, NativeBo &out_bo) {
     out_bo = {};
-    const uint32_t bidx = bucket_index_for(bucket_size_for(size_bytes));
-    if (!recycle_dcc_ || bidx >= kNumBuckets)
+    const uint32_t first = bucket_index_for(bucket_size_for(size_bytes));
+    if (!recycle_dcc_ || first >= kNumBuckets)
         return false;
+    /* A layer that grows or shrinks asks for another size in every frame: take the smallest cached
+     * BO that holds it and wastes at most a third. */
+    const uint64_t limit = size_bytes + size_bytes / 3ull;
     std::vector<NativeBo> reaped;
     {
         std::lock_guard<std::mutex> lock(mu_);
         reap_idle_locked(monotonic_now_ns(), reaped);
-        auto &q = vram_buckets_[bidx];
-        for (auto it = q.begin(); it != q.end(); ++it) {
-            const NativeBo &b = it->bo;
-            if (b.has_gfx12_dcc && b.size == size_bytes && b.phys_align == alignment &&
-                b.vm_flags == vm_flags && b.owner_id == owner_id) {
-                out_bo = b;
-                q.erase(it);
-                vram_cached_bytes_ -= out_bo.size;
-                stats_.total_acquires++;
-                stats_.same_owner_hits++;
-                break;
+        std::deque<Entry> *best_q = nullptr;
+        std::deque<Entry>::iterator best;
+        for (uint32_t i = first; i < std::min(first + 2u, kNumBuckets); ++i) {
+            auto &q = vram_buckets_[i];
+            for (auto it = q.begin(); it != q.end(); ++it) {
+                const NativeBo &b = it->bo;
+                if (b.has_gfx12_dcc && b.size >= size_bytes && b.size <= limit && b.phys_align == alignment &&
+                    b.vm_flags == vm_flags && b.owner_id == owner_id && (!best_q || b.size < best->bo.size)) {
+                    best_q = &q;
+                    best = it;
+                }
             }
+        }
+        if (best_q) {
+            out_bo = best->bo;
+            best_q->erase(best);
+            vram_cached_bytes_ -= out_bo.size;
+            stats_.total_acquires++;
+            stats_.same_owner_hits++;
         }
     }
     for (auto &victim : reaped)
