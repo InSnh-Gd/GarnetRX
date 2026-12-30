@@ -2,18 +2,19 @@
 // Copyright (c) 2026 Garnet Contributors.
 //
 // GarnetUserClientABI.h: diagnostic IOUserClient ABI definitions for GarnetDriver
-// (selectors 0..29, transfer limits, telemetry, fan, OD V1/V2 and HDR structs).
+// (selectors 0..30, transfer limits, telemetry, fan, OD V1/V2, HDR and UMQ structs).
 // Type 0 is the root-only client. Type RDNA4_UC_TYPE_TELEMETRY opens without
 // privileges and accepts only the read-only selectors listed below.
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define RDNA4_UC_ABI_VERSION         8u
-// Minor revision 1 adds selectors 28..29 (OD V2) and the telemetry client type.
+// Minor revision 2 adds selector 30 (read-only UMQ snapshot) on top of minor 1 (OD V2 + 'GRTM').
 // Requests keep using RDNA4_UC_ABI_VERSION (8) so older clients stay valid.
-#define RDNA4_UC_ABI_MINOR           1u
+#define RDNA4_UC_ABI_MINOR           2u
 #define RDNA4_UC_TYPE_TELEMETRY      0x4752544Du // 'GRTM'
 #define RDNA4_UC_MAX_XFER            4096u
 #define RDNA4_LOG_BYTES              (2u << 20)
@@ -96,6 +97,19 @@
 #define RDNA4_HDR_REFWHITE_FLAG_LUT_ACTIVE      (1u << 4)
 #define RDNA4_HDR_REFWHITE_FLAG_SLIDER_FORCED   (1u << 5)
 
+#define RDNA4_UMQ_SNAPSHOT_ABI_VERSION          1u
+#define RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES          60u
+#define RDNA4_UMQ_SNAPSHOT_END                  0xFFFFFFFFu
+#define RDNA4_UMQ_SNAP_FLAG_READY               (1u << 0)
+#define RDNA4_UMQ_SNAP_FLAG_QUARANTINED         (1u << 1)
+#define RDNA4_UMQ_SNAP_FLAG_S3_QUIESCED         (1u << 2)
+#define RDNA4_UMQ_QFLAG_ACTIVE                  (1u << 0)
+#define RDNA4_UMQ_QFLAG_HW_MAPPED               (1u << 1)
+#define RDNA4_UMQ_QFLAG_TOMBSTONED              (1u << 2)
+#define RDNA4_UMQ_QFLAG_UNMAP_UNCONFIRMED       (1u << 3)
+#define RDNA4_UMQ_QFLAG_GART_MAPPED             (1u << 4)
+#define RDNA4_UMQ_QFLAG_S3_QUIESCED             (1u << 5)
+
 enum GarnetUserClientSelector : uint32_t {
     kGarnetUcGetInfo             = 0u,
     kGarnetUcReadReg             = 1u,
@@ -127,7 +141,8 @@ enum GarnetUserClientSelector : uint32_t {
     kGarnetUcHdrRefWhiteSet      = 27u,
     kGarnetUcOdV2Get             = 28u,
     kGarnetUcOdV2Set             = 29u,
-    kGarnetUcSelectorCount       = 30u,
+    kGarnetUcGetUmqSnapshot      = 30u,
+    kGarnetUcSelectorCount       = 31u,
 };
 
 // Back-compatible selector aliases used by diagnostic clients.
@@ -163,6 +178,7 @@ enum RDNA4Selector : uint32_t {
     kRDNA4SelHdrRefWhiteSet      = kGarnetUcHdrRefWhiteSet,
     kRDNA4SelOdV2Get             = kGarnetUcOdV2Get,
     kRDNA4SelOdV2Set             = kGarnetUcOdV2Set,
+    kRDNA4SelGetUmqSnapshot      = kGarnetUcGetUmqSnapshot,
     kRDNA4SelCount               = kGarnetUcSelectorCount,
 };
 
@@ -335,6 +351,37 @@ struct RDNA4HdrRefWhiteState {
     struct RDNA4HdrRefWhiteHeadState heads[RDNA4_HDR_REFWHITE_MAX_HEADS];
 };
 
+struct RDNA4UmqQueueInfo {
+    uint32_t slot_index;
+    uint32_t session_slot;
+    uint32_t queue_id;
+    uint32_t queue_type;                 // RDNA4N_UMQ_TYPE_GFX (0) or RDNA4N_UMQ_TYPE_COMPUTE (1)
+    int32_t  pid;                        // -1 if unknown or tombstoned without an active session
+    uint32_t doorbell_dword_offset;
+    uint32_t ring_size_bytes;
+    uint32_t flags;                      // RDNA4_UMQ_QFLAG_*
+    uint64_t rptr;
+    uint64_t wptr;
+    uint64_t last_observed_wptr;
+    uint64_t last_observed_compute_wptr;
+};
+
+struct RDNA4UmqSnapshot {
+    uint32_t abi_version;                // RDNA4_UMQ_SNAPSHOT_ABI_VERSION (1)
+    uint32_t flags;                      // RDNA4_UMQ_SNAP_FLAG_*
+    uint32_t start_index;
+    uint32_t next_start_index;           // RDNA4_UMQ_SNAPSHOT_END (0xFFFFFFFF) when complete
+    uint32_t entry_count;
+    uint32_t total_active;
+    uint32_t total_compute_mapped;
+    uint32_t total_gfx_mapped;
+    uint32_t total_tombstoned;
+    uint32_t total_unmap_unconfirmed;
+    uint32_t gang_quantum_us;
+    uint32_t reserved[5];
+    struct RDNA4UmqQueueInfo entries[RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES];
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(RDNA4Metrics) == 80u, "RDNA4Metrics ABI size mismatch");
 static_assert(sizeof(RDNA4ComputeTelemetry) == 128u, "RDNA4ComputeTelemetry ABI size mismatch");
@@ -347,4 +394,12 @@ static_assert(sizeof(RDNA4OdStateV2) == 256u, "RDNA4OdStateV2 ABI size mismatch"
 static_assert(sizeof(RDNA4HdrRefWhiteRequest) == 16u, "RDNA4HdrRefWhiteRequest ABI size mismatch");
 static_assert(sizeof(RDNA4HdrRefWhiteHeadState) == 40u, "RDNA4HdrRefWhiteHeadState ABI size mismatch");
 static_assert(sizeof(RDNA4HdrRefWhiteState) == 176u, "RDNA4HdrRefWhiteState ABI size mismatch");
+static_assert(sizeof(RDNA4UmqQueueInfo) == 64u, "RDNA4UmqQueueInfo ABI size mismatch");
+static_assert(sizeof(RDNA4UmqSnapshot) == 3904u, "RDNA4UmqSnapshot ABI size mismatch");
+static_assert(sizeof(RDNA4UmqSnapshot) <= RDNA4_UC_MAX_XFER, "RDNA4UmqSnapshot exceeds RDNA4_UC_MAX_XFER");
+static_assert(offsetof(RDNA4UmqSnapshot, entries) == 64u, "RDNA4UmqSnapshot entries offset mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct RDNA4UmqQueueInfo) == 64u, "RDNA4UmqQueueInfo ABI size mismatch");
+_Static_assert(sizeof(struct RDNA4UmqSnapshot) == 3904u, "RDNA4UmqSnapshot ABI size mismatch");
+_Static_assert(sizeof(struct RDNA4UmqSnapshot) <= RDNA4_UC_MAX_XFER, "RDNA4UmqSnapshot exceeds RDNA4_UC_MAX_XFER");
 #endif

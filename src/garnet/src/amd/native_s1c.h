@@ -13,6 +13,7 @@
 #include <mach/mach_types.h>
 
 #include "../GarnetNativeABI.h"
+#include "../GarnetUserClientABI.h"
 #include "../garnet_version.h"
 #include "amdgpu_vram.h"
 
@@ -107,6 +108,7 @@ void     n1c_timeline_drain_for_close(const N1cRef &ref);
 IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
                         rdna4n_umq_create_out *out);
 IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId);
+IOReturn n1c_umq_snapshot(uint32_t startIndex, RDNA4UmqSnapshot *out);
 
 // ---- Exclusive VRAM pool & SDMA0 helpers (used by VCN, vramstat, bartest) --
 bool     n1c_vram_alloc_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VRAMAllocation *out);

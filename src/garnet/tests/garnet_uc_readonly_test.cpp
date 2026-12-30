@@ -30,7 +30,8 @@ bool expected_readonly(uint32_t sel) {
            sel == kGarnetUcGetVcnStats ||
            sel == kGarnetUcFanGet ||
            sel == kGarnetUcHdrRefWhiteGet ||
-           sel == kGarnetUcOdV2Get;
+           sel == kGarnetUcOdV2Get ||
+           sel == kGarnetUcGetUmqSnapshot;
 }
 
 } // namespace
@@ -41,10 +42,13 @@ int main() {
         const bool got = garnet_uc_readonly::selector_allowed(sel);
         const bool exp = expected_readonly(sel);
         if (got) ++allowedCount;
-        check(got == exp, "selector allowlist matches exact 9-selector read-only set");
+        check(got == exp, "selector allowlist matches exact 10-selector read-only set");
     }
-    check(allowedCount == garnet_uc_readonly::kAllowedSelectorCount && allowedCount == 9u,
-          "exact 9 read-only selectors allowed");
+    check(allowedCount == garnet_uc_readonly::kAllowedSelectorCount && allowedCount == 10u,
+          "exact 10 read-only selectors allowed");
+    check(garnet_uc_readonly::selector_allowed(kGarnetUcGetUmqSnapshot), "GetUmqSnapshot allowed");
+    check(!garnet_uc_readonly::selector_allowed(kGarnetUcSelectorCount), "selector 31 refused fail-closed");
+    check(!garnet_uc_readonly::selector_allowed(kGarnetUcSelectorCount + 1u), "selector 32 refused fail-closed");
 
     // Explicitly verify dangerous / privileged selectors are refused.
     check(!garnet_uc_readonly::selector_allowed(kGarnetUcReadReg), "ReadReg refused");

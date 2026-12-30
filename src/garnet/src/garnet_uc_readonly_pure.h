@@ -12,7 +12,7 @@
 
 namespace garnet_uc_readonly {
 
-constexpr uint32_t kAllowedSelectorCount = 9u;
+constexpr uint32_t kAllowedSelectorCount = 10u;
 
 // Only read-only telemetry/configuration query selectors are permitted on
 // RDNA4_UC_TYPE_TELEMETRY. All register, VRAM, IB, log, config, and write
@@ -28,6 +28,7 @@ constexpr bool selector_allowed(uint32_t selector) {
     case kGarnetUcFanGet:
     case kGarnetUcHdrRefWhiteGet:
     case kGarnetUcOdV2Get:
+    case kGarnetUcGetUmqSnapshot:
         return true;
     default:
         return false;

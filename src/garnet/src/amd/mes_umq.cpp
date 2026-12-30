@@ -1273,5 +1273,89 @@ void MesUmqManager::quarantineOnHang() {
     IOLockUnlock(lock_);
 }
 
+void MesUmqManager::snapshotQueues(uint32_t startIndex, RDNA4UmqSnapshot *out) const {
+    if (!out) return;
+    *out = RDNA4UmqSnapshot{};
+    out->abi_version      = RDNA4_UMQ_SNAPSHOT_ABI_VERSION;
+    out->start_index      = startIndex;
+    out->next_start_index = RDNA4_UMQ_SNAPSHOT_END;
+    out->gang_quantum_us  = static_cast<uint32_t>(GARNET_UMQ_GANG_QUANTUM_US);
+
+    if (!inited_ || !lock_) return;
+
+    IOLockLock(lock_);
+    if (!table_.quarantined && !table_.s3_quiesced && table_.max_pages > 0u) {
+        out->flags |= RDNA4_UMQ_SNAP_FLAG_READY;
+    }
+    if (table_.quarantined) {
+        out->flags |= RDNA4_UMQ_SNAP_FLAG_QUARANTINED;
+    }
+    if (table_.s3_quiesced) {
+        out->flags |= RDNA4_UMQ_SNAP_FLAG_S3_QUIESCED;
+    }
+
+    sysmem_rmb();
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        const GarnetUmqEntry &e  = table_.slots[i];
+        const UmqQueueBacking &b = queueBacking_[i];
+        const uint32_t sessSlot  = e.active ? e.session_slot : (i / GARNET_UMQ_MAX_QUEUES_PER_SESSION);
+        const bool slotTomb      = table_.slot_tombstoned[i];
+        const bool sessTomb      = (sessSlot < GARNET_UMQ_MAX_SESSIONS) &&
+                                   __atomic_load_n(&table_.session_tombstoned[sessSlot], __ATOMIC_ACQUIRE);
+
+        if (e.active) {
+            out->total_active++;
+            if (e.hw_mapped) {
+                if (e.queue_type == RDNA4N_UMQ_TYPE_COMPUTE) {
+                    out->total_compute_mapped++;
+                } else if (e.queue_type == RDNA4N_UMQ_TYPE_GFX) {
+                    out->total_gfx_mapped++;
+                }
+            }
+        }
+        if (slotTomb) {
+            out->total_tombstoned++;
+        }
+        if (b.unmapUnconfirmed) {
+            out->total_unmap_unconfirmed++;
+        }
+
+        const bool include = e.active || slotTomb || b.unmapUnconfirmed;
+        if (!include || i < startIndex) {
+            continue;
+        }
+        if (out->entry_count >= RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES) {
+            if (out->next_start_index == RDNA4_UMQ_SNAPSHOT_END) {
+                out->next_start_index = i;
+            }
+            continue;
+        }
+
+        RDNA4UmqQueueInfo &q = out->entries[out->entry_count++];
+        q.slot_index            = i;
+        q.session_slot          = sessSlot;
+        q.queue_id              = e.active ? e.queue_id : 0u;
+        q.queue_type            = e.active ? e.queue_type : 0u;
+        q.pid                   = -1;
+        q.doorbell_dword_offset = e.active ? e.doorbell_dword_offset : 0u;
+        q.ring_size_bytes       = e.active ? e.ring_size_bytes : 0u;
+
+        uint32_t qflags = 0u;
+        if (e.active)                     qflags |= RDNA4_UMQ_QFLAG_ACTIVE;
+        if (e.active && e.hw_mapped)      qflags |= RDNA4_UMQ_QFLAG_HW_MAPPED;
+        if (slotTomb || sessTomb)         qflags |= RDNA4_UMQ_QFLAG_TOMBSTONED;
+        if (b.unmapUnconfirmed)           qflags |= RDNA4_UMQ_QFLAG_UNMAP_UNCONFIRMED;
+        if (b.gartMapped)                 qflags |= RDNA4_UMQ_QFLAG_GART_MAPPED;
+        if (table_.s3_quiesced && e.active) qflags |= RDNA4_UMQ_QFLAG_S3_QUIESCED;
+        q.flags = qflags;
+
+        q.rptr                       = (e.active && b.rptrCpu) ? static_cast<uint64_t>(*b.rptrCpu) : 0ull;
+        q.wptr                       = (e.active && b.wptrCpu) ? *b.wptrCpu : 0ull;
+        q.last_observed_wptr         = e.active ? b.lastObservedWptr : 0ull;
+        q.last_observed_compute_wptr = e.active ? b.lastObservedComputeWptr : 0ull;
+    }
+    IOLockUnlock(lock_);
+}
+
 } // namespace mes_umq
 } // namespace amdgpu

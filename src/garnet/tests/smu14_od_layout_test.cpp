@@ -29,7 +29,8 @@ static_assert(kGarnetUcHdrRefWhiteGet == 26u && kRDNA4SelHdrRefWhiteGet == 26u, 
 static_assert(kGarnetUcHdrRefWhiteSet == 27u && kRDNA4SelHdrRefWhiteSet == 27u, "HdrRefWhiteSet selector must be 27");
 static_assert(kGarnetUcOdV2Get == 28u && kRDNA4SelOdV2Get == 28u, "OdV2Get selector must be 28");
 static_assert(kGarnetUcOdV2Set == 29u && kRDNA4SelOdV2Set == 29u, "OdV2Set selector must be 29");
-static_assert(kGarnetUcSelectorCount == 30u && kRDNA4SelCount == 30u, "Selector count must be 30");
+static_assert(kGarnetUcGetUmqSnapshot == 30u && kRDNA4SelGetUmqSnapshot == 30u, "GetUmqSnapshot selector must be 30");
+static_assert(kGarnetUcSelectorCount == 31u && kRDNA4SelCount == 31u, "Selector count must be 31");
 static_assert(sizeof(RDNA4FanState) == 64u, "RDNA4FanState must be 64 B");
 static_assert(sizeof(RDNA4FanRequest) == 16u, "RDNA4FanRequest must be 16 B");
 static_assert(sizeof(RDNA4OdRequest) == 48u, "RDNA4OdRequest must be 48 B");

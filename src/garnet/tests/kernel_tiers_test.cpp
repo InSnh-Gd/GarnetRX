@@ -2848,8 +2848,200 @@ static void test_mes_umq_unconfirmed_add_retains_backing() {
     mgr.shutdown(dev, gmc, mes);
 }
 
+void test_mes_umq_snapshot_pagination_and_zombies() {
+    DeviceContext dev{};
+    dev.bar2Size = 2ull * 1024ull * 1024ull;
+    GMCContext gmc{};
+    gmc.vram_start = 0x8000000000ull;
+    gmc.vram_alloc.init(gmc.vram_start, 64ull * 1024ull * 1024ull);
+    MESContext mes{};
+
+    struct SnapHw {
+        kern_return_t nextAddRc    = kIOReturnSuccess;
+        kern_return_t nextRemoveRc = kIOReturnSuccess;
+        kern_return_t nextResetRc  = kIOReturnSuccess;
+    } hw{};
+    MesUmqHwOps ops{};
+    ops.ctx = &hw;
+    ops.addQueue = [](void *c, const MESAddQueueInput &) -> kern_return_t {
+        return static_cast<SnapHw *>(c)->nextAddRc;
+    };
+    ops.resetQueue = [](void *c, uint32_t, uint32_t, uint64_t) -> kern_return_t {
+        return static_cast<SnapHw *>(c)->nextResetRc;
+    };
+    ops.removeQueue = [](void *c, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t) -> kern_return_t {
+        return static_cast<SnapHw *>(c)->nextRemoveRc;
+    };
+
+    constexpr uint64_t kSnapGartBaseMc = 0x0000000000400000ull;
+    struct SnapGart {
+        static kern_return_t mapPage(void *, uint64_t, uint64_t) { return kIOReturnSuccess; }
+        static void unmapPage(void *, uint64_t) {}
+    } gart{};
+    MesUmqGartHooks gartHooks{};
+    gartHooks.ctx       = &gart;
+    gartHooks.mapPage   = &SnapGart::mapPage;
+    gartHooks.unmapPage = &SnapGart::unmapPage;
+    gartHooks.baseMc    = kSnapGartBaseMc;
+
+    // 1. Active GFX + Compute queues, live rptr/wptr/watermarks, tombstoned & unmapUnconfirmed slots.
+    MesUmqManager mgr;
+    mgr.setHwOps(ops);
+    mgr.setGartHooks(gartHooks);
+    check(mgr.init(dev, mes) == kIOReturnSuccess, "snapshot manager initializes");
+
+    volatile uint32_t rptr0 = 0x10u, rptr1 = 0x20u, rptr2 = 0x0u;
+    volatile uint64_t wptr0 = 0x30ull, wptr1 = 0x40ull, wptr2 = 0x0ull;
+    auto makeCtrl = [](volatile uint32_t *r, volatile uint64_t *w) {
+        UmqControlBacking c{};
+        c.rptrPhysPage = c.wptrPhysPage = 0x42000000ull;
+        c.wptrPageOff  = 64u;
+        c.rptrCpu      = r;
+        c.wptrCpu      = w;
+        return c;
+    };
+    auto makeIn = [](uint32_t qType) {
+        rdna4n_umq_create_in in{};
+        in.abi             = GARNET_NATIVE_ABI_VERSION;
+        in.queue_type      = qType;
+        in.ring_size_bytes = 65536u;
+        in.ring_gpu_va     = 0x20000000ull;
+        in.rptr_gpu_va     = 0x20020000ull;
+        in.wptr_gpu_va     = 0x20020040ull;
+        in.eop_gpu_va      = 0x20040000ull;
+        return in;
+    };
+
+    rdna4n_umq_create_out out0{}, out1{}, out2{};
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0xB001ull, 100u, 0x100000000ull,
+                          makeIn(RDNA4N_UMQ_TYPE_GFX), makeCtrl(&rptr0, &wptr0), &out0) == kIOReturnSuccess,
+          "snapshot creates GFX queue on session 0");
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0xB001ull, 100u, 0x100000000ull,
+                          makeIn(RDNA4N_UMQ_TYPE_COMPUTE), makeCtrl(&rptr1, &wptr1), &out1) == kIOReturnSuccess,
+          "snapshot creates Compute queue on session 0");
+    check(mgr.createQueue(dev, gmc, mes, 1u, 0xB002ull, 101u, 0x100001000ull,
+                          makeIn(RDNA4N_UMQ_TYPE_GFX), makeCtrl(&rptr2, &wptr2), &out2) == kIOReturnSuccess,
+          "snapshot creates GFX queue on session 1");
+
+    // Advance watermarks via busy observers, then move wptr further without consuming.
+    (void)mgr.anyQueueBusy(/*consumeProgress=*/true);
+    (void)mgr.anyComputeQueueBusy(/*consumeProgress=*/true);
+    wptr0 = 0x38ull;
+    wptr1 = 0x58ull;
+
+    RDNA4UmqSnapshot snap{};
+    mgr.snapshotQueues(0u, &snap);
+    check(snap.abi_version == RDNA4_UMQ_SNAPSHOT_ABI_VERSION &&
+          snap.flags == RDNA4_UMQ_SNAP_FLAG_READY &&
+          snap.gang_quantum_us == GARNET_UMQ_GANG_QUANTUM_US &&
+          snap.next_start_index == RDNA4_UMQ_SNAPSHOT_END &&
+          snap.entry_count == 3u &&
+          snap.total_active == 3u &&
+          snap.total_compute_mapped == 1u &&
+          snap.total_gfx_mapped == 2u &&
+          snap.total_tombstoned == 0u &&
+          snap.total_unmap_unconfirmed == 0u,
+          "snapshot reports active compute+gfx totals and ready flag");
+    check(snap.entries[0].slot_index == 0u && snap.entries[0].session_slot == 0u &&
+          snap.entries[0].queue_id == out0.queue_id &&
+          snap.entries[0].queue_type == RDNA4N_UMQ_TYPE_GFX &&
+          snap.entries[0].pid == -1 &&
+          snap.entries[0].rptr == 0x10ull && snap.entries[0].wptr == 0x38ull &&
+          snap.entries[0].last_observed_wptr == 0x30ull &&
+          (snap.entries[0].flags & (RDNA4_UMQ_QFLAG_ACTIVE | RDNA4_UMQ_QFLAG_HW_MAPPED | RDNA4_UMQ_QFLAG_GART_MAPPED)) ==
+              (RDNA4_UMQ_QFLAG_ACTIVE | RDNA4_UMQ_QFLAG_HW_MAPPED | RDNA4_UMQ_QFLAG_GART_MAPPED),
+          "snapshot entry 0 reports live GFX rptr/wptr/lastObservedWptr and flags");
+    check(snap.entries[1].slot_index == 1u && snap.entries[1].session_slot == 0u &&
+          snap.entries[1].queue_id == out1.queue_id &&
+          snap.entries[1].queue_type == RDNA4N_UMQ_TYPE_COMPUTE &&
+          snap.entries[1].rptr == 0x20ull && snap.entries[1].wptr == 0x58ull &&
+          snap.entries[1].last_observed_wptr == 0x40ull &&
+          snap.entries[1].last_observed_compute_wptr == 0x40ull,
+          "snapshot entry 1 reports live Compute rptr/wptr and compute watermark");
+
+    // Tombstone session 2 via unanswered ADD_QUEUE, and mark active queues unmapUnconfirmed via S3 quiesce timeout.
+    hw.nextAddRc = kIOReturnTimeout;
+    rdna4n_umq_create_out outTomb{};
+    check(mgr.createQueue(dev, gmc, mes, 2u, 0xB003ull, 102u, 0x100002000ull,
+                          makeIn(RDNA4N_UMQ_TYPE_COMPUTE), makeCtrl(&rptr2, &wptr2), &outTomb) == kIOReturnTimeout,
+          "unanswered ADD_QUEUE tombstones session 2 slot");
+    hw.nextAddRc    = kIOReturnSuccess;
+    hw.nextRemoveRc = hw.nextResetRc = kIOReturnTimeout;
+    mgr.s3Quiesce(dev, mes);
+    hw.nextRemoveRc = hw.nextResetRc = kIOReturnSuccess;
+
+    mgr.snapshotQueues(0u, &snap);
+    check((snap.flags & RDNA4_UMQ_SNAP_FLAG_S3_QUIESCED) != 0u &&
+          (snap.flags & RDNA4_UMQ_SNAP_FLAG_READY) == 0u &&
+          snap.total_active == 3u &&
+          snap.total_tombstoned == 1u &&
+          snap.total_unmap_unconfirmed == 3u &&
+          snap.entry_count == 4u,
+          "snapshot surfaces tombstoned inactive slot and S3 unmap-unconfirmed queues");
+    check(snap.entries[0].slot_index == 0u &&
+          (snap.entries[0].flags & (RDNA4_UMQ_QFLAG_ACTIVE | RDNA4_UMQ_QFLAG_UNMAP_UNCONFIRMED | RDNA4_UMQ_QFLAG_S3_QUIESCED)) ==
+              (RDNA4_UMQ_QFLAG_ACTIVE | RDNA4_UMQ_QFLAG_UNMAP_UNCONFIRMED | RDNA4_UMQ_QFLAG_S3_QUIESCED) &&
+          (snap.entries[0].flags & RDNA4_UMQ_QFLAG_HW_MAPPED) == 0u,
+          "snapshot marks quiesced unconfirmed queue flags accurately");
+    check(snap.entries[3].slot_index == 4u && snap.entries[3].session_slot == 2u &&
+          (snap.entries[3].flags & RDNA4_UMQ_QFLAG_TOMBSTONED) != 0u &&
+          (snap.entries[3].flags & RDNA4_UMQ_QFLAG_ACTIVE) == 0u &&
+          snap.entries[3].pid == -1,
+          "snapshot exposes tombstoned zombie slot even after slot release");
+
+    mgr.quarantineOnHang();
+    mgr.snapshotQueues(0u, &snap);
+    check((snap.flags & RDNA4_UMQ_SNAP_FLAG_QUARANTINED) != 0u,
+          "snapshot reports quarantine flag after hang");
+    mgr.shutdown(dev, gmc, mes);
+
+    // 2. Pagination across > RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES (64 queues across 32 sessions).
+    MesUmqManager pageMgr;
+    pageMgr.setHwOps(ops);
+    pageMgr.setGartHooks(gartHooks);
+    check(pageMgr.init(dev, mes) == kIOReturnSuccess, "pagination manager initializes");
+    for (uint32_t s = 0u; s < 32u; ++s) {
+        rdna4n_umq_create_out oA{}, oB{};
+        const uint64_t tok = 0xC000ull + s;
+        check(pageMgr.createQueue(dev, gmc, mes, s, tok, 200u + s, 0x200000000ull + (uint64_t)s * 0x1000ull,
+                                  makeIn(RDNA4N_UMQ_TYPE_GFX), makeCtrl(&rptr0, &wptr0), &oA) == kIOReturnSuccess &&
+              pageMgr.createQueue(dev, gmc, mes, s, tok, 200u + s, 0x200000000ull + (uint64_t)s * 0x1000ull,
+                                  makeIn(RDNA4N_UMQ_TYPE_COMPUTE), makeCtrl(&rptr1, &wptr1), &oB) == kIOReturnSuccess,
+              "pagination creates 2 queues for session");
+    }
+
+    RDNA4UmqSnapshot page0{}, page1{}, pageEmpty{};
+    pageMgr.snapshotQueues(0u, &page0);
+    check(page0.entry_count == RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES &&
+          page0.total_active == 64u &&
+          page0.total_gfx_mapped == 32u &&
+          page0.total_compute_mapped == 32u &&
+          page0.next_start_index == RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES &&
+          page0.entries[0].slot_index == 0u &&
+          page0.entries[59].slot_index == 59u,
+          "page 0 returns 60 entries and next_start_index=60 with full global totals");
+
+    pageMgr.snapshotQueues(page0.next_start_index, &page1);
+    check(page1.start_index == RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES &&
+          page1.entry_count == 4u &&
+          page1.total_active == 64u &&
+          page1.next_start_index == RDNA4_UMQ_SNAPSHOT_END &&
+          page1.entries[0].slot_index == 60u &&
+          page1.entries[3].slot_index == 63u,
+          "page 1 returns remaining 4 entries and END sentinel");
+
+    pageMgr.snapshotQueues(GARNET_UMQ_MAX_QUEUES, &pageEmpty);
+    check(pageEmpty.entry_count == 0u &&
+          pageEmpty.next_start_index == RDNA4_UMQ_SNAPSHOT_END &&
+          pageEmpty.total_active == 64u,
+          "out-of-range startIndex returns 0 entries with END sentinel and intact totals");
+
+    pageMgr.shutdown(dev, gmc, mes);
+}
+
 int main() {
     test_mes_umq_unconfirmed_add_retains_backing();
+    test_mes_umq_snapshot_pagination_and_zombies();
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();

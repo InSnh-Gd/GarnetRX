@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetUserClient.cpp: Root-only diagnostic & control user client (selectors 0..27,
+// GarnetUserClient.cpp: Diagnostic & control user client (selectors 0..30,
 // per-client VRAM allocation table, legacy refusal when native VM is armed,
 // and strictly read-only 'FBSC'/'FBVR' diagnostic memory mappings).
 
@@ -670,6 +670,28 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
             memcpy(args->structureOutput, &st, sizeof(st));
             args->structureOutputSize = sizeof(st);
         }
+        return kr;
+    }
+
+    case kRDNA4SelGetUmqSnapshot: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4UmqSnapshot)) {
+            return kIOReturnBadArgument;
+        }
+        uint32_t startIndex = 0u;
+        if (args->scalarInputCount >= 1u) {
+            if (args->scalarInput[0] > 0xFFFFFFFFull) {
+                return kIOReturnBadArgument;
+            }
+            startIndex = static_cast<uint32_t>(args->scalarInput[0]);
+        }
+        auto *snap = static_cast<RDNA4UmqSnapshot *>(IOMalloc(sizeof(RDNA4UmqSnapshot)));
+        if (!snap) return kIOReturnNoMemory;
+        const IOReturn kr = amdgpu::n1c_umq_snapshot(startIndex, snap);
+        if (kr == kIOReturnSuccess) {
+            memcpy(args->structureOutput, snap, sizeof(*snap));
+            args->structureOutputSize = sizeof(*snap);
+        }
+        IOFree(snap, sizeof(RDNA4UmqSnapshot));
         return kr;
     }
 

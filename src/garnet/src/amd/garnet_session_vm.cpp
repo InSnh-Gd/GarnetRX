@@ -3363,4 +3363,31 @@ IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId) {
     return rc;
 }
 
+IOReturn n1c_umq_snapshot(uint32_t startIndex, RDNA4UmqSnapshot *out) {
+    if (!out) return kIOReturnBadArgument;
+    gMesUmq.snapshotQueues(startIndex, out);
+    if (out->entry_count == 0u || !gSessionTableLock) {
+        return kIOReturnSuccess;
+    }
+
+    // Resolve owning PIDs under gSessionTableLock after MesUmqManager::lock_ is released.
+    ScopedLock tbl(gSessionTableLock);
+    for (uint32_t i = 0u; i < out->entry_count && i < RDNA4_UMQ_SNAPSHOT_MAX_ENTRIES; ++i) {
+        RDNA4UmqQueueInfo &q = out->entries[i];
+        if ((q.flags & RDNA4_UMQ_QFLAG_ACTIVE) == 0u) {
+            q.pid = -1;
+            continue;
+        }
+        const uint32_t slot = q.session_slot;
+        if (slot < kMaxSessions) {
+            const Session *s = (slot == 0u) ? &gSess : gSlot[slot];
+            if (s && s->open) {
+                const int32_t pid = __atomic_load_n(&s->ownerPid, __ATOMIC_ACQUIRE);
+                q.pid = (pid > 0) ? pid : -1;
+            }
+        }
+    }
+    return kIOReturnSuccess;
+}
+
 } // namespace amdgpu

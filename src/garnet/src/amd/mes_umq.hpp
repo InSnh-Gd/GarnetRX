@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "../GarnetNativeABI.h"
+#include "../GarnetUserClientABI.h"
 #include "amdgpu_gmc.h"
 #include "amdgpu_mes.h"
 #include "amdgpu_regs.h"
@@ -178,6 +179,10 @@ public:
     void s3Quiesce(const DeviceContext &dev, MESContext &mes);
     void s3Resume(const DeviceContext &dev, GMCContext &gmc, MESContext &mes);
     void quarantineOnHang();
+
+    // Read-only paginated diagnostic snapshot of active, tombstoned, and
+    // unmap-unconfirmed UMQ slots (zero MMIO, zero GART/VRAM hooks).
+    void snapshotQueues(uint32_t startIndex, RDNA4UmqSnapshot *out) const;
 
     const GarnetUmqTable &tableState() const { return table_; }
 
