@@ -50,7 +50,7 @@ Zero-Vulkan, zero-`metal2vulkan`, zero-runtime-SPIR-V, zero-`libLLVM` pure-nativ
 
 | Module | Responsibilities |
 | --- | --- |
-| `native/gm_native_compute_pure.h`, `native/gm_native_compute_runner.{h,cpp}` | Direct GFX12 compute PM4/UMQ, `PKT3_DMA_DATA`, SDMA v7.0, AIR/serialized-NIR compilation, hazard tracking, and VRAM code-heap runner. |
+| `native/gm_native_compute_pure.h`, `native/gm_native_compute_runner.{h,cpp}`, `native/gm_native_compute_runner_internal.h`, `native/gm_native_compute_compile.cpp` | Direct GFX12 compute PM4/UMQ, `PKT3_DMA_DATA`, SDMA v7.0, AIR/serialized-NIR/meta compilation, hazard tracking, and VRAM code-heap runner. |
 | `native/gm_native_gfx_pure.h`, `native/gm_native_gfx_runner.{h,cpp}` | Direct GFX12 3D graphics PM4 builder (`VS+FS`, CB/DB/FDCC/HiZ, dynamic state elision, IOSurface import/export). |
 | `native/gm_native_nir_bundle.{h,cpp}` | Self-contained `GMNIRB1` serialized-NIR container (`O_NOFOLLOW` `read()`, Mesa ABI hash enforcement, full-file + per-entry FIPS 180-4 SHA-256, volatile-masked zero-SPIR-V-magic scanner). |
 | `native/gm_native_ai_wmma.{h,cpp}` | Native MLX (`steel_gemm_fused_*`) and MPS Conv2D/GEMM WMMA recognizers, WindowServer/kill-switch policy (`GARNET_MLX_WMMA=0`), and fail-closed `64x64`/`128x128` dispatch planner across all 6 RDNA 4 SKUs. |
