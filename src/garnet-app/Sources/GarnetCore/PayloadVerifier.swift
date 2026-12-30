@@ -105,13 +105,16 @@ public enum PayloadVerifier {
         return result
     }
 
+    public static let recoverEFISignatureRelPath = "optional/GarnetRecover.efi.p7s"
+
     public static func verify(
         payloadURL: URL,
         runner: CommandRunning,
         verifyCodeSignatures: Bool = true,
         expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
         allowUntrustedPayload: Bool = false,
-        signerChainVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
+        signerChainVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
+        recoverEFISignerVerifier: ((URL, URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
     ) throws -> VerifiedPayloadInfo {
         let effectiveAnchor: GarnetPinnedRootAnchor? = allowUntrustedPayload ? nil : expectedRootAnchor
         if let anchor = effectiveAnchor, !anchor.isWellFormed {
@@ -304,6 +307,7 @@ public enum PayloadVerifier {
                 guard coveredFiles.contains(amfiPlistRel) else {
                     throw PayloadVerifyError.failed("AMFIANCHOR_BUNDLED=1 requires \(amfiPlistRel)")
                 }
+                try verifyAMFIAnchorBundle(at: root.appendingPathComponent("optional/AMFIAnchor.kext"))
                 amfiAnchorBundled = true
             }
         } else if trustAnchorFlag == "0" {
@@ -389,6 +393,9 @@ public enum PayloadVerifier {
             if coveredFiles.contains("optional/SMCGarnetGPU.kext/Contents/Info.plist") {
                 bundlesToCheck.append(root.appendingPathComponent("optional/SMCGarnetGPU.kext"))
             }
+            if amfiAnchorBundled {
+                bundlesToCheck.append(root.appendingPathComponent("optional/AMFIAnchor.kext"))
+            }
             for variant in index.variants {
                 bundlesToCheck.append(root.appendingPathComponent(variant.accelBundleRelPath))
             }
@@ -450,6 +457,14 @@ public enum PayloadVerifier {
                     runner: runner,
                     expectedRootAnchor: effectiveAnchor,
                     signerChainVerifier: signerChainVerifier
+                )
+            }
+            if recoverEFIPresent, let anchor = effectiveAnchor {
+                try verifyRecoverEFISignature(
+                    at: root.appendingPathComponent(recoverEFIRel),
+                    signatureURL: root.appendingPathComponent(recoverEFISignatureRelPath),
+                    expectedRootAnchor: anchor,
+                    detachedSignerVerifier: recoverEFISignerVerifier
                 )
             }
         }
@@ -801,6 +816,217 @@ public enum PayloadVerifier {
                 throw PayloadVerifyError.failed("MANIFEST.txt VA_GVA_INFO_SHA256 mismatch")
             }
         }
+    }
+
+    public static func verifySHA256Entry(relativePath: String, in payloadURL: URL) throws {
+        guard !relativePath.isEmpty,
+              !relativePath.hasPrefix("/"),
+              !relativePath.contains("\\"),
+              !relativePath.contains("\0"),
+              !relativePath.split(separator: "/").contains(".."),
+              !relativePath.split(separator: "/").contains(".") else {
+            throw PayloadVerifyError.failed("Invalid relative path for SHA-256 verification: \(relativePath)")
+        }
+        let root = payloadURL.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        let sumsURL = root.appendingPathComponent("SHA256SUMS")
+        try rejectSymlink(at: sumsURL)
+        guard FileManager.default.fileExists(atPath: sumsURL.path) else {
+            throw PayloadVerifyError.failed("Missing SHA256SUMS in payload: \(root.path)")
+        }
+        let sumsText = try String(contentsOf: sumsURL, encoding: .utf8)
+        var expectedHex: String?
+        for rawLine in sumsText.components(separatedBy: .newlines) {
+            if rawLine.isEmpty { continue }
+            guard let sep = rawLine.range(of: "  ") else {
+                throw PayloadVerifyError.failed("Malformed SHA256SUMS line: \(rawLine)")
+            }
+            let digest = String(rawLine[..<sep.lowerBound]).lowercased()
+            var entryPath = String(rawLine[sep.upperBound...])
+            if entryPath.hasPrefix("./") {
+                entryPath = String(entryPath.dropFirst(2))
+            }
+            if entryPath == relativePath {
+                guard digest.count == 64,
+                      digest.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {
+                    throw PayloadVerifyError.failed("Invalid SHA-256 digest in SHA256SUMS for \(relativePath)")
+                }
+                if expectedHex != nil {
+                    throw PayloadVerifyError.failed("Duplicate SHA256SUMS entry for \(relativePath)")
+                }
+                expectedHex = digest
+            }
+        }
+        guard let expected = expectedHex else {
+            throw PayloadVerifyError.failed("SHA256SUMS does not cover \(relativePath)")
+        }
+        var probe = root
+        let comps = relativePath.split(separator: "/").map(String.init)
+        for (idx, comp) in comps.enumerated() {
+            probe.appendPathComponent(comp)
+            var st = stat()
+            guard lstat(probe.path, &st) == 0 else {
+                throw PayloadVerifyError.failed("Missing payload file referenced by SHA256SUMS: \(relativePath)")
+            }
+            let ftype = st.st_mode & S_IFMT
+            if ftype == S_IFLNK {
+                throw PayloadVerifyError.failed("Refusing symlink inside payload: \(probe.path)")
+            }
+            if idx == comps.count - 1 && ftype != S_IFREG {
+                throw PayloadVerifyError.failed("Payload entry is not a regular file: \(relativePath)")
+            }
+        }
+        let targetURL = root.appendingPathComponent(relativePath).standardizedFileURL
+        guard targetURL.path.hasPrefix(rootPrefix) else {
+            throw PayloadVerifyError.failed("SHA256SUMS entry escapes payload root: \(relativePath)")
+        }
+        let actual = try sha256Hex(fileURL: targetURL)
+        guard actual == expected else {
+            throw PayloadVerifyError.failed("SHA-256 mismatch for \(relativePath): expected \(expected), got \(actual)")
+        }
+    }
+
+    public static func verifyAMFIAnchorBundle(at bundleURL: URL) throws {
+        var rootSt = stat()
+        guard lstat(bundleURL.path, &rootSt) == 0 else {
+            throw PayloadVerifyError.failed("Missing AMFIAnchor.kext at \(bundleURL.path)")
+        }
+        guard (rootSt.st_mode & S_IFMT) != S_IFLNK else {
+            throw PayloadVerifyError.failed("Refusing symlink for AMFIAnchor.kext at \(bundleURL.path)")
+        }
+        guard (rootSt.st_mode & S_IFMT) == S_IFDIR else {
+            throw PayloadVerifyError.failed("AMFIAnchor.kext is not a directory: \(bundleURL.path)")
+        }
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        let exeURL = bundleURL.appendingPathComponent("Contents/MacOS/AMFIAnchor")
+        try rejectSymlink(at: bundleURL.appendingPathComponent("Contents"))
+        try rejectSymlink(at: plistURL)
+        try rejectSymlink(at: bundleURL.appendingPathComponent("Contents/MacOS"))
+        try rejectSymlink(at: exeURL)
+        var exeSt = stat()
+        guard FileManager.default.fileExists(atPath: plistURL.path),
+              lstat(exeURL.path, &exeSt) == 0,
+              (exeSt.st_mode & S_IFMT) == S_IFREG else {
+            throw PayloadVerifyError.failed("AMFIAnchor.kext missing Contents/Info.plist or Contents/MacOS/AMFIAnchor")
+        }
+        let data = try Data(contentsOf: plistURL)
+        let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        guard let info = obj as? [String: Any],
+              (info["CFBundleIdentifier"] as? String) == "org.b00t0x.AMFIAnchor",
+              (info["CFBundleExecutable"] as? String) == "AMFIAnchor",
+              let version = info["CFBundleVersion"] as? String, !version.isEmpty else {
+            throw PayloadVerifyError.failed("Invalid AMFIAnchor.kext Info.plist identity (expected org.b00t0x.AMFIAnchor / AMFIAnchor)")
+        }
+        if let enumr = FileManager.default.enumerator(atPath: bundleURL.path) {
+            while let rel = enumr.nextObject() as? String {
+                var st = stat()
+                let itemURL = bundleURL.appendingPathComponent(rel)
+                guard lstat(itemURL.path, &st) == 0 else {
+                    throw PayloadVerifyError.failed("Cannot stat AMFIAnchor.kext item: \(rel)")
+                }
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    throw PayloadVerifyError.failed("Refusing symlink inside AMFIAnchor.kext: \(rel)")
+                }
+            }
+        }
+    }
+
+    public static func verifyRecoverEFISignature(
+        at efiURL: URL,
+        signatureURL: URL,
+        expectedRootAnchor: GarnetPinnedRootAnchor,
+        detachedSignerVerifier: ((URL, URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
+    ) throws {
+        guard expectedRootAnchor.isWellFormed else {
+            throw PayloadVerifyError.failed("Pinned Root CA anchor metadata is malformed")
+        }
+        try rejectSymlink(at: efiURL)
+        try rejectSymlink(at: signatureURL)
+        var sigSt = stat()
+        guard lstat(signatureURL.path, &sigSt) == 0,
+              (sigSt.st_mode & S_IFMT) == S_IFREG,
+              sigSt.st_size > 0 else {
+            throw PayloadVerifyError.failed(
+                "Missing or empty detached signature for GarnetRecover.efi: \(signatureURL.path)"
+            )
+        }
+        if let custom = detachedSignerVerifier {
+            try custom(efiURL, signatureURL, expectedRootAnchor)
+            return
+        }
+        #if canImport(Security)
+        let efiData = try Data(contentsOf: efiURL)
+        let sigData = try Data(contentsOf: signatureURL)
+        var decoderOpt: CMSDecoder?
+        let createStatus = CMSDecoderCreate(&decoderOpt)
+        guard createStatus == errSecSuccess, let decoder = decoderOpt else {
+            throw PayloadVerifyError.failed("CMSDecoderCreate failed (OSStatus \(createStatus))")
+        }
+        let updateStatus = sigData.withUnsafeBytes { rawBuf -> OSStatus in
+            guard let base = rawBuf.baseAddress else { return errSecParam }
+            return CMSDecoderUpdateMessage(decoder, base, rawBuf.count)
+        }
+        guard updateStatus == errSecSuccess else {
+            throw PayloadVerifyError.failed("Invalid CMS signature encoding for \(efiURL.path) (OSStatus \(updateStatus))")
+        }
+        let finalizeStatus = CMSDecoderFinalizeMessage(decoder)
+        guard finalizeStatus == errSecSuccess else {
+            throw PayloadVerifyError.failed("Failed to finalize CMS signature for \(efiURL.path) (OSStatus \(finalizeStatus))")
+        }
+        let contentStatus = CMSDecoderSetDetachedContent(decoder, efiData as CFData)
+        guard contentStatus == errSecSuccess else {
+            throw PayloadVerifyError.failed("Failed to attach GarnetRecover.efi content for CMS verification (OSStatus \(contentStatus))")
+        }
+        var numSigners = 0
+        let countStatus = CMSDecoderGetNumSigners(decoder, &numSigners)
+        guard countStatus == errSecSuccess, numSigners == 1 else {
+            throw PayloadVerifyError.failed("GarnetRecover.efi CMS signature must have exactly 1 signer (found \(numSigners))")
+        }
+        var signerStatus: CMSSignerStatus = .unsigned
+        var verifyResult: OSStatus = errSecSuccess
+        let statusErr = CMSDecoderCopySignerStatus(
+            decoder,
+            0,
+            SecPolicyCreateBasicX509(),
+            false,
+            &signerStatus,
+            nil,
+            &verifyResult
+        )
+        guard statusErr == errSecSuccess, signerStatus == .valid else {
+            throw PayloadVerifyError.failed(
+                "GarnetRecover.efi detached CMS signature verification failed (status=\(signerStatus.rawValue), os=\(statusErr), verify=\(verifyResult))"
+            )
+        }
+        var leafCertOpt: SecCertificate?
+        let leafStatus = CMSDecoderCopySignerCert(decoder, 0, &leafCertOpt)
+        guard leafStatus == errSecSuccess, let leafCert = leafCertOpt else {
+            throw PayloadVerifyError.failed("GarnetRecover.efi CMS signature missing signer certificate (OSStatus \(leafStatus))")
+        }
+        let leafDER = SecCertificateCopyData(leafCert) as Data
+        var allCertsOpt: CFArray?
+        let allStatus = CMSDecoderCopyAllCerts(decoder, &allCertsOpt)
+        var chainDER: [Data] = [leafDER]
+        if allStatus == errSecSuccess, let allCerts = allCertsOpt as? [SecCertificate] {
+            for cert in allCerts {
+                let der = SecCertificateCopyData(cert) as Data
+                if der != leafDER {
+                    chainDER.append(der)
+                }
+            }
+        }
+        try verifyCertificateChain(
+            chainDER,
+            isSigned: true,
+            isAdHoc: false,
+            targetLabel: efiURL.path,
+            expectedRootAnchor: expectedRootAnchor
+        )
+        #else
+        throw PayloadVerifyError.failed(
+            "Security.framework is unavailable on this platform to verify GarnetRecover.efi signature at \(signatureURL.path)"
+        )
+        #endif
     }
 
     public static func verifyPE32PlusEFI(at url: URL) throws {

@@ -2786,7 +2786,13 @@ public enum SystemDiskInstaller {
         return dst
     }
 
-    public static func exportRecoverEFI(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL {
+    public static func exportRecoverEFI(
+        fromPayload payloadURL: URL,
+        toDestination destDir: URL,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        allowUntrustedPayload: Bool = false,
+        recoverEFISignerVerifier: ((URL, URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
+    ) throws -> URL {
         // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
         try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
         try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
@@ -2798,6 +2804,24 @@ public enum SystemDiskInstaller {
         }
         do {
             try PayloadVerifier.verifyPE32PlusEFI(at: src)
+            if let anchor = allowUntrustedPayload ? nil : expectedRootAnchor {
+                try PayloadVerifier.verifySHA256Entry(
+                    relativePath: "optional/GarnetRecover.efi",
+                    in: payloadURL
+                )
+                let sigURL = payloadURL.appendingPathComponent(PayloadVerifier.recoverEFISignatureRelPath)
+                try PayloadVerifier.verifyRecoverEFISignature(
+                    at: src,
+                    signatureURL: sigURL,
+                    expectedRootAnchor: anchor,
+                    detachedSignerVerifier: recoverEFISignerVerifier
+                )
+            } else if FileManager.default.fileExists(atPath: payloadURL.appendingPathComponent("SHA256SUMS").path) {
+                try PayloadVerifier.verifySHA256Entry(
+                    relativePath: "optional/GarnetRecover.efi",
+                    in: payloadURL
+                )
+            }
         } catch {
             throw SystemInstallError.payloadInvalid("\(error)")
         }
@@ -2840,7 +2864,14 @@ public enum SystemDiskInstaller {
         return dst
     }
 
-    public static func exportAMFIAnchor(fromPayload payloadURL: URL, toDestination destDir: URL) throws -> URL? {
+    public static func exportAMFIAnchor(
+        fromPayload payloadURL: URL,
+        toDestination destDir: URL,
+        runner: CommandRunning = ProcessCommandRunner(),
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        allowUntrustedPayload: Bool = false,
+        signerChainVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
+    ) throws -> URL? {
         // destDir is usually EFI/OC/Kexts or EFI/OC/Tools.
         try OpenCoreValidator.rejectIfVaulted(ocDir: destDir.deletingLastPathComponent())
         try OpenCoreValidator.rejectIfVaulted(ocDir: destDir)
@@ -2849,6 +2880,36 @@ public enum SystemDiskInstaller {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue else {
             return nil
+        }
+        do {
+            try PayloadVerifier.verifyAMFIAnchorBundle(at: src)
+            if let anchor = allowUntrustedPayload ? nil : expectedRootAnchor {
+                try PayloadVerifier.verifySHA256Entry(
+                    relativePath: "optional/AMFIAnchor.kext/Contents/Info.plist",
+                    in: payloadURL
+                )
+                try PayloadVerifier.verifySHA256Entry(
+                    relativePath: "optional/AMFIAnchor.kext/Contents/MacOS/AMFIAnchor",
+                    in: payloadURL
+                )
+                try PayloadVerifier.verifySignedBundle(
+                    at: src,
+                    runner: runner,
+                    expectedRootAnchor: anchor,
+                    signerChainVerifier: signerChainVerifier
+                )
+            } else if FileManager.default.fileExists(atPath: payloadURL.appendingPathComponent("SHA256SUMS").path) {
+                try PayloadVerifier.verifySHA256Entry(
+                    relativePath: "optional/AMFIAnchor.kext/Contents/Info.plist",
+                    in: payloadURL
+                )
+                try PayloadVerifier.verifySHA256Entry(
+                    relativePath: "optional/AMFIAnchor.kext/Contents/MacOS/AMFIAnchor",
+                    in: payloadURL
+                )
+            }
+        } catch {
+            throw SystemInstallError.payloadInvalid("\(error)")
         }
         try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
         let dst = destDir.appendingPathComponent("AMFIAnchor.kext")

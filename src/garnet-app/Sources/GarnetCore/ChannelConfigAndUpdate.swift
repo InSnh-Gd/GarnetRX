@@ -258,10 +258,10 @@ public enum ChannelCLIArgs {
                 }
             }
             guard let raw = rawChannel else {
-                throw ChannelConfigError.invalidCLIArgs("channel set requires stable or cutting-edge")
+                throw ChannelConfigError.invalidCLIArgs("channel set requires stable, beta, or cutting-edge")
             }
             guard let parsed = ReleaseChannel(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
-                throw ChannelConfigError.invalidCLIArgs("Invalid release channel '\(raw)' (expected stable or cutting-edge)")
+                throw ChannelConfigError.invalidCLIArgs("Invalid release channel '\(raw)' (expected stable, beta, or cutting-edge)")
             }
             return .set(channel: parsed, configPath: configPath, sysRoot: sysRoot, json: json)
 
@@ -284,7 +284,7 @@ public enum ChannelCLIArgs {
                     guard i + 1 < rest.count else { throw ChannelConfigError.invalidCLIArgs("Missing value for --channel") }
                     let raw = rest[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     guard let ch = ReleaseChannel(rawValue: raw) else {
-                        throw ChannelConfigError.invalidCLIArgs("Invalid --channel '\(rest[i + 1])' (expected stable or cutting-edge)")
+                        throw ChannelConfigError.invalidCLIArgs("Invalid --channel '\(rest[i + 1])' (expected stable, beta, or cutting-edge)")
                     }
                     channelOverride = ch; i += 2
                 } else if a == "--candidate" {
@@ -602,13 +602,26 @@ public extension ChannelReleaseManager {
                 continue
             }
             let isPrerelease = entry.prerelease || !version.prerelease.isEmpty
-            let entryChannel: ReleaseChannel = isPrerelease ? .cuttingEdge : .stable
+            let entryChannel: ReleaseChannel
+            if !isPrerelease {
+                entryChannel = .stable
+            } else {
+                let preLower = version.prerelease.lowercased()
+                if preLower.hasPrefix("beta") || preLower.hasPrefix("rc") {
+                    entryChannel = .beta
+                } else {
+                    entryChannel = .cuttingEdge
+                }
+            }
 
             switch targetChannel {
             case .stable:
                 guard entryChannel == .stable else { continue }
+            case .beta:
+                // Beta tracks beta/rc prereleases and newer GA builds that supersede them.
+                guard entryChannel == .beta || entryChannel == .stable else { continue }
             case .cuttingEdge:
-                // Cutting-edge tracks prereleases and newer GA builds that supersede them.
+                // Cutting-edge tracks all prereleases and newer GA builds that supersede them.
                 break
             }
 
@@ -765,10 +778,15 @@ public extension ChannelReleaseManager {
         let updateAvailable: Bool
         let summary: String
         if let installed {
-            // For cutting-edge channel, a newer GA release is a valid graduation; evaluate against
-            // candidate's channel when target is cutting-edge and candidate is a newer stable release.
+            // Allow forward graduation across channels (beta -> stable, cutting-edge -> beta/stable).
             let effectiveTargetChannel: ReleaseChannel
-            if targetChannel == .cuttingEdge && candidate.channel == .stable && candidate.version >= installed.version {
+            if targetChannel == .cuttingEdge
+                && (candidate.channel == .beta || candidate.channel == .stable)
+                && candidate.version >= installed.version {
+                effectiveTargetChannel = candidate.channel
+            } else if targetChannel == .beta
+                && candidate.channel == .stable
+                && candidate.version >= installed.version {
                 effectiveTargetChannel = .stable
             } else {
                 effectiveTargetChannel = targetChannel

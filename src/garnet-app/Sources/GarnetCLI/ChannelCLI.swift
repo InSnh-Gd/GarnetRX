@@ -126,7 +126,7 @@ extension GarnetCLI {
     private static func printChannelUsage() {
         print("Usage: garnetctl channel <subcommand> [options]")
         print("  status [--config <path>] [--payload <dir>] [--sysroot <dir>] [--json]")
-        print("  set <stable|cutting-edge> [--config <path>] [--sysroot <dir>] [--json]")
-        print("  check [--channel <stable|cutting-edge>] [--candidate <dir-or-file>] [--releases-json <file>] [--releases-url <https-url>] [--force-channel] [--config <path>] [--sysroot <dir>] [--json]")
+        print("  set <stable|beta|cutting-edge> [--config <path>] [--sysroot <dir>] [--json]")
+        print("  check [--channel <stable|beta|cutting-edge>] [--candidate <dir-or-file>] [--releases-json <file>] [--releases-url <https-url>] [--force-channel] [--config <path>] [--sysroot <dir>] [--json]")
     }
 }

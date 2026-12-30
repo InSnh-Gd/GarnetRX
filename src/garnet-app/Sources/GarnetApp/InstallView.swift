@@ -210,6 +210,7 @@ struct InstallView: View {
                 set: { model.setReleaseChannel($0) }
             )) {
                 Text(L10n.text(.instStable, lang)).tag(ReleaseChannel.stable)
+                Text(L10n.text(.instBeta, lang)).tag(ReleaseChannel.beta)
                 Text(L10n.text(.instCuttingEdge, lang)).tag(ReleaseChannel.cuttingEdge)
             }
             .pickerStyle(.segmented)
@@ -274,9 +275,13 @@ struct InstallView: View {
             Text(L10n.text(.instChannelSection, lang))
         } footer: {
             Text(
-                model.selectedReleaseChannel == .stable
-                    ? L10n.text(.instStableNote, lang)
-                    : L10n.text(.instCuttingEdgeNote, lang)
+                {
+                    switch model.selectedReleaseChannel {
+                    case .stable: return L10n.text(.instStableNote, lang)
+                    case .beta: return L10n.text(.instBetaNote, lang)
+                    case .cuttingEdge: return L10n.text(.instCuttingEdgeNote, lang)
+                    }
+                }()
             )
         }
     }

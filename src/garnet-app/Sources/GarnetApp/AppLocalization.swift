@@ -379,8 +379,10 @@ enum L10nKey: String, CaseIterable {
     case instChannelSection
     case instReleaseChannel
     case instStable
+    case instBeta
     case instCuttingEdge
     case instStableNote
+    case instBetaNote
     case instCuttingEdgeNote
     case instInstalledLabel
     case instBundledLabel
@@ -1410,8 +1412,10 @@ extension L10nKey {
         case .instChannelSection: return "Release Channel & Updates"
         case .instReleaseChannel: return "Release Channel"
         case .instStable: return "Stable"
+        case .instBeta: return "Beta"
         case .instCuttingEdge: return "Cutting Edge"
         case .instStableNote: return "Tested releases for daily use."
+        case .instBetaNote: return "Beta builds ahead of stable releases."
         case .instCuttingEdgeNote: return "Pre-release builds with experimental changes."
         case .instInstalledLabel: return "Installed"
         case .instBundledLabel: return "In This App"

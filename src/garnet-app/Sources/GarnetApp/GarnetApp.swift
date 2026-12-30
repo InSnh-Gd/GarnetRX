@@ -534,7 +534,11 @@ final class GarnetAppModel: ObservableObject {
 
     /// Channel names come from `GarnetCore`, which has no copy table of its own.
     func channelLabel(_ channel: ReleaseChannel) -> String {
-        channel == .stable ? t(.instStable) : t(.instCuttingEdge)
+        switch channel {
+        case .stable: return t(.instStable)
+        case .beta: return t(.instBeta)
+        case .cuttingEdge: return t(.instCuttingEdge)
+        }
     }
 
     /// Taken at launch so that a later swap of the bundled binary is not run as root.

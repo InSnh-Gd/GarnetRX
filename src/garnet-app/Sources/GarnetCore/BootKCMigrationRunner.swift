@@ -466,7 +466,13 @@ public enum BootKCMigrationRunner {
         )
     }
 
-    public static func prepareESPRecoverySlot(configURL: URL, payloadURL: URL?) throws -> BootKCESPRecoveryState {
+    public static func prepareESPRecoverySlot(
+        configURL: URL,
+        payloadURL: URL?,
+        expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
+        allowUntrustedPayload: Bool = false,
+        recoverEFISignerVerifier: ((URL, URL, GarnetPinnedRootAnchor) throws -> Void)? = nil
+    ) throws -> BootKCESPRecoveryState {
         let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
         let ocDir = resolvedConfig.deletingLastPathComponent()
         let fm = FileManager.default
@@ -505,7 +511,13 @@ public enum BootKCMigrationRunner {
             if lstatExists(toolsDir.path) {
                 try rejectSymlinkPath(toolsDir.path)
             }
-            _ = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payloadURL, toDestination: toolsDir)
+            _ = try SystemDiskInstaller.exportRecoverEFI(
+                fromPayload: payloadURL,
+                toDestination: toolsDir,
+                expectedRootAnchor: expectedRootAnchor,
+                allowUntrustedPayload: allowUntrustedPayload,
+                recoverEFISignerVerifier: recoverEFISignerVerifier
+            )
         }
 
         var state = inspectESPRecovery(configURL: resolvedConfig)
@@ -673,6 +685,7 @@ public enum BootKCMigrationRunner {
         expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
         allowUntrustedPayload: Bool = false,
         signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
+        recoverEFISignerVerifier: ((URL, URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
         env: HostEnvironment = HostEnvironment(),
         statePath: String? = nil
     ) throws -> BootKCMigrationExecutionResult {
@@ -732,7 +745,13 @@ public enum BootKCMigrationRunner {
                 rollbackSlotPath: inspected.dualSlotRollbackBackupPresent ? inspected.rollbackSlotPath : "EFI/OC/.garnet-prev"
             )
         } else {
-            espRecovery = try prepareESPRecoverySlot(configURL: resolvedConfig, payloadURL: payloadRoot)
+            espRecovery = try prepareESPRecoverySlot(
+                configURL: resolvedConfig,
+                payloadURL: payloadRoot,
+                expectedRootAnchor: expectedRootAnchor,
+                allowUntrustedPayload: allowUntrustedPayload,
+                recoverEFISignerVerifier: recoverEFISignerVerifier
+            )
         }
 
         let configData = try Data(contentsOf: resolvedConfig)
@@ -842,6 +861,7 @@ public enum BootKCMigrationRunner {
         expectedRootAnchor: GarnetPinnedRootAnchor? = GarnetBuildTrustAnchor.pinnedRoot,
         allowUntrustedPayload: Bool = false,
         signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
+        recoverEFISignerVerifier: ((URL, URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
         env: HostEnvironment = HostEnvironment(),
         statePath: String? = nil
     ) throws -> BootKCMigrationExecutionResult {
@@ -1107,6 +1127,17 @@ public enum BootKCMigrationRunner {
             ]
             if includeHDAU {
                 kextsToVerify.append(payloadRoot.appendingPathComponent("optional/bootkc/GarnetHDAU.kext"))
+            }
+            if useAMFIAnchor {
+                let amfiURL = payloadRoot.appendingPathComponent("optional/AMFIAnchor.kext")
+                if lstatExists(amfiURL.path) {
+                    do {
+                        try PayloadVerifier.verifyAMFIAnchorBundle(at: amfiURL)
+                    } catch {
+                        throw BootKCMigrationError.payloadVerificationFailed("\(error)")
+                    }
+                    kextsToVerify.append(amfiURL)
+                }
             }
             let bridgedVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = signerChainVerifier.map { fn in
                 { try fn($0, $1) }
