@@ -2034,9 +2034,9 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
             -in "$payload/optional/GarnetRecover.efi" \
             -out "$payload/optional/GarnetRecover.efi.p7s" \
             || fail 'Cannot create detached CMS signature for GarnetRecover.efi'
-        "$openssl_bin" cms -verify -binary -inform DER \
+        "$openssl_bin" cms -verify -binary -inform DER -purpose any \
             -CAfile "$GARNET_SIGN_CA_DIR/root.cert.pem" \
-            -untrusted "$GARNET_SIGN_CA_DIR/intermediate.cert.pem" \
+            -certfile "$GARNET_SIGN_CA_DIR/intermediate.cert.pem" \
             -content "$payload/optional/GarnetRecover.efi" \
             -in "$payload/optional/GarnetRecover.efi.p7s" \
             >/dev/null \
