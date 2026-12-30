@@ -73,7 +73,7 @@ bool is_pseudo_draw_kind(gm::native::NativeGfxDrawKind kind) {
 using gm::native::render_detail::get_clear_meta_pipeline;
 using gm::native::render_detail::get_resolve_meta_pipeline;
 using gm::native::render_detail::get_stencil_clear_vs_pipeline;
-using gm::native::render_detail::kStageTableAllocBytes;
+static_assert(gm::native::RenderStageArena::kStageTableStride == gm::native::render_detail::kStageTableAllocBytes);
 using gm::native::render_detail::meta_to_gfx_pso;
 using gm::native::render_detail::populate_stage_table;
 using gm::native::render_detail::texture_total_slices;
@@ -791,6 +791,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
     }
     RenderArenaAllocCtx allocCtx{enc->core.get(), block.lease.get()};
     const gm::native::RenderArenaOps arenaOps{&allocCtx, render_arena_alloc_chunk, nullptr};
+    uint32_t *tableDirty = nullptr; /* of the stage table allocated last */
 
     auto buildColorTarget = [&](const RecordedColorTarget &ct,
                                 const gm_native_gfx_blend_state_t &blend) {
@@ -916,8 +917,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
         uint64_t clearStVA = zeroPageVA;
         if (clearMeta->fs_uses_stage_table) {
             void *clearStCpu = nullptr;
-            if (!block.lease->arena.alloc(
-                    kStageTableAllocBytes, 256ull, arenaOps, clearStCpu, clearStVA)) {
+            if (!block.lease->arena.alloc_table(arenaOps, clearStCpu, clearStVA, tableDirty)) {
                 return make_native_objc_error(4, @"meta clear stage table arena alloc failed");
             }
             uint64_t bvas[kMaxBufferBindings] = {};
@@ -925,7 +925,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
             bvas[0] = paramVA;
             blens[0] = sizeof(clearParams);
             populate_stage_table(static_cast<uint8_t *>(clearStCpu), zeroPageVA, 0ull,
-                                 bvas, blens, nullptr, 0u, nullptr, 0u);
+                                 bvas, blens, nullptr, 0u, nullptr, 0u, tableDirty);
         }
         gm::native::NativeGfxSubpassSpec csp;
         csp.screen_scissor = {0u, 0u, enc->targetW, enc->targetH};
@@ -1189,8 +1189,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
             if (rd.call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
                 void *tStCpu = nullptr;
                 uint64_t tStVA = 0ull;
-                if (!block.lease->arena.alloc(
-                        kStageTableAllocBytes, 256ull, arenaOps, tStCpu, tStVA)) {
+                if (!block.lease->arena.alloc_table(arenaOps, tStCpu, tStVA, tableDirty)) {
                     return make_native_objc_error(4, @"tile stage table arena alloc failed");
                 }
                 populate_stage_table(
@@ -1199,7 +1198,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                     pools.texPool.slice_data(rd.vsTextures),
                     pools.texPool.slice_count(rd.vsTextures),
                     pools.sampPool.slice_data(rd.vsSamplers),
-                    pools.sampPool.slice_count(rd.vsSamplers));
+                    pools.sampPool.slice_count(rd.vsSamplers), tableDirty);
                 if (rd.tilePipeline) {
                     NSError *sampErr = nil;
                     if (![rd.tilePipeline gmWriteInlineSamplers:tStCpu
@@ -1487,9 +1486,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                             objStVA = objStCache.stage_table_va;
                         } else {
                             void *oStCpu = nullptr;
-                            if (!block.lease->arena.alloc(
-                                    kStageTableAllocBytes, 256ull, arenaOps,
-                                    oStCpu, objStVA)) {
+                            if (!block.lease->arena.alloc_table(arenaOps, oStCpu, objStVA, tableDirty)) {
                                 return make_native_objc_error(
                                     4, @"Object stage table arena alloc failed");
                             }
@@ -1499,7 +1496,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                                 pools.texPool.slice_data(rd.objTextures),
                                 pools.texPool.slice_count(rd.objTextures),
                                 pools.sampPool.slice_data(rd.objSamplers),
-                                pools.sampPool.slice_count(rd.objSamplers));
+                                pools.sampPool.slice_count(rd.objSamplers), tableDirty);
                             [rd.meshPipeline gmWriteObjectInlineSamplers:oStCpu];
                             objStCache.record(pipeKey, rd.objBindVer, objStVA, ampId);
                         }
@@ -1553,9 +1550,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                         vsStVA = vsStCache.stage_table_va;
                     } else {
                         void *stCpu = nullptr;
-                        if (!block.lease->arena.alloc(
-                                kStageTableAllocBytes, 256ull, arenaOps,
-                                stCpu, vsStVA)) {
+                        if (!block.lease->arena.alloc_table(arenaOps, stCpu, vsStVA, tableDirty)) {
                             return make_native_objc_error(
                                 4, @"VS/Mesh stage table arena alloc failed");
                         }
@@ -1565,7 +1560,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                             pools.texPool.slice_data(rd.vsTextures),
                             pools.texPool.slice_count(rd.vsTextures),
                             pools.sampPool.slice_data(rd.vsSamplers),
-                            pools.sampPool.slice_count(rd.vsSamplers));
+                            pools.sampPool.slice_count(rd.vsSamplers), tableDirty);
                         std::memcpy(static_cast<uint8_t *>(stCpu) +
                                         gm::native::render_detail::kStVtxStrideBase,
                                     rd.vsStrides, sizeof(rd.vsStrides));
@@ -1729,9 +1724,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                             fsStVA = fsStCache.stage_table_va;
                         } else {
                             void *stCpu = nullptr;
-                            if (!block.lease->arena.alloc(
-                                    kStageTableAllocBytes, 256ull, arenaOps,
-                                    stCpu, fsStVA)) {
+                            if (!block.lease->arena.alloc_table(arenaOps, stCpu, fsStVA, tableDirty)) {
                                 return make_native_objc_error(
                                     4, @"FS stage table arena alloc failed");
                             }
@@ -1741,7 +1734,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                                 pools.texPool.slice_data(rd.fsTextures),
                                 pools.texPool.slice_count(rd.fsTextures),
                                 pools.sampPool.slice_data(rd.fsSamplers),
-                                pools.sampPool.slice_count(rd.fsSamplers));
+                                pools.sampPool.slice_count(rd.fsSamplers), tableDirty);
                             gm::native::render_detail::write_stage_sample_positions(
                                 static_cast<uint8_t *>(stCpu),
                                 enc->samplePositions, enc->targetSamples);
@@ -1829,8 +1822,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
             }
             void *rStCpu = nullptr;
             uint64_t rStVA = 0ull;
-            if (!block.lease->arena.alloc(
-                    kStageTableAllocBytes, 256ull, arenaOps, rStCpu, rStVA)) {
+            if (!block.lease->arena.alloc_table(arenaOps, rStCpu, rStVA, tableDirty)) {
                 return make_native_objc_error(
                     4, @"MSAA resolve stage table arena alloc failed");
             }
@@ -1839,7 +1831,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
             const std::pair<uint32_t, GarnetNativeTexture *> rTexPair{
                 0u, src.view};
             populate_stage_table(static_cast<uint8_t *>(rStCpu), zeroPageVA,
-                                 0ull, bvas, blens, &rTexPair, 1u, nullptr, 0u);
+                                 0ull, bvas, blens, &rTexPair, 1u, nullptr, 0u, tableDirty);
             const auto &rsl = [ct.resolveTexture gmSurfaceLayout];
             gm::native::NativeGfxSubpassSpec rsp;
             rsp.screen_scissor = {0u, 0u, enc->targetW, enc->targetH};

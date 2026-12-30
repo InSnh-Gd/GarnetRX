@@ -137,8 +137,20 @@ void populate_stage_table(uint8_t *cpu,
                                  const std::pair<uint32_t, GarnetNativeTexture *> * _Nullable textures,
                                  size_t texCount,
                                  const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
-                                 size_t sampCount) {
-    std::memset(cpu, 0, static_cast<size_t>(kStageTableAllocBytes));
+                                 size_t sampCount,
+                                 uint32_t * _Nullable texDirty) {
+    /* The texture slots are half of the table and mostly unused: clear only what a previous
+     * table in this memory wrote. */
+    constexpr uint32_t kTexBlock = (kStSampBase - kStTexBase) / 32u;
+    uint32_t written = 0u;
+    if (texDirty) {
+        std::memset(cpu, 0, kStTexBase);
+        for (uint32_t left = *texDirty; left != 0u; left &= left - 1u)
+            std::memset(cpu + kStTexBase + static_cast<uint32_t>(__builtin_ctz(left)) * kTexBlock, 0, kTexBlock);
+        std::memset(cpu + kStSampBase, 0, static_cast<size_t>(kStageTableAllocBytes) - kStSampBase);
+    } else {
+        std::memset(cpu, 0, static_cast<size_t>(kStageTableAllocBytes));
+    }
     std::memcpy(cpu + gm::air::kGmStageTableLogBase, &logVA, sizeof(logVA));
     auto *vaTbl = reinterpret_cast<uint64_t *>(cpu + kStBufVaBase);
     auto *lenTbl = reinterpret_cast<uint32_t *>(cpu + kStBufLenBase);
@@ -158,6 +170,7 @@ void populate_stage_table(uint8_t *cpu,
                 uint32_t desc[8] = {};
                 if ([kv.second gmBuildSqImgRsrc:desc error:nil]) {
                     std::memcpy(cpu + kStTexBase + static_cast<size_t>(kv.first) * 32u, desc, sizeof(desc));
+                    written |= 1u << (kv.first * 32u / kTexBlock);
                 }
             }
         }
@@ -172,6 +185,7 @@ void populate_stage_table(uint8_t *cpu,
             }
         }
     }
+    if (texDirty) *texDirty = written;
     (void)kStVtxStrideBase;
 }
 

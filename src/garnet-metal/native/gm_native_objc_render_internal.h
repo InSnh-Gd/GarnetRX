@@ -45,7 +45,8 @@ void populate_stage_table(
     const std::pair<uint32_t, GarnetNativeTexture *> * _Nullable textures,
     size_t texCount,
     const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
-    size_t sampCount);
+    size_t sampCount,
+    uint32_t * _Nullable texDirty = nullptr); /* see RenderStageArena::alloc_table */
 
 __attribute__((visibility("hidden")))
 uint32_t texture_total_slices(GarnetNativeTexture * _Nullable tex);

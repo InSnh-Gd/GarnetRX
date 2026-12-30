@@ -108,6 +108,10 @@ struct RenderArenaChunk {
     uint64_t capacity = 0ull;
     uint64_t offset = 0ull;
     uint64_t handle = 0ull;
+    /* Stage tables grow from the end of the chunk at a fixed stride, so each slot knows which
+     * parts its previous table wrote. */
+    uint32_t tables = 0u;
+    std::vector<uint32_t> table_dirty;
 };
 
 struct RenderArenaOps {
@@ -119,6 +123,7 @@ struct RenderArenaOps {
 class RenderStageArena {
 public:
     static constexpr uint64_t kDefaultChunkBytes = 64ull * 1024ull;
+    static constexpr uint64_t kStageTableStride = 8192ull;
     static constexpr size_t   kPreReservedChunks = 16u;
 
     RenderStageArena() { chunks_.reserve(kPreReservedChunks); }
@@ -126,6 +131,7 @@ public:
     void reset_cursor() {
         for (auto &c : chunks_) {
             c.offset = 0ull;
+            c.tables = 0u;
         }
         active_idx_ = 0u;
     }
@@ -152,8 +158,13 @@ public:
                 continue;
             }
             const uint64_t aligned_off = (c.offset + mask) & ~mask;
-            if (aligned_off <= c.capacity && size_bytes <= c.capacity - aligned_off) {
+            const uint64_t limit = c.capacity - c.tables * kStageTableStride;
+            if (aligned_off <= limit && size_bytes <= limit - aligned_off) {
                 c.offset = aligned_off + size_bytes;
+                for (size_t s = c.table_dirty.size(); s-- > 0u;) {
+                    if (c.capacity - (s + 1u) * kStageTableStride >= c.offset) break;
+                    c.table_dirty[s] = UINT32_MAX;
+                }
                 active_idx_ = idx;
                 out_cpu = static_cast<uint8_t *>(c.cpu) + aligned_off;
                 out_va = c.gpu_va + aligned_off;
@@ -182,6 +193,34 @@ public:
         out_cpu = fresh.cpu;
         out_va = fresh.gpu_va;
         return true;
+    }
+
+    /* One stage table. `*out_dirty` names the texture blocks of this memory that may not be zero;
+     * the writer clears those and stores the mask of the blocks it filled. */
+    bool alloc_table(const RenderArenaOps &ops, void *&out_cpu, uint64_t &out_va, uint32_t *&out_dirty) {
+        out_dirty = nullptr;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            for (size_t idx = active_idx_; idx < chunks_.size(); ++idx) {
+                RenderArenaChunk &c = chunks_[idx];
+                const uint64_t used = (c.tables + 1ull) * kStageTableStride;
+                if (!c.cpu || c.gpu_va == 0ull || (c.capacity & 255ull) != 0ull ||
+                    used > c.capacity || c.offset > c.capacity - used)
+                    continue;
+                if (c.tables >= c.table_dirty.size()) c.table_dirty.push_back(UINT32_MAX);
+                out_dirty = &c.table_dirty[c.tables++];
+                out_cpu = static_cast<uint8_t *>(c.cpu) + (c.capacity - used);
+                out_va = c.gpu_va + (c.capacity - used);
+                active_idx_ = idx;
+                ++allocs_served_;
+                return true;
+            }
+            /* Grow through alloc() and give the space back. */
+            void *cpu = nullptr;
+            uint64_t va = 0ull;
+            if (attempt != 0 || !alloc(kStageTableStride, 256ull, ops, cpu, va)) return false;
+            chunks_[active_idx_].offset -= kStageTableStride;
+        }
+        return false;
     }
 
     void destroy(const RenderArenaOps &ops) {
@@ -580,7 +619,7 @@ template <typename BoType>
 class AsyncRenderArenaLeasePool {
 public:
     using Lease = AsyncRenderArenaLease<BoType>;
-    static constexpr size_t kMaxIdleLeases = 16u;
+    static constexpr size_t kMaxIdleLeases = 256u; /* a compositor frame uses hundreds; 64 KiB each */
 
     std::shared_ptr<Lease> acquire() {
         std::shared_ptr<Lease> lease;
