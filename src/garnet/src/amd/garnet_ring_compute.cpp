@@ -54,7 +54,16 @@ uint64_t n1c_compute_hang_ns() {
 uint64_t kcq_hang_threshold_ns(uint64_t retired) {
     const uint64_t wsSeq = __atomic_load_n(&gKcqLastWsSeq, __ATOMIC_ACQUIRE);
     const bool wsPending = (wsSeq != 0ull && retired < wsSeq);
-    return ring_hang_threshold_ns(/*isCompute=*/true, wsPending, n1c_compute_hang_ns());
+    const uint64_t ownNs = ring_hang_threshold_ns(/*isCompute=*/true, wsPending, n1c_compute_hang_ns());
+    if (retired >= __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE)) return ownNs;
+    return shared_hang_threshold_ns(ownNs, gMesUmq.anyComputeQueuePending(), n1c_compute_hang_ns());
+}
+
+uint64_t gfx_hang_threshold_ns(uint64_t retired) {
+    if (retired >= __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE)) return kHangNs;
+    const bool computePending =
+        __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read() || gMesUmq.anyComputeQueuePending();
+    return shared_hang_threshold_ns(kHangNs, computePending, n1c_compute_hang_ns());
 }
 
 // Caller holds ScopedGfxOffGuard OUTSIDE gKcqRingLock.

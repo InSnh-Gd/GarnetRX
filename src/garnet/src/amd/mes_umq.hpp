@@ -136,6 +136,8 @@ public:
     // Pass consumeProgress=false to peek without consuming wptr advancement.
     bool anyQueueBusy(bool consumeProgress = true);
     bool anyComputeQueueBusy(bool consumeProgress = true);
+    // Compute work is outstanding now. Leaves the progress marks of the busy checks alone.
+    bool anyComputeQueuePending();
     // GFX queues only; shares anyQueueBusy()'s watermark, so poll it only while that poll is stopped.
     bool anyGfxQueueBusy(bool consumeProgress = true);
     bool anyQueueBusyForGfxOff(bool consumeProgress = true);

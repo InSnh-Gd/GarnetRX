@@ -896,6 +896,7 @@ void     ring_note_submit_stamp(uint64_t seqno, uint32_t slot, uint64_t nowNs);
 void     kcq_s3_reset_state_locked();
 uint64_t n1c_compute_hang_ns();
 uint64_t kcq_hang_threshold_ns(uint64_t retired);
+uint64_t gfx_hang_threshold_ns(uint64_t retired);
 IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n);
 IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
                     uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outTaggedSeq);

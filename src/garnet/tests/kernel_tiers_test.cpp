@@ -1362,6 +1362,9 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               "sub-block remainder (< 8 dwords) without wptr motion does not permanently wedge busy");
         check(garnet_umq_ring_busy(16376u, 16384ull, 65536u, 16384ull, &moved) && !moved,
               "full unconsumed writeback block (>= 8 dwords) across wrap boundary keeps UMQ busy");
+        check(garnet_umq_ring_pending(2u, 24ull, 65536u) && !garnet_umq_ring_pending(24u, 24ull, 65536u) &&
+              !garnet_umq_ring_pending(0u, 16384ull, 65536u) && garnet_umq_ring_pending(16376u, 16384ull, 65536u),
+              "UMQ is pending only while the GPU has not consumed the ring");
     }
 
     // 2. Full MesUmqManager multi-queue lifecycle with mock MES ops, VMID-0 GART hooks, and VRAMAllocator.

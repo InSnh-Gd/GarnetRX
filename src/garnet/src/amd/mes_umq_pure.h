@@ -173,6 +173,11 @@ static inline bool garnet_umq_ring_busy(uint32_t rptr_raw,
     return moved || (pending >= GARNET_UMQ_RPTR_BLOCK_DWORDS);
 }
 
+/* Work is outstanding right now; a write pointer that moved since the last look does not count. */
+static inline bool garnet_umq_ring_pending(uint32_t rptr_raw, uint64_t wptr_raw, uint32_t ring_size_bytes) {
+    return garnet_umq_ring_busy(rptr_raw, wptr_raw, ring_size_bytes, wptr_raw, (bool *)0);
+}
+
 static inline bool garnet_umq_va_ok(uint64_t va, uint64_t align, uint64_t bytes) {
     if (va == 0ull || bytes == 0ull) return false;
     if ((va & (align - 1ull)) != 0ull) return false;

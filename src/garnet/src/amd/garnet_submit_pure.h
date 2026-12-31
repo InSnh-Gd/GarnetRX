@@ -1593,6 +1593,13 @@ constexpr uint64_t ring_hang_threshold_ns(bool isCompute, bool wsPending,
     return computeHangNs >= kHangNs ? computeHangNs : kHangNs;
 }
 
+// A ring that completes nothing while other queues still have compute work outstanding is waiting for
+// shader slots, not hung: one long dispatch can hold every slot. Give it the compute threshold.
+constexpr uint64_t shared_hang_threshold_ns(uint64_t ownNs, bool otherComputePending,
+                                            uint64_t computeHangNs = kComputeHangNs) {
+    return (otherComputePending && computeHangNs > ownNs) ? computeHangNs : ownNs;
+}
+
 constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted,
                             uint64_t nowNs, uint64_t threshNs = kHangNs) {
     if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
