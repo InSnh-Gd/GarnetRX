@@ -239,6 +239,28 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
                                    }];
 }
 
+#ifdef __APPLE__
+extern "C" int sandbox_check(pid_t pid, const char *operation, int type, ...);
+#ifndef SANDBOX_FILTER_NONE
+#define SANDBOX_FILTER_NONE     0
+#endif
+#ifndef SANDBOX_FILTER_PATH
+#define SANDBOX_FILTER_PATH     1
+#endif
+#ifndef SANDBOX_CHECK_NO_REPORT
+#define SANDBOX_CHECK_NO_REPORT 0x40000000
+#endif
+static int gm_native_darwin_sandbox_check(void *ctx, const char *op, const char *path) {
+    (void)ctx;
+    if (!op) return sandbox_check(getpid(), nullptr, SANDBOX_FILTER_NONE);
+    if (path && path[0]) {
+        return sandbox_check(getpid(), op, SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, path);
+    }
+    return sandbox_check(getpid(), op, SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT);
+}
+
+#endif
+
 static gm_seatbelt_latch_t g_native_seatbelt_latch = {};
 static gm_admission_t g_native_admission = {};
 static std::once_flag g_native_admission_once;
@@ -246,6 +268,9 @@ static std::once_flag g_native_admission_once;
 static bool gm_native_admission_allowed() {
     std::call_once(g_native_admission_once, [] {
         gm_platform_ops_t platform = gm_platform_posix_default();
+#ifdef __APPLE__
+        platform.sandbox_check_fn = gm_native_darwin_sandbox_check;
+#endif
         NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
         const char *bundle_id = bundle ? bundle.UTF8String : "";
         const char *process = getprogname() ?: "";

@@ -248,6 +248,8 @@ bool NativeComputeRunner::init(std::string &out_error) {
     impl_->glsl_types_held = true;
 
     impl_->drm_dev = nullptr;
+    (void)acd_kext_set_service_class(
+        native_darwin_service_class(native_process_is_window_server()));
     int r = ac_drm_device_initialize(-1, false, &impl_->drm_major, &impl_->drm_minor,
                                      &impl_->drm_dev);
     if (r != 0 || !impl_->drm_dev) {

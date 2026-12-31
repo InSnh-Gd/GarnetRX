@@ -5,7 +5,9 @@
 
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
 #include "gm_mesa_aco_bridge.h"
+#include "gm_native_mem.h"
 #include "amd/common/ac_linux_drm.h"
+#include "amd/common/darwin/ac_darwin_kext.h"
 extern "C" struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *, uint32_t *);
 #endif
 
@@ -28,6 +30,8 @@ std::shared_ptr<ac_drm_device> open_sparse_device(NativeComputeRunner &runner, s
     // refers to the runner's session before issuing any GEM VA operations.
     ac_drm_device *raw = nullptr;
     uint32_t major = 0, minor = 0;
+    (void)acd_kext_set_service_class(
+        native_darwin_service_class(native_process_is_window_server()));
     if (ac_drm_device_initialize(-1, false, &major, &minor, &raw) || !raw) {
         error = "cannot open sparse VM backend";
         return {};

@@ -243,6 +243,7 @@ bool ac_drm_darwin_has_vm_prt(struct ac_drm_device *);
 bool ac_drm_darwin_has_sdma_timeline(struct ac_drm_device *dev);
 enum { ACD_KEXT_RING_COMPUTE, ACD_KEXT_RING_SDMA, ACD_KEXT_RING_GFX };
 struct acd_kext;
+int acd_kext_set_service_class(const char *cls);
 inline int ac_drm_darwin_bo_import_handle(struct ac_drm_device *, uint32_t, uint64_t,
                                           struct ac_drm_bo *) {
     return -1;

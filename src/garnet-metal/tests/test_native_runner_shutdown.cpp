@@ -83,6 +83,8 @@ struct FaultState {
     uint64_t last_userptr_size = 0ull;
     int gang_submit_calls = 0;
     int gang_fail_gfx_rc = 0;
+    std::string service_class_before_dev_init;
+    std::string last_service_class;
     std::vector<rdna4n_timeline_dep> last_gang_waits;
     std::vector<rdna4n_timeline_dep> last_gang_signals;
     uint64_t last_ace_scratch_va = 0ull;
@@ -282,8 +284,14 @@ void ralloc_free(void *ptr) {
     std::free(ptr);
 }
 
+int acd_kext_set_service_class(const char *cls) {
+    g_fault.last_service_class = cls ? cls : "";
+    return 0;
+}
+
 int ac_drm_device_initialize(int, bool, uint32_t *maj, uint32_t *min,
                              struct ac_drm_device **dev) {
+    g_fault.service_class_before_dev_init = g_fault.last_service_class;
     if (maj) *maj = 3u;
     if (min) *min = 60u;
     if (g_fault.fail_dev_init_rc != 0) {
@@ -1108,6 +1116,36 @@ int main() {
               !g_fault.live_maps, "PRT reservation retains only the device and VA");
         retained.reset();
         check(g_fault.all_balanced(), "PRT last reference releases VA and device");
+    }
+    {
+        /* Non-WindowServer processes must select GarnetAccelerator before opening GRNT so
+         * Seatbelt routes them through IOAccelGarnetSubmitter instead of IOAccelGarnetNativeClient. */
+        check(std::strcmp(gm::native::native_darwin_service_class(true), "GarnetDriver") == 0,
+              "Service class: WindowServer uses GarnetDriver");
+        check(std::strcmp(gm::native::native_darwin_service_class(false), "GarnetAccelerator") == 0,
+              "Service class: non-WS uses GarnetAccelerator");
+        g_fault.reset_scenario();
+        g_fault.last_service_class.clear();
+        g_fault.service_class_before_dev_init.clear();
+        {
+            NativeComputeRunner r;
+            check(r.init(err), "Compute: init selects service class before dev_init");
+            check(g_fault.service_class_before_dev_init == "GarnetAccelerator",
+                  "Compute: GarnetAccelerator selected before ac_drm_device_initialize");
+            r.shutdown();
+        }
+        check(g_fault.all_balanced(), "Compute: balanced after service class check");
+        g_fault.reset_scenario();
+        g_fault.last_service_class.clear();
+        g_fault.service_class_before_dev_init.clear();
+        {
+            NativeGfxRunner g;
+            check(g.init(0ull, err), "Gfx: init selects service class before dev_init");
+            check(g_fault.service_class_before_dev_init == "GarnetAccelerator",
+                  "Gfx: GarnetAccelerator selected before ac_drm_device_initialize");
+            g.shutdown();
+        }
+        check(g_fault.all_balanced(), "Gfx: balanced after service class check");
     }
     {
         g_fault.reset_scenario();

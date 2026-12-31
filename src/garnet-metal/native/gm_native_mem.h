@@ -60,6 +60,12 @@ inline bool native_process_is_window_server() {
     return false;
 #endif
 }
+
+/* Sandboxed processes may only open 'GRNT' via GarnetAccelerator (IOAccelSubmitter2);
+ * WindowServer uses GarnetDriver directly. */
+inline constexpr const char *native_darwin_service_class(bool is_window_server) {
+    return is_window_server ? "GarnetDriver" : "GarnetAccelerator";
+}
 inline constexpr uint32_t kFullBarThresholdPercent  = 90u;
 
 /* Mirrors AMDGPU_VM_PAGE_* / MTYPE bits without requiring DRM headers in callers. */
