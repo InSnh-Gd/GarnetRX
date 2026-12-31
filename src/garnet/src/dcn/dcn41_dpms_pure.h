@@ -197,10 +197,9 @@ inline bool build_phy_control_cmd(DmubCmd *cmd, const rdna4aux::ActiveOutput &ou
 
 	if (out.isDp) {
 		const bool isUhbr = rdna4aux::isUhbrRateCode(rateCode) || (out.isHpo && action == 2u);
-		// 128b/132b UHBR uses 32-bit symbols (rate/32 -> symclk_10khz = rate_kbps/320:
-		// 31250 / 42187 / 62500); 8b/10b uses 10-bit symbols (rate/10 -> rate_kbps/100).
-		const uint32_t rawRateKbps = rdna4aux::linkCodeToRateKbps(rateCode);
-		const uint32_t symClkKhz = isUhbr ? (rawRateKbps / 32u) : (rawRateKbps / 10u);
+		// The transmitter firmware takes a tenth of the lane bit rate for both codings (81000 for HBR3,
+		// 100000 / 135000 / 200000 for UHBR in 10 kHz units), not the 32-bit symbol clock of 128b/132b.
+		const uint32_t symClkKhz = rdna4aux::linkCodeToRateKbps(rateCode) / 10u;
 		uint8_t atomAction = kAtomXmitEnable;
 		uint8_t modeLaneSet = isUhbr ? static_cast<uint8_t>(kDigModeDpMst) : 0u;
 		uint8_t laneCount = lanes;
