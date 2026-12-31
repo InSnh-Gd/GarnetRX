@@ -127,13 +127,11 @@ void test_owner_log_and_recovery(Suite &s) {
     s.check(collateral(10u, 13u) == 3u, "collateral counts submissions queued behind guilty");
 
     // Recovery decisions & budget cap (kMaxAutoRecoveries == 3)
-    s.check(stall_action_budgeted(true, true, 2u, true, false, false, false, 0u) == kStallRecover,
+    s.check(stall_action_budgeted(true, true, 2u, true, false, false, 0u) == kStallRecover,
             "guilty app within budget triggers auto-recovery");
-    s.check(stall_action_budgeted(true, true, 2u, true, true, false, false, 0u) == kStallLatch,
-            "WS guilty latches instead of auto-recovering");
-    s.check(stall_action_budgeted(true, true, 2u, true, false, false, false, kMaxAutoRecoveries) == kStallLatch,
+    s.check(stall_action_budgeted(true, true, 2u, true, false, false, kMaxAutoRecoveries) == kStallLatch,
             "exhausted recovery budget latches");
-    s.check(kcq_stall_action_budgeted(false, true, 2u, true, false, false, false, 0u) == kStallLatch,
+    s.check(kcq_stall_action_budgeted(false, true, 2u, true, false, false, 0u) == kStallLatch,
             "unmapped KCQ latches");
 
     // KCQ recovery pipeline order and failure short-circuits
