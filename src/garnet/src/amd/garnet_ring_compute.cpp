@@ -314,6 +314,7 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
                     stalled = wait_cap_stalled(gKcqHang, retired, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE),
                                                nowNs, hangThreshNs);
                 }
+                if (stalled && evict_hung_user_queue("kcq-wait-timeout", 1000u)) return kIOReturnTimeout;
                 if (stalled) return hang_from_wait(1u, kMaxSessions, 0u, "kcq-wait-timeout");
             }
             return kIOReturnTimeout;

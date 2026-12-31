@@ -601,6 +601,16 @@ void n1c_irq_relax(bool, uint64_t, uint64_t, uint64_t) {
     }
     if (gSuspendAtNs != 0ull && gNowNs >= gSuspendAtNs) (void)gPmBarrier.begin_drain();
 }
+bool gEvictUserQueue = false;
+unsigned gEvictions = 0u;
+bool evict_hung_user_queue(const char *, uint32_t) {
+    if (!gEvictUserQueue) return false;
+    ++gEvictions;
+    gEvictUserQueue = false;
+    gKcqHang = {};
+    gStopAt = UINT64_MAX; // the engine is free again
+    return true;
+}
 IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 IOReturn hang_from_wait(uint32_t, uint32_t slot, uint32_t id, const char *why) {
     const IOReturn rc = kcq_recover(why, slot, id);
@@ -831,6 +841,14 @@ void test_busy_queue_is_not_reset() {
                gResets == 1u && gSeqSlot == 40u,
            "a dead non-WS KCQ resets once after the 30 s compute hang threshold");
     expect(gNowNs - start >= kComputeHangNs, "non-WS KCQ does not reset before 30 s");
+
+    // The ring only waits behind a hung user queue: evict that one, reset nothing, finish the work.
+    queue_jobs(40u, 100u * kMs, 3u);
+    gEvictUserQueue = true;
+    gEvictions = 0u;
+    expect(ring_drain(true, 40u, gNowNs + kComputeHangNs + kBusyDrainCapNs) == kIOReturnSuccess &&
+               gEvictions == 1u && gResets == 0u && gSeqSlot == 40u && !gSession.poisoned,
+           "evicting a hung user queue lets the kernel ring finish without a reset");
 
     queue_jobs(1000u, 100u * kMs, 1000u);
     start = gNowNs;

@@ -165,6 +165,10 @@ public:
                                             uint64_t *outBar2ByteOffset,
                                             uint64_t *outBytes) const;
 
+    // The session whose user queue holds the graphics engine without moving on for sampleMs, or 0.
+    // Reads registers only: MES waits behind such a queue and answers nothing.
+    uint64_t findStuckGfxSession(const DeviceContext &dev, uint32_t sampleMs);
+
     // Called from n1c_close() or UTCL2 fault isolation: unmaps every active UMQ of `sessionToken`
     // via MES_REMOVE_QUEUE (preceded by MES_RESET_QUEUE when `resetBeforeRemove` is set for a
     // fault-halted HQD), unmaps VMID-0 GART slots, and frees backing (including shared procCtx on

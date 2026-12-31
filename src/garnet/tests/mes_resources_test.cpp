@@ -401,6 +401,7 @@ struct FakeMesPipe {
     amdgpu::DeviceContext dev {};
     amdgpu::MESContext mes {};
     std::atomic<bool> stop {false};
+    std::atomic<bool> blocked {false}; // the firmware waits for a job that never ends
     unsigned malformed = 0u;
 
     FakeMesPipe() {
@@ -429,7 +430,7 @@ struct FakeMesPipe {
         auto *wptrSlot = reinterpret_cast<uint64_t *>(wb.data() + 0x40u);
         while (!stop.load()) {
             const uint64_t wptr = __atomic_load_n(wptrSlot, __ATOMIC_ACQUIRE);
-            if (rptr >= wptr) { std::this_thread::yield(); continue; }
+            if (rptr >= wptr || blocked.load()) { std::this_thread::yield(); continue; }
             amdgpu::MES_QuerySchedStatus pkt {};
             for (uint32_t i = 0; i < amdgpu::kMES_API_FRAME_DWORDS; ++i) {
                 const uint32_t v = __atomic_load_n(&ring[(rptr + i) & (ring.size() - 1u)], __ATOMIC_RELAXED);
@@ -443,13 +444,43 @@ struct FakeMesPipe {
         }
     }
 
-    kern_return_t submit(uint64_t timeoutUs, bool callerHolds = false) {
+    kern_return_t submit(uint64_t timeoutUs, bool callerHolds = false,
+                         const amdgpu::MesStuckQueue *stuck = nullptr) {
         const uint32_t frame[amdgpu::kMES_API_FRAME_DWORDS] {};
         return amdgpu::mes_submit_pkt(dev, mes, amdgpu::MESPipe::Sched, frame,
                                       offsetof(amdgpu::MES_QuerySchedStatus, api_status) / 4u,
-                                      timeoutUs, callerHolds);
+                                      timeoutUs, callerHolds, /*teardownOwnsGfxOff=*/false, stuck);
     }
 };
+
+static FakeMesPipe *gBlockedPipe = nullptr;
+static uint32_t gHqdResets = 0u;
+static uint32_t gHqdDoorbell = 0u;
+
+namespace amdgpu {
+kern_return_t mes_reset_user_hqd(const DeviceContext &, uint32_t, uint32_t doorbell) {
+    ++gHqdResets;
+    gHqdDoorbell = doorbell;
+    if (gBlockedPipe) gBlockedPipe->blocked = false;
+    return kIOReturnSuccess;
+}
+} // namespace amdgpu
+
+// Removing a queue whose job never ends: the queue is reset from outside and the remove completes.
+static unsigned verify_stuck_queue_is_reset() {
+    static FakeMesPipe pipe;
+    gBlockedPipe = &pipe;
+    std::thread firmware([] { pipe.consume(); });
+    const amdgpu::MesStuckQueue stuck { amdgpu::kMESQueueType_COMPUTE, 0x456u };
+    unsigned fail = 0;
+    if (pipe.submit(1000000u, false, &stuck) != kIOReturnSuccess || gHqdResets != 0u) ++fail;
+    pipe.blocked = true;
+    if (pipe.submit(1000000u, false, &stuck) != kIOReturnSuccess || gHqdResets != 1u || gHqdDoorbell != 0x456u) ++fail;
+    pipe.stop = true;
+    firmware.join();
+    if (fail) printf("FAIL: a remove that waits for a hung queue\n");
+    return fail;
+}
 
 static unsigned verify_concurrent_submissions() {
     unsigned fail = 0;
@@ -513,7 +544,8 @@ int main() {
     unsigned failures = verify_wire_layouts() + verify_mes_init_order() +
                         verify_kcq_add_queue_mqd_mc() + verify_mes_enable_startup_hardening() +
                         verify_cp_doorbell_ranges_disjoint_page0() +
-                        verify_concurrent_submissions() + verify_submit_timeout();
+                        verify_concurrent_submissions() + verify_stuck_queue_is_reset() +
+                        verify_submit_timeout();
     // GC 12.0.0 and 12.0.1: two MEC pipes, four queues per pipe.
     // Reserve queue 0 per pipe (pipe 0 queue 0 hosts KCQ), matching Linux amdgpu_mes_get_hqd_mask(2, 4, 1).
     for (unsigned pipe = 0; pipe < 8; ++pipe) {

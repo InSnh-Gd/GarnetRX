@@ -324,6 +324,51 @@ void hang_announce(const char *why) {
     }
 }
 
+// A hung user queue holds the engine, so the kernel queues behind it complete nothing and look hung
+// themselves. Ends only the program that owns it and gives the kernel queues a new period.
+// True when the caller should wait on instead of recovering a kernel queue.
+bool evict_hung_user_queue(const char *why, uint32_t sampleMs) {
+    static volatile uint32_t running = 0u;
+    if (!gCtx || !gCtx->dev || !gMesUmq.isReady() || gMesUmq.activeCount() == 0u) return false;
+    if (__atomic_exchange_n(&running, 1u, __ATOMIC_ACQ_REL) != 0u) return true;
+
+    bool evicted = false;
+    if (const uint64_t token = gMesUmq.findStuckGfxSession(*gCtx->dev, sampleMs)) {
+        hang_log_gpu_state(why);
+        const uint32_t slot = static_cast<uint32_t>(token >> 32);
+        const uint32_t id   = static_cast<uint32_t>(token);
+        Session *s = slot < kMaxSessions ? __atomic_load_n(&gSlot[slot], __ATOMIC_ACQUIRE) : nullptr;
+        const bool open = s != nullptr && s->open && __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) == id;
+        const uint32_t pid = (open && s->ownerPid > 0) ? static_cast<uint32_t>(s->ownerPid) : 0u;
+        if (open) {
+            __atomic_store_n(&s->poisoned, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&s->guilty, true, __ATOMIC_RELEASE);
+            if (s->isApp && s->appKey != 0ull) n1c_video_strike(s->appKey);
+        }
+        evicted = gMesUmq.releaseSession(*gCtx->dev, gCtx->gmc, gCtx->mes, token, /*forceLeak=*/false,
+                                         /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true);
+        AMDGPU_LOG("hang", "%s the hung user queue of slot=%u id=%u pid=%u (%s)",
+                   evicted ? "evicted" : "could not remove", slot, id, pid, why);
+        if (evicted) {
+            (void)flush_mes_vmids();
+            n1c_notify_gpu_restart(kRestartRingGfx, pid, why);
+        } else {
+            hang_announce("umq-hang-evict-failed");
+        }
+    }
+    if (evicted) {
+        const uint64_t nowNs = n1c_now_ns();
+        ScopedLock hl(gHangLock);
+        gHang.hung = gKcqHang.hung = false;
+        gHang.lastRetired    = gfx_seq_read();
+        gKcqHang.lastRetired = kcq_seq_read();
+        gHang.tProgress = gKcqHang.tProgress = nowNs;
+    }
+    __atomic_store_n(&running, 0u, __ATOMIC_RELEASE);
+    n1c_irq_notify();
+    return evicted && !n1c_hung();
+}
+
 IOReturn hang_poll() {
     if (n1c_hung()) return kIOReturnAborted;
     const uint64_t nowNs = n1c_now_ns();
@@ -336,6 +381,7 @@ IOReturn hang_poll() {
         gfxTimedOut = hang_detect(gHang, gfxR, gfxE, nowNs, gfxThreshNs);
     }
     if (gfxTimedOut) {
+        if (evict_hung_user_queue("gfx-poll-expired", 100u)) return kIOReturnSuccess;
         return hang_from_wait(0u, kMaxSessions, 0u, "gfx-poll-expired");
     }
 
@@ -348,6 +394,7 @@ IOReturn hang_poll() {
         kcqTimedOut = hang_detect(gKcqHang, kcqR, kcqE, nowNs, kcqThreshNs);
     }
     if (kcqTimedOut) {
+        if (evict_hung_user_queue("kcq-poll-expired", 1000u)) return kIOReturnSuccess;
         return hang_from_wait(1u, kMaxSessions, 0u, "kcq-poll-expired");
     }
     return kIOReturnSuccess;
