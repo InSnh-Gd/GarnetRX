@@ -135,9 +135,22 @@
 - **Record layout** (32-bit words, read from live records of streams with known lists): the scaling block starts at SPS `+0x40` and PPS `+0xbc`. It holds the matrix flag, eight list flags, six 4x4 and two 8x8 lists in coded order, and eight default flags.
 - **Limits**: AppleGVA does not offer interlaced, monochrome or multi-slice-group H.264 to this driver. macOS decodes those in software.
 
+## 10. HEVC Reference Retention, BLA, PCM, and Hidden Pictures (`0.4.0-alpha`)
+
+- **Status**: Accepted (verified live on RX 9060 XT with 59 8-bit conformance streams against a software decoder)
+- **Date**: 2026-12-31
+- **Context**: Several valid HEVC streams showed black frames or stopped with an error although macOS decodes them in software.
+- **Decision**:
+  1. Every decoded picture stays in the DPB until the reference picture set of a later picture drops it (H.265 8.3.2). A sub-layer non-reference picture (`TRAIL_N`, `TSA_N`, ...) is only unused by its own temporal sub-layer; a higher one may refer to it.
+  2. The slices of a BLA picture go to the decoder with the NAL unit type of a CRA picture. After a session reset the VCN firmware shows a BLA picture and all that follow it black. The slice syntax is the same, and the reset already discards the old references.
+  3. A picture with `pic_output_flag = 0` is decoded. The VideoToolbox plug-in reports it as dropped; for AppleGVA, macOS decides.
+  4. PCM blocks are supported. The AppleGVA SPS record holds `pcm_enabled_flag` at `+0x2a36`, both bit depths minus 1 at `+0x2a38` and `+0x2a3c`, the block size values at `+0x2a40` and `+0x2a44`, and `pcm_loop_filter_disabled_flag` at `+0x2a48`.
+- **Limit**: Apple's HEVC hardware decoder does not accept a format description with a changed PPS. A program must then create a new session, and pictures up to the next key frame are lost. The driver never sees this case.
+
 ---
 
 ## Change Log
+- `2026-12-31`: Recorded the HEVC rules for reference retention, BLA, PCM and hidden pictures.
 - `2026-12-31`: Recorded H.264 parameter changes without a session rebuild and the scaling list layout.
 - `2026-12-31`: Recorded how the first encode session of a program without Metal works.
 - `2026-12-30`: Corrected the JPEG 5.0 kernel sequence and bitstream alignment, and added a live decode test.

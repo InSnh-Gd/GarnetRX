@@ -17,6 +17,9 @@ enum {
     hevcSlDcCoefMinus8Off        = 0x0078u,
     hevcSlMatrixDataOff          = 0x00acu,
     hevcSlDcCoefOff              = 0x18acu,
+    /* pcm_enabled_flag; then at +2 four 32-bit values (two bit depths minus 1, block size minimum minus 3 and
+     * range) and at +18 pcm_loop_filter_disabled_flag. */
+    hevcSpsPcmOff                = 0x2a36u,
     hevcSpsLtrPresentFlagOff     = 0x8dd8u,
     hevcSpsLtrCountOff           = 0x8ddcu,
     hevcSpsLtrPocLsbOff          = 0x8de0u,
@@ -193,7 +196,9 @@ bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, ui
         width != word(s, 0xe10) || height != word(s, 0xe14) ||
         scalingListEnabled > 1u || spsScalingListPresent > 1u || ppsScalingListPresent > 1u ||
         (ppsScalingListPresent && !scalingListEnabled) ||
-        s[0x2a36] ||
+        s[hevcSpsPcmOff] > 1u || (s[hevcSpsPcmOff] &&
+         (word(s, hevcSpsPcmOff + 2u) > 7u + lumaDepth || word(s, hevcSpsPcmOff + 6u) > 7u + lumaDepth ||
+          word(s, hevcSpsPcmOff + 10u) > 2u || word(s, hevcSpsPcmOff + 14u) > 2u)) ||
         word(p, 0x38) > 19 || word(p, 0x3c) > 21) return false;
 
     uint8_t rbsp[4096];
@@ -238,7 +243,14 @@ bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, ui
     }
     rw_put_bits(&w, s[0x2a34], 1);
     rw_put_bits(&w, s[0x2a35], 1);
-    rw_put_bits(&w, 0, 1); /* pcm_enabled_flag */
+    rw_put_bits(&w, s[hevcSpsPcmOff], 1);
+    if (s[hevcSpsPcmOff]) {
+        rw_put_bits(&w, word(s, hevcSpsPcmOff + 2u), 4); /* sample bit depths minus 1 */
+        rw_put_bits(&w, word(s, hevcSpsPcmOff + 6u), 4);
+        rw_put_ue(&w, word(s, hevcSpsPcmOff + 10u)); /* log2 of the smallest PCM block minus 3 */
+        rw_put_ue(&w, word(s, hevcSpsPcmOff + 14u)); /* and its distance to the largest */
+        rw_put_bits(&w, s[hevcSpsPcmOff + 18u], 1); /* pcm_loop_filter_disabled_flag */
+    }
     if (!short_term_sets(&w, s)) return false;
     if (!long_term_sets(&w, s)) return false;
     rw_put_bits(&w, s[0x8e80], 1);

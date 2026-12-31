@@ -1723,7 +1723,8 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
             state->initializedDpb = true;
             if (state->codec == kCMVideoCodecType_H264) state->references = pending;
             else state->hevc = pendingHevc;
-            const bool drop = (flags & kVTDecodeFrame_DoNotOutputFrame) != 0;
+            const bool drop = (flags & kVTDecodeFrame_DoNotOutputFrame) != 0 ||
+                              (state->codec == kCMVideoCodecType_HEVC && pendingHevc.lastHidden);
             return finalize_submitted_decode(state, slot, frame, buffer, drop, asyncMode, info);
         }
         state->poisoned = true;
