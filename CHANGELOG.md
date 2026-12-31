@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Fixed black frames in some H.264 videos: those that change encoding parameters between key frames, and those with custom quantization matrices.
 - Fixed black frames and decoding errors in some HEVC videos: those with temporal layers, spliced streams (BLA pictures), hidden pictures and PCM blocks.
 - Metal 4 commit feedback handlers now run on the `feedbackQueue` of the command queue descriptor.
+- Metal 4 programs that draw into a window no longer crash at the first frame. The driver refused the drawables of `CAMetalLayer`.
 - Fixed garbled contents when a program used a shared surface as `r32`, `rg16`, `rg11b10` or `rgb9e5` texture.
 - The driver log of a boot whose desktop crashes is now saved to `/Library/Logs/Garnet/driver-failed-boot.log` before the recovery restart, and the diagnostics export includes it. Error messages of the Metal driver are readable in the system log. When a graphics or compute queue stalls, the log also names what the GPU was waiting for and the last commands it read.
 - A program whose graphics work never ends no longer takes the whole desktop down. Since 0.4.0-alpha the driver blamed WindowServer, which only waited behind that program, and stopped all GPU work until reboot. Now the program gets an error after about 2.5 seconds and everything else goes on.

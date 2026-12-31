@@ -25,6 +25,7 @@
 - (instancetype)initWithOptions:(NSInteger)options;
 - (instancetype)initWithSharedEventHandle:(MTLSharedEventHandle *)handle;
 - (instancetype)initWithMachPort:(mach_port_t)port;
+- (mach_port_t)eventPort;
 @end
 
 /* Metal's own IOSurface-backed event class: it is what a handle carries between processes. */
@@ -41,9 +42,9 @@ static GarnetNativeSharedEvent *gm_import_event(GarnetDevice *device, id<GarnetS
 
 @implementation GarnetNativeSharedEvent (Sharing)
 /* The kernel timeline stays the one the GPU uses. The bound system event mirrors it both ways. */
-- (nullable MTLSharedEventHandle *)newSharedEventHandle {
+- (id<GarnetSystemEvent>)gmBoundSystemEvent {
     @synchronized(self) {
-        id<MTLSharedEvent> system = [self gmSystemEvent];
+        id<GarnetSystemEvent> system = (id<GarnetSystemEvent>)[self gmSystemEvent];
         if (!system) {
             system = [gm_alloc_system_event() initWithOptions:0];
             if (!system) return nil;
@@ -51,9 +52,12 @@ static GarnetNativeSharedEvent *gm_import_event(GarnetDevice *device, id<GarnetS
             system.signaledValue = self.signaledValue;
             [self gmBindSystemEvent:system];
         }
-        return [system newSharedEventHandle];
+        return system;
     }
 }
+- (nullable MTLSharedEventHandle *)newSharedEventHandle { return [[self gmBoundSystemEvent] newSharedEventHandle]; }
+/* QuartzCore attaches this port to the surface of a drawable that a Metal 4 queue signals. */
+- (mach_port_t)eventPort { return [[self gmBoundSystemEvent] eventPort]; }
 @end
 
 @implementation GarnetNativeTexture (Sharing)

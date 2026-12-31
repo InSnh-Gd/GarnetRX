@@ -553,6 +553,8 @@ __attribute__((visibility("hidden")))
 - (nullable id)commandBufferWithUnretainedReferences;
 - (dispatch_queue_t)gmExecQueue;
 - (dispatch_queue_t)gmRetireQueue;
+- (void)gmMarkRetireQueue;
+- (BOOL)gmIsOnRetireQueue;
 - (uint64_t)gmLastComputeSeq;
 - (void)gmSetLastComputeSeq:(uint64_t)seq;
 - (void)gmSetLastComputeSeq:(uint64_t)seq tlVal:(uint64_t)tlVal;

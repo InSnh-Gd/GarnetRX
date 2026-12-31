@@ -12,6 +12,7 @@
 #import <Metal/MTL4RenderCommandEncoder.h>
 #import <Metal/MTL4RenderPass.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,6 +107,35 @@ static void verify_linear_iosurface_render(id<MTLDevice> device,
     CFRelease(surface);
 }
 
+// WindowServer imports the event of a surface through its port and waits for it on its own queue.
+static void verify_event_port(id<MTLDevice> device) {
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    SEL portSel = sel_registerName("eventPort"), importSel = sel_registerName("newSharedEventWithMachPort:");
+    require([event respondsToSelector:portSel], "shared event has no eventPort");
+    const mach_port_t port = ((mach_port_t (*)(id, SEL))objc_msgSend)(event, portSel);
+    require(port != MACH_PORT_NULL, "eventPort is null");
+    typedef id (*Import)(id, SEL, mach_port_t) NS_RETURNS_RETAINED;
+    id<MTLSharedEvent> imported = ((Import)objc_msgSend)(device, importSel, port);
+    require(imported != nil, "event import through the port failed");
+    require([imported respondsToSelector:portSel] &&
+            ((mach_port_t (*)(id, SEL))objc_msgSend)(imported, portSel) != MACH_PORT_NULL, "imported event has no port");
+    id<MTLCommandQueue> producer = [device newCommandQueue], consumer = [device newCommandQueue];
+    for (uint64_t value = 1; value <= 3; ++value) {
+        id<MTLCommandBuffer> wait = [consumer commandBuffer];
+        [wait encodeWaitForEvent:imported value:value];
+        [wait commit];
+        usleep(50000);
+        require(wait.status != MTLCommandBufferStatusCompleted, "imported event did not hold the queue back");
+        id<MTLCommandBuffer> signal = [producer commandBuffer];
+        [signal encodeSignalEvent:event value:value];
+        [signal commit];
+        const CFTimeInterval deadline = CACurrentMediaTime() + 5.0;
+        while (wait.status < MTLCommandBufferStatusCompleted && CACurrentMediaTime() < deadline) usleep(500);
+        require(wait.status == MTLCommandBufferStatusCompleted, "wait for an imported event did not end");
+        require(imported.signaledValue >= value, "imported event value is behind");
+    }
+}
+
 static void verify_drawable_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     dispatch_queue_t feedbackQ = dispatch_queue_create("garnet.test.metal4.feedback", DISPATCH_QUEUE_SERIAL);
     void *feedbackTag = (void *)0x4d344651;
@@ -176,6 +206,26 @@ static void verify_drawable_presentation(id<MTLDevice> device) API_AVAILABLE(mac
     [queue signalDrawable:idleDrawable];
     [idleDrawable present];
 
+    // Without a feedbackQueue the handler runs where completions are handled: it must not wait for itself.
+    id<MTL4CommandQueue> plainQueue = [device newMTL4CommandQueue];
+    id<CAMetalDrawable> handlerDrawable = [layer nextDrawable];
+    require(plainQueue != nil && handlerDrawable != nil, "queue or drawable for the handler test missing");
+    [allocator reset];
+    [cb beginCommandBufferWithAllocator:allocator];
+    [cb endCommandBuffer];
+    dispatch_semaphore_t handlerDone = dispatch_semaphore_create(0);
+    MTL4CommitOptions *handlerOpts = [MTL4CommitOptions new];
+    [handlerOpts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        (void)feedback;
+        [plainQueue signalDrawable:handlerDrawable];
+        dispatch_semaphore_signal(handlerDone);
+    }];
+    id<MTL4CommandBuffer> handlerBatch[1] = {cb};
+    [plainQueue commit:handlerBatch count:1 options:handlerOpts];
+    require(dispatch_semaphore_wait(handlerDone, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0,
+            "signalDrawable in a feedback handler waits for itself");
+    [handlerDrawable present];
+
     for (int frame = 0; frame < 4; ++frame) {
         @autoreleasepool {
             id<CAMetalDrawable> drawable = [layer nextDrawable];
@@ -239,6 +289,9 @@ int main(int argc, const char **argv) {
             }
             require(device != nil, "MTLDevice unavailable");
             require([device supportsFamily:MTLGPUFamilyMetal4], "MTLGPUFamilyMetal4 required");
+            verify_event_port(device);
+            puts("SHARED_EVENT_PORT_PASS");
+            if (getenv("EVENT_PORT_ONLY")) return 0;
             verify_drawable_presentation(device);
             puts("MTL4_DRAWABLE_PASS");
             return 0;

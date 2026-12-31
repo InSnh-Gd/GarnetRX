@@ -13,7 +13,7 @@
 #import "gm_native_objc_rt.h"
 #import "gm_native_objc_sync.h"
 
-static char gm_finish_key;
+static char gm_retire_key;
 
 @implementation GarnetNativeCommandQueue (GarnetNativeSpi)
 
@@ -67,12 +67,18 @@ static char gm_finish_key;
 /* Waits for everything committed so far: both queues are serial and FIFO. */
 - (void)finish {
     [self gmFlushHeldCommandBuffers];
-    dispatch_queue_t retire = [self gmRetireQueue];
     /* Called from a completion handler on the retirement queue: already drained up to here. */
-    if (dispatch_get_specific(&gm_finish_key) == (__bridge void *)retire) return;
-    dispatch_queue_set_specific(retire, &gm_finish_key, (__bridge void *)retire, NULL);
+    if ([self gmIsOnRetireQueue]) return;
     dispatch_sync([self gmExecQueue], ^{});
-    dispatch_sync(retire, ^{});
+    dispatch_sync([self gmRetireQueue], ^{});
+}
+
+- (void)gmMarkRetireQueue {
+    dispatch_queue_t retire = [self gmRetireQueue];
+    dispatch_queue_set_specific(retire, &gm_retire_key, (__bridge void *)retire, NULL);
+}
+- (BOOL)gmIsOnRetireQueue {
+    return dispatch_get_specific(&gm_retire_key) == (__bridge void *)[self gmRetireQueue];
 }
 
 @end

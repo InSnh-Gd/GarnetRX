@@ -5,6 +5,7 @@
 #import "gm_native_objc_drawable.h"
 #import "gm_native_objc_sync.h"
 
+#import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 
 using gm::native::mtl::make_native_objc_error;
@@ -409,17 +410,40 @@ API_AVAILABLE(macos(26.0))
 }
 @end
 
+@protocol GarnetQueueSyncedDrawable
+- (void)waitOnCommandQueue:(id)queue;
+- (void)signalOnCommandQueue:(id)queue;
+@end
+
 @implementation GarnetNativeMTL4CommandQueue (Presentation)
 
+/* Usually QuartzCore's own CAMetalDrawable; GarnetNativeDrawable only without a CAMetalLayer. */
 - (void)gmCheckDrawable:(id)drawable {
-    if (![drawable isKindOfClass:GarnetNativeDrawable.class] ||
-        ((GarnetNativeDrawable *)drawable).texture.device != self.device)
+    if (!drawable) [NSException raise:NSInvalidArgumentException format:@"drawable must not be nil"];
+    if ([drawable respondsToSelector:@selector(texture)] &&
+        ((id<CAMetalDrawable>)drawable).texture.device != (id)self.device)
         [NSException raise:NSInvalidArgumentException format:@"drawable belongs to another device"];
 }
 - (void)signalDrawable:(id)drawable {
     [self gmCheckDrawable:drawable];
-    [(GarnetNativeDrawable *)drawable gmPresentAfter:[self gmCommitQueueOperation:nil]];
+    if ([drawable isKindOfClass:GarnetNativeDrawable.class]) {
+        [(GarnetNativeDrawable *)drawable gmPresentAfter:[self gmCommitQueueOperation:nil]];
+        return;
+    }
+    /* QuartzCore attaches an event to the surface and signals it through -signalEvent:value:. */
+    if ([drawable respondsToSelector:@selector(signalOnCommandQueue:)])
+        [(id<GarnetQueueSyncedDrawable>)drawable signalOnCommandQueue:self];
+    /* Its -present does not reliably wait for that event, so the frame has to be finished here. */
+    if ([[self gmBackingQueue] gmIsOnRetireQueue]) return;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [[self gmCommitQueueOperation:nil] addCompletedHandler:^(id) { dispatch_semaphore_signal(done); }];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)))
+        NSLog(@"GarnetMetal: signalDrawable: earlier work did not finish within 60 s");
 }
-/* A drawable is handed out only once the display has let go of it. */
-- (void)waitForDrawable:(id)drawable { [self gmCheckDrawable:drawable]; }
+- (void)waitForDrawable:(id)drawable {
+    [self gmCheckDrawable:drawable];
+    /* A GarnetNativeDrawable is handed out only once the display has let go of it. */
+    if ([drawable respondsToSelector:@selector(waitOnCommandQueue:)])
+        [(id<GarnetQueueSyncedDrawable>)drawable waitOnCommandQueue:self];
+}
 @end

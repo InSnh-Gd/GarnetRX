@@ -226,6 +226,7 @@ static const void *gm_resource_root(id obj) {
     dispatch_queue_attr_t retireAttr =
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, queueQos, 0);
     _retireQueue = dispatch_queue_create("org.garnet.metal.native.retire", retireAttr);
+    [self gmMarkRetireQueue];
     gm::native::mtl::track_queue(self);
     gm::native::mtl::gm_queue_install_ca_bridge();
     return self;
