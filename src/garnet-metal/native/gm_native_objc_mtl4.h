@@ -200,6 +200,8 @@ __attribute__((visibility("hidden")))
 
 @property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
 @property (nonatomic, copy, nullable) NSString *label;
+/* Where commit feedback handlers run; nil leaves them on the completion thread. */
+- (void)gmSetFeedbackQueue:(nullable dispatch_queue_t)queue;
 
 - (void)addResidencySet:(id)set;
 - (void)removeResidencySet:(id)set;

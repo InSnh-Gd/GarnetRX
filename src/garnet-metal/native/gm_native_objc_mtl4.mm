@@ -1292,6 +1292,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     GarnetNativeCommandQueue *_backingQueue;
     GarnetNativeCommandBuffer *_last; /* the last one committed */
+    dispatch_queue_t _feedbackQueue;  /* nil: handlers run where the GPU completion is handled */
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1307,6 +1308,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     return self;
 }
+
+- (void)gmSetFeedbackQueue:(dispatch_queue_t)queue { _feedbackQueue = queue; }
 
 - (GarnetNativeCommandQueue *)gmBackingQueue {
     return _backingQueue;
@@ -1389,6 +1392,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         if (dispatcher) ((void (*)(id, SEL, id))objc_msgSend)(dispatcher, execSel, fb);
         for (void (^handler)(id) in handlers) handler(fb);
     };
+    if (dispatch_queue_t queue = _feedbackQueue) {
+        void (^run)(id) = report;
+        report = ^(id cb) { dispatch_async(queue, ^{ run(cb); }); };
+    }
     /* Command buffers of a queue finish in order. */
     if (committed.count) [committed.lastObject addCompletedHandler:report];
     else report(nil);
@@ -1437,13 +1444,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (nullable id)newMTL4CommandQueueWithDescriptor:(nullable id)descriptor
                                            error:(NSError * _Nullable * _Nullable)error {
     if (error) *error = nil;
-    (void)descriptor;
     auto core = [self gmDeviceCore];
     if (!core || !self.isReady) {
         if (error) *error = gm::native::mtl::make_native_objc_error(2, @"GarnetDevice not ready");
         return nil;
     }
-    return [[GarnetNativeMTL4CommandQueue alloc] initWithCore:core device:self];
+    GarnetNativeMTL4CommandQueue *queue = [[GarnetNativeMTL4CommandQueue alloc] initWithCore:core device:self];
+    if (@available(macOS 26.0, *)) {
+        MTL4CommandQueueDescriptor *desc = descriptor;
+        queue.label = desc.label;
+        [queue gmSetFeedbackQueue:desc.feedbackQueue];
+    }
+    return queue;
 }
 
 - (nullable id)newCommandAllocator {
