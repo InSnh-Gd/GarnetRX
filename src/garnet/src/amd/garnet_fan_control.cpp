@@ -1059,11 +1059,13 @@ void fan_teardown() {
 
     thread_call_t rb = __atomic_exchange_n(&gOdResetRollbackCall, static_cast<thread_call_t>(nullptr), __ATOMIC_ACQ_REL);
     if (rb) {
-        (void)thread_call_cancel_wait(rb);
-        for (uint32_t i = 0u; i < 200u && __atomic_load_n(&gOdResetInFlight, __ATOMIC_ACQUIRE) != 0u; ++i) {
+        // thread_call_cancel_wait is private to Apple kexts; an AuxKC that imports it does not link.
+        (void)thread_call_cancel(rb);
+        for (uint32_t ms = 0u; ms < 2000u; ++ms) {
+            if (__atomic_load_n(&gOdResetInFlight, __ATOMIC_SEQ_CST) == 0u) break;
             IOSleep(1);
         }
-        thread_call_free(rb);
+        (void)thread_call_free(rb);
     }
 
     thread_call_t wd = __atomic_exchange_n(&gFanWatchdogCall, static_cast<thread_call_t>(nullptr), __ATOMIC_ACQ_REL);

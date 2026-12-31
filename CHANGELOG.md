@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased — `cutting-edge`]
 
+- Fixed the AuxKC installation of `0.4.0-alpha`, which stopped with "Failed to bind `_thread_call_cancel_wait`". The fan control used a kernel function that macOS reserves for its own drivers. The build now rejects such functions.
 - Fixed a red color cast in HDR on some monitors after the color depth or another display setting changed. macOS repeats the current brightness, contrast and volume at such a change, and these monitors change their colors when they receive a contrast setting, even an unchanged one. The driver no longer sends values the monitor already has.
 - Fixed wrong colors followed by a sudden restart when a program ran a single compute task of more than about two seconds. The driver took the waiting desktop for a GPU hang and stopped all GPU work. The desktop can still pause while such a task runs.
 - Fixed a rare hang at the boot progress bar. The display and accelerator drivers could block each other and every other driver that loaded at the same moment.

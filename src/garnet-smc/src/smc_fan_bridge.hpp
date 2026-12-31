@@ -66,6 +66,7 @@ private:
     IONotifier   *publishNotifier_{nullptr};
     IONotifier   *terminateNotifier_{nullptr};
     thread_call_t fanDebounceCalls_[garnet_smc::kSmcMaxGpus]{};
+    uint32_t      fanDebouncePending_[garnet_smc::kSmcMaxGpus]{};
     uint8_t       gpuCount_{1u};
     bool          fansActive_{false};
     uint32_t      vsmcRegistered_{0u};
