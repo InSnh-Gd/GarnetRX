@@ -95,6 +95,14 @@ Activating DCN VRR timing immediately on boot blocked FAMS2 MCLK downclocking (`
 - Keep `garnet-vrr` default-ON in **standby** (`Garnet,VrrState = "standby (48-160Hz ready; OS VRR inactive)"`, `fVrr.active = false` until OS enables VRR or `garnet-vrr=2` is forced, `garnet-vrr=0` kill-switch), preserving `26W / 0 RPM` idle power with FAMS2 v2.1 active (`1a6784fb`). Defer macOS System Settings `"Variable (48-160 Hz)"` advertisement (`primary_fb_pure.h` VRR sync bit `0x10`) and dynamic `fVrr.osEnabled` toggle callbacks pending `CoreDisplay` / `IOFramebuffer` VRR handshake verification and live FAMS2/VRR toggle testing.
 - Retain `GarnetDisplayDdc.cpp` `(model(EDM))` + `IODisplayParameters` readback sync (`27250660`) for external monitor SDR brightness/volume; keep HDR10 EDR brightness bridging as a separate follow-up so SDR/HDR scanout remains decoupled.
 
+### DisplayID 2.0 timings and the Variable option
+- `CoreDisplay` creates a variable refresh rate variant only for timings with install flag `1` or `2`. These come from the EDID or a per-monitor override file. Modes from the driver's mode list are installed with flag `0` and never get one.
+- `CoreDisplay` reads DisplayID type I timings, not type VII. A monitor that lists its fastest mode as type VII therefore got no Variable option, although the driver advertised the range and the sync flag.
+- The driver rewrites type VII blocks to type I in the EDID copy it gives to macOS, on DisplayPort only. The descriptors are equal except for the clock unit. The driver's own parsing keeps the original bytes, and the built-in HDR10 siblings stay.
+- Rejected: an override file per monitor, because the installer cannot know the monitors. Rejected: mode flags from the driver, because the caller fixes the install flag.
+- macOS leaves variable refresh over HDMI off by default, so the option does not appear there.
+- Open: `GARNET_DISP_FN_MODES` carries 256 EDID bytes for a secondary display. A DisplayID block after a CTA block does not reach macOS there.
+
 ---
 
 ## 6. AGDC `0x711` Scaler Capabilities & HDR10 Bayer Dithering (10-bit/FP16 WindowServer Composition)

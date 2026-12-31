@@ -973,6 +973,53 @@ inline size_t forEachDisplayIdTiming(const uint8_t *ext, Fn &&fn,
     return count;
 }
 
+// CoreDisplay reads DisplayID type I (tag 0x03) detailed timings only and skips type VII (tag 0x22).
+// A mode that macOS does not install from the EDID never gets a variable refresh rate variant.
+// The two descriptors differ in the pixel clock unit (10 kHz and 1 kHz), so rewrite the type VII
+// data blocks in place, label the section 1.3, keep all other data blocks, and fix both checksums.
+// Returns false and leaves the block alone when there is nothing to rewrite.
+inline bool rewriteDisplayId2TimingsForCoreDisplay(uint8_t *ext) {
+    if (!ext || ext[0] != 0x70u || (ext[1] >> 4) != 2u || !blockChecksumOk(ext)) return false;
+    const size_t end = 5u + static_cast<size_t>(ext[2]);
+    if (end >= BlockSize - 1u) return false;
+    uint32_t sum = 0u;
+    for (size_t i = 1u; i <= end; ++i) sum += ext[i];
+    if ((sum & 0xFFu) != 0u) return false;
+
+    bool changed = false;
+    for (size_t pos = 5u; end - pos >= 3u;) {
+        const uint8_t tag = ext[pos];
+        const size_t bytes = ext[pos + 2u];
+        if ((tag == 0u && bytes == 0u) || bytes > end - pos - 3u) break;
+        // Revision bits 6:4 announce longer descriptors, which type I does not have.
+        if (tag == 0x22u && (ext[pos + 1u] & 0x70u) == 0u && bytes >= 20u && (bytes % 20u) == 0u) {
+            for (size_t off = 0u; off < bytes; off += 20u) {
+                uint8_t *e = ext + pos + 3u + off;
+                const uint32_t units = (readLe24(e) + 1u + 5u) / 10u;
+                const uint32_t stored = (units != 0u) ? units - 1u : 0u;
+                e[0] = static_cast<uint8_t>(stored);
+                e[1] = static_cast<uint8_t>(stored >> 8);
+                e[2] = static_cast<uint8_t>(stored >> 16);
+            }
+            ext[pos] = 0x03u;
+            ext[pos + 1u] = 0x01u;
+            changed = true;
+        }
+        pos += 3u + bytes;
+    }
+    if (!changed) return false;
+
+    ext[1] = 0x13u;
+    ext[3] = 0u; // 1.x product type: extension section
+    sum = 0u;
+    for (size_t i = 1u; i < end; ++i) sum += ext[i];
+    ext[end] = static_cast<uint8_t>(0u - sum);
+    sum = 0u;
+    for (size_t i = 0u; i < BlockSize - 1u; ++i) sum += ext[i];
+    ext[BlockSize - 1u] = static_cast<uint8_t>(0u - sum);
+    return true;
+}
+
 inline size_t parseDisplayIdBlock(const uint8_t *ext, DetailedTiming *out, size_t maxOut) {
     if (!out || maxOut == 0u) return 0u;
     size_t count = 0u;
