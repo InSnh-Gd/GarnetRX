@@ -1317,6 +1317,13 @@ static void test_hevc_ltr_and_multi_param_sets(void) {
     assert(garnet_vt_record_h265(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)12, &bs, 4 + len,
                                  &off, 1, &dst, slots, &dpb, &next) == VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
 
+    /* A BLA picture (type 16) drops the references and reaches the hardware as a CRA slice. */
+    len = build_hevc_slice(bsBuf + 4, sizeof(bsBuf) - 4, 16, 4, 2, 9, false, true, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_record_h265(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)12, &bs, 4 + len,
+                                 &off, 1, &dst, slots, &dpb, &next) == VK_SUCCESS);
+    assert(mock.lastRefCount == 0 && next.active == 1u && !next.lastHidden);
+    assert(bsBuf[4] == 21u << 1 && bsBuf[5] == 1u);
+
     garnet_vt_destroy_session(&dev, &session);
     assert(!mock.liveSessions && !mock.liveParams && !mock.liveMemories);
 }
@@ -3800,6 +3807,18 @@ static void test_screen_sharing_444_av1_grain_and_hevc_resize(void) {
     assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
     assert(hevcPlan.reset && hevcPlan.nextDpb.active == 0x1u);
     hevcDpb = hevcPlan.nextDpb;
+
+    /* A sub-layer non-reference picture (TRAIL_N) stays in the DPB: a higher sub-layer may refer to it. */
+    struct garnet_vt_h265_dpb layeredDpb = {0};
+    static const uint8_t layeredTypes[3] = {19, 0, 1};
+    for (uint32_t i = 0; i < 3u; ++i) {
+        slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, layeredTypes[i], 0, i ? 1 : 2, i, i != 0, i != 0,
+                                0, 0, 0, 0, false, false, 0);
+        assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &layeredDpb, &hevcPlan) == VK_SUCCESS);
+        layeredDpb = hevcPlan.nextDpb;
+        assert(layeredDpb.active & (1u << hevcPlan.setupSlot));
+    }
+    assert(hevcPlan.refCount == 1 && hevcPlan.refInfos[0].PicOrderCntVal == 1);
 
     /* Inject DPB image OOM during mid-stream resize: old session/DPB must stay intact with zero leaks. */
     const VkVideoSessionKHR origSession = hevcSession.handle;

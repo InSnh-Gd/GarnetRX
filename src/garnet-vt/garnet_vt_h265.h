@@ -63,6 +63,7 @@ struct garnet_vt_h265_dpb {
     bool initialized;
     bool hasLastSetupSlot;
     uint8_t lastSetupSlot;
+    bool lastHidden; /* pic_output_flag = 0: decoded for reference only */
 };
 
 void garnet_vt_h265_dpb_clear_slot(struct garnet_vt_h265_dpb *dpb, int32_t slot);
