@@ -393,7 +393,14 @@ void SMCGarnetGPU::stop(IOService *provider) {
     }
     for (uint8_t g = 0u; g < garnet_smc::kSmcMaxGpus; ++g) {
         if (fanDebounceCalls_[g]) {
-            thread_call_cancel_wait(fanDebounceCalls_[g]);
+            // thread_call_cancel_wait is private to Apple kexts; drain with the public KPI.
+            if (thread_call_cancel(fanDebounceCalls_[g])) {
+                __atomic_fetch_sub(&fanDebouncePending_[g], 1u, __ATOMIC_SEQ_CST);
+            }
+            for (uint32_t ms = 0u; ms < 2000u; ++ms) {
+                if (__atomic_load_n(&fanDebouncePending_[g], __ATOMIC_SEQ_CST) == 0u) break;
+                IOSleep(1);
+            }
             thread_call_free(fanDebounceCalls_[g]);
             fanDebounceCalls_[g] = nullptr;
         }
