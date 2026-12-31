@@ -369,6 +369,7 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
                                    ? static_cast<uint32_t>(gs->ownerPid)
                                    : 0u;
 
+    hang_log_gpu_state(why);
     if (!isDiag) {
         const uint32_t act = rdna4native::g2::kcq_stall_action_budgeted(
             gCtx->kcq.mapped, guiltyKnown, guiltySlot, isUser, isWs,

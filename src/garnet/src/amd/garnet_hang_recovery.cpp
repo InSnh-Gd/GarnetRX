@@ -265,6 +265,41 @@ void hang_log(const char *tag, uint64_t emitted, uint64_t retired) {
                fLo, fHi, (unsigned long long)fAddr);
 }
 
+// Logs what the GPU is stuck on. Must run before a reset wipes it, with no lock held:
+// the GFXOFF guard can block, and registers of a powered-down engine read as garbage.
+void hang_log_gpu_state(const char *why) {
+    static volatile uint32_t reports = 0u;
+    constexpr uint32_t kMaxReports = 4u; // keeps the log of the boot in the ring
+    if (!gCtx || !gCtx->dev) return;
+    if (__atomic_load_n(&reports, __ATOMIC_RELAXED) >= kMaxReports ||
+        __atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) >= kMaxReports) return;
+
+    const DeviceContext &dev = *gCtx->dev;
+    ScopedGfxOffGuard guard(dev);
+    if (!guard.ok()) {
+        AMDGPU_LOG("hang", "state (%s): not readable, GFXOFF guard %#x", why ? why : "?", guard.status());
+        return;
+    }
+    auto read = [&dev](uint32_t reg, int baseIdx) {
+        return RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, baseIdx, reg));
+    };
+    constexpr uint32_t kCount = sizeof(GFXRegsRO::kStateRegs) / sizeof(GFXRegsRO::kStateRegs[0]);
+    static_assert(kCount % 4u == 0u, "the report prints four registers per line");
+    for (uint32_t i = 0u; i < kCount; i += 4u) {
+        const GFXRegsRO::StateReg *r = &GFXRegsRO::kStateRegs[i];
+        AMDGPU_LOG("hang", "state (%s): %s=0x%08x %s=0x%08x %s=0x%08x %s=0x%08x", why ? why : "?",
+                   r[0].name, read(r[0].reg, r[0].baseIdx), r[1].name, read(r[1].reg, r[1].baseIdx),
+                   r[2].name, read(r[2].reg, r[2].baseIdx), r[3].name, read(r[3].reg, r[3].baseIdx));
+    }
+    const uint32_t dumps[] = { GFXRegsRO::CP_ME_HEADER_DUMP, GFXRegsRO::CP_PFP_HEADER_DUMP };
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        uint32_t h[GFXRegsRO::kHeaderDumpReads];
+        for (uint32_t &v : h) v = read(dumps[d], 0);
+        AMDGPU_LOG("hang", "state (%s): last %s packets %08x %08x %08x %08x %08x %08x %08x %08x", why ? why : "?",
+                   d == 0u ? "ME" : "PFP", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    }
+}
+
 void hang_announce(const char *why) {
     const uint32_t prev = __atomic_exchange_n(&gHungLatch, 1u, __ATOMIC_ACQ_REL);
     if (prev == 0u) {
@@ -369,6 +404,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
                                    ? static_cast<uint32_t>(gs->ownerPid)
                                    : 0u;
 
+    hang_log_gpu_state(why);
     if (!isDiag) {
         const uint32_t act = rdna4native::g2::stall_action_budgeted(
             multi_on(), guiltyKnown, guiltySlot, isUser, isWs,
