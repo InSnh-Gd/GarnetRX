@@ -999,50 +999,27 @@ VkResult garnet_vt_h264_resize_session(const struct garnet_video_device *device,
         return VK_SUCCESS;
     }
 
-    /* Reuse VkVideoSessionKHR when maxCodedExtent/DPB/profile fit; rebuild VkVideoSessionParametersKHR
-     * directly because vkUpdateVideoSessionParametersKHR cannot replace an existing SPS/PPS ID. */
-    VkVideoSessionParametersKHR nextParamsHandle = VK_NULL_HANDLE;
-    PFN_vkDestroyVideoSessionParametersKHR destroyParams = NULL;
-    if (needParamsRebuild) {
-        PFN_vkCreateVideoSessionParametersKHR createParams =
-            device->device && device->getDeviceProcAddr
-                ? (PFN_vkCreateVideoSessionParametersKHR)device->getDeviceProcAddr(
-                      device->device, "vkCreateVideoSessionParametersKHR")
-                : NULL;
-        destroyParams =
-            device->device && device->getDeviceProcAddr
-                ? (PFN_vkDestroyVideoSessionParametersKHR)device->getDeviceProcAddr(
-                      device->device, "vkDestroyVideoSessionParametersKHR")
-                : NULL;
-        if (!createParams || !destroyParams) {
-            free(rebound);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        const VkVideoSessionParametersCreateInfoKHR paramsInfo = {
-            .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
-            .pNext = &rebound->info,
-            .videoSession = session->handle,
-        };
-        result = createParams(device->device, &paramsInfo, NULL, &nextParamsHandle);
-        if (result != VK_SUCCESS) {
-            free(rebound);
-            return result;
-        }
-    }
+    bool sequenceChanged = parameters->spsCount != rebound->spsCount;
+    for (uint32_t i = 0; i < rebound->spsCount && !sequenceChanged; ++i)
+        sequenceChanged = !h264_sps_equal(&rebound->spsList[i],
+                                          find_sps_exact(parameters, rebound->spsList[i].seq_parameter_set_id));
 
     struct garnet_vt_dpb_image nextDpb = {0};
     if (needDpbRebuild) {
         result = garnet_vt_create_dpb(device, &nextProfile.info, nextCoded, pixelFormat, layers, false, &nextDpb);
         if (result != VK_SUCCESS) {
-            if (nextParamsHandle) destroyParams(device->device, nextParamsHandle, NULL);
             free(rebound);
             return result;
         }
     }
-
+    /* The VkVideoSessionKHR stays when the extent, reference count and profile fit. */
     if (needParamsRebuild) {
-        if (session->parameters) destroyParams(device->device, session->parameters, NULL);
-        session->parameters = nextParamsHandle;
+        result = garnet_vt_replace_session_parameters(device, session, &rebound->info);
+        if (result != VK_SUCCESS) {
+            garnet_vt_destroy_dpb(device, &nextDpb);
+            free(rebound);
+            return result;
+        }
     }
     if (needDpbRebuild) {
         garnet_vt_destroy_dpb(device, dpb);
@@ -1052,8 +1029,8 @@ VkResult garnet_vt_h264_resize_session(const struct garnet_video_device *device,
     session->fullRange = rebound->spsList[0].pSequenceParameterSetVui &&
                          rebound->spsList[0].pSequenceParameterSetVui->flags.video_full_range_flag != 0;
     garnet_vt_h264_copy_parameters(parameters, rebound);
-    if (needParamsRebuild || needDpbRebuild)
-        *h264Dpb = (struct garnet_vt_h264_dpb){0};
+    /* A new PPS alone may start at any picture; the reference pictures stay valid. */
+    if (sequenceChanged || needDpbRebuild) *h264Dpb = (struct garnet_vt_h264_dpb){0};
     *codedOut = nextCoded;
     free(rebound);
     return VK_SUCCESS;
