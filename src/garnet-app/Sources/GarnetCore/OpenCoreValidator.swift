@@ -2308,8 +2308,21 @@ public enum OpenCoreValidator {
         signerChainVerifier: ((URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
         recoverEFISignerVerifier: ((URL, URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
         commandRunner: CommandRunning = ProcessCommandRunner(),
-        env: HostEnvironment? = nil
+        env: HostEnvironment? = nil,
+        payloadIsPrivateCopy: Bool = false
     ) throws -> OpenCoreConfigureResult {
+        if let payloadURL, !payloadIsPrivateCopy {
+            return try PayloadSnapshot.with(payloadURL, env: env ?? HostEnvironment()) {
+                try configure(
+                    targetURL: targetURL, mode: mode, amfiMode: amfiMode, payloadURL: $0, powerOptions: powerOptions,
+                    sealSSV: sealSSV, installMode: installMode, keepFsSipUnlockedForInstall: keepFsSipUnlockedForInstall,
+                    espAvailableCapacityOverrideBytes: espAvailableCapacityOverrideBytes,
+                    expectedRootAnchor: expectedRootAnchor, signerChainVerifier: signerChainVerifier,
+                    recoverEFISignerVerifier: recoverEFISignerVerifier, commandRunner: commandRunner, env: env,
+                    payloadIsPrivateCopy: true
+                )
+            }
+        }
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
         let ocDir = configURL.deletingLastPathComponent()

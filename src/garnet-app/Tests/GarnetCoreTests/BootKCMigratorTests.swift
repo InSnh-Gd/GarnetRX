@@ -957,6 +957,8 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
     try Data("synthetic-recover-p7s".utf8)
         .write(to: rootPinPayload.appendingPathComponent("optional/GarnetRecover.efi.p7s"))
     let bootKCRecorder = BootKCRootPinRecorder()
+    let userKextPlist = rootPinPayload.appendingPathComponent("optional/bootkc/Garnet.kext/Contents/Info.plist")
+    let verifiedKextPlist = try Data(contentsOf: userKextPlist)
     var verifiedRecoverEFI = false
     let stagedPinned = try BootKCMigrationRunner.stageBootKC(
         configURL: rootPinConfig,
@@ -972,9 +974,15 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
         },
         recoverEFISignerVerifier: { _, _, _ in
             verifiedRecoverEFI = true
+            // Everything is verified now. The payload folder belongs to the user, who changes a kext in it.
+            try? Data("attacker".utf8).write(to: userKextPlist)
         },
         env: rootPinEnv
     )
+    let stagedKextPlist = rootPinEFIRoot.appendingPathComponent("Kexts/Garnet.kext/Contents/Info.plist")
+    check("BootKC staging ignores payload files changed after verification",
+          (try? Data(contentsOf: stagedKextPlist)) == verifiedKextPlist)
+    try verifiedKextPlist.write(to: userKextPlist)
     let verifiedNames = bootKCRecorder.names
     check("BootKCMigrationRunner validates pinned Root CA SPKI/SKID + BootKC kext & AMFIAnchor signer chain before mutating EFI/OC/Kexts/",
           rejectedMissingInj
