@@ -566,8 +566,10 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
     const bool mipmapped_array = desc.mipmap_levels > 1u && desc.array_length > 1u;
     if (!native_texture_dcc_allowed(desc) || desc.linear || fmt->is_compressed || mipmapped_array)
         surf_flags |= RADEON_SURF_DISABLE_DCC;
+    /* Scanout surfaces are IOSurfaces, which the kernel and other processes address too. Mesa leaves
+     * out the tile rotation by itself only for displayable formats; SHAREABLE does it for the rest. */
     if (desc.scanout)
-        surf_flags |= RADEON_SURF_SCANOUT;
+        surf_flags |= RADEON_SURF_SCANOUT | RADEON_SURF_SHAREABLE;
     if (desc.linear && fmt->is_compressed)
         surf_flags |= RADEON_SURF_NO_TEXTURE;
 

@@ -211,7 +211,7 @@ static int test_memory_bar_recycle_and_heap() {
             CHECK(p_shared.domain == MemDomain::Gtt && p_shared.cpu_mapped);
             CHECK(p_managed.domain == MemDomain::Gtt && p_managed.cpu_mapped);
         } else {
-            CHECK(p_shared.domain == MemDomain::Vram && p_shared.cpu_mapped);
+            CHECK(p_shared.domain == MemDomain::Gtt && p_shared.cpu_mapped); /* the CPU may read it */
             CHECK(p_managed.domain == MemDomain::Vram && p_managed.cpu_mapped);
         }
     }
@@ -254,7 +254,7 @@ static int test_memory_bar_recycle_and_heap() {
         NativeBo b1 = {};
         bool reused = false;
         CHECK(mgr.alloc_resource(48u * 1024u, kPageBytes, StorageMode::Shared,
-                                 CpuCacheMode::DefaultCache, 101u, false, b1, &reused, err));
+                                 CpuCacheMode::WriteCombined, 101u, false, b1, &reused, err));
         CHECK(!reused);
         CHECK(b1.domain == MemDomain::Vram);
         CHECK(b1.size == 64u * 1024u); /* Rounded up to 64 KiB bucket */
@@ -278,7 +278,7 @@ static int test_memory_bar_recycle_and_heap() {
         NativeBo b_same = {};
         const uint64_t z_before_same = mock.zero_calls;
         CHECK(mgr.alloc_resource(48u * 1024u, kPageBytes, StorageMode::Shared,
-                                 CpuCacheMode::DefaultCache, 101u, false, b_same, &reused, err));
+                                 CpuCacheMode::WriteCombined, 101u, false, b_same, &reused, err));
         CHECK(reused);
         CHECK(b_same.gpu_va == orig_va);
         CHECK(mock.zero_calls == z_before_same);
@@ -289,7 +289,7 @@ static int test_memory_bar_recycle_and_heap() {
         NativeBo b_other = {};
         const uint64_t z_before_cross = mock.zero_calls;
         CHECK(mgr.alloc_resource(48u * 1024u, kPageBytes, StorageMode::Shared,
-                                 CpuCacheMode::DefaultCache, 202u, false, b_other, &reused, err));
+                                 CpuCacheMode::WriteCombined, 202u, false, b_other, &reused, err));
         CHECK(reused);
         CHECK(b_other.gpu_va == orig_va);
         CHECK(b_other.zeroed);
@@ -304,7 +304,7 @@ static int test_memory_bar_recycle_and_heap() {
         mock.fail_zero = true;
         NativeBo b_fresh = {};
         CHECK(mgr.alloc_resource(48u * 1024u, kPageBytes, StorageMode::Shared,
-                                 CpuCacheMode::DefaultCache, 303u, false, b_fresh, &reused, err));
+                                 CpuCacheMode::WriteCombined, 303u, false, b_fresh, &reused, err));
         CHECK(!reused);
         CHECK(b_fresh.gpu_va != orig_va);
         mock.fail_zero = false;
@@ -356,15 +356,16 @@ static int test_memory_bar_recycle_and_heap() {
             NativeBo d{}, got{};
             std::string derr;
             const uint64_t size = 3ull * 262144ull, align = 262144ull, flags = 3ull;
-            auto make = [&] {
+            auto make = [&]() -> int {
                 CHECK(dcc_pool.acquire(1ull << 20, 4096ull, MemDomain::Vram, flags, false, 9ull, false, d, nullptr, derr));
                 d.has_gfx12_dcc = true; d.size = size; d.phys_align = align; d.vm_flags = flags;
+                return 0;
             };
-            make();
+            CHECK(make() == 0);
             dcc_pool.recycle(d);
             CHECK(!dcc_pool.reuse_dcc(size, align, flags, 9ull, got) && dcc_pool.stats().vram_cached_bytes == 0ull);
             dcc_pool.set_recycle_dcc(true);
-            make();
+            CHECK(make() == 0);
             const uint64_t va = d.gpu_va;
             dcc_pool.recycle(d);
             CHECK(dcc_pool.stats().vram_cached_bytes == size);
@@ -430,7 +431,7 @@ static int test_memory_bar_recycle_and_heap() {
             actx.pool = &pool;
             NativeBo a{}, b{}, c{};
             std::string aerr;
-            auto get = [&](NativeBo &bo) {
+            auto get = [&](NativeBo &bo) -> int {
                 bool hit = false;
                 CHECK(pool.acquire(kb64, kPageBytes, MemDomain::Vram, vram_vm, false, 1u, true, bo, &hit, aerr));
                 CHECK(bo.zeroed && bo.zero_seq == 0ull);
@@ -639,6 +640,22 @@ static int test_surface_descriptors_and_tier2_heap() {
         NativeSurfaceLayout mipArrayLayout;
         CHECK(ctx.compute_layout(mipArray, mipArrayLayout, err));
         CHECK(!mipArrayLayout.gfx12_dcc_enabled);
+
+        /* An IOSurface is shared with the kernel and other processes, which address it without a
+         * tile rotation, so no format may get one. The rotation is a counter: ask several times. */
+        for (PixelFormat fmt : {PixelFormat::R32Uint, PixelFormat::RG11B10Float, PixelFormat::BGRA8Unorm,
+                                PixelFormat::RGBA16Float, PixelFormat::BGR10_XR}) {
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                NativeTextureDesc shared = td2d;
+                shared.pixel_format = fmt;
+                shared.mipmap_levels = 1u;
+                shared.scanout = true;
+                NativeSurfaceLayout sharedLayout;
+                CHECK(ctx.compute_layout(shared, sharedLayout, err));
+                CHECK(sharedLayout.swizzle_mode == kAddr3_64KB_2D);
+                CHECK(sharedLayout.tile_swizzle == 0u);
+            }
+        }
 
         NativeSurfaceLayout lay2d;
         CHECK(ctx.compute_layout(td2d, lay2d, err));
