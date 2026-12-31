@@ -18,6 +18,7 @@ install_mode=auxkc
 efi_only=0
 vm_load_only=0
 reset_boot_args=0
+original_args=("$@")
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help) usage; exit 0;;
@@ -203,11 +204,21 @@ install_gpubundle_inplace_or_replace() {  # $1 src_bundle, $2 dst_bundle, $3 exe
     install_item "$src" "$dst"
 }
 
+# The payload folder usually belongs to the user, who could change a file between its verification
+# and its installation as root, or this script while bash still reads it. Continue from a copy that
+# only root can enter; that run removes it.
+if [ "$check" -eq 0 ] && [ "$work" != "${GARNET_INSTALL_STAGE:-}/payload" ]; then
+    mkdir -p "$R/private/tmp"
+    GARNET_INSTALL_STAGE=$(mktemp -d "$R/private/tmp/rdna4-install.XXXXXXXX")
+    export GARNET_INSTALL_STAGE
+    trap 'rm -rf "$GARNET_INSTALL_STAGE"' EXIT
+    cp -R "$work" "$GARNET_INSTALL_STAGE/payload" || fail 'Cannot copy the payload'
+    exec bash "$GARNET_INSTALL_STAGE/payload/install-native.sh" "${original_args[@]}"
+fi
 if [ "$check" -eq 1 ]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/rdna4-install-check.XXXXXXXX")
 else
-    mkdir -p "$R/private/tmp"
-    stage=$(mktemp -d "$R/private/tmp/rdna4-install.XXXXXXXX")
+    stage=$GARNET_INSTALL_STAGE
 fi
 cleanup_stage() { rm -rf "$stage"; }
 trap cleanup_stage EXIT

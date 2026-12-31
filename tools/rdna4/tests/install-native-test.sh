@@ -96,6 +96,7 @@ import hashlib
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import sys
 import tarfile
@@ -621,7 +622,7 @@ elif mode == "check-vadriver-installed":
     assert (root / "Library/GPUBundles").lstat().st_mode & 0o777 == 0o755
     trace = (base_arg / "trace").read_text()
     assert f"chown -R root:wheel {va}" in trace, trace
-    assert f"codesign --verify --deep --strict {payload / 'optional/GarnetVADriver.bundle'}" in trace, trace
+    assert re.search(r"^codesign --verify --deep --strict \S+/payload/optional/GarnetVADriver\.bundle$", trace, re.M), trace
 elif mode == "check-vadriver-uninstalled":
     va = root / "Library/GPUBundles/GarnetVADriver.bundle"
     assert not va.exists() and not va.is_symlink(), "GarnetVADriver.bundle remained after uninstall"
@@ -1016,7 +1017,7 @@ elif mode == "check-afmf-installed":
     assert_mode(json_dst, 0o644)
     assert_mode(mirror_dst, 0o644)
     trace = (base_arg / "trace").read_text()
-    assert f"codesign --verify --strict {payload / 'optional/afmf/libgarnet_afmf_layer.dylib'}" in trace, trace
+    assert re.search(r"^codesign --verify --strict \S+/payload/optional/afmf/libgarnet_afmf_layer\.dylib$", trace, re.M), trace
     assert f"chown root:wheel {lib_dst}.garnet-next." in trace, trace
     assert f"chown root:wheel {json_dst}.garnet-next." in trace, trace
     assert f"chown root:wheel {mirror_dst}.garnet-next." in trace, trace
@@ -1277,6 +1278,16 @@ case_tampered_payload() {
     expect_failure 'Payload checksum verification failed' deploy install
     check snapshot > "$base/after"
     cmp "$base/before" "$base/after"
+}
+case_payload_changed_after_verification() {
+    fresh payload-changed
+    export RDNA4_DEPLOY_STUB_TAMPER="$base/payload"
+    deploy install
+    unset RDNA4_DEPLOY_STUB_TAMPER
+    grep -Fxq attacker "$base/payload/native-bundle-check"
+    [ -f "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" ]
+    ! grep -rlFx attacker "$base/root"
+    [ -z "$(find "$base/root/private/tmp" -name 'rdna4-install.*')" ]
 }
 case_dev_metal_bundle_refused() {
     fresh dev-metal-bundle
@@ -2858,6 +2869,7 @@ run_case c-no-lilu-required case_no_lilu_required
 run_case d-missing-garnet case_missing_garnet
 run_case e-lilu-dependency-rejected case_lilu_dependency_rejected
 run_case f-tampered-payload case_tampered_payload
+run_case f2-payload-changed-after-verification case_payload_changed_after_verification
 run_case g-install-rollback case_install_rollback
 run_case h-aux-inspect-rollback case_aux_inspect_rollback
 run_case i-loaded-job-rollback case_loaded_job_rollback
@@ -2907,5 +2919,5 @@ run_case z18-post-install-shader-prewarm case_post_install_shader_prewarm
 run_case z18-esp-free-space-preflight case_esp_free_space_preflight
 run_case z19-dev-metal-bundle-refused case_dev_metal_bundle_refused
 run_case z20-vaulted-opencore-refused case_vaulted_opencore_refused
-printf 'DEPLOY_SUITE cases=54 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+printf 'DEPLOY_SUITE cases=55 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]
