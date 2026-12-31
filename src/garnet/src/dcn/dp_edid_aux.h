@@ -142,6 +142,7 @@ struct DpcdCaps {
 	uint8_t extDpcdRev;         // 0x2200
 	uint8_t extMaxLaneCountRaw; // 0x2202 raw (for stuck-high 0xFF validation)
 	uint8_t uhbrAuxRdInt;       // 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL)
+	uint8_t cableAttributes;    // 0x2217: [1:0] 1=UHBR10 2=UHBR20, [2]=UHBR13.5, 0=unknown
 	uint8_t sinkStatus;         // 0x0205 (bit 3 = INTRA_HOP_AUX_REPLY_INDICATION)
 	uint8_t mstmCtrl;           // 0x0021 (MSTM_CAP, read-only)
 	bool lttprPresent;          // 0xF0000..0xF0007 valid with repeaterCount 1..8
@@ -311,12 +312,22 @@ inline uint8_t parseLttprRepeaterCount(uint8_t raw) {
 	}
 }
 
+// UHBR rates the attached cable carries. Without a usable report every rate stays allowed.
+constexpr uint8_t cableUhbrRatesMask(uint8_t cableAttributes) {
+	if (cableAttributes == 0xffu) return 0x07u;
+	if ((cableAttributes & 0x02u) != 0u) return 0x07u;                          // UHBR20
+	if ((cableAttributes & 0x04u) != 0u) return kUhbrRateBit10 | kUhbrRateBit13_5; // UHBR13.5
+	if ((cableAttributes & 0x01u) != 0u) return kUhbrRateBit10;                 // UHBR10
+	return 0x07u;
+}
+
 // Strict fail-closed DP 2.0/2.1 UHBR capability gate.
 // Returns validated 0x2215 rate bitmask [2:0] (bit0=UHBR10, bit1=UHBR20, bit2=UHBR13.5)
 // ONLY when every sink DPCD + LTTPR invariant holds; otherwise returns 0 (fail closed to 8b/10b).
 inline uint8_t validatedUhbrRatesMask(const DpcdCaps &dpcd) {
 	if (!dpcd.valid) return 0u;
-	if (dpcd.dpcdRev < 0x14u || dpcd.dpcdRev == 0xffu) return 0u;
+	// Monitors may keep 1.2 here for old sources. The extended revision below is the real one.
+	if (dpcd.dpcdRev == 0x00u || dpcd.dpcdRev == 0xffu) return 0u;
 	if ((dpcd.codingCap & 0x02u) == 0u) return 0u; // 0x0006 bit 1 = 128b/132b
 	if (dpcd.extCapPresent == 0u) return 0u;        // 0x000E bit 7 required before trusting 0x2200..0x2215
 	if (dpcd.extDpcdRev < 0x14u || dpcd.extDpcdRev == 0xffu) return 0u;
@@ -325,7 +336,7 @@ inline uint8_t validatedUhbrRatesMask(const DpcdCaps &dpcd) {
 	if (dpcd.extMaxLaneCount != 1u && dpcd.extMaxLaneCount != 2u && dpcd.extMaxLaneCount != 4u) return 0u;
 	if (!dpcd.uhbrValid || dpcd.uhbrRates == 0x00u || dpcd.uhbrRates == 0xffu) return 0u;
 
-	uint8_t mask = dpcd.uhbrRates & 0x07u;
+	uint8_t mask = dpcd.uhbrRates & 0x07u & cableUhbrRatesMask(dpcd.cableAttributes);
 	if (mask == 0u) return 0u;
 
 	if (dpcd.lttprPresent) {
@@ -1279,7 +1290,7 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 		if (readDpcdBytes(s, 0x2210u, &feat, 1u)) {
 			out->dprxFeature = feat;
 		}
-		// Only read 0x2215/0x2216 when extended receiver capabilities (0x000E[7]) are present.
+		// Only read 0x2215..0x2217 when extended receiver capabilities (0x000E[7]) are present.
 		uint8_t uhbr = 0u;
 		if (readDpcdBytes(s, 0x2215u, &uhbr, 1u)) {
 			out->uhbrValid = true;
@@ -1288,6 +1299,10 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 		uint8_t uhbrRdInt = 0u;
 		if (readDpcdBytes(s, 0x2216u, &uhbrRdInt, 1u)) {
 			out->uhbrAuxRdInt = uhbrRdInt;
+		}
+		uint8_t cable = 0u;
+		if (readDpcdBytes(s, 0x2217u, &cable, 1u)) {
+			out->cableAttributes = cable;
 		}
 	}
 	if (effectiveRev >= 0x13u) {

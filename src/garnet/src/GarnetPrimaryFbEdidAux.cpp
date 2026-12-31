@@ -334,12 +334,14 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     if (out) *out = live;
     const uint8_t validatedUhbr = fDpcdCaps.valid ? rdna4aux::validatedUhbrRatesMask(fDpcdCaps) : 0u;
     RDNA4LOG("primary-fb: detected live output OTG%u DIG%u link=%u %s hpd=%u aux=%u(valid=%u) ddc=%u bpc=%u "
-             "dpcd(max=%#x ext=%#x uhbr=%#x dsc=%u) dscOn=%u uhbrActive=%u",
+             "dpcd(rev=%#x/%#x max=%#x ext=%#x uhbr=%#x/%#x cable=%#x dsc=%u) dscOn=%u uhbrActive=%u",
              live.otg, live.dig, live.link, live.isDp ? (live.isHpo ? "DP-HPO" : "DP") : "HDMI/TMDS",
              live.hpd, live.aux, live.auxValid ? 1u : 0u, fDdcLine, static_cast<unsigned>(fLinkBpc),
+             static_cast<unsigned>(fDpcdCaps.dpcdRev), static_cast<unsigned>(fDpcdCaps.extDpcdRev),
              static_cast<unsigned>(fDpcdCaps.maxLinkRate),
              static_cast<unsigned>(fDpcdCaps.extMaxLinkRate),
-             static_cast<unsigned>(validatedUhbr),
+             static_cast<unsigned>(validatedUhbr), static_cast<unsigned>(fDpcdCaps.uhbrRates),
+             static_cast<unsigned>(fDpcdCaps.cableAttributes),
              fDpcdCaps.dscSupported ? 1u : 0u,
              fDscOn ? 1u : 0u, live.isHpo ? 1u : 0u);
     return true;

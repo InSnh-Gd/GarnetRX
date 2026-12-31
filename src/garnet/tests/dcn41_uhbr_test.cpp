@@ -801,6 +801,43 @@ void testFailClosedUhbrGatingAndZeroNonUhbrWrites() {
 		       "Gate 6b: LTTPR repeater intersects sink UHBR rates down to UHBR10");
 	}
 
+	// Case 6c: a DP 2.1 monitor that keeps 1.2 in the base block and lists 1.4 in the extended block.
+	{
+		DpcdCaps d = makeUhbrDpcd(0x05u, true, 0x03u);
+		d.dpcdRev = 0x12u;
+		expect(validatedUhbrRatesMask(d) == 0x05u,
+		       "Gate 6c: the extended DPCD revision decides when the extended block is present");
+		d.extDpcdRev = 0x12u;
+		expect(validatedUhbrRatesMask(d) == 0u, "Gate 6c: an extended revision below 1.4 disables UHBR");
+		d.extDpcdRev = 0x14u;
+		d.dpcdRev = 0x00u;
+		expect(validatedUhbrRatesMask(d) == 0u, "Gate 6c: an empty base revision disables UHBR");
+		d.dpcdRev = 0xffu;
+		expect(validatedUhbrRatesMask(d) == 0u, "Gate 6c: a stuck-high base revision disables UHBR");
+	}
+
+	// Case 6d: 0x2217 reports the cable. Rates above the cable are not tried; 0 or 0xff says nothing.
+	{
+		DpcdCaps d = makeUhbrDpcd(0x07u, true, 0x03u);
+		struct { uint8_t cable; uint8_t mask; } const cases[] = {
+			{0x00u, 0x07u}, {0xffu, 0x07u}, {0x08u, 0x07u},
+			{0x01u, 0x01u}, {0x05u, 0x05u}, {0x04u, 0x05u}, {0x02u, 0x07u}, {0x06u, 0x07u},
+		};
+		for (const auto &c : cases) {
+			d.cableAttributes = c.cable;
+			expect(validatedUhbrRatesMask(d) == c.mask, "Gate 6d: the cable rating limits the UHBR rates");
+		}
+		d.uhbrRates = 0x05u;
+		d.cableAttributes = 0x01u;
+		const auto p = rdna4modeset::planMode(t4k160, d, 1900000u, 1800000u, true, true, 10u, 10u);
+		expect(p.useUhbr && p.useDsc && p.bpc == 10u && p.targetLinkRate == kDpLinkRateUhbr10,
+		       "Gate 6d: 4K160 10 bpc on a UHBR10 cable uses UHBR10 with DSC, not UHBR13.5");
+		d.cableAttributes = 0x00u;
+		const auto q = rdna4modeset::planMode(t4k160, d, 1900000u, 1800000u, true, true, 10u, 10u);
+		expect(q.useUhbr && !q.useDsc && q.bpc == 10u && q.targetLinkRate == kDpLinkRateUhbr13_5,
+		       "Gate 6d: with an unknown cable the same mode uses UHBR13.5 without DSC");
+	}
+
 	// Case 7: garnet-uhbr=0 kill-switch -> UHBR disabled; default absent -> ON!
 	{
 		expect(rdna4uhbr::boot_arg_enabled(false, 0u), "Gate 7: absent garnet-uhbr defaults ON");
