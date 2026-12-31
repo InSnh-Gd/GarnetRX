@@ -309,6 +309,7 @@ WindowServer starts a frame only after the previous flip has latched. On a 5K di
 ### Rejected
 - **Recycling compressed memory in applications**: it comes back with its old contents, and only the compositor is known to clear or draw every new layer first.
 - **Skipping more IOSurface seed checks**: read-only surfaces are already checked once per pass and once per group of passes. The remaining checks are first uses and writes, which must stay, and cost less than 2 % of the main thread.
+- **Limit of the restore animation at 5K 160 Hz (measured 2026-12-31)**: a frame needs about 9.8 ms from the vertical blank to the flip, so it always takes two refresh periods (84 fps). The render thread of WindowServer is busy all that time; the GPU finishes 0.4 ms after the last submission. About 56 % of the CPU time is Core Animation itself and 40 % the driver. Without any driver cost a frame would still take about 5.9 of the 6.25 ms, so smaller savings in the driver do not change the frame rate. Only work moved off the render thread could.
 - **Merging more passes (tried, not kept)**: a restore frame at 5K has about 415 passes and 660 draws. Joining passes that rewrite one surface texture or contain a barrier, with a limit of 64 instead of 16 subpasses, cut the submissions per frame from 55 to 21 and showed no pixel differences, but no gain in frame rate: the GPU is busy for about 5 of the 12.5 ms and starts later with larger groups.
 - **Claiming an Apple GPU family in applications**: it would select shaders and storage modes that this GPU does not have.
 
