@@ -1087,10 +1087,17 @@ void hung_latched() {
     IOLockLock(gLinkLock);
     IOService *acc = gAccel;
     if (acc) acc->retain();
+    GarnetDriver *owner = gOwner;
+    if (owner) owner->retain();
     IOLockUnlock(gLinkLock);
     if (acc) {
         acc->setProperty("Garnet,Ready", static_cast<uint64_t>(garnetmetal::kReadyNo), 32);
         acc->release();
+    }
+    if (owner) {
+        // The recovery service saves the driver log when it sees this.
+        owner->setProperty("Garnet,Hung", true);
+        owner->release();
     }
 }
 
