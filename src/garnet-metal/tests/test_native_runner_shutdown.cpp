@@ -1124,6 +1124,37 @@ int main() {
               "Service class: WindowServer uses GarnetDriver");
         check(std::strcmp(gm::native::native_darwin_service_class(false), "GarnetAccelerator") == 0,
               "Service class: non-WS uses GarnetAccelerator");
+        {
+            std::vector<std::pair<std::string, std::string>> env_writes;
+            auto capture = [](void *ctx, const char *k, const char *v) {
+                static_cast<std::vector<std::pair<std::string, std::string>> *>(ctx)
+                    ->emplace_back(k, v);
+            };
+            check(gm::native::apply_native_triage_bootargs(nullptr, capture, &env_writes) == 0u,
+                  "Triage bootargs: null input no-op");
+            check(gm::native::apply_native_triage_bootargs(
+                      "-v xgarnet-metal-binning=0 garnet-metal-binning=01 garnet-metal-binning=0 "
+                      "garnet-metal-binning=1 garnet-metal-dcc=0 garnet-metal-sync-submit=1 "
+                      "garnet-metal-vram-cache=0 garnet-metal-coalesce=0",
+                      capture, &env_writes) == 4u,
+                  "Triage bootargs: exact match + last-token-wins");
+            check(env_writes.size() == 4u &&
+                      env_writes[0] == std::make_pair(std::string("GARNET_NATIVE_NO_DCC"), std::string("1")) &&
+                      env_writes[1] == std::make_pair(std::string("GARNET_NATIVE_SYNC_SUBMIT"), std::string("1")) &&
+                      env_writes[2] == std::make_pair(std::string("GARNET_NO_IOACCEL_VRAM_CACHE"), std::string("1")) &&
+                      env_writes[3] == std::make_pair(std::string("GARNET_NO_RENDER_COALESCE"), std::string("1")),
+                  "Triage bootargs: expected env key/value mapping");
+            env_writes.clear();
+            check(gm::native::apply_native_triage_bootargs(
+                      "garnet-metal-binning=0 garnet-metal-hiz=0 "
+                      "garnet-metal-async-commit=0 garnet-metal-async-render=0",
+                      capture, &env_writes) == 4u &&
+                      env_writes[0] == std::make_pair(std::string("GARNET_NATIVE_HW_BINNING"), std::string("0")) &&
+                      env_writes[1] == std::make_pair(std::string("GARNET_NATIVE_HIZ"), std::string("0")) &&
+                      env_writes[2] == std::make_pair(std::string("GARNET_NATIVE_ASYNC_COMMIT"), std::string("0")) &&
+                      env_writes[3] == std::make_pair(std::string("GARNET_NATIVE_ASYNC_RENDER"), std::string("0")),
+                  "Triage bootargs: binning/hiz/async switches map cleanly");
+        }
         g_fault.reset_scenario();
         g_fault.last_service_class.clear();
         g_fault.service_class_before_dev_init.clear();

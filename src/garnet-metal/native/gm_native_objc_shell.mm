@@ -72,6 +72,9 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace {
 
@@ -259,6 +262,29 @@ static int gm_native_darwin_sandbox_check(void *ctx, const char *op, const char 
     return sandbox_check(getpid(), op, SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT);
 }
 
+static std::once_flag g_native_bootargs_once;
+
+static void gm_native_apply_process_triage_bootargs() {
+    std::call_once(g_native_bootargs_once, [] {
+        /* Skip kern.bootargs in sandboxed processes to avoid sysctl-read Seatbelt violations. */
+        if (!gm::native::native_process_is_window_server() &&
+            sandbox_check(getpid(), nullptr, SANDBOX_FILTER_NONE) != 0) {
+            return;
+        }
+        char buf[2048] = {};
+        size_t len = sizeof(buf) - 1u;
+        if (sysctlbyname("kern.bootargs", buf, &len, nullptr, 0) != 0) {
+            return;
+        }
+        buf[len < sizeof(buf) ? len : (sizeof(buf) - 1u)] = '\0';
+        gm::native::apply_native_triage_bootargs(
+            buf,
+            [](void *, const char *key, const char *value) {
+                (void)setenv(key, value, 0);
+            },
+            nullptr);
+    });
+}
 #endif
 
 static gm_seatbelt_latch_t g_native_seatbelt_latch = {};
@@ -387,6 +413,9 @@ static const CapabilityEnv &capability_env() {
         if (error) *error = make_native_error(GMNativeMetalErrorInitFailed, @"the kernel driver is too old");
         return nil;
     }
+#ifdef __APPLE__
+    gm_native_apply_process_triage_bootargs();
+#endif
     if (!gm_native_admission_allowed()) {
         if (error) *error = make_native_error(GMNativeMetalErrorInitFailed,
                                                @"device admission denied");

@@ -66,6 +66,64 @@ inline bool native_process_is_window_server() {
 inline constexpr const char *native_darwin_service_class(bool is_window_server) {
     return is_window_server ? "GarnetDriver" : "GarnetAccelerator";
 }
+
+/* Map allowlisted kern.bootargs triage switches onto existing GARNET_* env vars
+ * without overwriting explicit process env vars (last matching token wins). */
+using NativeTriageSetEnvFn = void (*)(void *ctx, const char *key, const char *value);
+
+inline uint32_t apply_native_triage_bootargs(const char *bootargs,
+                                             NativeTriageSetEnvFn setenv_fn,
+                                             void *ctx) {
+    if (!bootargs || !bootargs[0] || !setenv_fn) return 0u;
+    struct Rule {
+        const char *arg_key;
+        const char *trigger_val;
+        const char *env_key;
+        const char *env_val;
+    };
+    static constexpr Rule kRules[] = {
+        { "garnet-metal-binning",      "0", "GARNET_NATIVE_HW_BINNING",    "0" },
+        { "garnet-metal-dcc",          "0", "GARNET_NATIVE_NO_DCC",        "1" },
+        { "garnet-metal-hiz",          "0", "GARNET_NATIVE_HIZ",           "0" },
+        { "garnet-metal-async-commit", "0", "GARNET_NATIVE_ASYNC_COMMIT",  "0" },
+        { "garnet-metal-async-render", "0", "GARNET_NATIVE_ASYNC_RENDER",  "0" },
+        { "garnet-metal-sync-submit",  "1", "GARNET_NATIVE_SYNC_SUBMIT",   "1" },
+        { "garnet-metal-vram-cache",   "0", "GARNET_NO_IOACCEL_VRAM_CACHE","1" },
+        { "garnet-metal-coalesce",     "0", "GARNET_NO_RENDER_COALESCE",   "1" },
+    };
+    constexpr size_t kRuleCount = sizeof(kRules) / sizeof(kRules[0]);
+    bool active[kRuleCount] = {};
+
+    const char *p = bootargs;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (*p == '\0') break;
+        const char *tok = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+        const size_t tok_len = static_cast<size_t>(p - tok);
+        const char *eq = static_cast<const char *>(std::memchr(tok, '=', tok_len));
+        if (!eq) continue;
+        const size_t key_len = static_cast<size_t>(eq - tok);
+        const char *val = eq + 1;
+        const size_t val_len = tok_len - key_len - 1u;
+        for (size_t i = 0u; i < kRuleCount; ++i) {
+            if (std::strlen(kRules[i].arg_key) == key_len &&
+                std::memcmp(tok, kRules[i].arg_key, key_len) == 0) {
+                active[i] = (std::strlen(kRules[i].trigger_val) == val_len &&
+                             std::memcmp(val, kRules[i].trigger_val, val_len) == 0);
+            }
+        }
+    }
+
+    uint32_t applied = 0u;
+    for (size_t i = 0u; i < kRuleCount; ++i) {
+        if (active[i]) {
+            setenv_fn(ctx, kRules[i].env_key, kRules[i].env_val);
+            ++applied;
+        }
+    }
+    return applied;
+}
 inline constexpr uint32_t kFullBarThresholdPercent  = 90u;
 
 /* Mirrors AMDGPU_VM_PAGE_* / MTYPE bits without requiring DRM headers in callers. */
