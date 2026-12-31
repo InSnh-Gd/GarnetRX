@@ -427,12 +427,6 @@ inline constexpr uint32_t mes_remove_after_reset_flags(bool resetAcked, uint32_t
                 : 0u);
 }
 
-inline constexpr uint32_t mes_remove_umq_after_reset_flags(bool resetAcked, uint32_t schedVersion) {
-    return (resetAcked && (schedVersion & kMES_VERSION_MASK) >= kMES_RemoveAfterResetMinVersion)
-               ? kRemoveQueueFlag_remove_after_reset
-               : 0u;
-}
-
 struct MESInstance {
     bool     inited;
     bool     enabled;

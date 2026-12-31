@@ -1211,7 +1211,6 @@ struct FakeUmqHw {
     kern_return_t nextRemoveRc { kIOReturnSuccess };
     kern_return_t nextGfxOffRc { kIOReturnSuccess };
     uint32_t failRemoveAfter   { 0xFFFFFFFFu };
-    bool refuseFlaggedRemove   { false };
     void (*onAddHook)(void *)  { nullptr };
     void *onAddHookCtx         { nullptr };
     std::vector<MESAddQueueInput>  adds;
@@ -1257,7 +1256,8 @@ struct FakeUmqHw {
             if (self->failRemoveAfter == 0u) return kIOReturnTimeout;
             self->failRemoveAfter--;
         }
-        if (self->refuseFlaggedRemove && flags != 0u) return kIOReturnError;
+        // No user queue is a legacy queue or on the firmware's hung list, so it refuses every flag.
+        if (flags != 0u) return kIOReturnError;
         return self->nextRemoveRc;
     }
     static kern_return_t gfxOffCtrl(void *ctx, bool allow) {
@@ -2003,21 +2003,17 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               !mgr.findSessionByPasid(0u, &foundSlot, &foundTok, &evicted),
               "findSessionByPasid resolves active UMQ owner and rejects PASID 0");
 
-        check(mes_remove_umq_after_reset_flags(true, kMES_RemoveAfterResetMinVersion) == kRemoveQueueFlag_remove_after_reset &&
-              mes_remove_umq_after_reset_flags(true, kMES_RemoveAfterResetMinVersion - 1u) == 0u &&
-              mes_remove_umq_after_reset_flags(false, kMES_RemoveAfterResetMinVersion) == 0u,
-              "mes_remove_umq_after_reset_flags gates remove_after_reset on firmware version without unmap_legacy_queue");
-
         // Clean async fault eviction with resetBeforeRemove=true: calls MES_RESET_QUEUE first,
-        // then MES_REMOVE_QUEUE with kRemoveQueueFlag_remove_after_reset on supported firmware.
+        // then an ordinary MES_REMOVE_QUEUE on any firmware. remove_after_reset is only for a queue on the
+        // firmware's own hung list; for any other the firmware refuses it and then faults at address 0.
         mes.sched_version = kMES_RemoveAfterResetMinVersion;
         const uint32_t resetsBefore = hw.resetCalls;
         check(mgr.releaseSession(dev, gmc, mes, 0x9005ull, /*forceLeak=*/false,
                                  /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true) == true &&
               !mgr.sessionHasLeakedQueue(0x9005ull) &&
               hw.resetCalls == resetsBefore + 1u &&
-              !hw.removes.empty() && hw.removes.back().flags == kRemoveQueueFlag_remove_after_reset,
-              "clean async fault eviction resets UMQ before remove_after_reset and leaves no leak record");
+              !hw.removes.empty() && hw.removes.back().flags == 0u,
+              "clean async fault eviction resets UMQ before an ordinary remove and leaves no leak record");
         mes.sched_version = 0u;
         check(mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
               foundSlot == 5u && evicted,
@@ -2084,7 +2080,7 @@ static void test_mes_umq_exclusive_doorbell_pages() {
         hw.nextResetRc = kIOReturnSuccess;
 
         // Drain-timeout fallback on normal releaseSession (resetBeforeRemove=false):
-        // stuck ring (rptr=0, wptr=64) triggers MES_RESET_QUEUE + MES_REMOVE_QUEUE(remove_after_reset)
+        // stuck ring (rptr=0, wptr=64) triggers MES_RESET_QUEUE + MES_REMOVE_QUEUE
         // and recovers cleanly without leaking the slot.
         uint32_t stuckRptr = 0u;
         uint64_t stuckWptr = 64ull;
@@ -2099,20 +2095,20 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               mgr.releaseSession(dev, gmc, mes, 0x9008ull, /*forceLeak=*/false,
                                  /*preserveLeakRecord=*/false, /*resetBeforeRemove=*/false) == true &&
               hw.resetCalls == resetsBeforeStuck + 1u &&
-              !hw.removes.empty() && hw.removes.back().flags == kRemoveQueueFlag_remove_after_reset &&
+              !hw.removes.empty() && hw.removes.back().flags == 0u &&
               !mgr.sessionHasLeakedQueue(0x9008ull),
-              "undrained UMQ falls back to MES_RESET_QUEUE + remove_after_reset and recovers cleanly");
+              "undrained UMQ falls back to MES_RESET_QUEUE + MES_REMOVE_QUEUE and recovers cleanly");
 
-        // The firmware refuses to reset, or to drop after a reset, a queue that is not hung. An ordinary
-        // remove must follow; a queue that is refused there too stays leaked, as does one after a timeout.
-        struct { kern_return_t reset; bool refuseFlagged; kern_return_t remove; bool clean; uint32_t removes; }
+        // One ordinary remove follows a reset, also a refused one: the firmware refuses to reset a queue
+        // that is not hung. A queue refused there too stays leaked, as does one after a timeout.
+        struct { kern_return_t reset; kern_return_t remove; bool clean; uint32_t removes; }
         const refusals[] = {
-            { kIOReturnError,   false, kIOReturnSuccess, true,  1u },
-            { kIOReturnSuccess, true,  kIOReturnSuccess, true,  2u },
-            { kIOReturnSuccess, true,  kIOReturnError,   false, 2u },
-            { kIOReturnError,   false, kIOReturnTimeout, false, 1u },
-            { kIOReturnSuccess, false, kIOReturnTimeout, false, 1u },
-            { kIOReturnTimeout, false, kIOReturnSuccess, false, 0u },
+            { kIOReturnError,   kIOReturnSuccess, true,  1u },
+            { kIOReturnSuccess, kIOReturnSuccess, true,  1u },
+            { kIOReturnSuccess, kIOReturnError,   false, 1u },
+            { kIOReturnError,   kIOReturnTimeout, false, 1u },
+            { kIOReturnSuccess, kIOReturnTimeout, false, 1u },
+            { kIOReturnTimeout, kIOReturnSuccess, false, 0u },
         };
         for (const bool faulted : { false, true }) {
             uint32_t slot = faulted ? 30u : 20u;
@@ -2121,18 +2117,16 @@ static void test_mes_umq_exclusive_doorbell_pages() {
                 check(mgr.createQueue(dev, gmc, mes, slot, tok, garnet_umq_session_pasid(slot, 1u),
                                       0x1000000000ull + slot * 0x10000000ull, in0a, stuckCtrl, &stuckOut) ==
                           kIOReturnSuccess, "queue for refused-teardown case creates cleanly");
-                hw.nextResetRc         = r.reset;
-                hw.refuseFlaggedRemove = r.refuseFlagged;
-                hw.nextRemoveRc        = r.remove;
+                hw.nextResetRc  = r.reset;
+                hw.nextRemoveRc = r.remove;
                 const uint32_t removesBefore = hw.removeCalls;
                 const bool clean = mgr.releaseSession(dev, gmc, mes, tok, /*forceLeak=*/false,
                                                       /*preserveLeakRecord=*/true, faulted);
                 check(clean == r.clean && mgr.sessionHasLeakedQueue(tok) == !r.clean &&
                           hw.removeCalls == removesBefore + r.removes &&
                           (!r.clean || hw.removes.back().flags == 0u),
-                      "refused reset or flagged remove ends in an ordinary remove, a timeout does not");
+                      "one ordinary remove follows a reset or its refusal, none follows a timeout");
                 hw.nextResetRc = hw.nextRemoveRc = kIOReturnSuccess;
-                hw.refuseFlaggedRemove = false;
                 if (!r.clean) (void)mgr.releaseSession(dev, gmc, mes, tok);
                 ++slot;
             }

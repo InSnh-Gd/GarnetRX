@@ -35,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `garnetctl verify --video` now encodes and decodes a short H.264 and HEVC clip on the GPU and compares the pictures. Before, it always skipped this check because the test program was not part of any release.
 - `garnetctl verify` no longer reports the Metal self-check as passed when macOS runs it on another GPU. `mtlprobe-direct` now honours `GARNET_METAL_BUNDLE`; before, it always checked the installed driver.
 - When the GPU firmware refuses to reset the direct queue of a program that quit or hit a page fault, the driver now removes that queue normally instead of giving it up. After a page fault, giving up stopped all GPU work until reboot.
+- A GPU page fault in one program should no longer restart the Mac. The driver removed the program's queue with a request meant for a different kind of queue; the GPU firmware refused it and then failed itself. Not yet confirmed on hardware.
 
 ## [0.4.0-alpha] - 2026-12-30
 
