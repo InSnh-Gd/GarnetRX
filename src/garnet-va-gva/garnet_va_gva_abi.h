@@ -125,8 +125,18 @@ enum garnet_avd_chain_func {
 
 #define GARNET_AVD_H264_ENC_POOL_TYPE_OFF     0x000u
 #define GARNET_AVD_H264_ENC_POOL_INDEX_OFF    0x004u
-#define GARNET_AVD_H264_ENC_OUT_BYTES_OFF     0x010u
+/* The output buffer is a ring. +0x08 holds its size; the driver returns where the frame starts and ends. */
+#define GARNET_AVD_H264_ENC_RING_START_OFF    0x00cu
+#define GARNET_AVD_H264_ENC_RING_END_OFF      0x010u
 #define GARNET_AVD_H264_ENC_IN_SURFACE_OFF    0x020u
+#define GARNET_AVD_H264_ENC_SEQUENCE_PTR_OFF  0x2f0u
+#define GARNET_AVD_H264_ENC_SEQ_PROFILE_OFF   0x004u
+#define GARNET_AVD_H264_ENC_NAL_PTR_OFF       0x310u
+#define GARNET_AVD_H264_ENC_NAL_TYPE_OFF      0x00cu
+#define GARNET_AVD_H264_ENC_RATE_PTR_OFF      0x328u
+#define GARNET_AVD_H264_ENC_RATE_QP_OFF       0x010u
+#define GARNET_AVD_H264_NAL_IDR               5u
+#define GARNET_AVD_H264_MAX_QP                51u
 #define GARNET_AVD_H264_ENC_FEEDBACK_PTR_OFF  0x330u
 #define GARNET_AVD_H264_ENC_FEEDBACK_BITS_OFF 0x06cu
 

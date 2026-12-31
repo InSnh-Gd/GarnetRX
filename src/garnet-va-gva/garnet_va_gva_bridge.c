@@ -588,6 +588,14 @@ static struct garnet_avd_pool_slot *resolve_pool_for_context_locked(
     return NULL;
 }
 
+/* Reads a word of a record that codecParams points to. A NULL record leaves *out at 0. */
+static bool read_param_record_u32(const void *cp, size_t ptrOff, size_t fieldOff, uint32_t *out) {
+    const void *record = NULL;
+    *out = 0u;
+    if (!garnet_avd_safe_read_at(cp, ptrOff, &record, sizeof(record))) return false;
+    return !record || garnet_avd_safe_read_at(record, fieldOff, out, sizeof(*out));
+}
+
 static int32_t parse_command_params_locked(struct garnet_avd_data_path *dp,
                                            struct garnet_avd_media_ctx *ctx,
                                            enum garnet_avd_route route,
@@ -876,14 +884,21 @@ static int32_t parse_command_params_locked(struct garnet_avd_data_path *dp,
             !garnet_avd_safe_read_at(cp, fbPtrOff, &feedbackPtr, sizeof(feedbackPtr))) {
             return GARNET_AVD_ERR_BAD_PARAM;
         }
-        uint32_t *outBytesDst = NULL;
+        uint32_t *ringDst = NULL;
+        uint32_t nalType = 0u, qp = 0u, profileIdc = 0u;
         if (!isHevc) {
-            uint32_t probeBytes = 0u;
-            if (!garnet_avd_safe_read_at(cp, GARNET_AVD_H264_ENC_OUT_BYTES_OFF,
-                                         &probeBytes, sizeof(probeBytes))) {
+            /* AppleGVA picks the keyframes, the profile and, from its own rate control, the QP of every frame. */
+            if (!read_param_record_u32(cp, GARNET_AVD_H264_ENC_NAL_PTR_OFF, GARNET_AVD_H264_ENC_NAL_TYPE_OFF, &nalType) ||
+                !read_param_record_u32(cp, GARNET_AVD_H264_ENC_RATE_PTR_OFF, GARNET_AVD_H264_ENC_RATE_QP_OFF, &qp) ||
+                !read_param_record_u32(cp, GARNET_AVD_H264_ENC_SEQUENCE_PTR_OFF, GARNET_AVD_H264_ENC_SEQ_PROFILE_OFF,
+                                       &profileIdc)) {
                 return GARNET_AVD_ERR_BAD_PARAM;
             }
-            outBytesDst = (uint32_t *)((uint8_t *)(uintptr_t)cp + GARNET_AVD_H264_ENC_OUT_BYTES_OFF);
+            uint32_t probeRing[2] = {0u, 0u};
+            if (!garnet_avd_safe_read_at(cp, GARNET_AVD_H264_ENC_RING_START_OFF, probeRing, sizeof(probeRing))) {
+                return GARNET_AVD_ERR_BAD_PARAM;
+            }
+            ringDst = (uint32_t *)((uint8_t *)(uintptr_t)cp + GARNET_AVD_H264_ENC_RING_START_OFF);
         }
         uint32_t *fbBitsDst = NULL;
         if (feedbackPtr) {
@@ -908,7 +923,10 @@ static int32_t parse_command_params_locked(struct garnet_avd_data_path *dp,
             out->inputSurfaceRef = inSurfRef;
             out->encodeOutData = (uint8_t *)pool->buffers[poolIdx];
             out->encodeOutCapacity = pool->bufferSize;
-            out->encodeOutBytesDst = outBytesDst;
+            out->forceKeyframe = nalType == GARNET_AVD_H264_NAL_IDR;
+            out->encodeQp = qp <= GARNET_AVD_H264_MAX_QP ? qp : 0u;
+            out->encodeProfileIdc = profileIdc;
+            out->encodeRingDst = ringDst;
             out->encodeFeedbackBitsDst = fbBitsDst;
         }
         return GARNET_AVD_OK;

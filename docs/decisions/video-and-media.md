@@ -114,7 +114,20 @@
 
 ---
 
+## 8. Encoding Before Metal Is Loaded (`0.4.0-alpha`)
+
+- **Status**: Accepted (H.264 verified live on RX 9060 XT; HEVC limit measured)
+- **Date**: 2026-12-31
+- **Context**: `libgarnetvt.dylib` registers its encoders when the Metal driver loads. In a program without Metal that happens only after VideoToolbox has chosen the encoder of the first session, so that session uses Apple's own plug-ins. Programs that already use Metal, and later sessions, get the Garnet encoders.
+- **H.264**: Apple's plug-in reaches the GPU through `GarnetVADriver.bundle`. The bridge now follows its ring buffer, keyframes, QP and profile. 1920x1080 encodes at 34 fps with 56 dB PSNR. The Garnet encoder is several times faster: AppleGVA reads statistics with the CPU for every macroblock, and the time matches a buffer in VRAM (see [memory-and-uma.md](memory-and-uma.md)).
+- **HEVC**: `AppleGVAHEVCEncoder.bundle` looks for eleven fixed Apple accelerator names and then loads `AMDRadeonVADriver2.bundle`. It cannot drive this GPU. By default the first session falls back to Apple's software encoder and works; only a first session that requires hardware fails, with -12903.
+- **Decision**: Keep publishing `IOGVAHEVCEncode`. The default case works, and a session that requires hardware has no other encoder at that moment.
+- **Rejected**: Declaring the Garnet encoders in a plug-in under `/Library/Video/Plug-Ins`. VideoToolbox did not find a test plug-in there.
+
+---
+
 ## Change Log
+- `2026-12-31`: Recorded how the first encode session of a program without Metal works.
 - `2026-12-30`: Corrected the JPEG 5.0 kernel sequence and bitstream alignment, and added a live decode test.
 - `2026-12-29`: Moved the shared RADV dylib to `GarnetVulkan.bundle` so sandboxed video processes can read it.
 - `2026-12-17`: Added verified macOS 26 `AppleGVA.framework` HEVC SPS/PPS `scaling_list_data` (`+0x1158`/`+0x0100`, `0x18dc` B) and `Main Still Picture` (`profile_idc = 3`) synthesis/decode support for HEIC thumbnails.

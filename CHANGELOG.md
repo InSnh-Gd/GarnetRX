@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Added Metal textures over a buffer in the extended-range 10-bit formats (`bgr10_xr`, `bgra10_xr`).
 - Security: Garnet.app, `garnetctl` and `install-native.sh` now verify and install a private copy of the payload. Before, a program of the same user could replace a file between the verification and the copy, and that file was installed as root.
 - Fixed image recognition in macOS (Vision, photo analysis), which failed with "espresso error: -1". The driver refused buffers and textures whose memory a program had offered for reuse (`makeAliasable`), although Metal keeps them usable.
+- Fixed H.264 encoding in command-line tools and background services that do not use Metal. Their first video had one good frame followed by empty ones and could not be played. Key frame interval, bit rate and profile are now respected there too.
 - Fixed garbled contents when a program used a shared surface as `r32`, `rg16`, `rg11b10` or `rgb9e5` texture.
 - The driver log of a boot whose desktop crashes is now saved to `/Library/Logs/Garnet/driver-failed-boot.log` before the recovery restart, and the diagnostics export includes it. Error messages of the Metal driver are readable in the system log.
 - Fixed wrong colors followed by a sudden restart when a program ran a single compute task of more than about two seconds. The driver took the waiting desktop for a GPU hang and stopped all GPU work. The desktop can still pause while such a task runs.
