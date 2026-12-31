@@ -20,6 +20,37 @@ constexpr int kGFXRegBaseIdx_GRBM_STATUS = 0;
 
 namespace GFXRegsRO {
     constexpr uint32_t GRBM_STATUS = 0x0DA4u;
+
+    struct StateReg {
+        const char *name;
+        uint32_t    reg;
+        int         baseIdx;
+    };
+
+    // What the graphics engine is doing (gc_12_0_0_offset.h). Reading has no side effect.
+    constexpr StateReg kStateRegs[] = {
+        { "GRBM_STATUS",          0x0DA4u, 0 }, { "GRBM_STATUS2",         0x0DA2u, 0 },
+        { "GRBM_STATUS3",         0x0DA7u, 0 }, { "GRBM_STATUS_SE0",      0x0DA5u, 0 },
+        { "GRBM_STATUS_SE1",      0x0DA6u, 0 }, { "GRBM_STATUS_SE2",      0x0DAEu, 0 },
+        { "GRBM_STATUS_SE3",      0x0DAFu, 0 }, { "CP_STAT",              0x0F40u, 0 },
+        { "CP_STALLED_STAT1",     0x0F3Du, 0 }, { "CP_STALLED_STAT2",     0x0F3Eu, 0 },
+        { "CP_STALLED_STAT3",     0x0F3Cu, 0 }, { "CP_BUSY_STAT",         0x0F3Fu, 0 },
+        { "CP_CPC_STATUS",        0x0E24u, 0 }, { "CP_CPC_BUSY_STAT",     0x0E25u, 0 },
+        { "CP_CPC_STALLED_STAT1", 0x0E26u, 0 }, { "CP_CPF_STATUS",        0x0E27u, 0 },
+        { "CP_CPF_BUSY_STAT",     0x0E28u, 0 }, { "CP_CPF_STALLED_STAT1", 0x0E29u, 0 },
+        { "CP_GFX_ERROR",         0x1DDBu, 0 }, { "CP_RB0_RPTR",          0x0F60u, 0 },
+        { "CP_IB1_BASE_LO",       0x20CCu, 1 }, { "CP_IB1_BASE_HI",       0x20CDu, 1 },
+        { "CP_IB1_BUFSZ",         0x20CEu, 1 }, { "CP_IB1_CMD_BUFSZ",     0x20C0u, 1 },
+        { "CP_IB2_BASE_LO",       0x20CFu, 1 }, { "CP_IB2_BASE_HI",       0x20D0u, 1 },
+        { "CP_IB2_BUFSZ",         0x20D1u, 1 }, { "CP_IB2_CMD_BUFSZ",     0x20C1u, 1 },
+        { "CPG_UTCL1_STATUS",     0x1F54u, 0 }, { "CPC_UTCL1_STATUS",     0x1F55u, 0 },
+        { "CPF_UTCL1_STATUS",     0x1F56u, 0 }, { "SQG_STATUS",           0x10A4u, 0 },
+    };
+
+    // Each read returns the next of the last eight packet headers.
+    constexpr uint32_t CP_ME_HEADER_DUMP  = 0x0F41u; // BASE_IDX 0
+    constexpr uint32_t CP_PFP_HEADER_DUMP = 0x0F42u; // BASE_IDX 0
+    constexpr uint32_t kHeaderDumpReads   = 8u;
 }
 
 // GC register offsets & segment base indices (gc_12_0_0_offset.h).

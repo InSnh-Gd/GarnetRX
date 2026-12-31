@@ -555,6 +555,12 @@ uint64_t gNowNs = 1ull;
 uint64_t n1c_now_ns() { return gNowNs; }
 bool n1c_hung() { return gHung; }
 void hang_announce(const char *) { gHung = true; }
+unsigned gStateLogs = 0u;
+bool gStateLogLate = false;
+void hang_log_gpu_state(const char *) {
+    ++gStateLogs;
+    if (gResets != 0u || gHung || gKcqRingLock.held || gHangLock.held || gVmidLock.held) gStateLogLate = true;
+}
 void n1c_video_strike(uint64_t) {}
 void n1c_irq_notify() {}
 void n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const char *) {
@@ -692,6 +698,23 @@ void test_one_reset_per_stall() {
     gBeforeRingLock = [] { gHung = true; };
     expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnAborted && gResets == 0u,
            "a failed first recovery stops the second waiter");
+}
+
+void test_state_is_logged_first() {
+    stall();
+    gStateLogs = 0u;
+    gStateLogLate = false;
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess && gStateLogs == 1u,
+           "a stall logs the GPU state once");
+    stall();
+    gSession.ws = true;
+    gKcqOwners = {}; // nobody to blame: latches without a reset
+    (void)kcq_recover("wait", UINT32_MAX, 0u);
+    expect(gStateLogs == 2u && !gStateLogLate, "the state is logged unlocked, before a reset or a latch");
+    stall();
+    gSeqSlot = gKcqEmitted;
+    (void)kcq_recover("wait", UINT32_MAX, 0u);
+    expect(gStateLogs == 2u, "a queue that caught up logs nothing");
 }
 
 void stage_next_stall(uint32_t sessId) {
@@ -879,6 +902,7 @@ int main() {
     restart_host::test_accelerator_unloads_during_notification();
     recover_host::test_busy_queue_is_not_reset();
     recover_host::test_one_reset_per_stall();
+    recover_host::test_state_is_logged_first();
     recover_host::test_kcq_recovery_budget_refill();
     test_mes_compute_reset_wire_layout();
     test_kcq_stall_decision();
