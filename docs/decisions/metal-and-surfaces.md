@@ -337,23 +337,28 @@ Native macOS graphics stacks rely on `IOAccelResource2::setPurgeable` for memory
 
 ## 10. Pure-Native Background Pretranslation Opt-In Default (`GARNET_NATIVE_PRETRANSLATE=1`)
 
-- **Status**: Accepted (`0.4.0-alpha`)
+- **Status**: Accepted (`0.4.0-alpha`), evaluated again on 2026-12-31
 - **Date**: 2026-12-30
 - **Repos**: `Garnet` (`src/garnet-metal/native/gm_native_cache.h`, `src/garnet-metal/native/gm_native_objc_objects.mm`)
 
 ### Context
-The legacy RADV/m2v backend kept background shader pretranslation (`GARNET_PRETRANSLATE`) default-ON because translation ran outside the GPU submission lock. In the pure-native backend, the background worker in `gm_native_objc_objects.mm` executes `compile_air_bitcode_fc()` while holding `coreRef.runnerMutex`.
+The worker compiles a kernel when an application asks a library for the function, so that the pipeline is ready when the application asks for it. The first reason to keep it off is gone: the compiler no longer runs under `runnerMutex`.
 
 ### Decision
-- Keep pure-native background `.metallib` pretranslation (`GARNET_NATIVE_PRETRANSLATE=1`) intentionally opt-in in `0.4.0-alpha` (always disabled in `WindowServer` and sandboxed processes).
-- Leave RADV `GARNET_PRETRANSLATE` unchanged as default-ON.
+- Keep it opt-in, and always off in `WindowServer` and sandboxed processes.
+- Shorten the first pipeline of a process instead: one process a day scans the disk cache (`NativeIsaDiskCache::trim`), not every process.
 
 ### Rationale and Retirement Criteria
-Running `compile_air_bitcode_fc()` on background worker threads under `runnerMutex` risks stalling foreground command submissions and pipeline creation on the same device. Flipping `GARNET_NATIVE_PRETRANSLATE` to default-ON waits for lock-free compiler decoupling in `0.4.1`, after which foreground contention can be re-measured under interactive workloads.
+Measured with 40 new kernels: a pipeline takes 2.5 ms, and the first one of the process took 173 ms, of which 162 ms were the scan of the disk cache and none was compilation. Pretranslation changed neither.
 
+- It only handles kernels with a fixed threadgroup size, because the size is part of the compiled code. Few applications declare one.
+- Applications usually create the pipeline right after the function. The worker then compiles the same kernel at the same time as the application, which costs CPU time and saves none.
+
+Turn it on when it covers kernels of any size, and when a pipeline that needs a kernel in compilation waits for it instead of compiling it again.
 ---
 
 ## Change Log
+- `2026-12-31`: Measured background pretranslation; it stays opt-in, and the scan of the disk cache runs once a day.
 - `2026-12-30`: Recorded why pure-native `GARNET_NATIVE_PRETRANSLATE=1` remains opt-in in `0.4.0-alpha` (compiler runs under `runnerMutex`).
 - `2026-12-30`: Recorded two rejected ways to lower the compositor frame cost.
 - `2026-12-30`: Added the compositor frame cost decision.

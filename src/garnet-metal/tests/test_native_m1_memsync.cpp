@@ -243,12 +243,22 @@ static int test_memory_bar_recycle_and_heap() {
         CHECK(mgr.code_heap().domain() == MemDomain::Vram);
         CHECK((mgr.code_heap().vm_flags() & kVmFlagExecutable) != 0ull);
         const uint32_t isa_words[4] = {0xBF810000u, 0xBF800000u, 0xBF800000u, 0xBF810000u};
+        const uint32_t other_words[4] = {0xBF800000u, 0xBF800000u, 0xBF800000u, 0xBF810000u};
         uint64_t code_va0 = 0, code_va1 = 0;
         CHECK(mgr.code_heap().upload_isa(isa_words, 4u, code_va0, err));
-        CHECK(mgr.code_heap().upload_isa(isa_words, 4u, code_va1, err));
+        CHECK(mgr.code_heap().upload_isa(other_words, 4u, code_va1, err));
         CHECK((code_va0 & (kCodeAlignBytes - 1ull)) == 0ull);
         CHECK((code_va1 & (kCodeAlignBytes - 1ull)) == 0ull);
         CHECK(code_va1 >= code_va0 + sizeof(isa_words) + kCodeGuardBytes);
+        {
+            /* Code is never freed, so the same code again must not take new memory. A prefix is other code. */
+            uint64_t again = 0, prefix = 0, next = 0;
+            CHECK(mgr.code_heap().upload_isa(isa_words, 4u, again, err) && again == code_va0);
+            CHECK(mgr.code_heap().upload_isa(isa_words, 3u, prefix, err) && prefix > code_va1);
+            CHECK(mgr.code_heap().upload_isa(other_words, 4u, again, err) && again == code_va1);
+            CHECK(mgr.code_heap().upload_isa(other_words, 2u, next, err) && next == prefix + (code_va1 - code_va0));
+            code_va1 = next;
+        }
         {
             /* The heap grows, also for a kernel larger than a chunk, and fills gaps in older chunks. */
             NativeCodeHeap &heap = mgr.code_heap();
@@ -262,9 +272,9 @@ static int test_memory_bar_recycle_and_heap() {
             CHECK(heap.capacity_bytes() - before >= kMaxCodeChunkBytes + kCodeChunkTailBytes);
             const uint32_t *end = reinterpret_cast<const uint32_t *>(heap.last_chunk_end());
             CHECK(end[-1] == kGfx12IsaCodeEnd && end[-static_cast<ptrdiff_t>(kCodeChunkTailBytes / 4u)] == kGfx12IsaCodeEnd);
-            CHECK(heap.upload_isa(isa_words, 4u, small_va, err));
+            CHECK(heap.upload_isa(isa_words, 1u, small_va, err));
             CHECK(heap.chunk_count() == chunks + 1u);
-            CHECK(small_va == code_va1 + (code_va1 - code_va0));
+            CHECK(small_va == code_va1 + kCodeAlignBytes);
         }
 
         /* Cross-client VRAM reuse MUST zero dirty bytes before handing to client 2. */

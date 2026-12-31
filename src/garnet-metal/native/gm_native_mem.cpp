@@ -800,6 +800,7 @@ void NativeCodeHeap::shutdown() {
         for (Chunk &chunk : chunks_)
             ops_.free_bo(ops_.ctx, &chunk.bo);
     chunks_.clear();
+    uploaded_.clear();
 }
 
 bool NativeCodeHeap::upload_isa(const uint32_t *code_words,
@@ -811,13 +812,18 @@ bool NativeCodeHeap::upload_isa(const uint32_t *code_words,
         out_error = "empty ISA code buffer";
         return false;
     }
+    const uint64_t code_bytes = static_cast<uint64_t>(word_count) * sizeof(uint32_t);
+    const Sha256Digest digest = Sha256::hash_bytes(code_words, static_cast<size_t>(code_bytes));
     std::lock_guard<std::mutex> lock(mu_);
     if (chunks_.empty()) {
         out_error = "NativeCodeHeap is not initialized";
         return false;
     }
+    if (const auto it = uploaded_.find(digest); it != uploaded_.end()) {
+        out_code_va = it->second;
+        return true;
+    }
 
-    const uint64_t code_bytes = static_cast<uint64_t>(word_count) * sizeof(uint32_t);
     const uint64_t needed = align_up_u64(code_bytes + kCodeGuardBytes, kCodeAlignBytes);
     uint64_t total = 0ull;
     Chunk *chunk = nullptr;
@@ -843,6 +849,7 @@ bool NativeCodeHeap::upload_isa(const uint32_t *code_words,
 
     out_code_va = chunk->bo.gpu_va + chunk->cursor;
     chunk->cursor += needed;
+    uploaded_.emplace(digest, out_code_va);
     return true;
 }
 

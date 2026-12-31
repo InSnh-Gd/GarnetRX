@@ -1438,11 +1438,23 @@ CacheStatus NativeIsaDiskCache::put(const IsaCacheEntry &entry, std::string *out
     }
     ::close(dirfd);
 
-    /* Only processes that compile pay for the scan: once, then after every eighth of the limit. */
+    /* The scan reads every file: 0.16 s for 33,000 files. One process a day pays for it, and a process
+     * that wrote an eighth of the limit. */
     written_since_trim_ += bytes.size();
-    if (!trimmed_ || written_since_trim_ > max_bytes_ / 8u)
+    if (written_since_trim_ > max_bytes_ / 8u || (!trimmed_ && trim_is_due()))
         trim();
+    trimmed_ = true;
     return CacheStatus::Ok;
+}
+
+/* The lock file carries the time of the last scan by any process. */
+bool NativeIsaDiskCache::trim_is_due() const {
+    struct stat st = {};
+    const std::string lock = partition_dir_.substr(0, partition_dir_.rfind('/')) + "/.trim.lock";
+    if (::lstat(lock.c_str(), &st) != 0)
+        return true;
+    const time_t now = ::time(nullptr);
+    return st.st_mtime > now || now - st.st_mtime >= 86400;
 }
 
 void NativeIsaDiskCache::trim() {
@@ -1466,7 +1478,7 @@ void NativeIsaDiskCache::trim() {
         }
     } trim_lock{trim_lock_fd};
 
-    trimmed_ = true;
+    (void)::futimes(trim_lock_fd, nullptr);
     written_since_trim_ = 0;
 
     struct File {

@@ -490,6 +490,8 @@ public:
     void trim();
 
 private:
+    bool trim_is_due() const;
+
     bool initialized_ = false;
     std::string root_dir_;
     std::string part_hex_;

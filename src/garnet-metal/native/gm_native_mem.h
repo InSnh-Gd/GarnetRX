@@ -10,6 +10,7 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_MEM_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_MEM_H
 
+#include "gm_native_cache.h"
 #include "gm_native_ws_policy.h"
 #include <algorithm>
 #include <cstddef>
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -1005,6 +1007,9 @@ private:
 
     NativeMemBackendOps ops_ = {};
     std::vector<Chunk> chunks_;
+    /* Digest of the code to its address. Code is never freed: indirect command buffers and ray tracing
+     * tables keep addresses. A program that makes the same pipeline again and again gets the same copy. */
+    std::map<Sha256Digest, uint64_t> uploaded_;
     mutable std::mutex mu_;
 };
 

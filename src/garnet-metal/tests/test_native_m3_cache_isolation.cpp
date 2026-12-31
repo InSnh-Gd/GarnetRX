@@ -284,6 +284,39 @@ void test_size_limit_and_eviction() {
     remove_tree(root);
 }
 
+/* The scan reads every file. A program that compiles one shader must not pay for it when another one just did. */
+void test_scan_once_a_day() {
+    const std::string root = make_temp_dir("cache-scan");
+    std::string err;
+    std::string stale;
+    auto age = [](const std::string &path, long seconds) {
+        struct timeval tv[2] = {};
+        tv[0].tv_sec = tv[1].tv_sec = ::time(nullptr) - seconds;
+        ::utimes(path.c_str(), tv);
+    };
+    /* A scan removes an old temporary file. */
+    auto put_scans = [&](const char *name) {
+        NativeIsaDiskCache cache;
+        check(cache.init(root, "com.example.app", "ID", err), "init scan cache");
+        const Sha256Digest k = Sha256::hash_bytes(name, std::strlen(name));
+        stale = cache.entry_path(k) + ".tmp.1.1";
+        check(write_raw_file(stale, reinterpret_cast<const uint8_t *>(name), 1u), "write scan temp");
+        age(stale, 7200);
+        check(cache.put(make_sample_entry(k, 1u), &err) == CacheStatus::Ok, "put scan entry");
+        return ::access(stale.c_str(), F_OK) != 0;
+    };
+    check(put_scans("a"), "the first program scans");
+    check(!put_scans("b"), "the next program does not");
+    const std::string part = stale.substr(0, stale.rfind('/'));
+    const std::string lock = part.substr(0, part.rfind('/')) + "/.trim.lock";
+    age(lock, 90000);
+    check(put_scans("c"), "a day later one program scans again");
+    check(!put_scans("d"), "and only one");
+    age(lock, -90000);
+    check(put_scans("e"), "a time in the future does not stop the scans");
+    remove_tree(root);
+}
+
 void test_two_writing_processes() {
     const std::string root = make_temp_dir("cache-mp");
     std::string err;
@@ -742,6 +775,7 @@ int main() {
     test_variant_keys_and_partition_isolation();
     test_integrity_legacy_and_fsync();
     test_size_limit_and_eviction();
+    test_scan_once_a_day();
     test_two_writing_processes();
     test_build_identity();
     test_symlink_refusal_entry_and_parents();
