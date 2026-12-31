@@ -114,7 +114,12 @@ void SMCGarnetGPU::scheduleFanDebounce(uint8_t gpuIndex) {
     if (gpuIndex >= garnet_smc::kSmcMaxGpus || !fanDebounceCalls_[gpuIndex]) return;
     uint64_t deadline = 0;
     clock_interval_to_deadline(100u, kMillisecondScale, &deadline);
-    thread_call_enter_delayed(fanDebounceCalls_[gpuIndex], deadline);
+    // Counted before it is queued, so stop() also waits for a callback that has not begun yet.
+    __atomic_fetch_add(&fanDebouncePending_[gpuIndex], 1u, __ATOMIC_SEQ_CST);
+    if (thread_call_enter_delayed(fanDebounceCalls_[gpuIndex], deadline)) {
+        // It was already queued and only moved to the new deadline.
+        __atomic_fetch_sub(&fanDebouncePending_[gpuIndex], 1u, __ATOMIC_SEQ_CST);
+    }
 }
 
 void SMCGarnetGPU::flushFanDebounce(uint8_t gpuIndex) {
@@ -126,7 +131,10 @@ void SMCGarnetGPU::fanDebounceEntry(thread_call_param_t param0,
                                     thread_call_param_t) {
     auto *ctx = static_cast<FanDebounceCtx *>(param0);
     if (ctx && ctx->owner) {
-        ctx->owner->flushFanDebounce(ctx->gpuIndex);
+        SMCGarnetGPU *owner = ctx->owner;
+        const uint8_t gpuIndex = ctx->gpuIndex;
+        owner->flushFanDebounce(gpuIndex);
+        __atomic_fetch_sub(&owner->fanDebouncePending_[gpuIndex], 1u, __ATOMIC_SEQ_CST);
     }
 }
 

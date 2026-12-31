@@ -10,6 +10,8 @@ Audits linked x86_64 macOS kernel extension binaries without external tools:
 - Audits LC_SYMTAB and LC_DYSYMTAB relocation tables, failing closed when local
   relocations target __TEXT,__text (or other executable/non-writable sections),
   which breaks macOS BootKC/SystemKC linking.
+- Rejects imports that only Apple kexts may link (com.apple.kpi.private), using
+  the export list inside the macOS kernel, or a short built-in list elsewhere.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import argparse
 import bisect
 from dataclasses import asdict, dataclass, field
+import functools
 import json
 from pathlib import Path
 import plistlib
@@ -115,6 +118,19 @@ X86_64_RELOC_NAMES: dict[int, str] = {
     8: "X86_64_RELOC_SIGNED_4",
     9: "X86_64_RELOC_TLV",
 }
+
+PRIVATE_KPI = "com.apple.kpi.private"
+DEFAULT_KERNEL = Path("/System/Library/Kernels/kernel")
+# Used where no macOS kernel is at hand. Every entry was imported by a Garnet kext at some point.
+KNOWN_PRIVATE_SYMBOLS = frozenset({
+    "_thread_call_cancel_wait",
+    "_proc_uniqueid",
+    "_pmap_find_phys",
+    "_kernel_pmap",
+    "_proc_best_name",
+    "_fg_get_vnode",
+    "_mac_file_check_mmap",
+})
 
 MAX_VALID_SECTION_ALIGN = 30
 KMOD_INFO_MIN_STRUCT_BYTES = 192
@@ -336,6 +352,46 @@ def _locate_segment(segments: list[Segment64], va: int) -> Segment64 | None:
     return None
 
 
+def private_symbols_of_kernel(data: bytes) -> frozenset[str]:
+    """Symbols the kernel exports to Apple kexts only (__LINKINFO,__symbolsets)."""
+    if len(data) >= 8 and struct.unpack_from(">I", data)[0] == FAT_MAGIC:
+        for i in range(struct.unpack_from(">I", data, 4)[0]):
+            cputype, _, off, size, _ = struct.unpack_from(">5I", data, 8 + 20 * i)
+            if cputype == CPU_TYPE_X86_64:
+                data = data[off:off + size]
+                break
+    if len(data) < 32 or struct.unpack_from("<I", data)[0] != MH_MAGIC_64:
+        raise ValueError("not an x86_64 Mach-O kernel")
+    off = 32
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == LC_SEGMENT_64:
+            for k in range(struct.unpack_from("<I", data, off + 64)[0]):
+                sect = off + 72 + 80 * k
+                if data[sect:sect + 16].rstrip(b"\0") != b"__symbolsets":
+                    continue
+                size, fileoff = struct.unpack_from("<QI", data, sect + 40)
+                plist = plistlib.loads(data[fileoff:fileoff + size].rstrip(b"\0"))
+                public: set[str] = set()
+                private: set[str] = set()
+                for entry in plist["SymbolsSets"]:
+                    names = {s if isinstance(s, str) else s.get("SymbolName", "") for s in entry["Symbols"]}
+                    (private if entry["CFBundleIdentifier"] == PRIVATE_KPI else public).update(names)
+                if not public or not private:
+                    raise ValueError("the kernel's export list is incomplete")
+                return frozenset(private - public)
+        off += cmdsize
+    raise ValueError("no __symbolsets section")
+
+
+@functools.lru_cache(maxsize=None)
+def private_symbols(kernel: Path) -> frozenset[str]:
+    """The kernel's own list plus the built-in one; the built-in one alone without a kernel."""
+    if not kernel.exists():
+        return KNOWN_PRIVATE_SYMBOLS
+    return private_symbols_of_kernel(kernel.read_bytes()) | KNOWN_PRIVATE_SYMBOLS
+
+
 def verify_macho_bytes(
     data: bytes,
     *,
@@ -343,6 +399,7 @@ def verify_macho_bytes(
     binary_path: str | None = None,
     allow_local_text_relocs: int = 0,
     require_kmod_entry: bool = False,
+    forbidden_imports: frozenset[str] = KNOWN_PRIVATE_SYMBOLS,
 ) -> VerifyReport:
     """Validate raw x86_64 MH_KEXT_BUNDLE bytes and return a structured report."""
     report = VerifyReport(
@@ -627,6 +684,10 @@ def verify_macho_bytes(
                     raw_name = strtab[strx:] if nul < 0 else strtab[strx:nul]
                     name = raw_name.decode("utf-8", errors="replace")
                 symbols.append(Symbol64(idx, name, ntype, nsect, ndesc, nvalue))
+                if ntype & N_STAB == 0 and ntype & N_TYPE == N_UNDF and name in forbidden_imports:
+                    report.errors.append(
+                        f"import {name} is exported to Apple kexts only ({PRIVATE_KPI}); an AuxKC cannot link it"
+                    )
             if oob_strx > 0:
                 report.errors.append(
                     f"LC_SYMTAB contains {oob_strx} symbol(s) with out-of-bounds n_strx >= 0x{strsize:x}"
@@ -942,6 +1003,7 @@ def verify_path(
     *,
     allow_local_text_relocs: int = 0,
     require_kmod_entry: bool = False,
+    forbidden_imports: frozenset[str] = KNOWN_PRIVATE_SYMBOLS,
 ) -> VerifyReport:
     """Resolve and verify a Mach-O kext binary or .kext bundle path."""
     resolved, err = resolve_target_binary(target)
@@ -967,6 +1029,7 @@ def verify_path(
         binary_path=str(resolved),
         allow_local_text_relocs=allow_local_text_relocs,
         require_kmod_entry=require_kmod_entry,
+        forbidden_imports=forbidden_imports,
     )
 
 
@@ -1013,13 +1076,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Suppress per-file PASS lines in text mode",
     )
+    parser.add_argument(
+        "--kernel",
+        type=Path,
+        default=DEFAULT_KERNEL,
+        help="macOS kernel whose export list decides which imports are private (default: %(default)s)",
+    )
     args = parser.parse_args(argv)
+    try:
+        forbidden = private_symbols(args.kernel)
+    except (OSError, ValueError, KeyError, struct.error, plistlib.InvalidFileException) as exc:
+        print(f"verify-kext-kpi: cannot read the export list of {args.kernel}: {exc}", file=sys.stderr)
+        return 1
 
     reports = [
         verify_path(
             target,
             allow_local_text_relocs=args.allow_local_text_relocs,
             require_kmod_entry=args.require_kmod_entry,
+            forbidden_imports=forbidden,
         )
         for target in args.targets
     ]

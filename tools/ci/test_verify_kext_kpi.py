@@ -104,6 +104,7 @@ def build_synthetic_kext(
     override_extreloff: int | None = None,
     override_sizeofcmds: int | None = None,
     truncate_to: int | None = None,
+    kernel_import: str = "_IOLog",
 ) -> bytes:
     """Construct a valid minimal 64-bit x86_64 MH_KEXT_BUNDLE with controlled faults.
 
@@ -161,7 +162,7 @@ def build_synthetic_kext(
 
     # External KPI import (index = undef_idx)
     undef_idx = len(nlists)
-    nlists.append((add_str("_IOLog"), N_UNDF | N_EXT, 0, 0, 0))
+    nlists.append((add_str(kernel_import), N_UNDF | N_EXT, 0, 0, 0))
     n_undef = 1
 
     if locrels is None:
@@ -414,6 +415,35 @@ class VerifyKextKpiTests(unittest.TestCase):
             self.assertEqual(res["nextrel"], 1)
             self.assertEqual(res["kmod_name"], "org.garnet.synth")
             self.assertEqual(res["kmod_version"], "0.3.0")
+
+    def test_import_reserved_for_apple_kexts_fails_closed(self) -> None:
+        def kernel_with(private: list[str], public: list[str]) -> bytes:
+            sets = plistlib.dumps({"SymbolsSets": [
+                {"CFBundleIdentifier": "com.apple.kpi.private", "Symbols": [{"SymbolName": s} for s in private]},
+                {"CFBundleIdentifier": "com.apple.kpi.mach", "Symbols": [{"SymbolName": s} for s in public]},
+            ]})
+            seg = struct.pack("<II16sQQQQiiII", 0x19, 72 + 80, b"__LINKINFO", 0, 0, 0, 0, 0, 0, 1, 0)
+            seg += struct.pack("<16s16sQQIIIIIIII", b"__symbolsets", b"__LINKINFO", 0, len(sets), 32 + len(seg) + 80,
+                               0, 0, 0, 0, 0, 0, 0)
+            return struct.pack("<8I", MH_MAGIC_64, CPU_TYPE_X86_64, 3, 2, 1, len(seg), 0, 0) + seg + sets
+
+        with tempfile.TemporaryDirectory() as td:
+            kernel = self._write_bin(td, "kernel", kernel_with(["_only_apple", "_both"], ["_both", "_IOLog"]))
+            broken = self._write_bin(td, "broken", b"no kernel at all, but long enough to be read")
+            absent = Path(td) / "absent"
+            for symbol, kernel_path, want in (
+                ("_IOLog", kernel, 0),
+                ("_both", kernel, 0),
+                ("_only_apple", kernel, 1),
+                ("_thread_call_cancel_wait", absent, 1),
+                ("_only_apple", absent, 0),
+                ("_IOLog", broken, 1),
+            ):
+                kext = self._write_bin(td, "Kext", build_synthetic_kext(kernel_import=symbol))
+                rc, out, err = run_verifier("--kernel", str(kernel_path), str(kext))
+                self.assertEqual(rc, want, f"{symbol} {kernel_path.name}: {out}{err}")
+                if want == 1 and kernel_path is not broken:
+                    self.assertIn(symbol, err)
 
     def test_disallowed_local_reloc_in_text_fails_closed(self) -> None:
         bad_locrels = [
