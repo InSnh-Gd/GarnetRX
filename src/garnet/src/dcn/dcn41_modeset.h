@@ -2991,6 +2991,7 @@ struct ApplyResult {
 	const char *failedStage { nullptr };
 	rdna4det::Status crbStatus { rdna4det::kOk };
 	bool uhbrActive { false };
+	rdna4uhbr::TrainResult uhbrTrain {}; // last 128b/132b attempt; phyStep 0 means none was made
 	uint32_t fallbackSteps { 0u };
 	bool hdr10Applied { false };
 	bool hdr10UsedVsc { false };
@@ -3010,6 +3011,7 @@ struct LinkLadderExecOut {
 	LinkTier tierUsed { LinkTier::Unsupported };
 	uint32_t fallbackSteps { 0u };
 	const char *failedStage { nullptr };
+	rdna4uhbr::TrainResult uhbrTrain {};
 };
 
 inline void rebindDigStreamHw(const Hw &hw, const rdna4aux::ActiveOutput &out,
@@ -3100,13 +3102,14 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 				if (rungDeadline > ladderDeadlineUs) rungDeadline = ladderDeadlineUs;
 				const rdna4uhbr::TrainResult trRes = rdna4uhbr::trainUhbrLink(
 				    hpoHw, out, dpcd, cand.targetLinkRate, cand.targetLanes, activeSe, activeLe, rungDeadline);
+				eo.uhbrTrain = trRes;
 				if (trRes.status == rdna4uhbr::kTrainOk &&
 				    rdna4uhbr::enableHpoStream(hpoHw, activeSe, activeLe) &&
 				    rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, rungDeadline)) {
 					eo.hpoCurrentlyActive = true;
 					eo.linkReady = true;
 				} else {
-					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link,
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe,
 					                            /*resetDpcdTo8b10b=*/!trRes.auxDead);
 					eo.hpoCurrentlyActive = false;
 					if (degradedCap && !trRes.auxDead) {
@@ -3121,7 +3124,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 		} else {
 			if (eo.hpoCurrentlyActive) {
 				eo.hpoTouched = true;
-				rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link, /*resetDpcdTo8b10b=*/true);
+				rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
 				eo.hpoCurrentlyActive = false;
 			}
 			const bool reuseLive8b = (rungIdx == 0u) && !forceRetrain && !snap.wasHpo &&
@@ -3663,7 +3666,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			restored &= val != UINT32_MAX && hw.wrSeg(hw.cookie, seg, reg, val);
 		};
 		if (hpoTouched && !snap.wasHpo) {
-			rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link, /*resetDpcdTo8b10b=*/true);
+			rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
 			hpoCurrentlyActive = false;
 		}
 		if (linkTrainingAttempted) {
@@ -3871,6 +3874,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	hpoTouched = eo.hpoTouched;
 	hpoCurrentlyActive = eo.hpoCurrentlyActive;
 	if (eo.failedStage) res.failedStage = eo.failedStage;
+	res.uhbrTrain = eo.uhbrTrain;
 	if (!eo.linkReady) {
 		res.status = kLinkTrainFailed;
 		if (!forceRetrain) rollback();

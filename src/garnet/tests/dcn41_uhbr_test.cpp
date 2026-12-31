@@ -10,6 +10,7 @@
 //   6. UEFI HPO detectOutputForOtg()
 //   7. HPO HDR10, DSC PPS, VRR, Audio, and DMUB UHBR transmitter control wire layout
 
+#include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_modeset.h"
 #include "dcn/dcn_audio_pure.h"
 #include "dcn/dcn_vrr_pure.h"
@@ -123,6 +124,32 @@ struct MockUhbrDcn {
 	uint8_t lastHpoRate = 0u;
 	uint8_t lastHpoInstance = 0xffu;
 
+	// HPO clock model. SYMCLK32 with EN=0 runs from the reference clock, so its registers always answer.
+	// With EN=1 it needs the selected PHY's PHYD32CLK, and DPSTREAMCLK needs a running DTBCLK_P.
+	// A register access on a stopped clock takes the whole GPU off the bus.
+	int phyD32On = -1;                 // PHY whose transmitter runs in 128b/132b mode, or -1
+	bool deadPhyD32 = false;           // fault: transmitter command returns, but PHYD32CLK never starts
+	uint32_t stoppedClockAccesses = 0u;
+
+	void checkHpoClock(uint32_t seg, uint32_t off) {
+		if (seg != 2u || off < rdna4uhbr::kSeg2DpStreamEnc0ClkCntl ||
+		    off > rdna4uhbr::kSeg2DpDphySym320TpConfig + 3u * rdna4uhbr::kSeg2HpoStride) return;
+		const uint32_t inst = (off - rdna4uhbr::kSeg2DpStreamEnc0ClkCntl) / rdna4uhbr::kSeg2HpoStride;
+		const uint32_t rel = (off - rdna4uhbr::kSeg2DpStreamEnc0ClkCntl) % rdna4uhbr::kSeg2HpoStride;
+		if (inst >= 4u) return;
+		const uint32_t field = inst * 4u;
+		const bool linkSide = rel >= rdna4uhbr::kSeg2DpLinkEnc0ClkCntl - rdna4uhbr::kSeg2DpStreamEnc0ClkCntl;
+		const uint32_t sym = regs[kSeg1 + (linkSide ? rdna4uhbr::kSeg1Symclk32LeCntl
+		                                            : rdna4uhbr::kSeg1Symclk32SeCntl)] >> field;
+		const bool clkCntl = off == rdna4uhbr::kSeg2DpLinkEnc0ClkCntl + inst * rdna4uhbr::kSeg2HpoStride;
+		if (!clkCntl && (sym & 8u) != 0u && static_cast<int>(sym & 7u) != phyD32On) ++stoppedClockAccesses;
+		if (linkSide) return;
+		const uint32_t dps = regs[kSeg1 + rdna4uhbr::kSeg1DpstreamclkCntl] >> field;
+		if ((dps & 8u) == 0u) return;
+		const uint32_t dtb = regs[kSeg1 + rdna4uhbr::kSeg1DtbclkPCntl] >> ((dps & 7u) * 3u);
+		if ((dtb & 7u) != 4u) ++stoppedClockAccesses; // only DPREFCLK (SRC_SEL=0) runs; DTBCLK0 is never started
+	}
+
 	// Fault injection
 	bool deadAux = false;
 	bool disconnectHpdOnTraining = false;
@@ -180,6 +207,11 @@ struct MockUhbrDcn {
 		regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv]           = 0x00000000u;
 		regs[kSeg1 + rdna4modeset::kSeg1SymClkAClkEn + dig]      = 0x00000001u;
 		regs[kSeg1 + rdna4modeset::kSeg1DscClkDtoCtrl]           = 0x00000000u;
+		// Read from a live 8b/10b head: DTBCLK_P{otg} = DPREFCLK, PHY symbol clock on.
+		regs[kSeg1 + rdna4uhbr::kSeg1DtbclkPCntl]                = 4u << (otg * 3u);
+		regs[kSeg2 + rdna4uhbr::kSeg2PhyASymclkCntl + dig]       = 0x00000001u;
+		phyD32On = -1;
+		stoppedClockAccesses = 0u;
 
 		regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal + ob]       = 0x00000f9fu;
 		regs[kSeg2 + rdna4modeset::kSeg2Otg0HSyncA + ob]       = 0x00200000u;
@@ -410,6 +442,14 @@ struct MockUhbrDcn {
 
 	uint32_t rdSeg(uint32_t seg, uint32_t off) {
 		const uint32_t absDw = segBase(seg) + off;
+		checkHpoClock(seg, off);
+		for (uint32_t le = 0u; le < 4u; ++le) {
+			if (seg != 2u || off != rdna4uhbr::kSeg2DpLinkEnc0ClkCntl + le * rdna4uhbr::kSeg2HpoStride) continue;
+			// DP_LINK_ENC_CLOCK_ON_SYMCLK32 [4] follows the clock that really runs.
+			const uint32_t sym = regs[kSeg1 + rdna4uhbr::kSeg1Symclk32LeCntl] >> (le * 4u);
+			const bool runs = (sym & 8u) == 0u || static_cast<int>(sym & 7u) == phyD32On;
+			return (regs[absDw] & ~0x10u) | (((regs[absDw] & 1u) != 0u && runs) ? 0x10u : 0u);
+		}
 		if (seg == 2u) {
 			const uint32_t ab = rdna4aux::kAuxBase0 + aux * rdna4aux::kAuxStride;
 			if (off == ab + rdna4aux::kAuxRegSwStat) return auxSts;
@@ -454,6 +494,7 @@ struct MockUhbrDcn {
 
 	bool wrSeg(uint32_t seg, uint32_t off, uint32_t val) {
 		const uint32_t absDw = segBase(seg) + off;
+		checkHpoClock(seg, off);
 		writeLog.push_back(absDw);
 		if (dcn41_allow_classify(absDw, 0x100000u, nullptr, nullptr) != DCN41_ALLOW_OK) {
 			++deniedWrites;
@@ -595,8 +636,14 @@ struct MockUhbrDcn {
 			auto *m = static_cast<MockUhbrDcn *>(c);
 			m->lastHpoRate = rateCode;
 			m->lastHpoInstance = hpoInst;
-			if (action == 1u) ++m->hpoPhyEnableCalls;
-			if (action == 2u) ++m->hpoPhyDisableCalls;
+			if (action == 1u) {
+				++m->hpoPhyEnableCalls;
+				m->phyD32On = m->deadPhyD32 ? -1 : 1; // makeDpOut() drives PHY 1
+			}
+			if (action == 2u) {
+				++m->hpoPhyDisableCalls;
+				m->phyD32On = -1;
+			}
 			if (action == 3u) {
 				++m->hpoPhyFfeCalls;
 				m->lastFfePreset = preset;
@@ -1009,7 +1056,7 @@ void test128b132bTrainingAndPayloadMath() {
 		       "8b/10b training writes 0xF0003=0x55 before the link configuration");
 		expect(mstOffAt < linkCfgAt, "8b/10b training clears MSTM_CTRL (0x0111) before the link configuration");
 		mock.dpcdWriteLog.clear();
-		teardownHpoToDio(hpoHw, out, 0u, 1u, 0u, /*resetDpcdTo8b10b=*/true);
+		teardownHpoToDio(hpoHw, out, 0u, 1u, /*resetDpcdTo8b10b=*/true);
 		expect(mock.wroteDpcd(0x0111u, 0x00u) && !mock.wroteDpcdAddr(0x0021u),
 		       "HPO teardown clears MSTM_CTRL at 0x0111");
 
@@ -1028,6 +1075,85 @@ void test128b132bTrainingAndPayloadMath() {
 		const TrainResult tr = trainUhbrLink(rdna4modeset::makeHpoHw(mock.makeHw()),
 		                                     makeDpOut(), makeUhbrDpcd(), kDpLinkRateUhbr20, 4u, 0u, 1u);
 		expect(tr.status == kTrainLtFailed, "DP_LANE_ALIGN LT_FAILED_128B_132B aborts immediately");
+	}
+}
+
+// HPO encoder registers are only touched while their clocks run, and an 8b/10b head keeps its pixel clock.
+void testHpoClockOrder() {
+	using namespace rdna4aux;
+	using namespace rdna4uhbr;
+	const auto dpcd = makeUhbrDpcd(0x07u, true, 0x03u);
+
+	// Every head, every stream encoder: DTBCLK_P{otg} from DPREFCLK, DPSTREAMCLK{se} from that OTG's DTBCLK_P.
+	for (uint32_t otg = 0u; otg < 4u; ++otg) {
+		const uint32_t se = 3u - otg;
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		mock.regs[kSeg1 + kSeg1DtbclkPCntl] = 0u;
+		const auto hpoHw = rdna4modeset::makeHpoHw(mock.makeHw());
+		const auto out = makeDpOut(otg);
+		const TrainResult tr = trainUhbrLink(hpoHw, out, dpcd, kDpLinkRateUhbr10, 4u, se, 1u);
+		expect(tr.status == kTrainOk && enableHpoStream(hpoHw, se, 1u), "UHBR10 trains and the stream encoder starts");
+		expect(((mock.regs[kSeg1 + kSeg1DtbclkPCntl] >> (otg * 3u)) & 7u) == 4u,
+		       "DTBCLK_P{otg} = DPREFCLK (0) + EN, never the DTBCLK0 nobody starts");
+		expect(((mock.regs[kSeg1 + kSeg1DpstreamclkCntl] >> (se * 4u)) & 0xfu) == (8u | otg),
+		       "DPSTREAMCLK{se} selects the DTBCLK_P of its own OTG");
+		expect((mock.regs[kSeg3 + kSeg3HpoTopClkCntl] & 0x003f0033u) == 0x003f0033u,
+		       "HPO_TOP ungates DISPCLK, SOCCLK, DPSTREAMCLK and SYMCLK32");
+		expect(mock.stoppedClockAccesses == 0u, "bring-up never touches an HPO encoder on a stopped clock");
+		expect(mock.regs[kSeg2 + kSeg2PhyASymclkCntl + 1u] == 1u, "PHYSYMCLK stays with the transmitter firmware");
+
+		teardownHpoToDio(hpoHw, out, se, 1u, /*resetDpcdTo8b10b=*/true);
+		expect(((mock.regs[kSeg1 + kSeg1DtbclkPCntl] >> (otg * 3u)) & 7u) == 4u,
+		       "teardown keeps DTBCLK_P{otg}: DP_DTO of the 8b/10b link runs from it");
+		expect(mock.regs[kSeg2 + kSeg2PhyASymclkCntl + 1u] == 1u, "teardown leaves PHYSYMCLK alone");
+		expect((mock.regs[kSeg1 + rdna4uhbr::kSeg1Symclk32LeCntl] | mock.regs[kSeg1 + kSeg1Symclk32SeCntl] |
+		        mock.regs[kSeg1 + kSeg1DpstreamclkCntl]) == 0u, "teardown parks the HPO clocks");
+		(void)hpoHw.rdSeg(hpoHw.cookie, 2u, kSeg2DpDphySym320Status + kSeg2HpoStride);
+		(void)hpoHw.rdSeg(hpoHw.cookie, 2u, kSeg2DpSym32Enc0Control + se * kSeg2HpoStride);
+		expect(mock.stoppedClockAccesses == 0u, "teardown never touches an HPO encoder on a stopped clock");
+	}
+
+	// The transmitter command returns but its clock never comes up: give up without reading the encoder.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		mock.deadPhyD32 = true;
+		const auto hpoHw = rdna4modeset::makeHpoHw(mock.makeHw());
+		const TrainResult tr = trainUhbrLink(hpoHw, makeDpOut(), dpcd, kDpLinkRateUhbr10, 4u, 0u, 1u);
+		expect(tr.status == kTrainPhyFailed, "no PHYD32CLK: training reports a PHY failure");
+		teardownHpoToDio(hpoHw, makeDpOut(), 0u, 1u, /*resetDpcdTo8b10b=*/true);
+		expect(mock.stoppedClockAccesses == 0u, "no PHYD32CLK: the encoder registers are left alone");
+	}
+
+	// Display sleep and wake on a live 128b/132b link.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		const auto hw = mock.makeHw();
+		const auto hpoHw = rdna4modeset::makeHpoHw(hw);
+		const auto out = makeDpOut(0u, 1u, 1u, /*isHpo=*/true, 0u, 1u);
+		const PayloadPlan pp = computeUhbrPayloadSlots(20000000ULL, kDpLinkRateUhbr10, 4u);
+		expect(trainUhbrLink(hpoHw, out, dpcd, kDpLinkRateUhbr10, 4u, 0u, 1u).status == kTrainOk &&
+		       enableHpoStream(hpoHw, 0u, 1u) && programUhbrPayload(hpoHw, out, 0u, 1u, pp, 7u) &&
+		       unblankHpoStream(hpoHw, 0u, 0u), "live UHBR10 link");
+		rdna4dpms::DpSavedState saved {};
+		(void)rdna4dpms::dpStreamOff(hw, out, &saved);
+		(void)hpoHw.rdSeg(hpoHw.cookie, 2u, kSeg2DpDphySym320Status + kSeg2HpoStride);
+		(void)hpoHw.rdSeg(hpoHw.cookie, 2u, kSeg2DpSym32Enc0Control);
+		expect(mock.stoppedClockAccesses == 0u, "display sleep parks the HPO clocks before the PHY goes off");
+		const uint8_t caps[16] = { 0x12u, 0x14u, 0xc4u, 0x81u, 0x01u, 0x00u, 0x03u, 0xc0u,
+		                           0x02u, 0x02u, 0x06u, 0x00u, 0x00u, 0x00u, 0x81u, 0x00u };
+		for (uint32_t i = 0u; i < 16u; ++i) {
+			mock.dpcd[i] = caps[i];
+			mock.dpcd[0x2200u + i] = (i == 0u) ? 0x14u : (i == 1u) ? 0x1eu : caps[i];
+		}
+		mock.dpcd[0x2215u] = 0x05u;
+		mock.dpcdWriteLog.clear();
+		(void)rdna4dpms::dpStreamWake(hw, out, nullptr, saved);
+		expect(mock.stoppedClockAccesses == 0u, "display wake never touches an HPO encoder on a stopped clock");
+		expect(mock.wroteDpcd(0x0111u, 0x01u) && mock.wroteDpcd(0x01c0u, 0x01u) && mock.dpcd[0x01c2u] == pp.slots,
+		       "display wake gives the sink its payload table back");
 	}
 }
 
@@ -1092,6 +1218,8 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		       "OTG_OUT_MUX restored to DIO (0) on HPO->DIO transition");
 		expect(mock.dpcd[0x0108u] == 0x01u, "DPCD 0x0108 reset to 0x01 (8b/10b) on HPO->DIO");
 		expect(mock.deniedWrites == 0u, "HPO->DIO transition zero denied writes");
+		expect(mock.stoppedClockAccesses == 0u, "DIO->HPO->DIO never touches an HPO encoder on a stopped clock");
+		expect((mock.regs[kSeg1 + rdna4uhbr::kSeg1DtbclkPCntl] & 7u) == 4u, "HPO->DIO keeps the pixel clock source");
 	}
 
 	// 4b. Dynamic fallback cascade: UHBR13.5 + UHBR10 fail LT -> resets 0x0108=0x01, tears down HPO, succeeds on HBR3+DSC!
@@ -1112,6 +1240,8 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		       "UHBR->8b/10b fallback re-enables DIO PHY cleanly after disabling it for UHBR");
 		expect(((mock.regs[kSeg2 + rdna4uhbr::kSeg2Otg0Control] >> 20) & 3u) == rdna4uhbr::kOtgOutMuxDio,
 		       "UHBR->8b/10b fallback tears down HPO back to DIO OTG_OUT_MUX=0");
+		expect(mock.stoppedClockAccesses == 0u && (mock.regs[kSeg1 + rdna4uhbr::kSeg1DtbclkPCntl] & 7u) == 4u,
+		       "UHBR->8b/10b fallback keeps every clock it uses running");
 		expect(cap.active && !cap.allows(true, kDpLinkRateUhbr10) && cap.allows(false, 0x1eu),
 		       "DegradedLinkCap records UHBR failure ceiling while keeping HBR3 allowed");
 
@@ -1326,6 +1456,7 @@ int main() {
 	testAllowlistCoverage();
 	testFailClosedUhbrGatingAndZeroNonUhbrWrites();
 	test128b132bTrainingAndPayloadMath();
+	testHpoClockOrder();
 	testModesetUhbrFallbackLadderAndRollback();
 	testUefiHpoDetectOutputForOtg();
 	testHpoPacketsAudioVrrAndDmub();
