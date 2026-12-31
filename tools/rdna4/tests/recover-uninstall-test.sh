@@ -2052,6 +2052,7 @@ for case_id in 62 63; do
     seed "$WORK/state$case_id" "$WATCHDOG_KEY" '1'
     : > "$WORK/nvram$case_id.log"
     : > "$WORK/reboot$case_id.log"
+    mkdir -m 744 "$WORK/logs$case_id" # as launchd creates it
     began=$SECONDS
     MOCK_LOG_STUCK="$stuck" \
     MOCK_NVRAM_STATE="$WORK/state$case_id" MOCK_NVRAM_LOG="$WORK/nvram$case_id.log" \
@@ -2070,6 +2071,7 @@ for case_id in 62 63; do
     grep -Fq 'gfx-poll-expired' "$WORK/logs$case_id/driver-failed-boot.log" || fail "Case $case_id lost the driver log"
     [ "$(wc -l < "$WORK/reboot$case_id.log" | tr -d ' ')" = '1' ] || fail "Case $case_id did not reboot once"
     [ $((SECONDS - began)) -lt 15 ] || fail "Case $case_id waited for the stuck driver"
+    [ -n "$(find "$WORK/logs$case_id" -maxdepth 0 -perm 755)" ] || fail "Case $case_id left the logs hidden from normal users"
 done
 grep -Fq 'did not return its log' "$WORK/logs63/recovery.log" || fail "Case 63 missing the warning"
 

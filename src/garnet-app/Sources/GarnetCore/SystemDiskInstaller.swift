@@ -1637,6 +1637,10 @@ public enum SystemDiskInstaller {
                 try assertNotSymlink(url: env.url(forSystemPath: dirAbs))
                 try fm.createDirectory(at: env.url(forSystemPath: dirAbs), withIntermediateDirectories: true)
             }
+            // Diagnostics are exported by a normal user, who has to reach the logs in here.
+            for dirAbs in [GarnetPaths.logsDir, GarnetPaths.translateLogsDir] {
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: dirAbs).path)
+            }
             if options.installVulkanICD {
                 var vkDirs = [vulkanICDDir, GarnetPaths.launchAgentsDir, "/usr/local/bin"]
                 if hasPayloadVulkanLoader { vkDirs.append(GarnetPaths.vulkanLibDir) }
