@@ -294,10 +294,11 @@ IOReturn hang_poll() {
     const uint64_t nowNs = n1c_now_ns();
     const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     const uint64_t gfxR = gfx_seq_read();
+    const uint64_t gfxThreshNs = gfx_hang_threshold_ns(gfxR);
     bool gfxTimedOut = false;
     {
         ScopedLock hl(gHangLock);
-        gfxTimedOut = hang_detect(gHang, gfxR, gfxE, nowNs, kGfxHangNs);
+        gfxTimedOut = hang_detect(gHang, gfxR, gfxE, nowNs, gfxThreshNs);
     }
     if (gfxTimedOut) {
         return hang_from_wait(0u, kMaxSessions, 0u, "gfx-poll-expired");
@@ -578,8 +579,9 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
             const uint64_t gfxR = gfx_seq_read();
             const rdna4native::g2::Guilty gGfx = rdna4native::g2::guilty_of(gOwners, gfxR, gfxE);
             if (gGfx.known && gGfx.vmid == pkt.vmid) {
+                const uint64_t gfxThreshNs = gfx_hang_threshold_ns(gfxR);
                 ScopedLock hl(gHangLock);
-                gfxStalled = hang_detect(gHang, gfxR, gfxE, nowNs, kGfxHangNs);
+                gfxStalled = hang_detect(gHang, gfxR, gfxE, nowNs, gfxThreshNs);
             }
         }
         {

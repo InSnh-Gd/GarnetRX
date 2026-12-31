@@ -514,10 +514,11 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
                                 trace_ring::kTraceFlagRetireTimeout);
             }
             if (capNs >= kWaitCapNs) {
+                const uint64_t hangThreshNs = gfx_hang_threshold_ns(retired);
                 bool stalled = false;
                 {
                     ScopedLock hl(gHangLock);
-                    stalled = wait_cap_stalled(gHang, retired, __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE), nowNs, kGfxHangNs);
+                    stalled = wait_cap_stalled(gHang, retired, __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE), nowNs, hangThreshNs);
                 }
                 if (stalled) return hang_from_wait(0u, kMaxSessions, 0u, "gfx-wait-timeout");
             }

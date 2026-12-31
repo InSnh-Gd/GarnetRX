@@ -383,6 +383,24 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
             ring_hang_threshold_ns(true, false, kComputeHangNs) == kComputeHangNs &&
             ring_hang_threshold_ns(true, false, 1000000000ull) == kHangNs,
             "KGQ and WS-pending KCQ stay 2 s while non-WS KCQ uses compute threshold");
+    s.check(shared_hang_threshold_ns(kHangNs, false) == kHangNs &&
+            shared_hang_threshold_ns(kHangNs, true) == kComputeHangNs &&
+            shared_hang_threshold_ns(kComputeHangNs, true, kHangNs) == kComputeHangNs,
+            "outstanding compute work only ever lengthens a hang threshold");
+    // A 4.3 s dispatch holds the shader slots: graphics completes nothing meanwhile, then goes on.
+    Hang gfxShared{};
+    hang_kick(gfxShared, 20u, 20u, 5000ull);
+    bool gfxFalseHang = false;
+    for (uint64_t ms = 100u; ms <= 4300u; ms += 100u) {
+        gfxFalseHang |= hang_detect(gfxShared, 20u, 53u, 5000ull + ms * 1000000ull,
+                                    shared_hang_threshold_ns(kHangNs, true));
+    }
+    s.check(!gfxFalseHang && !gfxShared.hung &&
+            !hang_detect(gfxShared, 53u, 53u, 5000ull + 4400000000ull, kHangNs),
+            "graphics waiting for a long compute dispatch is not hung");
+    s.check(!hang_detect(gfxShared, 53u, 54u, 5000ull + 4500000000ull, kHangNs) &&
+            hang_detect(gfxShared, 53u, 54u, 5000ull + 6600000000ull, shared_hang_threshold_ns(kHangNs, false)),
+            "graphics stalled with no compute outstanding is still hung after 2 s");
 
     Hang kcqHang{};
     const uint64_t kcqStart = 5000ull;

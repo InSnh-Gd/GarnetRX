@@ -371,6 +371,24 @@ bool MesUmqManager::anyComputeQueueBusy(bool consumeProgress) {
     return busy;
 }
 
+bool MesUmqManager::anyComputeQueuePending() {
+    if (!inited_ || !lock_ || activeCount() == 0u) return false;
+    IOLockLock(lock_);
+    bool pending = false;
+    if (!table_.quarantined && !table_.s3_quiesced) {
+        sysmem_rmb();
+        for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES && !pending; ++i) {
+            const GarnetUmqEntry &e = table_.slots[i];
+            const UmqQueueBacking &b = queueBacking_[i];
+            if (!e.active || !e.hw_mapped || (kComputeMask & (1u << e.queue_type)) == 0u) continue;
+            if (!b.rptrCpu || !b.wptrCpu) continue;
+            pending = garnet_umq_ring_pending(*b.rptrCpu, *b.wptrCpu, e.ring_size_bytes);
+        }
+    }
+    IOLockUnlock(lock_);
+    return pending;
+}
+
 bool MesUmqManager::anyQueueBusyForGfxOff(bool consumeProgress) {
     if (!inited_ || !lock_ || activeCount() == 0u) return false;
     IOLockLock(lock_);

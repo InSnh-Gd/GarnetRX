@@ -135,6 +135,8 @@ public:
     // Pass consumeProgress=false to peek without consuming wptr advancement.
     bool anyQueueBusy(bool consumeProgress = true);
     bool anyComputeQueueBusy(bool consumeProgress = true);
+    // Compute work is outstanding now. Leaves the progress marks of the busy checks alone.
+    bool anyComputeQueuePending();
     bool anyQueueBusyForGfxOff(bool consumeProgress = true);
 
     kern_return_t createQueue(const DeviceContext &dev,
