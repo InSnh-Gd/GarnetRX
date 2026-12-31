@@ -144,6 +144,10 @@ PY
         ;;
     kmutil)
         if [ "${1:-}" = create ] && [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = kmutil-create ]; then exit 9; fi
+        # Another program of the user changes the payload once its verification is over.
+        if [ -n "${RDNA4_DEPLOY_STUB_TAMPER:-}" ]; then
+            find "$RDNA4_DEPLOY_STUB_TAMPER" -type f -exec sh -c 'for f; do printf "attacker\n" > "$f"; done' sh {} +
+        fi
         if [ "${1:-}" = inspect ] && [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = kmutil-inspect-second ]; then
             state=${RDNA4_DEPLOY_TEST_TRACE:-${TMPDIR:-/tmp}/rdna4-deploy-stub}.inspect-count
             count=0
