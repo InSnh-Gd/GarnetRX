@@ -239,13 +239,14 @@ inline bool native_cap_override_enabled(bool is_window_server, const char *cap_o
 
 /* Single authoritative family decision shared by supports_gpu_family(),
  * supports_gpu_family_m5_apps(), supportsFamily:, supportsMetal3, and supportsMac2.
- * Apple1..10 (1001..1010) and unknown enums ALWAYS return false even under override.
+ * Unknown enums ALWAYS return false even under override. So do Apple1..10 (1001..1010), except
+ * Apple3 in WindowServer: Core Animation asks it whether to wait for the GPU every 128 surface switches.
  * Metal4 (5002) ALWAYS returns false in WindowServer even under override. */
 inline bool eval_supports_gpu_family(int64_t mtl_gpu_family,
                                      const NativeCapabilityMatrix &caps,
                                      const char *cap_override_env = nullptr) {
     if (mtl_gpu_family >= 1001 && mtl_gpu_family <= 1010) {
-        return false;
+        return mtl_gpu_family == 1003 && caps.is_window_server;
     }
 
     const bool known_mac_common =
