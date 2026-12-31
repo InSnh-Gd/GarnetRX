@@ -137,25 +137,23 @@ void test_mes_compute_reset_wire_layout() {
 void test_kcq_stall_decision() {
     using namespace rdna4native::g2;
     expect_u("mapped non-WS user session recovers",
-             kcq_stall_action_budgeted(true, true, 1u, true, false, false, false, 0u), kStallRecover);
+             kcq_stall_action_budgeted(true, true, 1u, true, false, false, 0u), kStallRecover);
     expect_u("third attempt still recovers",
-             kcq_stall_action_budgeted(true, true, 0u, true, false, false, false, 2u), kStallRecover);
+             kcq_stall_action_budgeted(true, true, 0u, true, false, false, 2u), kStallRecover);
     expect_u("fourth attempt exhausts budget -> latch",
-             kcq_stall_action_budgeted(true, true, 0u, true, false, false, false, 3u), kStallLatch);
+             kcq_stall_action_budgeted(true, true, 0u, true, false, false, 3u), kStallLatch);
     expect_u("unmapped KCQ -> latch",
-             kcq_stall_action_budgeted(false, true, 1u, true, false, false, false, 0u), kStallLatch);
+             kcq_stall_action_budgeted(false, true, 1u, true, false, false, 0u), kStallLatch);
     expect_u("unknown owner -> latch",
-             kcq_stall_action_budgeted(true, false, 1u, true, false, false, false, 0u), kStallLatch);
+             kcq_stall_action_budgeted(true, false, 1u, true, false, false, 0u), kStallLatch);
     expect_u("kernel probe owner -> latch",
-             kcq_stall_action_budgeted(true, true, kOwnerKernel, true, false, false, false, 0u), kStallLatch);
+             kcq_stall_action_budgeted(true, true, kOwnerKernel, true, false, false, 0u), kStallLatch);
     expect_u("non-user session -> latch",
-             kcq_stall_action_budgeted(true, true, 1u, false, false, false, false, 0u), kStallLatch);
-    expect_u("WindowServer session -> latch",
-             kcq_stall_action_budgeted(true, true, 0u, true, true, false, false, 0u), kStallLatch);
+             kcq_stall_action_budgeted(true, true, 1u, false, false, false, 0u), kStallLatch);
     expect_u("prior MES timeout -> latch",
-             kcq_stall_action_budgeted(true, true, 1u, true, false, true, false, 0u), kStallLatch);
+             kcq_stall_action_budgeted(true, true, 1u, true, true, false, 0u), kStallLatch);
     expect_u("G1 test holding GPU -> latch",
-             kcq_stall_action_budgeted(true, true, 1u, true, false, false, true, 0u), kStallLatch);
+             kcq_stall_action_budgeted(true, true, 1u, true, false, true, 0u), kStallLatch);
 }
 
 struct FakeKcqEnv {
@@ -302,13 +300,13 @@ struct KcqModel {
         const bool user = g.known && g.slot < kMaxSessions && sess[g.slot].open &&
                           sess[g.slot].id == g.sessId && sess[g.slot].hello;
         const bool ws = user && sess[g.slot].ws;
-        const uint32_t act = kcq_stall_action_budgeted(kcqMapped, g.known, g.slot, user, ws,
+        const uint32_t act = kcq_stall_action_budgeted(kcqMapped, g.known, g.slot, user,
                                                        mesTimedOut, g1Holds, attempts);
         if (act == kStallRecover) {
             FakeKcqEnv env;
             env.resetOk = resetOk;
             env.probeRetireOk = probeRetires;
-            sess[g.slot].poisoned = true;
+            sess[g.slot].poisoned = !ws;
             ++attempts;
             const uint64_t emAt = kcqEmitted;
             if (kcq_recovery_exec(env) == kKcqRecOk) {
@@ -490,7 +488,6 @@ void test_kcq_vram_mqd_publish_and_reset() {
 namespace recover_host {
 using namespace amdgpu;
 using rdna4native::g2::kMaxSessions;
-constexpr uint32_t kNativeVmid = 8u;
 
 struct Session {
     bool     open = true, ws = false, isApp = false, poisoned = false, guilty = false;
@@ -717,7 +714,6 @@ void test_state_is_logged_first() {
     expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess && gStateLogs == 1u,
            "a stall logs the GPU state once");
     stall();
-    gSession.ws = true;
     gKcqOwners = {}; // nobody to blame: latches without a reset
     (void)kcq_recover("wait", UINT32_MAX, 0u);
     expect(gStateLogs == 2u && !gStateLogLate, "the state is logged unlocked, before a reset or a latch");
@@ -725,6 +721,14 @@ void test_state_is_logged_first() {
     gSeqSlot = gKcqEmitted;
     (void)kcq_recover("wait", UINT32_MAX, 0u);
     expect(gStateLogs == 2u, "a queue that caught up logs nothing");
+}
+
+void test_window_server_recovers() {
+    stall();
+    gSession.ws = true;
+    expect(kcq_recover("wait", UINT32_MAX, 0u) == kIOReturnSuccess && !gHung && gResets == 1u && gSeqSlot == 5u,
+           "a stalled WindowServer job costs a queue reset, not the GPU");
+    expect(!gSession.poisoned && !gSession.guilty, "WindowServer may go on submitting");
 }
 
 void stage_next_stall(uint32_t sessId) {
@@ -921,6 +925,7 @@ int main() {
     recover_host::test_busy_queue_is_not_reset();
     recover_host::test_one_reset_per_stall();
     recover_host::test_state_is_logged_first();
+    recover_host::test_window_server_recovers();
     recover_host::test_kcq_recovery_budget_refill();
     test_mes_compute_reset_wire_layout();
     test_kcq_stall_decision();

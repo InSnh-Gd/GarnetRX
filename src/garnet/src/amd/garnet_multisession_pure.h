@@ -447,26 +447,27 @@ constexpr RecoveryBudget recovery_budget_charge(const RecoveryBudget &b, uint64_
     return out;
 }
 
+// WindowServer is recovered like any other session: stopping the GPU takes the desktop with it anyway.
 constexpr uint32_t stall_action(bool multi, bool known, uint32_t slot, bool isUser,
-                                bool isWs, bool mesTimedOut, bool g1Holds) {
-    if (!multi || !known || slot >= kMaxSessions || !isUser || isWs || mesTimedOut || g1Holds) {
+                                bool mesTimedOut, bool g1Holds) {
+    if (!multi || !known || slot >= kMaxSessions || !isUser || mesTimedOut || g1Holds) {
         return kStallLatch;
     }
     return kStallRecover;
 }
 
 constexpr uint32_t stall_action_budgeted(bool multi, bool known, uint32_t slot, bool isUser,
-                                         bool isWs, bool mesTimedOut, bool g1Holds,
+                                         bool mesTimedOut, bool g1Holds,
                                          uint64_t attempts) {
     if (!recovery_budget_left(attempts)) return kStallLatch;
-    return stall_action(multi, known, slot, isUser, isWs, mesTimedOut, g1Holds);
+    return stall_action(multi, known, slot, isUser, mesTimedOut, g1Holds);
 }
 
 constexpr uint32_t kcq_stall_action_budgeted(bool kcqMapped, bool known, uint32_t slot, bool isUser,
-                                             bool isWs, bool mesTimedOut, bool g1Holds,
+                                             bool mesTimedOut, bool g1Holds,
                                              uint64_t attempts) {
     if (!kcqMapped || !recovery_budget_left(attempts)) return kStallLatch;
-    if (!known || slot >= kMaxSessions || !isUser || isWs || mesTimedOut || g1Holds) {
+    if (!known || slot >= kMaxSessions || !isUser || mesTimedOut || g1Holds) {
         return kStallLatch;
     }
     return kStallRecover;

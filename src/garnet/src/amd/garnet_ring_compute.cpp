@@ -373,7 +373,7 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
     hang_log_gpu_state(why);
     if (!isDiag) {
         const uint32_t act = rdna4native::g2::kcq_stall_action_budgeted(
-            gCtx->kcq.mapped, guiltyKnown, guiltySlot, isUser, isWs,
+            gCtx->kcq.mapped, guiltyKnown, guiltySlot, isUser,
             mes_timeout_seen(), /*g1Holds=*/false, priorAttempts);
         if (act != rdna4native::g2::kStallRecover) {
             AMDGPU_LOG("native", "kcq_recover: latching HUNG (why=%s slot=%u id=%u ws=%u attempts=%llu)",
@@ -403,14 +403,14 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         }
 
         // Poison guilty session and park its VMID under gVmidLock BEFORE taking gKcqRingLock.
-        if (isUser) {
+        // WindowServer only loses the jobs in the ring; refusing its later work would end the desktop.
+        if (isUser && !isWs) {
             __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
             ScopedLock vl(gVmidLock);
             const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
             const bool stillOwns = (bv != 0u) &&
-                (gs->ws ? (bv == kNativeVmid)
-                        : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
+                gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs);
             if (stillOwns && gParkRootPa != 0ull) {
                 (void)program_root_locked(bv, gParkRootPa);
             }

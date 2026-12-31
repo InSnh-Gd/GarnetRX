@@ -454,7 +454,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     hang_log_gpu_state(why);
     if (!isDiag) {
         const uint32_t act = rdna4native::g2::stall_action_budgeted(
-            multi_on(), guiltyKnown, guiltySlot, isUser, isWs,
+            multi_on(), guiltyKnown, guiltySlot, isUser,
             mes_timeout_seen(), /*g1Holds=*/false, priorAttempts);
         if (act != rdna4native::g2::kStallRecover) {
             AMDGPU_LOG("hang", "g2_recover: latching HUNG (why=%s slot=%u id=%u ws=%u attempts=%llu)",
@@ -473,6 +473,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     const char *failTag = nullptr;
     uint64_t lostFrom = 0ull;
     uint32_t sessionsHit = 0u;
+    if (isWs) resetVmid = kNativeVmid;
     {
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) {
@@ -484,15 +485,15 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         }
 
         // Poison guilty session and park its VMID under gVmidLock BEFORE taking gRingLock.
-        if (isUser) {
+        // WindowServer only loses the jobs in the ring; refusing its later work would end the desktop.
+        if (isUser && !isWs) {
             __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
             ScopedLock vl(gVmidLock);
             const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
             if (bv != 0u) resetVmid = bv;
             const bool stillOwns = (bv != 0u) &&
-                (gs->ws ? (bv == kNativeVmid)
-                        : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
+                gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs);
             if (stillOwns && gParkRootPa != 0ull) {
                 (void)program_root_locked(bv, gParkRootPa);
             }
