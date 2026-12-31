@@ -1073,6 +1073,65 @@ int main() {
 		       "swapBaseDtdsChecksumInvariant rejects empty descriptor slot");
 	}
 
+	// CoreDisplay installs type I timings only; type VII blocks are rewritten before macOS reads them.
+	{
+		auto seal = [](uint8_t *b) {
+			const size_t end = 5u + b[2];
+			uint32_t sum = 0u;
+			for (size_t i = 1u; i < end; ++i) sum += b[i];
+			b[end] = static_cast<uint8_t>(0u - sum);
+			sum = 0u;
+			for (size_t i = 0u; i < 127u; ++i) sum += b[i];
+			b[127] = static_cast<uint8_t>(0u - sum);
+		};
+		uint8_t v2[128] = {
+			0x70u, 0x20u, 0x79u, 0x05u, 0x00u,
+			// Type VII: 3840x2160@160Hz, 1408 MHz, blank 160x40
+			0x22u, 0x02u, 0x14u,
+			0xFFu, 0x7Bu, 0x15u, 0x04u, 0xFFu, 0x0Eu, 0x9Fu, 0x00u, 0x2Fu, 0x80u,
+			0x1Fu, 0x00u, 0x6Fu, 0x08u, 0x27u, 0x00u, 0x02u, 0x00u, 0x04u, 0x00u,
+			// Vendor block that must survive
+			0x7Eu, 0x00u, 0x04u, 0x00u, 0x10u, 0xFAu, 0x55u,
+		};
+		seal(v2);
+		uint8_t os[128];
+		memcpy(os, v2, sizeof(os));
+		expect(rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(os), "type VII block is rewritten");
+		expect(os[1] == 0x13u && os[5] == 0x03u && os[7] == 0x14u &&
+		           os[8] == 0xFFu && os[9] == 0x25u && os[10] == 0x02u,
+		       "type I tag and 10 kHz clock units");
+		expect(memcmp(os + 11u, v2 + 11u, 24u) == 0, "raster and other data blocks are unchanged");
+		rdna4edidmodes::DetailedTiming a[4] {}, b[4] {};
+		expect(rdna4edidmodes::parseDisplayIdBlock(v2, a, 4u) == 1u &&
+		           rdna4edidmodes::parseDisplayIdBlock(os, b, 4u) == 1u &&
+		           a[0].pixelClockHz == 1408000000ULL && b[0].pixelClockHz == a[0].pixelClockHz &&
+		           b[0].width == a[0].width && b[0].height == a[0].height &&
+		           b[0].hBlank == a[0].hBlank && b[0].vBlank == a[0].vBlank &&
+		           b[0].hSyncOffset == a[0].hSyncOffset && b[0].vSyncOffset == a[0].vSyncOffset &&
+		           b[0].hPositive == a[0].hPositive && b[0].vPositive == a[0].vPositive,
+		       "both forms describe the same timing with valid checksums");
+		uint8_t again[128];
+		memcpy(again, os, sizeof(again));
+		expect(!rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(again) &&
+		           memcmp(again, os, sizeof(os)) == 0, "a 1.x section is left alone");
+
+		uint8_t bad[128];
+		memcpy(bad, v2, sizeof(bad));
+		bad[127] ^= 1u;
+		expect(!rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(bad), "bad block checksum is left alone");
+		memcpy(bad, v2, sizeof(bad));
+		bad[6] = 0x12u;
+		seal(bad);
+		expect(!rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(bad), "longer descriptors are left alone");
+		memcpy(bad, v2, sizeof(bad));
+		bad[7] = 0xFFu;
+		seal(bad);
+		expect(!rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(bad), "a data block past the section is left alone");
+		uint8_t cta[128] = {0x02u, 0x03u, 0x04u};
+		expect(!rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(cta) &&
+		           !rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(nullptr), "other blocks are left alone");
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

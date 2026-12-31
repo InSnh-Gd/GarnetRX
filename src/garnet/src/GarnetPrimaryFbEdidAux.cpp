@@ -610,6 +610,7 @@ void AMDGarnetPrimaryFramebuffer::publishEdidProperty() {
     uint8_t copy[sizeof(fEdid)] {};
     size_t len = 0u;
     IOLockLock(fFbLock);
+    const bool isDp = fIsDp;
     if (fEdidLen >= rdna4edidmodes::BlockSize && fEdidLen <= sizeof(copy)) {
         memcpy(copy, fEdid, fEdidLen);
         len = fEdidLen;
@@ -617,6 +618,10 @@ void AMDGarnetPrimaryFramebuffer::publishEdidProperty() {
     IOLockUnlock(fFbLock);
     if (len >= rdna4edidmodes::BlockSize) {
         (void)rdna4edidmodes::promotePreferredBaseDtdChecksumInvariant(copy, len);
+        for (size_t off = rdna4edidmodes::BlockSize; isDp && off + rdna4edidmodes::BlockSize <= len;
+             off += rdna4edidmodes::BlockSize) {
+            (void)rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(copy + off);
+        }
         if (OSData *edidProp = OSData::withBytes(copy, static_cast<unsigned int>(len))) {
             setProperty("DDC,EDID", edidProp);
             edidProp->release();
@@ -934,8 +939,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 b
     uint8_t blk[rdna4edidmodes::BlockSize] {};
     IOLockLock(fFbLock);
     const bool ok = rdna4fbprimary::sliceDdcBlock(fEdid, fEdidLen, blockNumber, blk);
+    const bool isDp = fIsDp;
     IOLockUnlock(fFbLock);
     if (!ok) return kIOReturnNotFound;
+    // macOS offers variable refresh on DisplayPort only.
+    if (isDp) (void)rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(blk);
 
     memcpy(data, blk, rdna4edidmodes::BlockSize);
     *length = rdna4edidmodes::BlockSize;

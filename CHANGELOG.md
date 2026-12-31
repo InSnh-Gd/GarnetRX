@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased — `cutting-edge`]
 
 - Fixed the AuxKC installation of `0.4.0-alpha`, which stopped with "Failed to bind `_thread_call_cancel_wait`". The fan control used a kernel function that macOS reserves for its own drivers. The build now rejects such functions.
+- System Settings now offers the Variable refresh rate on DisplayPort monitors that describe their fastest mode in the DisplayID 2.0 format. macOS does not read this format, so the option was missing although the driver supported it. macOS does not offer it over HDMI.
 - Fixed a red color cast in HDR on some monitors after the color depth or another display setting changed. macOS repeats the current brightness, contrast and volume at such a change, and these monitors change their colors when they receive a contrast setting, even an unchanged one. The driver no longer sends values the monitor already has.
 - Blender: GPU rendering with Cycles works. Before, nine of its shaders did not compile and the render waited forever.
 - Programs with many or very large shaders no longer fail after 32 MB of shader code. Every program that uses Metal now also reserves 56 MB less video memory.
