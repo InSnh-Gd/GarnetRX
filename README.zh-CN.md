@@ -24,13 +24,13 @@ Garnet（仓库地址 `InSnh-Gd/GarnetRX`）是面向裸机 x86_64 OpenCore macO
 
 | 分支 | 版本线 | 定位 |
 | --- | --- | --- |
-| `main` | `0.3.1` | 正式发布主线，包含 `libgarnet_m2vrt.dylib` ABI v2、RADV Darwin 稀疏入口点表（`LC_DYLD_CHAINED_FIXUPS`）及 `mpv` / Vulkan 同步修复、`GarnetMetal` 冷启动优化、内置 FSR 3.1.6 MetalFX、GFX12 WMMA（FP16/BF16/INT8/UINT8/FP8）、单 HDMI 4K@120Hz FRL 与主屏 HDMI 回退、HDR10 SDR 参考白调节、ACPI S3 D3cold Inline DCC 与光标恢复、BootKC 迁移器、`'GRNT'` ABI `2.2` 只读 Timeline 页、动态 `RAM/3` GTT 上限、Host-RAM GPUVM 页表影子副本、内核锁序与忙等待加固，以及支持简体中文与英文的 `Garnet.app`。 |
+| `main` | `0.3.2` | 正式发布主线，包含 `libgarnet_m2vrt.dylib` ABI v2、RADV Darwin 稀疏入口点表（`LC_DYLD_CHAINED_FIXUPS`）及 `mpv` / Vulkan 同步修复、`GarnetMetal` 冷启动优化、内置 FSR 3.1.6 MetalFX、GFX12 WMMA（FP16/BF16/INT8/UINT8/FP8）、单 HDMI 4K@120Hz FRL 与主屏 HDMI 回退、HDR10 SDR 参考白调节、ACPI S3 D3cold Inline DCC 与光标恢复、BootKC 迁移器、`'GRNT'` ABI `2.2` 只读 Timeline 页、动态 `RAM/3` GTT 上限、Host-RAM GPUVM 页表影子副本、内核锁序与忙等待加固，以及支持简体中文与英文的 `Garnet.app`。 |
 | `stable` | `0.2.x` | `v0.2.x` 稳定性与缺陷修复维护分支。 |
 | `cutting-edge` | `alpha`（下一代纯原生） | 基于独立仓库 [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) 的纯原生 `AIR -> NIR -> ACO -> PM4` 编译器与运行时研发分支（`0.3.0-alpha`，在 `GarnetMetal.bundle` 内彻底去除 `metal2vulkan` 与 Vulkan 依赖，RADV 仅保留为独立的 Vulkan 1.4 与 Zink OpenGL 4.6 ICD）。 |
 
 ## 功能概览
 
-| 模块 | 核心能力（`v0.3.1`） |
+| 模块 | 核心能力（`v0.3.2`） |
 | --- | --- |
 | 显示与音频 | 最高 4 屏 DisplayPort（含 DP 2.0/2.1 UHBR）与默认开启的 HDMI 2.1 FRL + DSC 输出，最高支持 4K@160Hz、10 位 SDR 与原生 HDR10、可调 HDR10 SDR 参考白（`80–1000` nit）与锁定 HDR 亮度滑块桥接、多流 DML 2.1 FAMS2 v2.1、5 档 HiDPI、主副屏硬件光标、旋转、FreeSync VRR、DDC/CI 亮度调节，以及独立 `GarnetHDAU.kext` 音频。 |
 | 图形与游戏 | 基于 `libgarnet_m2vrt.dylib` ABI v2 的原生 Metal 2、3、4（含硬件光追、GFX12 Inline DCC 显存压缩、零拷贝平铺显存扫描输出，以及可选的原生 GFX12 PM4 直发路径 `GARNET_NATIVE_PM4=1`）；基于 Metal 的 OpenGL 4.1 与已实机验证的 Zink OpenGL 4.6（`GarnetZinkGLDriver.bundle`）；RADV 原生 Vulkan 1.4；OpenCL 3.0 ICD；内置 FSR 3.1.6 MetalFX 超分与帧生成。 |
@@ -85,7 +85,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 ## 支持的显卡
 
-| 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.3.1`） |
+| 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.3.2`） |
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（`0.3.1` Full SIP `0x00000000` + AMFI 开启 + SSV 封存纯 BootKC，含 `0.3.0 -> 0.3.1` DMG 原位升级、单 HDMI 4K@120Hz FRL 与音频、双屏 DP 5K@160Hz + HDMI 4K@120Hz、ACPI S3 D3cold 唤醒及 `mpv` Vulkan SDR/HDR10/杜比视界） |
 | Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持（`0.3.0+` 修复 VBIOS 保留显存余量） |
@@ -115,7 +115,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 | VCN 5.0 1080p 硬编 | H.264 `70.1 fps`，HEVC `312.4 fps` |
 | 待机功耗（FAMS2 v2.1 + MES 用户态队列） | `26–29 W`、`0 RPM`（`31 MHz`、`2%` 占用） |
 
-## 已知限制（`v0.3.1`）
+## 已知限制（`v0.3.2`）
 
 * `RX 9060`（`rev 0xC7`）与 `Radeon AI PRO R9700 / R9700S`（`1002:7551`）仍为实验性；`R9600D`（`rev 0xC8`）已被拦截。
 * 硬件 IOMMU（`AppleVTD`）：macOS 仅驱动 Intel VT-d（`DMAR`），没有原生 AMD-Vi（`IVRS`）驱动。AMD 平台（含 AM5）下 GPU DMA 运行在 1 GiB `VMID 0` GART 的物理地址直通模式（`Garnet,IommuStatus = "off-no-iommu"`，已在 AMD AM5 实机验证）；Intel VT-d（`DisableIoMapper = false`）硬件 IOVA 兼容路径尚未在 Intel 实机验证。
@@ -129,11 +129,11 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 > [!WARNING]
 > 安装任何 macOS 系统更新前，请先使用 `garnet=0` 禁用 Garnet 或卸载驱动。系统更新会重建内核集合，在对应适配版本发布前可能导致无法启动。Full-BAR 用户在系统更新前建议先切回 Small-BAR；若更新后 Full-BAR 无法启动，可在 OpenCore 菜单使用 `GarnetRecover.efi` 选项 `[4]` 切回 Small-BAR。
 
-BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）或解锁 SIP 均可运行，不修改 `/Library/Extensions`；AuxKC（`SIP 0x0003`）安装到 `/Library/Extensions`，作为兼容模式保留。从 `0.3.0` 或 `0.2.x` 升级的 BootKC 用户，必须在重启前同步更新 OpenCore EFI 中的 kext，确保与 `0.3.1` 用户态版本匹配。
+BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）或解锁 SIP 均可运行，不修改 `/Library/Extensions`；AuxKC（`SIP 0x0003`）安装到 `/Library/Extensions`，作为兼容模式保留。从 `0.3.x` 或 `0.2.x` 升级的 BootKC 用户，必须在重启前同步更新 OpenCore EFI 中的 kext，确保与 `0.3.2` 用户态版本匹配。
 
 ### 1. 准备 BIOS 与 `Garnet.app`
 
-在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-0.3.1-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性（`Garnet.app` 会自动跟随系统语言切换简体中文或英文，也可在侧边栏底部或 `显示 > 语言` 中随时切换）：
+在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-0.3.2-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性（`Garnet.app` 会自动跟随系统语言切换简体中文或英文，也可在侧边栏底部或 `显示 > 语言` 中随时切换）：
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app

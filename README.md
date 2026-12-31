@@ -24,13 +24,13 @@ Garnet loads through BootKC under Full SIP (`0x00000000`) or unlocked SIP withou
 
 | Branch | Track | Role |
 | --- | --- | --- |
-| `main` | `0.3.1` | Stable release branch with `libgarnet_m2vrt.dylib` ABI v2, sparse Darwin RADV entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`) and the `mpv` / Vulkan sync fix, `GarnetMetal` cold-start optimizations, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), single-HDMI 4K@120Hz FRL and primary HDMI fallback, HDR10 reference white, ACPI S3 D3cold Inline DCC/cursor wake, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, Host-RAM GPUVM PT shadow, kernel locking/busy-drain hardening, and Simplified Chinese (`简体中文`) + English `Garnet.app`. |
+| `main` | `0.3.2` | Stable release branch with `libgarnet_m2vrt.dylib` ABI v2, sparse Darwin RADV entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`) and the `mpv` / Vulkan sync fix, `GarnetMetal` cold-start optimizations, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), single-HDMI 4K@120Hz FRL and primary HDMI fallback, HDR10 reference white, ACPI S3 D3cold Inline DCC/cursor wake, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, Host-RAM GPUVM PT shadow, kernel locking/busy-drain hardening, and Simplified Chinese (`简体中文`) + English `Garnet.app`. |
 | `stable` | `0.2.x` | Stability and bugfix maintenance branch for `v0.2.x` releases. |
 | `cutting-edge` | `alpha` (Next-gen native) | Next-generation pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime track (`0.3.0-alpha`) backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (removes `metal2vulkan` and Vulkan from inside `GarnetMetal.bundle`, keeping RADV as a standalone Vulkan 1.4 and Zink OpenGL 4.6 ICD). |
 
 ## Features at a glance
 
-| Area | Capabilities (`v0.3.1`) |
+| Area | Capabilities (`v0.3.2`) |
 | --- | --- |
 | Display and audio | Up to 4 displays over DisplayPort (including DP 2.0/2.1 UHBR) and HDMI (default-on HDMI 2.1 FRL with DSC), up to 4K@160Hz, 10-bit SDR and native HDR10 with configurable SDR reference white (`80` to `1000` nits) and locked-HDR brightness slider bridging, multi-stream DML 2.1 FAMS2 v2.1, 5-tile HiDPI, primary and secondary hardware cursors, rotation, FreeSync VRR, DDC/CI brightness, and standalone `GarnetHDAU.kext` audio. |
 | Graphics and gaming | Native Metal 2, 3, and 4 on `libgarnet_m2vrt.dylib` ABI v2 with hardware ray tracing, GFX12 Inline DCC VRAM compression, zero-copy tiled VRAM scanout, and opt-in direct GFX12 PM4 compute/blit/draw (`GARNET_NATIVE_PM4=1`); hardware OpenGL 4.1 on Metal plus live-verified Zink OpenGL 4.6 (`GarnetZinkGLDriver.bundle`); native Vulkan 1.4 via RADV; OpenCL 3.0 ICD; built-in FSR 3.1.6 MetalFX upscaling and frame generation. |
@@ -85,7 +85,7 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 
 ## Supported GPUs
 
-| Graphics card | PCI ID | Silicon | Status (`v0.3.1`) |
+| Graphics card | PCI ID | Silicon | Status (`v0.3.2`) |
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (`0.3.1` Pure BootKC under Full SIP `0x00000000` + AMFI Enabled + SSV Sealed, incl. `0.3.0 -> 0.3.1` DMG in-place upgrade, single-HDMI 4K@120Hz FRL + audio, dual-display DP 5K@160Hz + HDMI 4K@120Hz, ACPI S3 D3cold wake, and `mpv` Vulkan SDR/HDR10/DV) |
 | Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported (`0.3.0+` VBIOS-reserved VRAM slack fix) |
@@ -115,7 +115,7 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 | VCN 5.0 1080p hardware encode | H.264 `70.1 fps`, HEVC `312.4 fps` |
 | Idle power (FAMS2 v2.1 + MES UMQ) | `26-29 W`, `0 RPM` (`31 MHz`, `2%` busy) |
 
-## Known limits (`v0.3.1`)
+## Known limits (`v0.3.2`)
 
 * `RX 9060` (`rev 0xC7`) and `Radeon AI PRO R9700 / R9700S` (`1002:7551`) remain experimental; `R9600D` (`rev 0xC8`) is blocked.
 * Hardware IOMMU (`AppleVTD`): macOS drives Intel VT-d (`DMAR`) and lacks a native AMD-Vi (`IVRS`) driver. On AMD hosts (including AM5), GPU DMA runs in physical passthrough mode (`Garnet,IommuStatus = "off-no-iommu"`) over the 1 GiB `VMID 0` GART (verified on AMD AM5). Garnet's hardware IOVA path for Intel VT-d (`DisableIoMapper = false`) is untested on bare-metal Intel hardware.
@@ -129,11 +129,11 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 > [!WARNING]
 > Disable Garnet with `garnet=0` or uninstall it before installing any macOS Software Update. System updates rebuild the kernel collection and can prevent booting until a matching Garnet release is ready. If you use Full-BAR, switch back to Small-BAR first or use `GarnetRecover.efi` option `[4]` if an update breaks Full-BAR booting.
 
-BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x00000000`) or unlocked SIP without modifying `/Library/Extensions`; AuxKC (`SIP 0x0003`) installs into `/Library/Extensions` as a compatibility fallback. BootKC users upgrading from `0.3.0` or `0.2.x` must update OpenCore EFI before rebooting so EFI kexts match the installed `0.3.1` userspace stack.
+BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x00000000`) or unlocked SIP without modifying `/Library/Extensions`; AuxKC (`SIP 0x0003`) installs into `/Library/Extensions` as a compatibility fallback. BootKC users upgrading from `0.3.x` or `0.2.x` must update OpenCore EFI before rebooting so EFI kexts match the installed `0.3.2` userspace stack.
 
 ### 1. Prepare BIOS and `Garnet.app`
 
-Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.3.1-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases), drag `Garnet.app` to `/Applications`, and clear quarantine (`Garnet.app` automatically follows the system language between English and Simplified Chinese, with a live switcher in the sidebar footer and `View > Language`):
+Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.3.2-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases), drag `Garnet.app` to `/Applications`, and clear quarantine (`Garnet.app` automatically follows the system language between English and Simplified Chinese, with a live switcher in the sidebar footer and `View > Language`):
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app
