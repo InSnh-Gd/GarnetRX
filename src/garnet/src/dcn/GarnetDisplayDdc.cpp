@@ -647,8 +647,7 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
         } else if (h.ddc.pop_next_pending_write(nowMs, &pw)) {
             haveWrite = true;
         } else if (h.ddc.should_send_save_now(nowMs)) {
-            h.ddc.mark_save_sent(nowMs);
-            doSave = true;
+            doSave = h.ddc.mark_save_sent(nowMs);
         } else {
             if (h.probePending && h.nextProbeRetryMs > nowMs && h.attached && !h.dpmsBlanked) {
                 const uint64_t waitMs = h.nextProbeRetryMs - nowMs;
@@ -715,11 +714,33 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
             bool hdrLockedNow = false;
             uint32_t bridgeTargetNits = 0u;
             if (ready) {
-                const rdna4ddc::XferStatus st =
-                    rdna4dcn::ddc_set_vcp(bus, pw.vcp, pw.wireValue);
+                // macOS repeats its values at every display reconfiguration, and an HDR monitor can
+                // shift its colours on a contrast write that changes nothing.
+                rdna4ddc::XferStatus readStatus = rdna4ddc::XferStatus::kOk;
+                auto confirmed = rdna4ddc::ConfirmResult::kWrite;
+                if (pw.confirmFirst) {
+                    rdna4ddc::VcpReply held {};
+                    readStatus = rdna4dcn::ddc_get_vcp(bus, pw.vcp, &held);
+                    confirmed = rdna4ddc::confirm_result(pw, readStatus, held);
+                    if (confirmed == rdna4ddc::ConfirmResult::kWrite) {
+                        IOSleep(rdna4ddc::kSetVcpSettleMs);
+                    }
+                }
+                const bool alreadyHeld = confirmed == rdna4ddc::ConfirmResult::kAlreadyHeld;
+                rdna4ddc::XferStatus st = rdna4ddc::XferStatus::kNotReady;
+                if (alreadyHeld) {
+                    st = rdna4ddc::XferStatus::kOk;
+                } else if (confirmed == rdna4ddc::ConfirmResult::kWrite) {
+                    st = rdna4dcn::ddc_set_vcp(bus, pw.vcp, pw.wireValue);
+                }
+                DDCLOG("head %u VCP 0x%02x = %u %s (status %u, read %u)", headIndex, pw.vcp, pw.wireValue,
+                       alreadyHeld ? "already set, not written"
+                       : confirmed == rdna4ddc::ConfirmResult::kWrite ? "written" : "unreadable, retry later",
+                       static_cast<uint32_t>(st), static_cast<uint32_t>(readStatus));
                 const uint64_t doneMs = ddc_now_ms();
                 IOLockLock(lk);
-                h.ddc.complete_write(pw, st, doneMs, &hdrLockedNow, &bridgeTargetNits);
+                h.ddc.complete_write(pw, st, doneMs, &hdrLockedNow, &bridgeTargetNits,
+                                     alreadyHeld);
                 h.pacing.after_set_vcp(doneMs);
                 const rdna4ddc::VerifiedParamsSnapshot snap =
                     rdna4ddc::snapshot_verified_params(h.ddc);

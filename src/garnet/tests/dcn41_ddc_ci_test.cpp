@@ -1508,7 +1508,77 @@ static int test_write_retry_after_busy_bus() {
     return 0;
 }
 
+int test_repeated_value_is_confirmed_not_written() {
+    DisplayDdcState st {};
+    const VcpReply br { true, 0u, kVcpBrightness, 0u, 100u, 42u };
+    const VcpReply vol { true, 0u, kVcpSpeakerVolume, 0u, 100u, 30u };
+    const VcpReply noMute { false, 1u, kVcpAudioMute, 0u, 0u, 0u };
+    CHECK(st.apply_continuous_probe(kParamBrightness, br, 1000u));
+    CHECK(st.apply_continuous_probe(kParamSpeakerVolume, vol, 1000u));
+    CHECK(st.apply_mute_probe(noMute, 1000u));
+
+    // A display reconfiguration repeats the current value: read first, and write nothing.
+    PendingWrite pw {};
+    CHECK(st.request_set_param(kParamBrightness, 42u, 5000u));
+    CHECK(st.request_commit(5000u));
+    CHECK(st.pop_next_pending_write(5000u, &pw) && pw.confirmFirst);
+    CHECK(confirm_result(pw, XferStatus::kOk, br) == ConfirmResult::kAlreadyHeld);
+    st.complete_write(pw, XferStatus::kOk, 5010u, nullptr, nullptr, /*alreadyHeld=*/true);
+    CHECK(!st.ch[kParamBrightness].writeInFlight && !st.pop_next_pending_write(9000u, &pw));
+    // Nothing changed, so there is nothing to save either, and the request does not linger.
+    CHECK(st.should_send_save_now(9000u) && !st.mark_save_sent(9000u) && !st.commitPending);
+
+    // The monitor's own menu moved the value: the write must go out.
+    const VcpReply osd { true, 0u, kVcpBrightness, 0u, 100u, 90u };
+    CHECK(st.request_set_param(kParamBrightness, 42u, 10000u));
+    CHECK(st.pop_next_pending_write(10000u, &pw) && pw.confirmFirst);
+    CHECK(confirm_result(pw, XferStatus::kOk, osd) == ConfirmResult::kWrite);
+    st.complete_write(pw, XferStatus::kOk, 10010u);
+    CHECK(st.request_commit(10010u) && st.should_send_save_now(13000u) && st.mark_save_sent(13000u));
+
+    // A new value is written without the extra read, and becomes the value to compare with.
+    CHECK(st.request_set_param(kParamBrightness, 60u, 20000u));
+    CHECK(st.pop_next_pending_write(20000u, &pw) && !pw.confirmFirst);
+    // While that write is refused, the monitor is not assumed to hold it.
+    st.complete_write(pw, XferStatus::kNotReady, 20010u);
+    CHECK(st.pop_next_pending_write(21000u, &pw) && pw.wireValue == 60u && !pw.confirmFirst);
+    st.complete_write(pw, XferStatus::kOk, 21010u);
+    CHECK(st.request_set_param(kParamBrightness, 60u, 22000u));
+    CHECK(st.pop_next_pending_write(22000u, &pw) && pw.confirmFirst);
+    st.complete_write(pw, XferStatus::kOk, 22010u, nullptr, nullptr, /*alreadyHeld=*/true);
+
+    // Mute through volume 0: unmuting writes the old volume, which the monitor no longer holds.
+    CHECK(st.request_set_param(kParamAudioMute, kAudioMuteOn, 23000u));
+    CHECK(st.pop_next_pending_write(23000u, &pw) && pw.wireValue == 0u && !pw.confirmFirst);
+    st.complete_write(pw, XferStatus::kOk, 23010u);
+    CHECK(st.request_set_param(kParamAudioMute, kAudioMuteOff, 24000u));
+    CHECK(st.pop_next_pending_write(24000u, &pw) && pw.wireValue == 30u && !pw.confirmFirst);
+    st.complete_write(pw, XferStatus::kOk, 24010u);
+
+    // The monitor garbles reads while it switches signals: wait for a readable reply, and write only
+    // when the retries run out.
+    uint64_t now = 30000u;
+    uint32_t reads = 0u;
+    CHECK(st.request_set_param(kParamBrightness, 60u, now));
+    while (st.pop_next_pending_write(now, &pw)) {
+        ++reads;
+        CHECK(pw.confirmFirst && reads <= 1u + kWriteRetryMax);
+        const ConfirmResult res = confirm_result(pw, XferStatus::kBadChecksum, VcpReply {});
+        CHECK(res == (pw.lastAttempt ? ConfirmResult::kWrite : ConfirmResult::kReadLater));
+        CHECK(confirm_result(pw, XferStatus::kBusy, VcpReply {}) == ConfirmResult::kReadLater);
+        st.complete_write(pw, pw.lastAttempt ? XferStatus::kOk : XferStatus::kNotReady, now);
+        if (st.next_write_retry_ms() > now) now = st.next_write_retry_ms();
+    }
+    CHECK(reads == 1u + kWriteRetryMax && now <= 33000u && st.unsavedWrite);
+
+    // A replaced monitor starts unknown.
+    st.reset_for_disconnect();
+    CHECK(!st.monitor_should_hold(kVcpBrightness, 60u) && !st.unsavedWrite);
+    return 0;
+}
+
 int main() {
+    if (test_repeated_value_is_confirmed_not_written() != 0) return 1;
     if (test_write_retry_after_busy_bus() != 0) return 1;
     if (test_packets_and_checksums() != 0) return 1;
     if (test_capability_gating_mute_fallback_and_hdr10() != 0) return 1;
