@@ -2563,6 +2563,27 @@ static void test_hevc_parsed_parameters(void) {
            decoded.sps.pScalingLists == NULL);
     assert(decoded.sps.pic_width_in_luma_samples == 368 && decoded.sps.pic_height_in_luma_samples == 368);
 
+    /* PCM blocks: flag at 0x2a36, sizes behind it. */
+    stillSeqBytes[0x2a36] = 1u;
+    stillSeq[0x2a38 / 4] = 7u;
+    stillSeq[0x2a3c / 4] = 6u;
+    stillSeq[0x2a44 / 4] = 1u;
+    stillSeqBytes[0x2a48] = 1u;
+    assert(garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    nals[1] = headers.bytes + headers.length[0] + 4;
+    sizes[1] = headers.length[1] - 4;
+    nals[2] = headers.bytes + headers.length[0] + headers.length[1] + 4;
+    sizes[2] = headers.length[2] - 4;
+    assert(garnet_vt_h265_parameters_init(&decoded, nals, sizes) == VK_SUCCESS);
+    assert(decoded.sps.flags.pcm_enabled_flag && decoded.sps.pcm_sample_bit_depth_luma_minus1 == 7u &&
+           decoded.sps.pcm_sample_bit_depth_chroma_minus1 == 6u &&
+           decoded.sps.log2_min_pcm_luma_coding_block_size_minus3 == 0u &&
+           decoded.sps.log2_diff_max_min_pcm_luma_coding_block_size == 1u &&
+           decoded.sps.flags.pcm_loop_filter_disabled_flag);
+    stillSeq[0x2a38 / 4] = 8u; /* deeper than the picture */
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    stillSeqBytes[0x2a36] = 0u;
+
     /* PPS scaling_list_data (copy/default mode, matching macOS 26 Big Sur / Catalina HEIC thumbnails). */
     stillPicBytes[0x00fc] = 1u; /* pps_scaling_list_data_present_flag */
     /* Zeroed pred_mode_flag (0) + pred_matrix_id_delta (0) requests default Table 7-6 lists;

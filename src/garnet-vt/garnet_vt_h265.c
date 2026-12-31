@@ -393,7 +393,16 @@ static bool hevc_sps(struct rbsp *reader, struct garnet_vt_h265_parameters *para
     }
     sps->flags.amp_enabled_flag = read_bits(reader, 1);
     sps->flags.sample_adaptive_offset_enabled_flag = read_bits(reader, 1);
-    if (read_bits(reader, 1)) return false;
+    sps->flags.pcm_enabled_flag = read_bits(reader, 1);
+    if (sps->flags.pcm_enabled_flag) {
+        sps->pcm_sample_bit_depth_luma_minus1 = read_bits(reader, 4);
+        sps->pcm_sample_bit_depth_chroma_minus1 = read_bits(reader, 4);
+        sps->log2_min_pcm_luma_coding_block_size_minus3 = read_ue(reader, 2);
+        sps->log2_diff_max_min_pcm_luma_coding_block_size = read_ue(reader, 2);
+        sps->flags.pcm_loop_filter_disabled_flag = read_bits(reader, 1);
+        if (sps->pcm_sample_bit_depth_luma_minus1 >= 8u + sps->bit_depth_luma_minus8 ||
+            sps->pcm_sample_bit_depth_chroma_minus1 >= 8u + sps->bit_depth_chroma_minus8) return false;
+    }
     sps->num_short_term_ref_pic_sets = read_ue(reader, STD_VIDEO_H265_MAX_SHORT_TERM_REF_PIC_SETS);
     if (sps->num_short_term_ref_pic_sets > GARNET_VT_H265_MAX_SHORT_TERM_POOL - parameters->shortTermCount)
         return false;
@@ -735,7 +744,7 @@ struct hevc_slice {
     const StdVideoH265ShortTermRefPicSet *refs;
     struct hevc_lt_ref ltRefs[STD_VIDEO_H265_MAX_LONG_TERM_PICS];
     uint8_t ltCount;
-    bool updatePoc, dependent, isBla;
+    bool updatePoc, dependent, isBla, hidden;
     unsigned address;
 };
 
@@ -766,7 +775,7 @@ static bool hevc_slice(struct hevc_slice *slice, const struct garnet_vt_h265_par
     read_bits(&reader, pps->num_extra_slice_header_bits);
     const uint32_t sliceType = read_ue(&reader, 2);
     if (irap && sliceType != STD_VIDEO_H265_SLICE_TYPE_I) return false;
-    if (pps->flags.output_flag_present_flag && !read_bits(&reader, 1)) return false;
+    slice->hidden = pps->flags.output_flag_present_flag && !read_bits(&reader, 1);
     StdVideoDecodeH265PictureInfo *picture = &slice->picture;
     picture->flags.IrapPicFlag = irap;
     picture->flags.IdrPicFlag = type == 19 || type == 20;
@@ -953,17 +962,16 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
             }
         }
     }
-    if ((uint32_t)__builtin_popcount(retained) > maxRefs ||
-        (first.picture.flags.IsReference && (uint32_t)__builtin_popcount(retained) == maxRefs + 1))
+    if ((uint32_t)__builtin_popcount(retained) > maxRefs)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     const uint32_t slot = (uint32_t)__builtin_ctz(~retained);
     if (!slots[slot].imageViewBinding) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
     struct garnet_vt_h265_dpb next = *state;
     next.initialized = true;
     if (first.updatePoc || reset) next.previousPoc = first.picture.PicOrderCntVal;
-    next.active = retained;
+    /* Keep a sub-layer non-reference picture too: a higher temporal sub-layer may refer to it. */
+    next.active = retained | 1u << slot;
     next.references[slot] = (StdVideoDecodeH265ReferenceInfo){ .PicOrderCntVal = first.picture.PicOrderCntVal };
-    if (first.picture.flags.IsReference) next.active |= 1u << slot;
 
     StdVideoDecodeH265ReferenceInfo refInfos[16];
     VkVideoDecodeH265DpbSlotInfoKHR codecSlots[17];
@@ -1004,8 +1012,14 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
         .pSetupReferenceSlot = &setup, .referenceSlotCount = boundCount,
         .pReferenceSlots = boundCount ? referenceSlots : NULL };
     memset((uint8_t *)bitstream->mapping + bytes, 0, padding);
+    /* After a session reset the VCN firmware shows a BLA picture and all that follow it black. A CRA slice has the
+     * same syntax, and the reset already did what BLA asks for. */
+    if (first.isBla)
+        for (uint32_t index = 0; index < count; ++index)
+            ((uint8_t *)bitstream->mapping)[offsets[index] + 4u] = 21u << 1;
     next.hasLastSetupSlot = true;
     next.lastSetupSlot = (uint8_t)slot;
+    next.lastHidden = first.hidden;
     const VkResult result = garnet_vt_record_picture(device, session, commands, &begin, reset ? &control : NULL, &decode, VK_NULL_HANDLE);
     if (result == VK_SUCCESS) *pending = next;
     return result;
@@ -1145,8 +1159,7 @@ VkResult garnet_vt_h265_plan_frame(const struct garnet_vt_h265_parameters *param
             }
         }
     }
-    if ((uint32_t)__builtin_popcount(retained) > maxRefs ||
-        (first.picture.flags.IsReference && (uint32_t)__builtin_popcount(retained) == maxRefs + 1u))
+    if ((uint32_t)__builtin_popcount(retained) > maxRefs)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     const uint32_t slot = (uint32_t)__builtin_ctz(~retained);
     if (slot >= 16u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -1159,11 +1172,9 @@ VkResult garnet_vt_h265_plan_frame(const struct garnet_vt_h265_parameters *param
     }
     next.initialized = true;
     if (first.updatePoc || reset) next.previousPoc = first.picture.PicOrderCntVal;
-    next.active = (uint16_t)retained;
-    if (first.picture.flags.IsReference) {
-        next.references[slot] = (StdVideoDecodeH265ReferenceInfo){ .PicOrderCntVal = first.picture.PicOrderCntVal };
-        next.active |= (uint16_t)(1u << slot);
-    }
+    /* Keep a sub-layer non-reference picture too: a higher temporal sub-layer may refer to it. */
+    next.active = (uint16_t)(retained | 1u << slot);
+    next.references[slot] = (StdVideoDecodeH265ReferenceInfo){ .PicOrderCntVal = first.picture.PicOrderCntVal };
     for (uint32_t s = 0; s < 16u; ++s) {
         if (!(next.active & (1u << s)))
             next.references[s] = (StdVideoDecodeH265ReferenceInfo){0};
@@ -1188,6 +1199,7 @@ VkResult garnet_vt_h265_plan_frame(const struct garnet_vt_h265_parameters *param
     }
     next.hasLastSetupSlot = true;
     next.lastSetupSlot = (uint8_t)slot;
+    next.lastHidden = first.hidden;
 
     plan->sps = activeSps;
     plan->pps = activePps;
