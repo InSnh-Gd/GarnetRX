@@ -58,6 +58,8 @@ void  garnet_ioservice_d2(void *self) __asm__("__ZN9IOServiceD2Ev");
 #define VNODE_LOOKUP_NOFOLLOW 0x01
 #endif
 
+#include "GarnetKextLock.h"
+
 extern "C" const uintptr_t _ZTV9IOService[];
 
 namespace garnet_latebind {
@@ -972,6 +974,8 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
     }
 
     if (registerClasses && !gState.fbLeafMeta) {
+        const garnet_kext_lock::Guard kextLock;
+        if (!kextLock.held()) RDNA4LOG("bootkc-latebind: kext lock not found; registering classes without it");
         void *modHandle = OSMetaClass::preModLoad("org.garnet.driver");
         if (!modHandle) return LateBindStatus::kMetaClassRegFailed;
         gState.fbLeafMeta = new (gState.fbMetaStorage) LateMetaClass(

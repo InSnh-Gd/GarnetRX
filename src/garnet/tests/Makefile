@@ -542,7 +542,7 @@ $(BUILD)/dcn_audio_test: dcn_audio_test.cpp $(SRC)/dcn/dcn_audio_pure.h $(SRC)/d
 $(BUILD)/dcn_vrr_test: dcn_vrr_test.cpp $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h $(BUILD)/dcn41_hdmi_frl.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_vrr_test.cpp $(BUILD)/dcn41_hdmi_frl.o -o $@
 
-$(BUILD)/syskc_latebind_test: syskc_latebind_test.cpp $(SRC)/syskc_latebind_pure.h | $(BUILD)
+$(BUILD)/syskc_latebind_test: syskc_latebind_test.cpp $(SRC)/syskc_latebind_pure.h $(SRC)/GarnetKextLock.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/dcn41_gamma_test: dcn41_gamma_test.cpp $(SRC)/dcn/dcn41_gamma_hw.cpp $(SRC)/dcn/dcn41_gamma_hw.hpp $(SRC)/dcn/dcn41_gamma_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h | $(BUILD)

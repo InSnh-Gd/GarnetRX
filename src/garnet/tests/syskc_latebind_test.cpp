@@ -5,6 +5,7 @@
 //  synthesis, and planted-defect fail-closed negative controls.
 //
 #include "syskc_latebind_pure.h"
+#include "GarnetKextLock.h"
 #include "GarnetNativeABI.h"
 #include "GarnetUserClientABI.h"
 #include "GarnetUserspaceABI.h"
@@ -18,6 +19,7 @@ static_assert(garnet_uabi::kGarnetUabiNativeMinor == GARNET_NATIVE_ABI_MINOR,
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <vector>
 
@@ -37,6 +39,77 @@ void check(const char *name, bool cond) {
 
 void push_le32(std::vector<uint8_t> &buf, uint32_t v) {
     for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+
+/* A boot collection with only what the kext lock lookup reads. */
+struct FakeBootKC {
+    std::vector<uint8_t> bytes = std::vector<uint8_t>(0x3000u);
+    int live = 0;
+
+    void put(size_t off, uint64_t v, size_t len) { memcpy(&bytes[off], &v, len); }
+    explicit FakeBootKC(bool with_unlock = true) {
+        put(0u, 0xFEEDFACFu, 4u);
+        put(16u, 1u, 4u);
+        put(32u, 0x80000035u, 4u);
+        put(36u, 56u, 4u);
+        put(48u, 0x1000u, 8u);
+        put(56u, 32u, 4u);
+        memcpy(&bytes[64], "com.apple.kernel", 17u);
+        put(0x1000u, 0xFEEDFACFu, 4u);
+        put(0x1010u, 1u, 4u);
+        put(0x1020u, 2u, 4u);
+        put(0x1024u, 24u, 4u);
+        put(0x1028u, 0x2000u, 4u);
+        put(0x102Cu, 4u, 4u);
+        put(0x1030u, 0x2100u, 4u);
+        put(0x1034u, 0x200u, 4u);
+        const char *names[4] = {"__ZN11OSMetaClass10preModLoadEPKc", "__ZN11OSMetaClass11postModLoadEPv",
+                                "_OSKextResetPgoCountersLock",
+                                with_unlock ? "_OSKextResetPgoCountersUnlock" : "_other"};
+        size_t str = 1u;
+        for (size_t i = 0u; i < 4u; ++i) {
+            memcpy(&bytes[0x2100u + str], names[i], strlen(names[i]) + 1u);
+            put(0x2000u + 16u * i, str, 4u);
+            put(0x2004u + 16u * i, 0x0Fu, 1u);
+            put(0x2008u + 16u * i, 0xFFFFFF8000A00000ull + 0x100u * i, 8u);
+            str += strlen(names[i]) + 1u;
+        }
+    }
+    uint64_t size() const { return bytes.size(); }
+    bool read(uint64_t off, void *dst, size_t len) {
+        if (off > bytes.size() || len > bytes.size() - off) return false;
+        memcpy(dst, &bytes[off], len);
+        return true;
+    }
+    void *alloc(size_t len) { ++live; return malloc(len); }
+    void free(void *p, size_t) { --live; ::free(p); }
+};
+
+void test_kext_lock() {
+    constexpr uint64_t kPre = 0xFFFFFF8000A00000ull, kPost = kPre + 0x100u, kSlide = 0x12345000ull;
+    garnet_kext_lock::Addresses a;
+    FakeBootKC good;
+    check("kext lock functions are found and slid",
+          garnet_kext_lock::resolve(good, kPre + kSlide, kPost + kSlide, a) &&
+              a.lock == kPre + 0x200u + kSlide && a.unlock == kPre + 0x300u + kSlide && good.live == 0);
+    a = {};
+    check("kext lock lookup refuses another kernel's collection",
+          !garnet_kext_lock::resolve(good, kPre + kSlide, kPost + kSlide + 0x1000u, a) &&
+              !garnet_kext_lock::resolve(good, kPre + 0x10u, kPost + 0x10u, a) && a.lock == 0u);
+    FakeBootKC partial(false);
+    check("kext lock lookup needs both functions",
+          !garnet_kext_lock::resolve(partial, kPre, kPost, a) && a.lock == 0u && partial.live == 0);
+    bool refused = true;
+    for (const size_t off : {size_t{36u}, size_t{48u}, size_t{56u}, size_t{0x1024u}, size_t{0x1028u}, size_t{0x102Cu},
+                             size_t{0x1030u}, size_t{0x1034u}}) {
+        FakeBootKC bad;
+        bad.put(off, 0xFFFFFFF0u, 4u);
+        refused = refused && !garnet_kext_lock::resolve(bad, kPre, kPost, a) && bad.live == 0;
+    }
+    check("kext lock lookup refuses sizes and offsets outside the file", refused);
+    FakeBootKC cut;
+    cut.bytes.resize(0x2050u);
+    check("kext lock lookup refuses a short file", !garnet_kext_lock::resolve(cut, kPre, kPost, a) && cut.live == 0);
 }
 
 void push_le64(std::vector<uint8_t> &buf, uint64_t v) {
@@ -1066,6 +1139,8 @@ int main() {
                   && !build_uuid_well_formed("0123456789abcdef0123456789abcdeg"));
         }
     }
+
+    test_kext_lock();
 
     printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
