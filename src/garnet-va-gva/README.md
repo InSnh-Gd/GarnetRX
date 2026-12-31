@@ -11,7 +11,7 @@ On macOS 26.7.2 (`x86_64`), `AppleGVA.framework` searches `/Library/GPUBundles/`
 1. `AppleGVA` enumerates GPU `IOService` entries via Metal (`MTLCopyAllDevices`) or `IOGVACodec`.
 2. It reads `IODVDBundleName` (`"GarnetVADriver"`) and loads `/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver`.
 3. It checks `IOVARendererID` against the AMD renderer ID whitelist (`0x01020000`) and resolves `AVD_CreateAVDAccelerator` and `AVD_DestroyAVDAccelerator`.
-4. Inside `VTEncoderXPCService*`, VideoToolbox's `MTLCopyAllDevicesWithObserver` loads `GarnetMetal.bundle` -> `libgarnetvt.dylib`, registering H.264, HEVC (8/10-bit B-frame), and AV1 encoders at `VTRating = 1000`. `GarnetVADriver.bundle` also registers encoders idempotently if loaded inside `VTEncoderXPCService*`.
+4. Inside `VTEncoderXPCService*`, VideoToolbox's `MTLCopyAllDevicesWithObserver` loads `GarnetMetal.bundle` -> `libgarnetvt.dylib`, registering H.264, HEVC (8/10-bit B-frame), and AV1 encoders at `VTRating = 1000`. `GarnetVADriver.bundle` also registers encoders idempotently if loaded inside `VTEncoderXPCService*`. The first session of a program that has not loaded Metal is chosen earlier and encodes H.264 through AppleGVA and this bundle; see `docs/decisions/video-and-media.md`, section 8.
 
 ## Required IORegistry Keys (`garnet-gva`, kill-switch `garnet-gva=0`)
 

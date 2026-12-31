@@ -63,7 +63,10 @@ struct mock_backend_state {
     uint32_t lastSliceOffsets[4];
     uint8_t *lastEncodeOutData;
     uint32_t lastEncodeOutCapacity;
-    uint32_t *lastEncodeOutBytesDst;
+    uint32_t *lastEncodeRingDst;
+    bool lastForceKeyframe;
+    uint32_t lastEncodeQp;
+    uint32_t lastEncodeProfileIdc;
     uint32_t *lastEncodeFeedbackBitsDst;
     uint64_t nextFence;
 };
@@ -199,7 +202,10 @@ static int32_t mock_submit_command(void *userCtx,
     }
     m->lastEncodeOutData = desc->encodeOutData;
     m->lastEncodeOutCapacity = desc->encodeOutCapacity;
-    m->lastEncodeOutBytesDst = desc->encodeOutBytesDst;
+    m->lastEncodeRingDst = desc->encodeRingDst;
+    m->lastForceKeyframe = desc->forceKeyframe;
+    m->lastEncodeQp = desc->encodeQp;
+    m->lastEncodeProfileIdc = desc->encodeProfileIdc;
     m->lastEncodeFeedbackBitsDst = desc->encodeFeedbackBitsDst;
     const bool verifyPayload = m->verifyTaggedPayload;
     const int32_t submitRc = m->submitRc;
@@ -873,7 +879,8 @@ static void test_mock_session_lifecycle(void) {
            m.lastHasPoolRef && m.lastPoolType == GARNET_AVD_BUFPOOL_PRIMARY &&
            m.lastPoolIndex == 1u && m.lastBitstreamData == priBufPtrs[1] &&
            m.lastBitstreamBytes == 4096u && m.lastEncodeOutData == priBufPtrs[1] &&
-           m.lastEncodeOutCapacity == 4096u);
+           m.lastEncodeOutCapacity == 4096u &&
+           m.lastEncodeRingDst == (uint32_t *)(encParams + GARNET_AVD_H264_ENC_RING_START_OFF));
     oneQ.token = oneTok[0];
     assert(accel->queryCommandCompletion(dp, &oneQList) == GARNET_AVD_OK);
 
@@ -2080,10 +2087,31 @@ static void test_macos26_abi_and_live_roundtrip(void) {
     assert(m.lastRoute == GARNET_AVD_ROUTE_H264_ENCODE &&
            m.lastInputSurfaceRef == fakeEncInSurf &&
            m.lastEncodeOutData == poolPtrs[0] && m.lastEncodeOutCapacity == 16384u &&
-           m.lastEncodeOutBytesDst == (uint32_t *)(h264EncParams + GARNET_AVD_H264_ENC_OUT_BYTES_OFF) &&
+           m.lastEncodeRingDst == (uint32_t *)(h264EncParams + GARNET_AVD_H264_ENC_RING_START_OFF) &&
            m.lastEncodeFeedbackBitsDst == (uint32_t *)(h264Feedback + GARNET_AVD_H264_ENC_FEEDBACK_BITS_OFF));
     q.token = tok[0];
     assert(accel->queryCommandCompletion(dp, &qList) == GARNET_AVD_OK);
+
+    /* Records the client leaves out keep the defaults; the ones it fills in decide keyframes, QP and profile. */
+    assert(!m.lastForceKeyframe && m.lastEncodeQp == 0u && m.lastEncodeProfileIdc == 0u);
+    uint32_t sequence[8] = {0u}, nalRecord[4] = {0u}, rateRecord[8] = {0u};
+    const void *sequencePtr = sequence, *nalPtr = nalRecord, *ratePtr = rateRecord;
+    sequence[GARNET_AVD_H264_ENC_SEQ_PROFILE_OFF / 4u] = 77u;
+    memcpy(h264EncParams + GARNET_AVD_H264_ENC_SEQUENCE_PTR_OFF, &sequencePtr, sizeof(sequencePtr));
+    memcpy(h264EncParams + GARNET_AVD_H264_ENC_NAL_PTR_OFF, &nalPtr, sizeof(nalPtr));
+    memcpy(h264EncParams + GARNET_AVD_H264_ENC_RATE_PTR_OFF, &ratePtr, sizeof(ratePtr));
+    const struct { uint32_t nal, qp, wantQp; bool key; } frames[] = {
+        { 5u, 35u, 35u, true }, { 1u, 12u, 12u, false }, { 5u, 51u, 51u, true }, { 1u, 52u, 0u, false },
+    };
+    for (size_t f = 0; f < sizeof(frames) / sizeof(frames[0]); ++f) {
+        nalRecord[GARNET_AVD_H264_ENC_NAL_TYPE_OFF / 4u] = frames[f].nal;
+        rateRecord[GARNET_AVD_H264_ENC_RATE_QP_OFF / 4u] = frames[f].qp;
+        assert(accel->scheduleCommands(dp, &cList, &tList) == GARNET_AVD_OK);
+        assert(m.lastForceKeyframe == frames[f].key && m.lastEncodeQp == frames[f].wantQp &&
+               m.lastEncodeProfileIdc == 77u);
+        q.token = tok[0];
+        assert(accel->queryCommandCompletion(dp, &qList) == GARNET_AVD_OK);
+    }
 
     uint8_t hevcEncParams[0x3c8];
     uint8_t hevcFeedback[0x80];

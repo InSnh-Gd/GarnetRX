@@ -40,7 +40,8 @@ struct garnet_apple_fence_entry {
     struct garnet_apple_ctx *ownerCtx;
     uint64_t engineFence;
     bool isEncode;
-    uint32_t *encodeOutBytesDst;
+    uint32_t *encodeRingDst;
+    uint32_t encodeRingBytes;
     uint32_t *encodeFeedbackBitsDst;
 };
 
@@ -62,6 +63,8 @@ struct garnet_apple_ctx {
     pthread_mutex_t engineLock;
     struct garnet_vt_decode_engine *decodeEngine;
     struct garnet_vt_encode_engine *encodeEngine;
+    struct garnet_vt_device *encodeDevice;
+    bool encodeStarted;
     uint32_t queryInFlight;
     bool destroying;
     bool holdsDecodeRef;
@@ -505,6 +508,37 @@ static void garnet_apple_close_device(void *userCtx, void *devPtr) {
 #endif
 }
 
+static VkResult create_encode_engine(struct garnet_vt_device *vtDev,
+                                     const struct garnet_va_gva_context_desc *desc,
+                                     uint32_t profileIdc,
+                                     struct garnet_vt_encode_engine **out) {
+    struct garnet_vt_encode_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.fourcc = (desc->route == GARNET_AVD_ROUTE_H264_ENCODE)
+                     ? GARNET_VT_FOURCC_AVC1
+                     : GARNET_VT_FOURCC_HVC1;
+    cfg.width = desc->width;
+    cfg.height = desc->height;
+    cfg.bitDepth = desc->bitDepth;
+    cfg.inputFormat = (desc->bitDepth == 10u)
+                          ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+                          : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    cfg.fullRange = (desc->srcFourCC == GARNET_AVD_FOURCC_420F ||
+                     desc->srcFourCC == GARNET_AVD_FOURCC_XF20);
+    cfg.fpsNumerator = 30u;
+    cfg.fpsDenominator = 1u;
+    cfg.qp = 26;
+    cfg.h264Profile = profileIdc == 66u   ? STD_VIDEO_H264_PROFILE_IDC_BASELINE
+                      : profileIdc == 77u ? STD_VIDEO_H264_PROFILE_IDC_MAIN
+                                          : STD_VIDEO_H264_PROFILE_IDC_HIGH;
+    cfg.color.fullRange = cfg.fullRange;
+    cfg.surfaceOps = garnet_apple_iosurface_ops();
+    /* AppleGVA takes its parameter sets from the stream, and reads the H.264 output buffer as a ring. */
+    cfg.inBandParameterSets = true;
+    cfg.ringBitstream = desc->route == GARNET_AVD_ROUTE_H264_ENCODE;
+    return garnet_vt_encode_engine_create(vtDev, &cfg, out);
+}
+
 static int32_t garnet_apple_create_context(void *userCtx,
                                            void *devPtr,
                                            const struct garnet_va_gva_context_desc *desc,
@@ -565,27 +599,9 @@ static int32_t garnet_apple_create_context(void *userCtx,
         if (rc == GARNET_AVD_OK && vtDev != NULL) {
             ctx->holdsEncodeRef = true;
         }
+        ctx->encodeDevice = vtDev;
 
-        struct garnet_vt_encode_config cfg;
-        memset(&cfg, 0, sizeof(cfg));
-        cfg.fourcc = (desc->route == GARNET_AVD_ROUTE_H264_ENCODE)
-                         ? GARNET_VT_FOURCC_AVC1
-                         : GARNET_VT_FOURCC_HVC1;
-        cfg.width = desc->width;
-        cfg.height = desc->height;
-        cfg.bitDepth = desc->bitDepth;
-        cfg.inputFormat = (desc->bitDepth == 10u)
-                              ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
-                              : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-        cfg.fullRange = (desc->srcFourCC == GARNET_AVD_FOURCC_420F ||
-                         desc->srcFourCC == GARNET_AVD_FOURCC_XF20);
-        cfg.fpsNumerator = 30u;
-        cfg.fpsDenominator = 1u;
-        cfg.qp = 26;
-        cfg.h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH;
-        cfg.color.fullRange = cfg.fullRange;
-        cfg.surfaceOps = garnet_apple_iosurface_ops();
-        const VkResult vr = garnet_vt_encode_engine_create(vtDev, &cfg, &ctx->encodeEngine);
+        const VkResult vr = create_encode_engine(vtDev, desc, 0u, &ctx->encodeEngine);
         if (vr != VK_SUCCESS || !ctx->encodeEngine) {
             if (ctx->holdsEncodeRef) {
                 pthread_mutex_lock(&dev->lock);
@@ -901,6 +917,7 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         req.forceKeyframe = desc->forceKeyframe;
         req.outBitstream = desc->encodeOutData;
         req.outBitstreamCapacity = desc->encodeOutCapacity;
+        req.qp = (int32_t)desc->encodeQp;
 
         /* Pre-reserve a fence slot before submitting to VCN so slot exhaustion never orphans GPU work. */
         pthread_mutex_lock(&dev->lock);
@@ -916,8 +933,21 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         pthread_mutex_unlock(&dev->lock);
 
         uint64_t engineFence = 0ull;
+        VkResult vr = VK_SUCCESS;
         pthread_mutex_lock(&ctx->engineLock);
-        const VkResult vr = garnet_vt_encode_engine_submit(ctx->encodeEngine, &req, &engineFence);
+        /* The profile is only known from the first frame; the context was created for High. */
+        if (!ctx->encodeStarted && (desc->encodeProfileIdc == 66u || desc->encodeProfileIdc == 77u)) {
+            struct garnet_vt_encode_engine *engine = NULL;
+            vr = create_encode_engine(ctx->encodeDevice, &ctx->desc, desc->encodeProfileIdc, &engine);
+            if (vr == VK_SUCCESS) {
+                garnet_vt_encode_engine_destroy(ctx->encodeEngine);
+                ctx->encodeEngine = engine;
+            }
+        }
+        if (vr == VK_SUCCESS) {
+            ctx->encodeStarted = true;
+            vr = garnet_vt_encode_engine_submit(ctx->encodeEngine, &req, &engineFence);
+        }
         pthread_mutex_unlock(&ctx->engineLock);
         if (ownsSurface) CFRelease(surface);
 
@@ -936,7 +966,8 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         fe->ownerCtx = ctx;
         fe->engineFence = engineFence;
         fe->isEncode = true;
-        fe->encodeOutBytesDst = desc->encodeOutBytesDst;
+        fe->encodeRingDst = desc->encodeRingDst;
+        fe->encodeRingBytes = desc->encodeOutCapacity;
         fe->encodeFeedbackBitsDst = desc->encodeFeedbackBitsDst;
         pthread_mutex_unlock(&dev->lock);
         *outFence = avdFence;
@@ -993,7 +1024,8 @@ static int32_t garnet_apple_query_fence(void *userCtx,
     struct garnet_apple_ctx *ctx = fe->ownerCtx;
     const uint64_t engineFence = fe->engineFence;
     const bool isEncode = fe->isEncode;
-    uint32_t *encBytesDst = fe->encodeOutBytesDst;
+    uint32_t *encRingDst = fe->encodeRingDst;
+    const uint32_t encRingBytes = fe->encodeRingBytes;
     uint32_t *encFbBitsDst = fe->encodeFeedbackBitsDst;
     if (!ctx) {
         fe->state = GARNET_APPLE_FENCE_FREE;
@@ -1007,6 +1039,7 @@ static int32_t garnet_apple_query_fence(void *userCtx,
     const uint64_t timeoutNs = wait ? GARNET_VT_WAIT_TIMEOUT_NS : 0ull;
     enum garnet_vt_fence_status vtStatus = GARNET_VT_FENCE_ERROR;
     size_t encodedBytes = 0u;
+    size_t encodedOffset = 0u;
     VkResult vr = VK_ERROR_DEVICE_LOST;
     pthread_mutex_lock(&ctx->engineLock);
     if (isEncode && ctx->encodeEngine) {
@@ -1015,7 +1048,8 @@ static int32_t garnet_apple_query_fence(void *userCtx,
                                                  wait,
                                                  timeoutNs,
                                                  &vtStatus,
-                                                 &encodedBytes);
+                                                 &encodedBytes,
+                                                 &encodedOffset);
     } else if (!isEncode && ctx->decodeEngine) {
         vr = garnet_vt_decode_engine_query_fence(ctx->decodeEngine,
                                                  engineFence,
@@ -1030,9 +1064,12 @@ static int32_t garnet_apple_query_fence(void *userCtx,
         if (vtStatus == GARNET_VT_FENCE_COMPLETE) {
             avdStatus = GARNET_AVD_CMD_STATUS_COMPLETE;
             if (isEncode) {
-                if (encBytesDst && encodedBytes <= UINT32_MAX) {
-                    const uint32_t outBytes32 = (uint32_t)encodedBytes;
-                    (void)garnet_avd_safe_write(encBytesDst, &outBytes32, sizeof(outBytes32));
+                if (encRingDst && encRingBytes && encodedOffset < encRingBytes) {
+                    const uint32_t ring[2] = {
+                        (uint32_t)encodedOffset,
+                        (uint32_t)((encodedOffset + encodedBytes) % encRingBytes),
+                    };
+                    (void)garnet_avd_safe_write(encRingDst, ring, sizeof(ring));
                 }
                 if (encFbBitsDst && encodedBytes <= (UINT32_MAX / 8u)) {
                     const uint32_t outBits32 = (uint32_t)(encodedBytes * 8u);

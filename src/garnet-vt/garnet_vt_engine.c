@@ -788,7 +788,9 @@ struct encode_slot_record {
     uint8_t *outBitstream;
     size_t outCapacity;
     size_t encodedBytes;
+    size_t outOffset;
     VkResult status;
+    bool keyframe;
     bool completed;
 };
 
@@ -803,6 +805,8 @@ struct garnet_vt_encode_engine {
     VkExtent2D extent;
     VkExtent2D codedExtent;
     int32_t qp;
+    int32_t minQp;
+    int32_t maxQp;
     uint64_t frameBudgetNs;
     struct garnet_vt_profile profile;
     VkVideoEncodeProfileRgbConversionInfoVALVE rgbProfile;
@@ -816,6 +820,12 @@ struct garnet_vt_encode_engine {
     struct encode_slot_record slotRecs[GARNET_VT_INFLIGHT_SLOTS];
     struct encode_slot_record history[GARNET_VT_ENC_HISTORY];
     uint32_t historyCursor;
+    uint8_t *parameterSets;           /* Annex B, NULL unless inBandParameterSets */
+    size_t parameterSetBytes;
+    bool ringBitstream;
+    const uint8_t *ringBase;
+    size_t ringCapacity;
+    size_t ringCursor;
     pthread_mutex_t lock;
     bool lockInit;
     bool importLockInit;
@@ -823,6 +833,68 @@ struct garnet_vt_encode_engine {
     bool poisoned;
     uint64_t lastRetiredFence;
 };
+
+static void ring_write(uint8_t *ring, size_t capacity, size_t at, const uint8_t *src, size_t bytes) {
+    const size_t start = at % capacity;
+    const size_t tail = capacity - start;
+    const size_t head = bytes < tail ? bytes : tail;
+    memcpy(ring + start, src, head);
+    memcpy(ring, src + head, bytes - head);
+}
+
+/* Slots retire in submission order, so the ring cursor always follows the previous frame. */
+static bool deliver_encoded_frame(struct garnet_vt_encode_engine *eng, struct encode_slot_record *rec,
+                                  const uint8_t *payload, size_t bytes) {
+    const size_t headerBytes = rec->keyframe ? eng->parameterSetBytes : 0;
+    const size_t total = headerBytes + bytes;
+    rec->outOffset = 0;
+    if (rec->outBitstream) {
+        /* A full ring would leave the reader with equal start and end offsets, which means "empty". */
+        if (eng->ringBitstream ? total >= rec->outCapacity : total > rec->outCapacity) return false;
+        if (eng->ringBitstream) {
+            if (eng->ringBase != rec->outBitstream || eng->ringCapacity != rec->outCapacity) {
+                eng->ringBase = rec->outBitstream;
+                eng->ringCapacity = rec->outCapacity;
+                eng->ringCursor = 0;
+            }
+            rec->outOffset = eng->ringCursor;
+            eng->ringCursor = (eng->ringCursor + total) % rec->outCapacity;
+        }
+        if (headerBytes)
+            ring_write(rec->outBitstream, rec->outCapacity, rec->outOffset, eng->parameterSets, headerBytes);
+        ring_write(rec->outBitstream, rec->outCapacity, rec->outOffset + headerBytes, payload, bytes);
+    }
+    rec->encodedBytes = total;
+    return true;
+}
+
+static VkResult fetch_parameter_sets(struct garnet_vt_encode_engine *eng) {
+    PFN_vkGetEncodedVideoSessionParametersKHR get = (PFN_vkGetEncodedVideoSessionParametersKHR)
+        eng->handles.getDeviceProcAddr(eng->handles.device, "vkGetEncodedVideoSessionParametersKHR");
+    if (!get) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const VkVideoEncodeH264SessionParametersGetInfoKHR h264 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_SESSION_PARAMETERS_GET_INFO_KHR,
+        .writeStdSPS = VK_TRUE, .writeStdPPS = VK_TRUE,
+    };
+    const VkVideoEncodeH265SessionParametersGetInfoKHR h265 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_SESSION_PARAMETERS_GET_INFO_KHR,
+        .writeStdVPS = VK_TRUE, .writeStdSPS = VK_TRUE, .writeStdPPS = VK_TRUE,
+    };
+    const VkVideoEncodeSessionParametersGetInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_SESSION_PARAMETERS_GET_INFO_KHR,
+        .pNext = eng->fourcc == 'hvc1' ? (const void *)&h265 : (const void *)&h264,
+        .videoSessionParameters = eng->video.parameters,
+    };
+    size_t bytes = 0;
+    VkResult res = get(eng->handles.device, &info, NULL, &bytes, NULL);
+    if (res != VK_SUCCESS) return res;
+    if (!bytes || bytes > UINT16_MAX) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    eng->parameterSets = malloc(bytes);
+    if (!eng->parameterSets) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    res = get(eng->handles.device, &info, NULL, &bytes, eng->parameterSets);
+    if (res == VK_SUCCESS) eng->parameterSetBytes = bytes;
+    return res;
+}
 
 static void encode_slot_completed(void *ctx, struct garnet_vt_ring_slot *slot, VkResult retireResult) {
     struct garnet_vt_encode_engine *eng = ctx;
@@ -842,14 +914,11 @@ static void encode_slot_completed(void *ctx, struct garnet_vt_ring_slot *slot, V
             rec->status = fb;
             eng->poisoned = true;
         } else {
-            if (rec->outBitstream && bytes > rec->outCapacity) {
+            if (!deliver_encoded_frame(eng, rec, payload, bytes)) {
                 /* A truncated picture is not decodable. Drop it, and do not predict from it. */
                 rec->status = VK_ERROR_OUT_OF_HOST_MEMORY;
                 eng->h264Ref.valid = false;
                 eng->h265Ref.valid = false;
-            } else {
-                rec->encodedBytes = bytes;
-                if (rec->outBitstream) memcpy(rec->outBitstream, payload, bytes);
             }
             if (slot->fenceId > eng->lastRetiredFence)
                 eng->lastRetiredFence = slot->fenceId;
@@ -882,6 +951,7 @@ static void encode_engine_free_now(void *session) {
     }
     if (eng->lockInit) pthread_mutex_destroy(&eng->lock);
     struct garnet_vt_shared_device *owner = eng->sharedOwner;
+    free(eng->parameterSets);
     free(eng);
     garnet_vt_release_shared_device(owner);
 }
@@ -988,6 +1058,8 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
     eng->qp = config->qp > 0 ? config->qp : 24;
     if (eng->qp < minQp) eng->qp = minQp;
     if (eng->qp > maxQp) eng->qp = maxQp;
+    eng->minQp = minQp;
+    eng->maxQp = maxQp;
 
     const struct garnet_vt_rate_request rateReq = {
         .averageBitrate = config->averageBitrate,
@@ -1029,6 +1101,8 @@ VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
         .maxActiveReferencePictures = 1u,
     };
     res = garnet_vt_create_session(&eng->handles, &sinfo, codecParams, &eng->video);
+    eng->ringBitstream = config->ringBitstream;
+    if (res == VK_SUCCESS && config->inBandParameterSets) res = fetch_parameter_sets(eng);
     if (res == VK_SUCCESS)
         res = garnet_vt_create_dpb(&eng->handles, &eng->profile.info, eng->codedExtent, dpbFmt, 2u, true, &eng->dpb);
     if (res == VK_SUCCESS)
@@ -1086,6 +1160,11 @@ VkResult garnet_vt_encode_engine_submit(struct garnet_vt_encode_engine *engine,
 
     struct garnet_vt_h264_encode_state h264Pending = {0};
     struct garnet_vt_h265_encode_state h265Pending = {0};
+    const bool keyframe = req->forceKeyframe ||
+                          !(engine->fourcc == 'hvc1' ? engine->h265Ref.valid : engine->h264Ref.valid);
+    int32_t qp = req->qp > 0 ? req->qp : engine->qp;
+    if (qp < engine->minQp) qp = engine->minQp;
+    if (qp > engine->maxQp) qp = engine->maxQp;
     if (res == VK_SUCCESS) {
         PFN_vkResetQueryPool reset = (PFN_vkResetQueryPool)
             engine->handles.getDeviceProcAddr(engine->handles.device, "vkResetQueryPool");
@@ -1093,13 +1172,13 @@ VkResult garnet_vt_encode_engine_submit(struct garnet_vt_encode_engine *engine,
         if (engine->fourcc == 'hvc1') {
             res = garnet_vt_record_h265_encode(&engine->handles, &engine->video, slot->videoCmd, &slot->bitstream,
                                                &slot->picture.resource, engine->dpb.pictures, &engine->h265Ref,
-                                               req->forceKeyframe || !engine->h265Ref.valid,
-                                               engine->qp, &engine->rate, slot->feedback, &h265Pending);
+                                               keyframe,
+                                               qp, &engine->rate, slot->feedback, &h265Pending);
         } else {
             res = garnet_vt_record_h264_encode(&engine->handles, &engine->video, slot->videoCmd, &slot->bitstream,
                                                &slot->picture.resource, engine->dpb.pictures, &engine->h264Ref,
-                                               req->forceKeyframe || !engine->h264Ref.valid,
-                                               engine->qp, &engine->rate, slot->feedback, &h264Pending);
+                                               keyframe,
+                                               qp, &engine->rate, slot->feedback, &h264Pending);
         }
     }
 
@@ -1113,6 +1192,7 @@ VkResult garnet_vt_encode_engine_submit(struct garnet_vt_encode_engine *engine,
     *rec = (struct encode_slot_record){
         .outBitstream = req->outBitstream,
         .outCapacity = req->outBitstreamCapacity,
+        .keyframe = keyframe,
     };
 
     res = garnet_vt_ring_submit_slot(&engine->handles, &engine->ring, slot, true, true,
@@ -1148,10 +1228,12 @@ static bool find_encode_history(const struct garnet_vt_encode_engine *eng, uint6
 VkResult garnet_vt_encode_engine_query_fence(struct garnet_vt_encode_engine *engine,
                                              uint64_t fence, bool wait, uint64_t timeoutNs,
                                              enum garnet_vt_fence_status *outStatus,
-                                             size_t *outEncodedBytes) {
+                                             size_t *outEncodedBytes,
+                                             size_t *outBitstreamOffset) {
     if (!engine || !outStatus) return VK_ERROR_INITIALIZATION_FAILED;
     *outStatus = GARNET_VT_FENCE_ERROR;
     if (outEncodedBytes) *outEncodedBytes = 0;
+    if (outBitstreamOffset) *outBitstreamOffset = 0;
     if (!fence) {
         *outStatus = GARNET_VT_FENCE_COMPLETE;
         return VK_SUCCESS;
@@ -1168,6 +1250,7 @@ VkResult garnet_vt_encode_engine_query_fence(struct garnet_vt_encode_engine *eng
     struct encode_slot_record rec = {0};
     if (find_encode_history(engine, fence, &rec)) {
         if (outEncodedBytes) *outEncodedBytes = rec.encodedBytes;
+        if (outBitstreamOffset) *outBitstreamOffset = rec.outOffset;
         *outStatus = rec.status == VK_SUCCESS ? GARNET_VT_FENCE_COMPLETE : GARNET_VT_FENCE_ERROR;
         pthread_mutex_unlock(&engine->lock);
         return rec.status;
@@ -1190,6 +1273,7 @@ VkResult garnet_vt_encode_engine_query_fence(struct garnet_vt_encode_engine *eng
     }
     if (find_encode_history(engine, fence, &rec)) {
         if (outEncodedBytes) *outEncodedBytes = rec.encodedBytes;
+        if (outBitstreamOffset) *outBitstreamOffset = rec.outOffset;
         *outStatus = rec.status == VK_SUCCESS ? GARNET_VT_FENCE_COMPLETE : GARNET_VT_FENCE_ERROR;
         pthread_mutex_unlock(&engine->lock);
         return rec.status;

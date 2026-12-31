@@ -67,6 +67,8 @@ struct garnet_vt_encode_config {
     StdVideoH264ProfileIdc h264Profile; /* 0 = High */
     struct garnet_vt_encode_color color;
     struct garnet_vt_surface_ops surfaceOps;
+    bool inBandParameterSets;         /* put SPS/PPS (and VPS) in front of every keyframe */
+    bool ringBitstream;               /* outBitstream is a ring: each frame follows the previous one and may wrap */
 };
 
 struct garnet_vt_encode_submit {
@@ -74,6 +76,7 @@ struct garnet_vt_encode_submit {
     bool forceKeyframe;
     uint8_t *outBitstream;            /* optional destination filled upon fence completion */
     size_t outBitstreamCapacity;
+    int32_t qp;                       /* <= 0 uses the configured QP; ignored under bitrate control */
 };
 
 struct garnet_vt_decode_engine;
@@ -101,6 +104,7 @@ VkResult garnet_vt_encode_engine_submit(struct garnet_vt_encode_engine *engine,
 VkResult garnet_vt_encode_engine_query_fence(struct garnet_vt_encode_engine *engine,
                                              uint64_t fence, bool wait, uint64_t timeoutNs,
                                              enum garnet_vt_fence_status *outStatus,
-                                             size_t *outEncodedBytes);
+                                             size_t *outEncodedBytes,
+                                             size_t *outBitstreamOffset); /* start of the frame in outBitstream */
 VkResult garnet_vt_encode_engine_flush(struct garnet_vt_encode_engine *engine, uint64_t timeoutNs);
 void garnet_vt_encode_engine_destroy(struct garnet_vt_encode_engine *engine);
