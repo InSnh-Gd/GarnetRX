@@ -921,6 +921,8 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
 
     // Valid injector + passing signer chain (same Root CA as 0.3.2b3 -> 0.3.2 upgrade) -> succeeds and verifies all staged BootKC kexts!
     let bootKCRecorder = BootKCRootPinRecorder()
+    let userKextPlist = rootPinPayload.appendingPathComponent("optional/bootkc/Garnet.kext/Contents/Info.plist")
+    let verifiedKextPlist = try Data(contentsOf: userKextPlist)
     let stagedPinned = try BootKCMigrationRunner.stageBootKC(
         configURL: rootPinConfig,
         payloadURL: rootPinPayload,
@@ -932,9 +934,15 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
         expectedRootAnchor: rootPin,
         signerChainVerifier: { url, _ in
             bootKCRecorder.names.append(url.lastPathComponent)
+            // The payload folder belongs to the user, who changes a kext in it during verification.
+            try? Data("attacker".utf8).write(to: userKextPlist)
         },
         env: rootPinEnv
     )
+    let stagedKextPlist = rootPinEFIRoot.appendingPathComponent("Kexts/Garnet.kext/Contents/Info.plist")
+    check("BootKC staging ignores payload files changed after verification",
+          (try? Data(contentsOf: stagedKextPlist)) == verifiedKextPlist)
+    try verifiedKextPlist.write(to: userKextPlist)
     let verifiedNames = bootKCRecorder.names
     check("BootKCMigrationRunner validates pinned Root CA SPKI/SKID + BootKC kext signer chain before mutating EFI/OC/Kexts/",
           rejectedMissingInj

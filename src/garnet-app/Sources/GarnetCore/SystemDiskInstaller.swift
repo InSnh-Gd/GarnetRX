@@ -762,6 +762,11 @@ public enum SystemDiskInstaller {
     }
 
     public static func install(payloadURL: URL, options: InstallOptions, env: HostEnvironment) throws -> InstallPlanResult {
+        if options.dryRun { return try installPayload(payloadURL, options: options, env: env) }
+        return try PayloadSnapshot.with(payloadURL, env: env) { try installPayload($0, options: options, env: env) }
+    }
+
+    private static func installPayload(_ payloadURL: URL, options: InstallOptions, env: HostEnvironment) throws -> InstallPlanResult {
         let isSandbox = env.sysRoot.path != "/"
         let useSigVerify = options.verifyCodeSignatures
         let effectiveAnchor: GarnetPinnedRootAnchor? = options.allowUntrustedPayload ? nil : options.expectedRootAnchor

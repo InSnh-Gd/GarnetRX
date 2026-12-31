@@ -2435,11 +2435,35 @@ struct GarnetCoreTestsRunner {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSelfCLI.path)
         let strikeURL = sysRoot.appendingPathComponent(DiagnosticsManager.bootWatchdogDiskStrikeRelPath)
         try Data("2\n".utf8).write(to: strikeURL)
+        // A read-only folder in the payload must not keep the private copy from being removed.
+        let readOnlyFolder = fix.payloadDir.appendingPathComponent("variants").path
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyFolder)
+        // The payload folder belongs to the user: files changed there after the verification must not be installed.
+        let rootRunFiles = ["com.garnet.recovery.plist": "Library/LaunchDaemons/com.garnet.recovery.plist",
+                            "recover-uninstall.sh": "Library/Application Support/Garnet/native/recover-uninstall.sh"]
+        var verifiedFiles: [String: Data] = [:]
+        for name in rootRunFiles.keys {
+            verifiedFiles[name] = try Data(contentsOf: fix.payloadDir.appendingPathComponent(name))
+        }
+        var changedDuringInstall = false
+        mock.onKmutilCreate = {
+            for name in rootRunFiles.keys {
+                try? Data("attacker".utf8).write(to: fix.payloadDir.appendingPathComponent(name))
+            }
+            changedDuringInstall = true
+        }
         let instRes = try SystemDiskInstaller.install(
             payloadURL: fix.payloadDir,
             options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, selfContainedCLIURL: mockSelfCLI),
             env: env
         )
+        mock.onKmutilCreate = nil
+        check("Installer ignores payload files changed after verification", changedDuringInstall
+              && rootRunFiles.allSatisfy { (try? Data(contentsOf: sysRoot.appendingPathComponent($1))) == verifiedFiles[$0] })
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyFolder)
+        let leftBehind = try fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path).filter { $0.hasPrefix(".garnet-payload-") }
+        check("Installer removes its private payload copy", leftBehind.isEmpty)
+        for (name, data) in verifiedFiles { try data.write(to: fix.payloadDir.appendingPathComponent(name)) }
         check("Installer executed", instRes.executed && !instRes.vulkanICDInstalled)
         check("Installer clears the disk watchdog strikes of the previous install",
               !fm.fileExists(atPath: strikeURL.path))

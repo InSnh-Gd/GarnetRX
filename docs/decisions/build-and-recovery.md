@@ -10,5 +10,6 @@
 ## 2. Installer and Recovery (`0.3.1`)
 
 - Accepted: the elevated garnetctl digest is taken at app launch. Not covered: a bundle modified before launch. Follow-up (not implemented, changes release signing): have the release build record the CA leaf certificate SHA-256, and have Garnet.app and PayloadVerifier require `codesign --verify -R="certificate leaf = H\"...\""` on garnetctl and on payload Mach-O files when the build is CA signed; ad-hoc builds keep the digest check only.
+- The installer verifies and installs a private copy of the payload. Rejected: checking the hash of each file again after copying it, because every new copy step could forget it. Not covered: a payload changed before the installer starts. `SHA256SUMS` is not signed, so unsigned files such as `recover-uninstall.sh` and `com.garnet.recovery.plist` can be changed together with their hashes. Follow-up (not implemented, changes release signing): a detached CMS signature on `SHA256SUMS`, checked against the pinned Root CA like `GarnetRecover.efi.p7s`.
 - Accepted: rebuild-aux still refuses on a missing third-party kext (with the remedy in the message); only uninstall skips it.
 - Accepted: FAT has no atomic replace, so GarnetRecover.efi has a moment between delete and rename where only config.plist.new exists.
