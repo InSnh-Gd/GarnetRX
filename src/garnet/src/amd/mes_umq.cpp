@@ -442,7 +442,6 @@ kern_return_t MesUmqManager::callResetQueue(const DeviceContext &dev, MESContext
     pkt.header.u32All     = mes_api_header(kMES_API_TYPE_SCHEDULER, MESSchOp::RESET,
                                            kMES_API_FRAME_DWORDS);
     pkt.flags             = kResetFlag_reset_queue_only;
-    pkt.gang_context_addr = gangContextAddr;
     pkt.doorbell_offset   = doorbellOffset;
     pkt.queue_type        = queueType;
     return mes_submit_pkt(dev, mes, MESPipe::Sched,
@@ -922,15 +921,11 @@ kern_return_t MesUmqManager::drainAndUnmapQueue(const DeviceContext &dev,
         }
     }
     const kern_return_t resetKr = callResetQueue(dev, mes, qType, dbOff, gangCtx, ownsGfxOff);
-    if (resetKr == kIOReturnSuccess) {
-        const uint32_t rmFlags = mes_remove_umq_after_reset_flags(true, mes.sched_version);
-        const kern_return_t rmKr = callRemoveQueue(dev, mes, qType, dbOff, gangCtx, rmFlags, ownsGfxOff);
-        if (rmKr != kIOReturnError || rmFlags == 0u) return rmKr;
-    } else if (resetKr != kIOReturnError || removeFirst) {
-        return resetKr;
-    }
-    // kIOReturnError: the firmware answered and refused. It resets, and drops after a reset, only a queue
-    // it holds to be hung; any other queue leaves with an ordinary remove. No retry after a timeout.
+    // kIOReturnError: the firmware answered and refused, as it does for a queue it does not hold to be hung.
+    // No retry after a timeout.
+    if (resetKr != kIOReturnSuccess && (resetKr != kIOReturnError || removeFirst)) return resetKr;
+    // Without remove_after_reset: that is for a queue on the firmware's own hung list. After a reset by
+    // doorbell the firmware refused it, then faulted at address 0 and refused every later remove.
     return callRemoveQueue(dev, mes, qType, dbOff, gangCtx, 0u, ownsGfxOff);
 }
 
