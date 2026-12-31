@@ -121,8 +121,7 @@ __attribute__((visibility("hidden")))
         else if (format == fx::kInvalid) problem = " was not enabled in the descriptor";
         else if (native.pixelFormat != format || native.width != width || native.height != height)
             problem = " does not match the descriptor's format or size";
-        else if (native.textureType != MTLTextureType2D || native.sampleCount != 1 || native.framebufferOnly ||
-                 native.isAliasable)
+        else if (native.textureType != MTLTextureType2D || native.sampleCount != 1 || native.framebufferOnly)
             problem = " must be a plain 2D texture";
         else if (native.usage != MTLTextureUsageUnknown && !(native.usage & usage))
             problem = output ? " needs ShaderWrite usage" : " needs ShaderRead usage";

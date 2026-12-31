@@ -142,13 +142,13 @@ API_AVAILABLE(macos(26.0))
         NSUInteger offset = 0;
         if (GarnetNativeTensor *tensor = [table gmTensorAtIndex:i]) {
             // Graphics functions read the descriptor from the slot, which leads them to the data.
-            if (!(tensor.usage & MTLTensorUsageRender) || tensor.gmBacking.isAliasable ||
+            if (!(tensor.usage & MTLTensorUsageRender) ||
                 tensor.gmBacking.device != _device || !(buffer = tensor.gmDescriptorBuffer))
                 return NO;
             [_encoder useResource:tensor.gmBacking usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         } else if (bindings && (bindings->bound_mask() & (1u << i))) {
             buffer = [table gmBufferAtIndex:i];
-            if (!buffer || buffer.isAliasable || buffer.device != _device) return NO;
+            if (!buffer || buffer.device != _device) return NO;
             offset = bindings->address_at(i) - buffer.gpuAddress;
             if (offset >= buffer.length) return NO;
         }

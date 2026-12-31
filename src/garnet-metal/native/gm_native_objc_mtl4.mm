@@ -498,8 +498,7 @@ __attribute__((visibility("hidden")))
 
 - (id)gmTextureAtIndex:(NSUInteger)index {
     id obj = lookup_image(_device, [self gmTextureIDAtIndex:index]);
-    if (![obj isKindOfClass:GarnetNativeTexture.class] || [obj isAliasable] ||
-        [[(GarnetNativeTexture *)obj parentTexture] isAliasable]) return nil;
+    if (![obj isKindOfClass:GarnetNativeTexture.class]) return nil;
     return obj;
 }
 
@@ -768,7 +767,7 @@ __attribute__((visibility("hidden")))
         }
         GarnetNativeTensor *t = [_argTable gmTensorAtIndex:i];
         GarnetNativeBuffer *buffer = t ? (GarnetNativeBuffer *)t.gmBacking : [_argTable gmBufferAtIndex:i];
-        if (!buffer || buffer.device != _device || buffer.isAliasable) {
+        if (!buffer || buffer.device != _device) {
             [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                 5, @"unresolved Metal 4 buffer binding")];
             return NO;
@@ -1040,7 +1039,7 @@ __attribute__((visibility("hidden")))
     if (_ended) return nil;
     for (id obj : {source, destination}) {
         if ((![obj isKindOfClass:GarnetNativeBuffer.class] && ![obj isKindOfClass:GarnetNativeTexture.class]) ||
-            [obj device] != (id)_device || [obj isAliasable]) {
+            [obj device] != (id)_device) {
             [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                 5, @"invalid Metal 4 blit resource or device")];
             return nil;

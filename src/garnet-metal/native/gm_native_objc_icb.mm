@@ -523,7 +523,7 @@ uint8_t *mapped_contents(id buffer) {
             return;
         }
         GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
-        if (gbuf.device != _icb.device || [gbuf isAliasable] || offset > gbuf.length) {
+        if (gbuf.device != _icb.device || offset > gbuf.length) {
             [_icb gmRecordDeferredError:icb_error(5, @"invalid ICB kernel buffer/device/offset")];
             return;
         }

@@ -841,7 +841,7 @@ void bind_render_icb_prepare(std::shared_ptr<GarnetDeviceCore> core, const Recor
     if (buffer) {
         GarnetNativeBuffer *bound =
             [buffer isKindOfClass:[GarnetNativeBuffer class]] ? buffer : nil;
-        if (!bound || bound.device != _icb.device || [bound isAliasable] || offset > bound.length)
+        if (!bound || bound.device != _icb.device || offset > bound.length)
             return [self gmReject:@"invalid ICB buffer, device or offset"];
         [bound gmPinManagedBda:gm::native::BdaPinSite::IndirectCommandBuffer];
         va = [bound gmBaseGpuVA] + offset;

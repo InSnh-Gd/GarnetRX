@@ -360,7 +360,7 @@ __attribute__((visibility("hidden")))
     }
     GarnetNativeCommandQueue *queue = _command.commandQueue;
     [_command gmAppendExternalBatch:^NSError * {
-        if (buffer.isAliasable || !buffer.contents)
+        if (!buffer.contents)
             return make_native_objc_error(5, @"indirect mapping buffer unavailable");
         const auto *bytes = static_cast<const uint8_t *>(buffer.contents) + offset;
         uint32_t count;

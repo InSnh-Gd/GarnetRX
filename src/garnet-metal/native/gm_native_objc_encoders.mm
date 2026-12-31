@@ -187,9 +187,10 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     if (_ended) {
         return;
     }
+    /* makeAliasable only lets later heap allocations share the memory; the buffer itself stays usable. */
     if (index >= gm::native::mtl::kMaxBufferBindings ||
         (buffer && (![buffer isKindOfClass:[GarnetNativeBuffer class]] ||
-                    [(GarnetNativeBuffer *)buffer device] != _device || [(GarnetNativeBuffer *)buffer isAliasable]))) {
+                    [(GarnetNativeBuffer *)buffer device] != _device))) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"invalid buffer, device or binding index")];
         return;
@@ -639,7 +640,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         /* Driver kernels always bind a live 2D image; the null descriptor is only for Metal kernels. */
         if (checked && (![object isKindOfClass:GarnetNativeTexture.class] ||
                         [(id<MTLTexture>)object textureType] != MTLTextureType2D ||
-                        [(id<MTLTexture>)object sampleCount] != 1 || [(id<MTLTexture>)object isAliasable]))
+                        [(id<MTLTexture>)object sampleCount] != 1))
             return make_native_objc_error(5, [NSString stringWithFormat:@"missing or incompatible texture %u", image.slot]);
         uint32_t desc[8] = {0u, 0u, 0u, 0x80000000u}; /* reads zero, drops writes */
         /* V# and T# are different descriptors; a mismatched object must not reach the shader. */
@@ -1464,7 +1465,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
 - (nullable GarnetNativeBuffer *)gmIndirectArgs:(id)buffer offset:(NSUInteger)offset length:(NSUInteger)length {
     GarnetNativeBuffer *args = [buffer isKindOfClass:GarnetNativeBuffer.class]
                                    ? static_cast<GarnetNativeBuffer *>(buffer) : nil;
-    if (!args || args.device != _device || args.isAliasable || (offset & 3u) || offset > args.length ||
+    if (!args || args.device != _device || (offset & 3u) || offset > args.length ||
         length > args.length - offset) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             5, @"invalid indirect argument buffer or offset")];

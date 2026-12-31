@@ -87,7 +87,7 @@ GarnetNativeBuffer *gm_mtl4_buffer_for_address(GarnetDevice *device, uint64_t ad
         auto it = core->buffers.upper_bound(address);
         if (it != core->buffers.begin()) owner = (--it)->second.buffer;
     }
-    if (!owner || owner.device != device || owner.isAliasable ||
+    if (!owner || owner.device != device ||
         address - owner.gpuAddress >= owner.length)
         return nil;
     const uint64_t at = address - owner.gpuAddress;

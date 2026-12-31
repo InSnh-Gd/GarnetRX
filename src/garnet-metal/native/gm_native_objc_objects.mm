@@ -1293,11 +1293,13 @@ static bool probe_host_range_readonly(const void *ptr,
 - (std::shared_ptr<gm::native::mtl::SparseResource>)gmSparse { return _sparse; }
 
 - (void)gmRemoveAddress {
-    if (_core && !_aliasable) {
-        std::lock_guard<std::mutex> guard(_core->bufferMutex);
-        if (_bo.gpu_va) _core->buffers.erase(_bo.gpu_va);
-        if (_vramBo.gpu_va) _core->buffers.erase(_vramBo.gpu_va);
-    }
+    GarnetNativeBuffer *alias = nil, *vramAlias = nil; /* made later; released after the lock */
+    if (!_core) return;
+    std::lock_guard<std::mutex> guard(_core->bufferMutex);
+    const auto it = _core->buffers.find(_bo.gpu_va), end = _core->buffers.end();
+    if (it != end && !(alias = it->second.buffer)) _core->buffers.erase(it);
+    const auto vit = _core->buffers.find(_vramBo.gpu_va);
+    if (vit != end && !(vramAlias = vit->second.buffer)) _core->buffers.erase(vit);
 }
 
 - (void)dealloc {
@@ -1343,7 +1345,6 @@ static bool probe_host_range_readonly(const void *ptr,
 
 - (void)makeAliasable {
     [self gmPinManagedBda:gm::native::BdaPinSite::HeapOrAliased];
-    [self gmRemoveAddress];
     _aliasable = YES;
     if (_parentHeap && _heapHandle != 0ull) {
         [_parentHeap gmMarkAllocAliasable:_heapHandle];
@@ -1943,7 +1944,7 @@ static bool probe_host_range_readonly(const void *ptr,
 - (nullable id)newTextureWithDescriptor:(id)descriptor
                                  offset:(NSUInteger)offset
                             bytesPerRow:(NSUInteger)bytesPerRow {
-    if (!_core || _aliasable) {
+    if (!_core) {
         return nil;
     }
     gm::native::NativeBuffer viewBO{};

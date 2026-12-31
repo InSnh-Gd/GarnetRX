@@ -1314,8 +1314,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 /* Copies the raw bytes of one mapped tile (the whole mip tail for a tail level). */
 - (BOOL)gmTransferPageAtLevel:(NSUInteger)level x:(NSUInteger)x y:(NSUInteger)y
                        buffer:(GarnetNativeBuffer *)buffer upload:(BOOL)upload {
-    if (!_sparse || ![buffer isKindOfClass:GarnetNativeBuffer.class] || buffer.device != _device ||
-        buffer.isAliasable)
+    if (!_sparse || ![buffer isKindOfClass:GarnetNativeBuffer.class] || buffer.device != _device)
         return NO;
     std::lock_guard<std::mutex> lock(_sparse->mutex);
     const auto &g = _sparse->pages.geometry();
@@ -1514,6 +1513,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (!self) {
         return nil;
     }
+    /* newTextureWithDescriptor:offset:bytesPerRow: has no error argument; the reason goes to the log. */
+    NSError *__autoreleasing unreported = nil;
+    if (!error) error = &unreported;
     if (!buffer || !core || !descriptor || ![descriptor isKindOfClass:[MTLTextureDescriptor class]] ||
         subBO.gpu_va == 0ull) {
         if (error) {
@@ -1552,13 +1554,16 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         if (!gm_swizzle_allowed(reqSwz, in.usage, gm_writes_swizzled(td), in.texture_type)) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(
-                    5, @"invalid or incompatible buffer MTLTextureDescriptor.swizzle");
+                    5, [NSString stringWithFormat:@"incompatible buffer texture swizzle 0x%08x, format %u, usage 0x%llx",
+                                                  gm_pack_swizzle(reqSwz), in.pixel_format, in.usage]);
             }
             return nil;
         }
         _swizzle = reqSwz;
     }
     const bool texelBuffer = in.texture_type == static_cast<uint64_t>(MTLTextureTypeTextureBuffer);
+    /* Core Animation asks for mip levels here. It must get nil: only then does it make a texture of its
+     * own and fill the levels; it would draw an empty layer from a texture whose levels nobody filled. */
     std::string err;
     const auto vst = gm::native::mtl::validate_texture_desc(in, core->memoryLimits.dedicated, _desc, err);
     if (vst != gm::native::mtl::MtlStatus::Ok ||
@@ -1566,8 +1571,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         _desc.mipmap_levels != 1u || _desc.array_length != 1u || _desc.bpe == 0u) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
-                5, err.empty() ? @"buffer-backed texture requires 2D single-mip descriptor"
-                               : [NSString stringWithUTF8String:err.c_str()]);
+                5, [NSString stringWithFormat:@"buffer texture format %u, type %llu, %llu levels: %s", in.pixel_format,
+                                              in.texture_type, in.mipmap_levels,
+                                              err.empty() ? "requires a 2D single-mip descriptor" : err.c_str()]);
         }
         return nil;
     }

@@ -22,7 +22,7 @@ struct Plane {
 bool resolve_plane(id texture, NSUInteger slice, NSUInteger level, GarnetDevice *device, Plane &out) {
     GarnetNativeTexture *tex = texture;
     if (![tex isKindOfClass:[GarnetNativeTexture class]] || !device || tex.device != device ||
-        tex.isAliasable || ![tex gmBaseGpuVA]) return false;
+        ![tex gmBaseGpuVA]) return false;
     out = {[tex gmRootTexture], level + [tex gmRootLevel], slice + [tex gmRootSlice]};
     const auto &sl = [out.root gmSurfaceLayout];
     const auto &td = [out.root gmValidatedDesc];
@@ -171,7 +171,7 @@ void record_depth_stencil_buffer_copy(GarnetNativeCommandBuffer *cmd, bool uploa
     Plane p;
     if (!resolve_plane(texture, slice, level, cmd.device, p) || level >= tex.mipmapLevelCount ||
         slice >= [tex gmValidatedDesc].effective_slices || tex.sampleCount != 1 ||
-        ![buf isKindOfClass:[GarnetNativeBuffer class]] || buf.device != cmd.device || buf.isAliasable) {
+        ![buf isKindOfClass:[GarnetNativeBuffer class]] || buf.device != cmd.device) {
         [cmd gmRecordEncodeError:make_native_objc_error(5, @"invalid depth/stencil blit resources")];
         return;
     }
