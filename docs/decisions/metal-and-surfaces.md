@@ -304,12 +304,13 @@ WindowServer starts a frame only after the previous flip has latched. On a 5K di
   - Command buffer, submission and coalescing group share one `RenderPassPrepareBlock` instead of four copies.
   - One pass of a frame has about 500 draws, the others a few. Pools keep room for 32 draws and borrow larger lists from a shared store (`DrawList`). With room for 1024 in every pool, the large pass reached all pools in time and WindowServer kept 200 MB of draw records.
   - The recycle limits follow a real frame: 512 encoder pools, and as many table arenas as were in flight lately (256 to 1024).
+- Report Apple family 3 to WindowServer only. Core Animation waits for the GPU after every 128 surface switches on devices without it. It asks for this family only for that wait and for one two-plane XR10 format. The first attempt showed no gain, because the main thread was busy for the whole frame. After the savings above, the restore animation went from 81 to 88 frames per second and WindowServer uses 50 MB less memory.
 
 ### Rejected
 - **Recycling compressed memory in applications**: it comes back with its old contents, and only the compositor is known to clear or draw every new layer first.
 - **Skipping more IOSurface seed checks**: read-only surfaces are already checked once per pass and once per group of passes. The remaining checks are first uses and writes, which must stay, and cost less than 2 % of the main thread.
 - **Merging more passes (tried, not kept)**: a restore frame at 5K has about 415 passes and 660 draws. Joining passes that rewrite one surface texture or contain a barrier, with a limit of 64 instead of 16 subpasses, cut the submissions per frame from 55 to 21 and showed no pixel differences, but no gain in frame rate: the GPU is busy for about 5 of the 12.5 ms and starts later with larger groups.
-- **Claiming an Apple GPU family**: Core Animation waits for the GPU after every 128 surface switches on devices without Apple family 3. That is its behaviour for every such GPU; a false claim would also select shaders and storage modes that this GPU does not have. Family 3 alone, reported only to WindowServer, was tried: Core Animation asks for it only for this wait and for one two-plane XR10 format. The wait of about 2 ms was gone and the frame rate was the same, because the main thread is busy with CPU work for the whole frame.
+- **Claiming an Apple GPU family in applications**: it would select shaders and storage modes that this GPU does not have.
 
 ## 9. UMQ-Safe Singular `setPurgeable`, Bounded `VkDevice` Recovery Gate, and `GarnetMetalOps` ABI 8 (`0.3.5`)
 

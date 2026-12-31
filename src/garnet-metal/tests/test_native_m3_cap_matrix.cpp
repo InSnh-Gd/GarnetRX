@@ -83,11 +83,12 @@ void test_family_truth_table() {
             check(eval_supports_gpu_family(5002, caps, nullptr) == want_metal4,
                   "Metal4 family mismatch");
 
-            /* Apple1..10 ALWAYS false regardless of readiness or override. */
+            /* Apple families are false regardless of readiness or override, except Apple3 in WindowServer. */
             for (int64_t apple = 1001; apple <= 1010; ++apple) {
-                check(!eval_supports_gpu_family(apple, caps, nullptr), "Apple family must be false");
-                check(!eval_supports_gpu_family(apple, caps, "1"),
-                      "Apple family must stay false even under override");
+                const bool want_apple = apple == 1003 && caps.is_window_server;
+                check(eval_supports_gpu_family(apple, caps, nullptr) == want_apple, "Apple family mismatch");
+                check(eval_supports_gpu_family(apple, caps, "1") == want_apple,
+                      "Apple family must not follow the override");
             }
             check(!eval_supports_gpu_family(9999, caps, "1"), "unknown family must be false");
             check(!eval_supports_gpu_family(0, caps, "1"), "family 0 must be false");
