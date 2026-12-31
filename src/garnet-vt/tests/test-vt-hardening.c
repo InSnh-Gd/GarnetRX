@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "garnet_vt_rbsp_writer.h"
 #include "garnet_vt_av1.h"
 #include "garnet_vt_av1_decode.h"
 #include "garnet_vt_decoder_policy.h"
@@ -114,6 +115,7 @@ static struct {
     uint8_t encodePayload[64];
     size_t encodePayloadLen;
     uint32_t lastEncodeRefCount;
+    uint32_t lastDecodeRefCount;
 } m;
 
 static void mock_init(void) {
@@ -653,8 +655,9 @@ static VKAPI_ATTR void VKAPI_CALL mk_control_coding(VkCommandBuffer c, const VkV
     (void)c; (void)i;
 }
 static VKAPI_ATTR void VKAPI_CALL mk_decode_video(VkCommandBuffer c, const VkVideoDecodeInfoKHR *i) {
-    (void)c; (void)i;
+    (void)c;
     atomic_fetch_add(&m.decodeSubmitCount, 1);
+    m.lastDecodeRefCount = i->referenceSlotCount;
 }
 static VKAPI_ATTR void VKAPI_CALL mk_encode_video(VkCommandBuffer c, const VkVideoEncodeInfoKHR *i) {
     (void)c;
@@ -1823,6 +1826,107 @@ static void test_engine_ignores_hevc_extension_nals(void) {
     garnet_vt_release_shared_device(sharedDec);
 }
 
+/* One access unit of a 320x176 Main stream: parameter sets if ppsId >= 0, then an IDR or P slice. */
+static size_t build_h264_unit(uint8_t *out, size_t capacity, unsigned maxRefs, int ppsId, int qp,
+                              unsigned slicePps, unsigned frameNum) {
+    uint8_t rbsp[64];
+    struct vcn5_rbsp_writer w;
+    size_t len = 0;
+    if (ppsId >= 0) {
+        rw_init(&w, rbsp, sizeof(rbsp));
+        rw_put_bits(&w, 77, 8);
+        rw_put_bits(&w, 0, 8);
+        rw_put_bits(&w, 30, 8);
+        rw_put_ue(&w, 0);
+        rw_put_ue(&w, 0); /* log2_max_frame_num_minus4 */
+        rw_put_ue(&w, 2); /* pic_order_cnt_type */
+        rw_put_ue(&w, maxRefs);
+        rw_put_bits(&w, 0, 1);
+        rw_put_ue(&w, 19);
+        rw_put_ue(&w, 10);
+        rw_put_bits(&w, 1, 1); /* frame_mbs_only_flag */
+        rw_put_bits(&w, 1, 1);
+        rw_put_bits(&w, 0, 2); /* no cropping, no VUI */
+        rw_trailing_bits(&w);
+        const uint8_t spsHeader = 0x67, ppsHeader = 0x68;
+        len += rw_emit_annex_b_nal(&spsHeader, 1, &w, out + len, capacity - len);
+        rw_init(&w, rbsp, sizeof(rbsp));
+        rw_put_ue(&w, (uint32_t)ppsId);
+        rw_put_ue(&w, 0);
+        rw_put_bits(&w, 0, 2);
+        rw_put_ue(&w, 0);
+        rw_put_ue(&w, 0);
+        rw_put_ue(&w, 0);
+        rw_put_bits(&w, 0, 3);
+        rw_put_se(&w, qp);
+        rw_put_se(&w, 0);
+        rw_put_se(&w, 0);
+        rw_put_bits(&w, 0, 3);
+        rw_trailing_bits(&w);
+        len += rw_emit_annex_b_nal(&ppsHeader, 1, &w, out + len, capacity - len);
+    }
+    const uint8_t sliceHeader = frameNum ? 0x61 : 0x65;
+    rw_init(&w, rbsp, sizeof(rbsp));
+    rw_put_ue(&w, 0);
+    rw_put_ue(&w, frameNum ? 0 : 2);
+    rw_put_ue(&w, slicePps);
+    rw_put_bits(&w, frameNum, 4);
+    if (!frameNum) rw_put_ue(&w, 0);
+    rw_put_bits(&w, 0, 2); /* P: no override, no reordering. IDR: the two marking flags. */
+    if (frameNum) rw_put_bits(&w, 0, 1); /* sliding window */
+    rw_put_bits(&w, 0x5a5a5a, 24);
+    rw_trailing_bits(&w);
+    return len + rw_emit_annex_b_nal(&sliceHeader, 1, &w, out + len, capacity - len);
+}
+
+/* A stream may bring a new PPS at any picture. The pictures after it still use the earlier references. */
+static void test_engine_keeps_references_across_new_pps(void) {
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+    struct garnet_vt_shared_device *shared = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc, &shared) ==
+           VK_SUCCESS);
+    const struct garnet_vt_decode_config cfg = {
+        .fourcc = 'avc1', .width = 320, .height = 176, .bitDepth = 8, .surfaceOps = make_surface_ops(),
+    };
+    struct garnet_vt_decode_engine *eng = NULL;
+    assert(garnet_vt_decode_engine_create(garnet_vt_shared_device_get(shared), &cfg, &eng) == VK_SUCCESS);
+    void *backing = NULL;
+    assert(posix_memalign(&backing, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface surf = {
+        .id = 2102, .base = (uintptr_t)backing, .owner = backing,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 176,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    const struct { unsigned maxRefs; int ppsId, qp; unsigned slicePps, frameNum, references; } units[] = {
+        { 4, 0, 0, 0, 0, 0 },  /* IDR */
+        { 4, -1, 0, 0, 1, 1 }, /* P without parameter sets */
+        { 4, 0, 5, 0, 2, 2 },  /* the same PPS id with other contents */
+        { 4, 3, 7, 3, 3, 3 },  /* a second PPS id */
+        { 4, 0, 5, 0, 4, 4 },  /* back to the first one */
+        { 2, 0, 5, 0, 0, 0 },  /* a new SPS starts over */
+    };
+    uint64_t last = 0;
+    for (size_t i = 0; i < sizeof(units) / sizeof(units[0]); ++i) {
+        uint8_t unit[256];
+        const struct garnet_vt_decode_submit req = {
+            .bitstream = unit, .outputSurface = &surf,
+            .bitstreamBytes = build_h264_unit(unit, sizeof(unit), units[i].maxRefs, units[i].ppsId, units[i].qp,
+                                              units[i].slicePps, units[i].frameNum),
+        };
+        uint64_t fence = 0;
+        const VkResult submitted = garnet_vt_decode_engine_submit(eng, &req, &fence);
+        assert(submitted == VK_SUCCESS && fence > last);
+        assert(m.lastDecodeRefCount == units[i].references);
+        assert(atomic_load(&m.liveSessions) == 1 && atomic_load(&m.liveParams) == 1);
+        last = fence;
+    }
+    assert(garnet_vt_decode_engine_flush(eng, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    garnet_vt_decode_engine_destroy(eng);
+    free(backing);
+    garnet_vt_release_shared_device(shared);
+}
+
 static void test_shared_va_gva_engine(void) {
     mock_init();
     atomic_store(&mockOwnerRefs, 0);
@@ -2013,14 +2117,6 @@ static void test_shared_va_gva_engine(void) {
     };
     uint64_t fHint = 0;
     assert(garnet_vt_decode_engine_submit(hintDec, &hintReq, &fHint) == VK_SUCCESS && fHint > 0);
-    assert(garnet_vt_decode_engine_flush(hintDec, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
-    /* Explicit session reset must fail closed on NULL, cleanly tear down and recreate session,
-     * and preserve monotonic fence progression across resubmitted parameter sets. */
-    assert(garnet_vt_decode_engine_reset_session(NULL) == VK_ERROR_INITIALIZATION_FAILED);
-    assert(garnet_vt_decode_engine_reset_session(hintDec) == VK_SUCCESS);
-    uint64_t fAfterReset = 0;
-    assert(garnet_vt_decode_engine_submit(hintDec, &hintReq, &fAfterReset) == VK_SUCCESS &&
-           fAfterReset > fHint);
     assert(garnet_vt_decode_engine_flush(hintDec, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
     garnet_vt_decode_engine_destroy(hintDec);
     assert(garnet_vt_shared_device_refcount(sharedHint) == 1);
@@ -3356,6 +3452,7 @@ int main(void) {
     test_edge_cases_and_telemetry();
     puts("PASS 4/10 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
     test_engine_ignores_hevc_extension_nals();
+    test_engine_keeps_references_across_new_pps();
     test_shared_va_gva_engine();
     puts("PASS 5/10 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
     test_pr_encoder_pixel_formats_color_and_props();

@@ -812,7 +812,6 @@ static int32_t garnet_apple_submit_command(void *userCtx,
         struct garnet_avd_headers headers;
         memset(&headers, 0, sizeof(headers));
         uint8_t *accessUnit = NULL;
-        bool sessionReset = false;
         if (desc->codecParams) {
             const bool valid = desc->route == GARNET_AVD_ROUTE_HEVC_DECODE
                 ? garnet_avd_hevc_headers(desc->codecParams, tileW, tileH, ctx->desc.bitDepth, &headers)
@@ -822,10 +821,12 @@ static int32_t garnet_apple_submit_command(void *userCtx,
             } else {
                 const size_t bytes = headers.length[0] + headers.length[1] + headers.length[2];
                 const bool headersEmpty = (ctx->headers.length[0] == 0u);
-                const bool headersChanged = !headersEmpty &&
-                    (memcmp(headers.length, ctx->headers.length, sizeof(headers.length)) ||
-                     memcmp(headers.bytes, ctx->headers.bytes, bytes));
-                if (headersEmpty) {
+                const bool headersChanged = memcmp(headers.length, ctx->headers.length, sizeof(headers.length)) ||
+                                            memcmp(headers.bytes, ctx->headers.bytes, bytes);
+                if (headersChanged && !headersEmpty && (tileW != ctx->desc.width || tileH != ctx->desc.height)) {
+                    vr = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+                } else if (headersChanged) {
+                    /* The engine decides whether the change needs a new session or only new parameters. */
                     accessUnit = malloc(bytes + desc->bitstreamBytes);
                     if (!accessUnit) vr = VK_ERROR_OUT_OF_HOST_MEMORY;
                     else {
@@ -833,24 +834,6 @@ static int32_t garnet_apple_submit_command(void *userCtx,
                         memcpy(accessUnit + bytes, desc->bitstreamData, desc->bitstreamBytes);
                         req.bitstream = accessUnit;
                         req.bitstreamBytes = bytes + desc->bitstreamBytes;
-                    }
-                } else if (headersChanged) {
-                    if (tileW != ctx->desc.width || tileH != ctx->desc.height) {
-                        vr = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-                    } else {
-                        vr = garnet_vt_decode_engine_reset_session(ctx->decodeEngine);
-                        if (vr == VK_SUCCESS) {
-                            sessionReset = true;
-                            memset(&ctx->headers, 0, sizeof(ctx->headers));
-                            accessUnit = malloc(bytes + desc->bitstreamBytes);
-                            if (!accessUnit) vr = VK_ERROR_OUT_OF_HOST_MEMORY;
-                            else {
-                                memcpy(accessUnit, headers.bytes, bytes);
-                                memcpy(accessUnit + bytes, desc->bitstreamData, desc->bitstreamBytes);
-                                req.bitstream = accessUnit;
-                                req.bitstreamBytes = bytes + desc->bitstreamBytes;
-                            }
-                        }
                     }
                 }
             }
@@ -860,12 +843,8 @@ static int32_t garnet_apple_submit_command(void *userCtx,
             memcpy(ctx->headers.length, headers.length, sizeof(ctx->headers.length));
             memcpy(ctx->headers.bytes, headers.bytes, sizeof(ctx->headers.bytes));
         }
-        if (vr != VK_SUCCESS) {
-            if (sessionReset) {
-                /* Session reset already released the DPB; retry next AU from fresh headers. */
-                memset(&ctx->headers, 0, sizeof(ctx->headers));
-            }
-        }
+        /* The engine may have dropped its session: send the headers again with the next access unit. */
+        if (vr != VK_SUCCESS && accessUnit) memset(&ctx->headers, 0, sizeof(ctx->headers));
         free(accessUnit);
         pthread_mutex_unlock(&ctx->engineLock);
         if (vr != VK_SUCCESS) {

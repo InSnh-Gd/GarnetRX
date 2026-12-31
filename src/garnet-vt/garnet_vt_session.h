@@ -123,6 +123,10 @@ void garnet_vt_destroy_commands(const struct garnet_video_device *device, struct
 VkResult garnet_vt_create_session(const struct garnet_video_device *device, const VkVideoSessionCreateInfoKHR *info,
                                  const void *codecParameters, struct garnet_vt_session *session);
 void garnet_vt_destroy_session(const struct garnet_video_device *device, struct garnet_vt_session *session);
+/* Vulkan cannot change a parameter set that a parameters object already holds, so this makes a new object.
+ * The caller makes sure that no pending command buffer uses the old one. Keeps the old one on failure. */
+VkResult garnet_vt_replace_session_parameters(const struct garnet_video_device *device,
+                                              struct garnet_vt_session *session, const void *codecParameters);
 uint32_t garnet_vt_rank_host_memory_types(const VkPhysicalDeviceMemoryProperties *props,
                                           uint32_t memoryTypeBits, bool preferDeviceLocal,
                                           uint32_t outTypes[VK_MAX_MEMORY_TYPES]);

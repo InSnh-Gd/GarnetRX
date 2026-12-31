@@ -22,6 +22,15 @@ enum {
     hevcSpsLtrPocLsbOff          = 0x8de0u,
     hevcSpsLtrUsedFlagOff        = 0x8e60u,
     hevcSpsMaxLtrPics            = 32u,
+
+    avcSpsScalingOff             = 0x0040u,
+    avcPpsScalingOff             = 0x00bcu,
+    /* Relative to one of the two above, all 32-bit: matrix_present_flag, eight list_present_flags, six 4x4 and
+     * two 8x8 lists in coded (zig-zag) order, eight use_default flags. */
+    avcScalingPresentOff         = 0x0004u,
+    avcScalingListsOff           = 0x0024u,
+    avcScalingDefaultOff         = 0x03a4u,
+    avcScalingBytes              = 0x03c4u,
 };
 
 _Static_assert(hevcSpsScalingListPresentOff == hevcSpsScalingListEnabledOff + 1u &&
@@ -36,6 +45,9 @@ _Static_assert(hevcSpsLtrPocLsbOff + hevcSpsMaxLtrPics * sizeof(uint32_t) == hev
                "HEVC LTR POC LSB table must meet used_by_curr_pic_lt_sps_flag");
 _Static_assert(hevcSpsLtrUsedFlagOff + hevcSpsMaxLtrPics <= hevcSpsRecordBytes,
                "HEVC LTR tables must fit inside AppleGVA SPS record");
+_Static_assert(avcScalingListsOff + (6u * 16u + 2u * 64u) * sizeof(uint32_t) == avcScalingDefaultOff &&
+               avcSpsScalingOff + avcScalingBytes == 0x404u && avcPpsScalingOff + avcScalingBytes == 0x480u,
+               "H.264 scaling lists must end at log2_max_frame_num_minus4 (SPS) and second_chroma_qp_index_offset (PPS)");
 
 static uint32_t word(const uint8_t *record, size_t offset) {
     uint32_t result;
@@ -281,6 +293,31 @@ bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, ui
     return out->length[2] != 0;
 }
 
+/* H.264 7.3.2.1.1.1. A scale of 0 ends a list early: the rest repeats the last one, or at the start the default
+ * list applies. */
+static bool avc_scaling_lists(struct vcn5_rbsp_writer *w, const uint8_t *record, unsigned count) {
+    const uint8_t *list = record + avcScalingListsOff;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned scales = i < 6 ? 16 : 64;
+        const bool present = word(record, avcScalingPresentOff + 4 * i) != 0;
+        const bool useDefault = word(record, avcScalingDefaultOff + 4 * i) != 0;
+        rw_put_bits(w, present, 1);
+        int32_t last = 8;
+        for (unsigned j = 0; present && j < scales; ++j) {
+            const uint32_t scale = useDefault ? 0 : word(list, 4 * j);
+            if (scale > 255) return false;
+            int32_t delta = (int32_t)scale - last;
+            if (delta > 127) delta -= 256;
+            else if (delta < -128) delta += 256;
+            rw_put_se(w, delta);
+            if (!scale) break;
+            last = (int32_t)scale;
+        }
+        list += 4 * scales;
+    }
+    return true;
+}
+
 bool garnet_avd_avc_headers(const void *cp, uint32_t width, uint32_t height, struct garnet_avd_headers *out) {
     const void *seq, *pic;
     uint8_t s[0x850], p[0x484];
@@ -289,7 +326,9 @@ bool garnet_avd_avc_headers(const void *cp, uint32_t width, uint32_t height, str
         !garnet_avd_safe_read(seq, s, sizeof(s)) || !garnet_avd_safe_read(pic, p, sizeof(p))) return false;
     const uint32_t profileId = word(s, 4), seqId = word(s, 0x28), pocType = word(s, 0x408);
     if ((profileId != 66 && profileId != 77 && profileId != 100) || seqId > 31 || word(p, 8) != seqId ||
-        word(p, 4) > 255 || word(s, 0x40) || word(p, 0xbc) || word(p, 0x14) || pocType > 2 ||
+        word(p, 4) > 255 || word(s, avcSpsScalingOff) > 1 || word(p, avcPpsScalingOff) > 1 ||
+        (profileId != 100 && (word(s, avcSpsScalingOff) || word(p, avcPpsScalingOff))) ||
+        word(p, 0x14) || pocType > 2 ||
         word(s, 0x830) != 1 || word(s, 0x828) != (width - 1) / 16 || word(s, 0x82c) != (height - 1) / 16 ||
         (profileId == 100 && (word(s, 0x2c) != 1 || word(s, 0x34) || word(s, 0x38)))) return false;
 
@@ -306,7 +345,8 @@ bool garnet_avd_avc_headers(const void *cp, uint32_t width, uint32_t height, str
         rw_put_ue(&w, 0);
         rw_put_ue(&w, 0);
         rw_put_bits(&w, word(s, 0x3c), 1);
-        rw_put_bits(&w, 0, 1);
+        rw_put_bits(&w, word(s, avcSpsScalingOff), 1);
+        if (word(s, avcSpsScalingOff) && !avc_scaling_lists(&w, s + avcSpsScalingOff, 8)) return false;
     }
     rw_put_ue(&w, word(s, 0x404));
     rw_put_ue(&w, pocType);
@@ -350,8 +390,11 @@ bool garnet_avd_avc_headers(const void *cp, uint32_t width, uint32_t height, str
     rw_put_se(&w, (int32_t)word(p, 0xa8));
     for (unsigned i = 0xac; i <= 0xb4; i += 4) rw_put_bits(&w, word(p, i), 1);
     if (profileId == 100) {
-        rw_put_bits(&w, word(p, 0xb8), 1);
-        rw_put_bits(&w, 0, 1);
+        const uint32_t transform8x8 = word(p, 0xb8) != 0;
+        rw_put_bits(&w, transform8x8, 1);
+        rw_put_bits(&w, word(p, avcPpsScalingOff), 1);
+        if (word(p, avcPpsScalingOff) && !avc_scaling_lists(&w, p + avcPpsScalingOff, 6 + 2 * transform8x8))
+            return false;
         rw_put_se(&w, (int32_t)word(p, 0x480));
     }
     rw_trailing_bits(&w);
