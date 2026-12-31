@@ -39,6 +39,7 @@
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <os/log.h>
 #endif
 #include <string>
 #include <sys/sysctl.h>
@@ -747,8 +748,9 @@ bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error) {
 NSError *make_native_objc_error(NSInteger code, NSString *detail) {
     /* Code 1 matches GMNativeMetalErrorUnsupported. */
     if (code >= 4) {
-        NSLog(@"GarnetNative error code=%ld detail=%@", (long)code,
-              detail ?: @"native metal error");
+        /* NSLog hides the text on other people's Macs, and a crash of WindowServer leaves nothing else. */
+        os_log(OS_LOG_DEFAULT, "GarnetNative error code=%ld detail=%{public}@", (long)code,
+               detail ?: @"native metal error");
     }
     return [NSError errorWithDomain:GM_NATIVE_METAL_ERROR_DOMAIN_INTERNAL
                                code:code

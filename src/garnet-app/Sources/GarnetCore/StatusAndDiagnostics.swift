@@ -2647,6 +2647,7 @@ public enum DiagnosticsManager {
             ("app-action-log.txt", true),
             ("recovery.log", true),
             ("recovery-complete.txt", true),
+            ("driver-failed-boot.log", true),
             ("recovery.stdout", true),
             ("recovery.stderr", true),
             ("translate.stdout", true),
@@ -2903,7 +2904,8 @@ public enum DiagnosticsManager {
         let logTailLimit = 256 * 1024
         for (srcAbs, dstName) in [
             (GarnetPaths.recoveryLogPath, "recovery.log"),
-            (GarnetPaths.recoveryCompletePath, "recovery-complete.txt")
+            (GarnetPaths.recoveryCompletePath, "recovery-complete.txt"),
+            (GarnetPaths.failedBootDriverLogPath, "driver-failed-boot.log")
         ] {
             let u = env.url(forSystemPath: srcAbs)
             if let text = readRegularFileTail(at: u, maxBytes: logTailLimit) {

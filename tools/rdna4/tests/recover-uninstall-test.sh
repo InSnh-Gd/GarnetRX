@@ -2037,4 +2037,40 @@ GARNET_LOGS_DIR="$LOGS61" GARNET_SYSROOT="$SYS61" \
 [ -d "$WORK/outside61" ] || fail "Case 61 touched symlink target"
 grep -Fq 'Refusing symbolic-link' "$LOGS61/recovery.log" || fail "Case 61 missing symlink refusal log"
 
-printf 'PASS recover-uninstall-test (61/61 cases)\n'
+# Case 62: The driver stopped the GPU -> its log is saved before the recovery reboot.
+# Case 63: A driver that does not return its log does not stop the reboot.
+cat > "$WORK/mock-garnettest-log" <<'EOF'
+#!/usr/bin/env bash
+[ "$*" = log ] || exit 2
+echo 'hang: gfx-poll-expired'
+[ -z "${MOCK_LOG_STUCK:-}" ] || exec sleep 30
+EOF
+chmod 755 "$WORK/mock-garnettest-log"
+for case_id in 62 63; do
+    stuck=''
+    [ "$case_id" = 62 ] || stuck=1
+    seed "$WORK/state$case_id" "$WATCHDOG_KEY" '1'
+    : > "$WORK/nvram$case_id.log"
+    : > "$WORK/reboot$case_id.log"
+    began=$SECONDS
+    MOCK_LOG_STUCK="$stuck" \
+    MOCK_NVRAM_STATE="$WORK/state$case_id" MOCK_NVRAM_LOG="$WORK/nvram$case_id.log" \
+    MOCK_REBOOT_LOG="$WORK/reboot$case_id.log" \
+    MOCK_KMUTIL_OUT="$WORK/km9.out" MOCK_IOREG_OUT="$WORK/ioreg9.out" MOCK_CTL_LOG="$WORK/ctl$case_id.log" \
+    MOCK_WINDOWSERVER=1 \
+    GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+    GARNET_REBOOT_BIN="$WORK/mock-reboot" GARNET_GARNETTEST_BIN="$WORK/mock-garnettest-log" \
+    GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" \
+    GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+    GARNET_LOGS_DIR="$WORK/logs$case_id" GARNET_DRIVER_LOG_WAIT_SEC=1 \
+    GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+        bash "$SCRIPT"
+    grep -Fq 'saved' "$WORK/logs$case_id/driver-failed-boot.log" || fail "Case $case_id has no driver log header"
+    grep -Fq 'the driver stopped the GPU' "$WORK/logs$case_id/driver-failed-boot.log" || fail "Case $case_id has no reason"
+    grep -Fq 'gfx-poll-expired' "$WORK/logs$case_id/driver-failed-boot.log" || fail "Case $case_id lost the driver log"
+    [ "$(wc -l < "$WORK/reboot$case_id.log" | tr -d ' ')" = '1' ] || fail "Case $case_id did not reboot once"
+    [ $((SECONDS - began)) -lt 15 ] || fail "Case $case_id waited for the stuck driver"
+done
+grep -Fq 'did not return its log' "$WORK/logs63/recovery.log" || fail "Case 63 missing the warning"
+
+printf 'PASS recover-uninstall-test (63/63 cases)\n'
