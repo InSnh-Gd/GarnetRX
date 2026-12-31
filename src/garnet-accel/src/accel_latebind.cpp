@@ -80,6 +80,8 @@ void  garnetaccel_osobject_delete(void *ptr, size_t size) __asm__("__ZN8OSObject
 #define VNODE_LOOKUP_NOFOLLOW 0x01
 #endif
 
+#include "GarnetKextLock.h"
+
 namespace garnetaccel_latebind {
 
 namespace {
@@ -801,6 +803,8 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
     }
 
     if (!gLate.classesRegistered) {
+        const garnet_kext_lock::Guard kextLock;
+        if (!kextLock.held()) IOLog("garnetaccel: bootkc-latebind kext lock not found; registering classes without it\n");
         void *modHandle = OSMetaClass::preModLoad("org.garnet.accel");
         if (!modHandle) {
             IOFree(sc, sizeof(*sc));

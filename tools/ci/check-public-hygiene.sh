@@ -51,7 +51,7 @@ fi
 echo "PASS: no single-build macOS pin literals in production code (0 hits)"
 
 echo "=== 5. Shared ops-header byte parity ==="
-for hdr in GarnetDisplayOps.h GarnetMetalOps.h GarnetBootArgs.h GarnetPciIds.h GarnetUserspaceABI.h; do
+for hdr in GarnetDisplayOps.h GarnetMetalOps.h GarnetBootArgs.h GarnetPciIds.h GarnetUserspaceABI.h GarnetKextLock.h; do
   if [ -f "$TARGET/src/garnet/src/$hdr" ] || [ -f "$TARGET/src/garnet-accel/src/$hdr" ]; then
     cmp -s "$TARGET/src/garnet/src/$hdr" "$TARGET/src/garnet-accel/src/$hdr" || {
       echo "FAIL: $hdr drifted between src/garnet and src/garnet-accel" >&2

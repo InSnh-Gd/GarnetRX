@@ -103,7 +103,7 @@ $(OBJ_DIR)/GarnetAccel.o: src/GarnetAccel.cpp src/garnet_accel_display_impl.inc 
 	@mkdir -p $(OBJ_DIR)
 	$(KEXT_CXX) $(KEXT_CXXFLAGS) -I$(GEN_DIR) -I$(GARNET_LAYOUT_OUT) -c $< -o $@
 
-$(OBJ_DIR)/accel_latebind.o: src/accel_latebind.cpp src/accel_latebind_delegates_accel.inc src/accel_latebind_delegates_fb.inc src/accel_latebind.hpp src/accel_latebind_pure.h src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h src/GarnetBootArgs.h src/GarnetPciIds.h src/GarnetUserspaceABI.h | check-mksdk
+$(OBJ_DIR)/accel_latebind.o: src/accel_latebind.cpp src/accel_latebind_delegates_accel.inc src/accel_latebind_delegates_fb.inc src/accel_latebind.hpp src/accel_latebind_pure.h src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h src/GarnetBootArgs.h src/GarnetPciIds.h src/GarnetUserspaceABI.h src/GarnetKextLock.h | check-mksdk
 	@mkdir -p $(OBJ_DIR)
 	$(KEXT_CXX) $(KEXT_CXXFLAGS) -c $< -o $@
 
