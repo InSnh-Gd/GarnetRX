@@ -503,6 +503,7 @@ __attribute__((visibility("hidden")))
  * descriptor said; 0 if the expander cannot drive the kernel. */
 - (uint64_t)gmEnsureDispatchMirrorGpuVA;
 - (uint32_t)gmIcbPsoId;
+- (const uint32_t *)gmDefaultThreadgroupSize; /* the size compiled with the pipeline */
 
 - (BOOL)gmGetKernelForLocalSize:(const uint32_t *)localSize
                         partial:(BOOL)partial

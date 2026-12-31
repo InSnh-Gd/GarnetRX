@@ -40,7 +40,6 @@
 #include <cstring>
 namespace gm::native {
 namespace {
-[[maybe_unused]] constexpr uint64_t kCodeHeapBytes = kNativeComputeCodeHeapBytes; /* 32 MiB executable VRAM code heap */
 [[maybe_unused]] constexpr uint32_t kIbRingSlots = kNativeComputeIbRingSlots;     /* 32 in-flight IB + stage-table slots */
 [[maybe_unused]] constexpr uint64_t kIbSlotBytes = 128ull * 1024ull;            /* 128 KiB per compute/SDMA IB slot */
 [[maybe_unused]] constexpr uint64_t kIbBytes = kIbSlotBytes * kIbRingSlots;     /* 1 MiB total GTT IB ring */
@@ -300,17 +299,6 @@ bool NativeComputeRunner::init(std::string &out_error) {
     }
     impl_->has_ctx = true;
 
-    /* 1. Executable VRAM code heap (MTYPE_UC so CPU uploads are immediately coherent). */
-    const uint64_t code_vm_flags =
-        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE |
-        AMDGPU_VM_PAGE_EXECUTABLE | AMDGPU_VM_MTYPE_UC;
-    if (!alloc_internal_bo(kCodeHeapBytes, AMDGPU_GEM_DOMAIN_VRAM, code_vm_flags,
-                           kPageBytes, true, code_heap_bo_, out_error)) {
-        shutdown();
-        return false;
-    }
-    code_heap_cursor_ = 0;
-
     /* 2. Global zero-page BO bound to every unused Stage Binding Table slot (never 0x0 BDA). */
     const uint64_t zero_vm_flags =
         AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
@@ -452,6 +440,20 @@ bool NativeComputeRunner::init(std::string &out_error) {
             default_gtt_recycle_cap(native_process_is_window_server()));
         /* The compositor creates and drops its layer surfaces in every animation frame. */
         impl_->recycle_pool->set_recycle_dcc(native_process_is_window_server());
+        /* pool_ops takes AMDGPU_VM_* flags, the code heap passes kVmFlag*. */
+        static const auto alloc_drm = pool_ops.alloc_bo;
+        NativeMemBackendOps code_ops = pool_ops;
+        code_ops.alloc_bo = [](void *ctx, uint64_t size_bytes, uint64_t alignment, MemDomain domain,
+                               uint64_t vm_flags, bool cpu_map, NativeBo *out_bo, std::string *out_err) {
+            if (!alloc_drm(ctx, size_bytes, alignment, domain, to_amdgpu_vm_flags(vm_flags), cpu_map, out_bo, out_err))
+                return false;
+            out_bo->vm_flags = vm_flags;
+            return true;
+        };
+        if (!code_heap_.init(code_ops, kDefaultCodeHeapBytes, out_error)) {
+            shutdown();
+            return false;
+        }
     }
     return true;
 #endif
@@ -500,8 +502,7 @@ void NativeComputeRunner::shutdown() {
     border_colors_.reset();
     free_internal_bo(border_color_bo_);
     free_internal_bo(zero_page_bo_);
-    free_internal_bo(code_heap_bo_);
-    code_heap_cursor_ = 0;
+    code_heap_.shutdown();
 
     if (impl_) {
         if (impl_->drm_dev && impl_->has_ctx) {
@@ -1093,22 +1094,10 @@ bool NativeComputeRunner::upload_compiled_shader(const NativeShaderUploadDesc &d
     }
 
     const size_t code_bytes = desc.code_dwords * sizeof(uint32_t);
-    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
-    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
-    if (needed_end > code_heap_bo_.size) {
-        out_error = "VRAM code heap exhausted";
+    uint64_t code_va = 0ull;
+    if (!code_heap_.upload_isa(desc.code, desc.code_dwords, code_va, out_error))
         return false;
-    }
-
-    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
-    std::memcpy(dst, desc.code, code_bytes);
-    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
-    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
-        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
-    cpu_store_fence();
     code_icache_dirty_ = true;
-
-    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
 
     const uint32_t user_sgprs = desc.num_user_sgprs ? desc.num_user_sgprs : 4u;
     gm_native_shader_rsrc_input_t rsrc_in = {};
@@ -1134,7 +1123,7 @@ bool NativeComputeRunner::upload_compiled_shader(const NativeShaderUploadDesc &d
     }
 
     out_kernel.name = desc.name;
-    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
+    out_kernel.code_va = code_va;
     out_kernel.code_size = static_cast<uint32_t>(code_bytes);
     out_kernel.wave_size = rsrc_in.wave_size;
     out_kernel.num_vgprs = rsrc_in.num_vgprs;

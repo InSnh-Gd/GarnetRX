@@ -541,6 +541,15 @@ static const CapabilityEnv &capability_env() {
     return NO;
 }
 
+/* Compute kernels compile in the calling process, one per thread. Apps size their compile
+ * threads with this value. */
+- (NSUInteger)maximumConcurrentCompilationTaskCount {
+    int32_t cores = 0;
+    size_t size = sizeof(cores);
+    if (sysctlbyname("hw.physicalcpu", &cores, &size, nullptr, 0) != 0) return 2;
+    return static_cast<NSUInteger>(std::max(cores, 2));
+}
+
 - (uint64_t)recommendedMaxWorkingSetSize {
     return _core ? _core->memoryLimits.working_set : 0ull;
 }

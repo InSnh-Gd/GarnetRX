@@ -2371,18 +2371,16 @@ static gm::native::NativePretranslatePool *ensure_native_pretranslate_pool(
                 gm::native::NativeCompiledKernel compiled{};
                 gm::native::NativeShaderUploadDesc uploadDesc{};
                 std::vector<uint32_t> codeDwords;
-                {
-                    std::lock_guard<std::mutex> runLock(coreRef.runnerMutex);
-                    if (!coreRef.runner || !coreRef.runner->is_initialized()) {
-                        outErr = "runner unavailable for pretranslate";
-                        return -3;
-                    }
-                    const std::vector<gm::native::NativeFuncConstBinding> emptyFcs;
-                    if (!coreRef.runner->compile_air_bitcode_fc(
-                            bcPtr, bcLen, entryName, ls, false, emptyFcs, compiled, outErr,
-                            false, &uploadDesc, &codeDwords)) {
-                        return -4;
-                    }
+                if (!coreRef.runner || !coreRef.runner->is_initialized()) {
+                    outErr = "runner unavailable for pretranslate";
+                    return -3;
+                }
+                const std::vector<gm::native::NativeFuncConstBinding> emptyFcs;
+                if (!coreRef.runner->compile_air_bitcode_fc(
+                        bcPtr, bcLen, entryName, ls, false, emptyFcs, compiled, outErr,
+                        false, &uploadDesc, &codeDwords, nullptr, nullptr, false, nullptr,
+                        false, true, &coreRef.runnerMutex)) {
+                    return -4;
                 }
                 if (codeDwords.empty()) {
                     outErr = "pretranslate produced empty ISA";
@@ -2908,9 +2906,8 @@ supportIndirectCommandBuffers:supportIcb
             }
         }
     }
-    const gm::native::mtl::PipelineVariantKey defKey{
-        _defaultLocal[0], _defaultLocal[1], _defaultLocal[2], (payload.flags & 16u) != 0u,
-    };
+    const gm::native::mtl::PipelineVariantKey defKey{_defaultLocal[0], _defaultLocal[1], _defaultLocal[2],
+                                                     (payload.flags & 16u) != 0u};
     _variants.emplace(defKey, _defaultKernel);
 
     const uint32_t fnMaxTG = [function gmMaxTotalThreadsPerTG];
@@ -2946,7 +2943,7 @@ supportIndirectCommandBuffers:supportIcb
     std::lock_guard<std::mutex> cacheLock(_cacheMutex);
     if (_icbMirrorVA != 0ull || _icbMirrorFailed) return _icbMirrorVA;
     if (!_core->runner || !_core->runner->is_initialized()) return 0ull;
-    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+    std::unique_lock<std::mutex> runLock(_core->runnerMutex);
     if (_core->icbPsoTableBO.gpu_va == 0ull) {
         gm::native::NativeBuffer bo{};
         std::string err;
@@ -2959,18 +2956,20 @@ supportIndirectCommandBuffers:supportIcb
     NSData *bc = [_function gmBitcodeData];
     NSString *entry = [_function gmEntryName];
     if (!bc || bc.length == 0 || !entry || entry.length == 0) return 0ull;
+    runLock.unlock();
     gm::native::NativeCompiledKernel icbKernel;
     std::string icbErr;
-    const auto &fcs = [_function gmFuncConstants];
     if (!_core->runner->compile_air_bitcode_fc(
             static_cast<const uint8_t *>(bc.bytes),
             static_cast<size_t>(bc.length),
             std::string(entry.UTF8String),
-            nullptr, false, fcs, icbKernel, icbErr,
-            /*dynamic_workgroup_size=*/true)) {
+            nullptr, false, [_function gmFuncConstants], icbKernel, icbErr,
+            /*dynamic_workgroup_size=*/true, nullptr, nullptr, nullptr, nullptr, false, nullptr,
+            false, true, &_core->runnerMutex)) {
         _icbMirrorFailed = YES;
         return 0ull;
     }
+    runLock.lock();
     if (_core->icbPsoCount >= gm::native::kNativeIcbMaxPsoCount) return 0ull;
     const uint32_t id = _core->icbPsoCount++;
     _core->icbPsoBindings.resize(_core->icbPsoCount);
@@ -3008,6 +3007,7 @@ supportIndirectCommandBuffers:supportIcb
     return _icbMirrorVA;
 }
 
+- (const uint32_t *)gmDefaultThreadgroupSize { return _defaultLocal; }
 - (uint32_t)gmIcbPsoId {
     return _icbPsoId;
 }
@@ -3028,13 +3028,14 @@ supportIndirectCommandBuffers:supportIcb
               foldedIndirectGrid:(BOOL)folded
                        outKernel:(gm::native::NativeCompiledKernel &)outKernel
                            error:(NSError * _Nullable * _Nullable)error {
-    const gm::native::mtl::PipelineVariantKey key{
-        localSize[0], localSize[1], localSize[2], partial ? true : false, folded ? true : false,
-    };
-
+    const gm::native::mtl::PipelineVariantKey key{localSize[0], localSize[1], localSize[2], bool(partial), bool(folded)};
     /* Lock order: _cacheMutex -> _core->runnerMutex. */
     std::lock_guard<std::mutex> cacheLock(_cacheMutex);
     auto it = _variants.find(key);
+    if (it == _variants.end() && partial && !folded) { /* a large kernel has one variant for all grids */
+        it = _variants.find({localSize[0], localSize[1], localSize[2], false, false});
+        if (it != _variants.end() && !(it->second.bindings && it->second.bindings->serves_any_grid)) it = _variants.end();
+    }
     if (it != _variants.end()) {
         outKernel = it->second;
         return YES;
@@ -3067,7 +3068,6 @@ supportIndirectCommandBuffers:supportIcb
         if (bc && bc.length > 0 && entry && entry.length > 0) {
             gm::native::NativeCompiledKernel dynCompiled{};
             std::string derr;
-            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
             if (_core->runner && _core->runner->is_initialized() &&
                 _core->runner->compile_air_bitcode_fc(
                     static_cast<const uint8_t *>(bc.bytes),
@@ -3083,7 +3083,8 @@ supportIndirectCommandBuffers:supportIcb
                     _linkedFunctionNames.empty() ? nullptr : &_linkedFunctionNames,
                     _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
                     kRtSidecar,
-                    _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups)) {
+                    _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups,
+                    false, true, &_core->runnerMutex)) {
                 _dynamicWgKernel = dynCompiled;
                 _hasDynamicWgKernel = YES;
                 outKernel = _dynamicWgKernel;
@@ -3096,12 +3097,9 @@ supportIndirectCommandBuffers:supportIcb
     NSData *bc = [_function gmBitcodeData];
     NSString *entry = [_function gmEntryName];
     if (!bc || bc.length == 0 || !entry || entry.length == 0) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(3, @"function missing AIR bitcode");
-        }
+        if (error) *error = gm::native::mtl::make_native_objc_error(3, @"function missing AIR bitcode");
         return NO;
     }
-
     gm::native::NativeCompiledKernel compiled;
     std::string err;
     const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
@@ -3233,7 +3231,6 @@ supportIndirectCommandBuffers:supportIcb
         gm::native::NativeShaderUploadDesc uploadDesc{};
         std::vector<uint32_t> codeDwords;
         {
-            std::lock_guard<std::mutex> runLock(_core->runnerMutex);
             if (!_core->runner || !_core->runner->is_initialized()) {
                 if (error) {
                     *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
@@ -3257,7 +3254,7 @@ supportIndirectCommandBuffers:supportIcb
                     _externalLinkedTargets.empty() ? nullptr : &_externalLinkedTargets,
                     rtSidecar,
                     _linkedFunctionGroups.empty() ? nullptr : &_linkedFunctionGroups,
-                    folded ? true : false)) {
+                    folded ? true : false, true, &_core->runnerMutex)) {
                 if (error) {
                     *error = gm::native::mtl::make_native_objc_error(
                         3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);
@@ -3267,6 +3264,7 @@ supportIndirectCommandBuffers:supportIcb
             if (haveCacheKey &&
                 (gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(entry.UTF8String ?: "")) ||
                  gm::native::native_ai_wmma_is_mps_conv2d_name(std::string(_function.name.UTF8String ?: "")))) {
+                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
                 _core->mpsConv2dProofCache[cacheKey] = compiled.mps_conv2d;
             }
         }

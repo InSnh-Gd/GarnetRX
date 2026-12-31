@@ -502,7 +502,6 @@ uint64_t descriptor_option_value(id descriptor, SEL selector) {
     std::vector<uint32_t> codeDwords;
     std::string cerr;
     {
-        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (!_core->runner || !_core->runner->is_initialized()) {
             if (error) {
                 *error = [GarnetNativeBinaryArchive
@@ -522,7 +521,7 @@ uint64_t descriptor_option_value(id descriptor, SEL selector) {
                 cerr,
                 false,
                 &up,
-                &codeDwords)) {
+                &codeDwords, nullptr, nullptr, false, nullptr, false, true, &_core->runnerMutex)) {
             if (error) {
                 *error = [GarnetNativeBinaryArchive
                     gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure

@@ -744,6 +744,9 @@ static void test_inline_commit_and_shared_write_detection() {
     kb.imageblock_stride = 16u;
     assert(gm::native::NativeKernelBindings::from_words(kb.to_words(), kbDec));
     assert(kbDec.partition_oblivious && kbDec.imageblock_stride == 16u);
+    assert(!kbDec.serves_any_grid);
+    kb.serves_any_grid = true;
+    assert(gm::native::NativeKernelBindings::from_words(kb.to_words(), kbDec) && kbDec.serves_any_grid);
     kb.partition_oblivious = false;
     assert(gm::native::NativeKernelBindings::from_words(kb.to_words(), kbDec) && !kbDec.partition_oblivious);
 

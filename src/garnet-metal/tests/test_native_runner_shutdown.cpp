@@ -174,6 +174,7 @@ struct FakeBo {
     uint32_t kms = 0;
     uint64_t mapped_va = 0;
     uint64_t mapped_size = 0;
+    uint64_t vm_flags = 0;
     bool mapped = false;
 };
 
@@ -491,6 +492,7 @@ int ac_drm_bo_va_op_raw(struct ac_drm_device *, uint32_t kms, uint64_t, uint64_t
         if (fb) {
             fb->mapped_va = addr;
             fb->mapped_size = size;
+            fb->vm_flags = flags;
             fb->mapped = true;
         }
     } else if (ops == AMDGPU_VA_OP_REPLACE) {
@@ -1125,6 +1127,31 @@ int main() {
               !g_fault.live_maps, "PRT reservation retains only the device and VA");
         retained.reset();
         check(g_fault.all_balanced(), "PRT last reference releases VA and device");
+    }
+    {
+        /* The GPU faults on the first instruction if the kernel maps shader code without EXECUTABLE. */
+        g_fault.reset_scenario();
+        NativeComputeRunner runner;
+        check(runner.init(err), "Code memory: runner init");
+        const auto executable = [](uint64_t va, uint64_t bytes) {
+            for (const auto &[handle, bo] : g_kms_to_bo)
+                if (bo->mapped && va >= bo->mapped_va && va + bytes <= bo->mapped_va + bo->mapped_size)
+                    return (bo->vm_flags & AMDGPU_VM_PAGE_EXECUTABLE) != 0ull &&
+                           (bo->vm_flags & AMDGPU_VM_PAGE_READABLE) != 0ull &&
+                           (bo->vm_flags & AMDGPU_VM_MTYPE_UC) == AMDGPU_VM_MTYPE_UC;
+            return false;
+        };
+        for (const size_t words : {size_t(16), size_t(2u << 20)}) { /* the second needs a new chunk */
+            const std::vector<uint32_t> code(words, 0xBF810000u);
+            gm::native::NativeShaderUploadDesc desc{};
+            desc.code = code.data();
+            desc.code_dwords = code.size();
+            NativeCompiledKernel kernel;
+            check(runner.upload_compiled_shader(desc, kernel, err), "Code memory: upload");
+            check(executable(kernel.code_va, words * 4u), "Code memory: mapped executable");
+        }
+        runner.shutdown();
+        check(g_fault.all_balanced(), "Code memory: released");
     }
     {
         /* Non-WindowServer processes must select GarnetAccelerator before opening GRNT so

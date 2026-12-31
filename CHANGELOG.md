@@ -8,6 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Fixed the AuxKC installation of `0.4.0-alpha`, which stopped with "Failed to bind `_thread_call_cancel_wait`". The fan control used a kernel function that macOS reserves for its own drivers. The build now rejects such functions.
 - Fixed a red color cast in HDR on some monitors after the color depth or another display setting changed. macOS repeats the current brightness, contrast and volume at such a change, and these monitors change their colors when they receive a contrast setting, even an unchanged one. The driver no longer sends values the monitor already has.
+- Blender: GPU rendering with Cycles works. Before, nine of its shaders did not compile and the render waited forever.
+- Programs with many or very large shaders no longer fail after 32 MB of shader code. Every program that uses Metal now also reserves 56 MB less video memory.
+- Very large compute shaders compile once instead of up to three times for different grid and threadgroup sizes.
+- Shaders with very long calculations no longer crash programs that create pipelines on background threads.
+- Metal pipelines now compile in parallel, and a program can keep drawing while its shaders compile.
+- Fixed `dispatchThreads` with a grid that is not a whole number of threadgroups for kernels that use SIMD-group functions: they failed to run. The last threadgroup now also reports its real size. Added `[[dispatch_threads_per_threadgroup]]` and the matching SIMD-group and quad-group counts.
 - Added Metal textures over a buffer in the extended-range 10-bit formats (`bgr10_xr`, `bgra10_xr`).
 - Security: Garnet.app, `garnetctl` and `install-native.sh` now verify and install a private copy of the payload. Before, a program of the same user could replace a file between the verification and the copy, and that file was installed as root.
 - Fixed image recognition in macOS (Vision, photo analysis), which failed with "espresso error: -1". The driver refused buffers and textures whose memory a program had offered for reuse (`makeAliasable`), although Metal keeps them usable.

@@ -1159,7 +1159,11 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     for (uint32_t a = 0u; a < 3u; ++a)
         threads[a] = item.useDispatchThreads ? item.grid[a] : uint64_t{item.groups[a]} * item.local[a];
     uint32_t local[3];
-    if (!gm::native::native_pick_threadgroup_shape(threads, item.local, shape, local)) return;
+    if (!gm::native::native_pick_threadgroup_shape(threads, item.local, shape, local)) {
+        /* A large kernel takes seconds to compile again for another size. */
+        if (!bindings->serves_any_grid || threads[1] != 1u || threads[2] != 1u || threads[0] > UINT32_MAX) return;
+        std::copy_n([_pipeline gmDefaultThreadgroupSize], 3, local);
+    }
     item.useDispatchThreads = true;
     item.isNonUniform = false;
     for (uint32_t a = 0u; a < 3u; ++a) {

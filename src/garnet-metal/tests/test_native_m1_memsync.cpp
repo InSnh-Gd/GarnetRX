@@ -249,6 +249,23 @@ static int test_memory_bar_recycle_and_heap() {
         CHECK((code_va0 & (kCodeAlignBytes - 1ull)) == 0ull);
         CHECK((code_va1 & (kCodeAlignBytes - 1ull)) == 0ull);
         CHECK(code_va1 >= code_va0 + sizeof(isa_words) + kCodeGuardBytes);
+        {
+            /* The heap grows, also for a kernel larger than a chunk, and fills gaps in older chunks. */
+            NativeCodeHeap &heap = mgr.code_heap();
+            const size_t chunks = heap.chunk_count();
+            const uint64_t before = heap.capacity_bytes();
+            /* With its guard this fills whole pages. */
+            std::vector<uint32_t> large(static_cast<size_t>((kMaxCodeChunkBytes - kCodeGuardBytes) / 4u), 0xBF810000u);
+            uint64_t large_va = 0, small_va = 0;
+            CHECK(heap.upload_isa(large.data(), large.size(), large_va, err));
+            CHECK(heap.chunk_count() == chunks + 1u);
+            CHECK(heap.capacity_bytes() - before >= kMaxCodeChunkBytes + kCodeChunkTailBytes);
+            const uint32_t *end = reinterpret_cast<const uint32_t *>(heap.last_chunk_end());
+            CHECK(end[-1] == kGfx12IsaCodeEnd && end[-static_cast<ptrdiff_t>(kCodeChunkTailBytes / 4u)] == kGfx12IsaCodeEnd);
+            CHECK(heap.upload_isa(isa_words, 4u, small_va, err));
+            CHECK(heap.chunk_count() == chunks + 1u);
+            CHECK(small_va == code_va1 + (code_va1 - code_va0));
+        }
 
         /* Cross-client VRAM reuse MUST zero dirty bytes before handing to client 2. */
         NativeBo b1 = {};

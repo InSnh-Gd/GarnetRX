@@ -311,6 +311,7 @@ struct gm_aco_compute_compile_options {
     bool gfx12_cs_divergent_wave32 = false;
     bool gfx12_cs_private_stack_opt = true;
     bool partial_threadgroups = false;
+    bool serves_any_grid = false;
     bool dynamic_workgroup_size = false;
     bool fold_indirect_grid = false;
     bool enable_inline_buffer_sgprs = true;
@@ -344,6 +345,7 @@ struct gm_aco_compiled_shader {
 };
 
 void gm_mesa_cleanup_air_nir(nir_shader *nir);
+inline bool gm_mesa_prefers_one_variant(nir_shader *) { return false; }
 gm_aco_compiled_shader gm_mesa_compile_compute_nir_gfx12(
     nir_shader *nir,
     const struct radeon_info *rad_info,
@@ -402,6 +404,7 @@ struct NmAirStageInput {
 struct NmAirLoweringOptions {
     bool tier2_argbuf = false;
     bool partial_threadgroups = false;
+    bool serves_any_grid = false;
     bool dynamic_workgroup_size = false;
     bool rt_vft_use_remap_table = false;
     bool rt_ift_use_remap_table = false;

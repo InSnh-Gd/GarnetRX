@@ -35,7 +35,10 @@ inline constexpr uint32_t kGfx12IsaCodeEnd          = 0xBF9F0000u;
 /* Graphics shader archives can contain many VS/FS variants (iconservicesagent
  * routinely exceeds 4 MiB); keep the GFX heap sized like the compute heap so a
  * normal client cannot fail merely by compiling its bounded pipeline set. */
-inline constexpr uint64_t kDefaultCodeHeapBytes     = 32ull * 1024ull * 1024ull;
+inline constexpr uint64_t kDefaultCodeHeapBytes     = 4ull * 1024ull * 1024ull; /* first chunk */
+inline constexpr uint64_t kMaxCodeChunkBytes        = 32ull * 1024ull * 1024ull;
+/* The GPU fetches instructions ahead of the running shader and faults on an unmapped page. */
+inline constexpr uint64_t kCodeChunkTailBytes       = 4096ull;
 inline constexpr uint64_t kDefaultVramRecycleCap    = 256ull * 1024ull * 1024ull;
 /* Layers of a 5K desktop take about 60 MiB each; an animation cycles through more than 256 MiB. */
 inline constexpr uint64_t kWsVramRecycleCap         = 512ull * 1024ull * 1024ull;
@@ -126,7 +129,7 @@ inline uint32_t apply_native_triage_bootargs(const char *bootargs,
 }
 inline constexpr uint32_t kFullBarThresholdPercent  = 90u;
 
-/* Mirrors AMDGPU_VM_PAGE_* / MTYPE bits without requiring DRM headers in callers. */
+/* Not the values of AMDGPU_VM_*: to_amdgpu_vm_flags() converts them. */
 inline constexpr uint64_t kVmFlagReadable    = (1ull << 0);
 inline constexpr uint64_t kVmFlagWriteable   = (1ull << 1);
 inline constexpr uint64_t kVmFlagExecutable  = (1ull << 2);
@@ -838,6 +841,9 @@ struct NativeMemBackendOps {
 };
 
 #ifdef HAVE_AMDGPU_DARWIN
+/* kVmFlag* as AMDGPU_VM_*. The bit positions differ: kVmFlagExecutable has the value of
+ * AMDGPU_VM_PAGE_WRITEABLE. */
+uint64_t to_amdgpu_vm_flags(uint64_t vm_flags);
 /* Build backend ops backed by an open Mesa ac_drm_device handle (borrowed, not owned). */
 NativeMemBackendOps make_darwin_mem_backend(void *ac_drm_device_ptr);
 #endif
@@ -958,7 +964,8 @@ private:
 
 /*
  * Executable VRAM shader code heap with 256-byte ISA alignment and
- * 64-byte GFX12 s_code_end (0xBF9F0000) prefetch guard tail.
+ * 64-byte GFX12 s_code_end (0xBF9F0000) prefetch guard tail. Grows in chunks: one
+ * program can need any amount of code (all kernels of Cycles take over 60 MiB).
  */
 class NativeCodeHeap {
 public:
@@ -976,17 +983,28 @@ public:
                     uint64_t &out_code_va,
                     std::string &out_error);
 
-    bool is_initialized() const { return bo_.gpu_va != 0ull; }
-    uint64_t base_va() const { return bo_.gpu_va; }
-    uint64_t capacity_bytes() const { return bo_.size; }
-    uint64_t used_bytes() const { return cursor_; }
-    uint64_t vm_flags() const { return bo_.vm_flags; }
-    MemDomain domain() const { return bo_.domain; }
+    bool is_initialized() const { return !chunks_.empty(); }
+    size_t chunk_count() const { return chunks_.size(); }
+    uint64_t capacity_bytes() const {
+        uint64_t total = 0ull;
+        for (const Chunk &c : chunks_) total += c.bo.size;
+        return total;
+    }
+    const uint8_t *last_chunk_end() const {
+        return chunks_.empty() ? nullptr : static_cast<const uint8_t *>(chunks_.back().bo.cpu) + chunks_.back().bo.size;
+    }
+    uint64_t vm_flags() const { return chunks_.empty() ? 0ull : chunks_.front().bo.vm_flags; }
+    MemDomain domain() const { return chunks_.empty() ? MemDomain::None : chunks_.front().bo.domain; }
 
 private:
+    struct Chunk {
+        NativeBo bo     = {};
+        uint64_t cursor = 0;
+    };
+    bool add_chunk_locked(uint64_t bytes, std::string &out_error);
+
     NativeMemBackendOps ops_ = {};
-    NativeBo bo_             = {};
-    uint64_t cursor_         = 0;
+    std::vector<Chunk> chunks_;
     mutable std::mutex mu_;
 };
 

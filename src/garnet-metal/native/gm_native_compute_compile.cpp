@@ -53,7 +53,8 @@ bool NativeComputeRunner::compile_air_bitcode_ex(const uint8_t *bc_data,
 
 #ifdef HAVE_AMDGPU_DARWIN
 static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const nm::air::NmAirReflectionMeta &meta,
-                                                                   const gm_aco_compiled_shader &compiled) {
+                                                                   const gm_aco_compiled_shader &compiled,
+                                                                   bool serves_any_grid = false) {
     auto out = std::make_shared<NativeKernelBindings>();
     for (const auto &b : meta.bindings) {
         if (b.desc_set != 0u) continue; /* argument buffer members live in the resource heap */
@@ -78,6 +79,7 @@ static std::shared_ptr<const NativeKernelBindings> kernel_bindings(const nm::air
     out->reads_pointers = compiled.reads_memory_pointers;
     out->writes_pointers = compiled.writes_memory_pointers;
     out->uses_buffer_lengths = compiled.uses_buffer_lengths; out->partition_oblivious = compiled.partition_oblivious;
+    out->serves_any_grid = serves_any_grid;
     out->copy_buffer_masks_from(compiled, 0);
     return out;
 }
@@ -100,7 +102,8 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     bool enable_rt_sidecar,
     const std::unordered_map<std::string, std::vector<std::string>> *linked_function_groups,
     bool fold_indirect_grid,
-    bool build_partial_variant) {
+    bool build_partial_variant,
+    std::mutex *upload_mutex) {
     out_kernel = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -176,6 +179,19 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         out_error = "lower_air_to_nir failed: " + nir_out.error_detail;
         return false;
     }
+    /* A kernel this large takes seconds to compile, and the few instructions that end the grid
+     * inside a threadgroup cost nothing in it. Compile it once, for whole and for ragged grids. */
+    if (!partial_threadgroups && !dynamic_workgroup_size && !fold_indirect_grid && build_partial_variant &&
+        local_size && gm_native_partial_tg_env_enabled(nullptr) && gm_mesa_prefers_one_variant(nir_out.nir)) {
+        low_opts.partial_threadgroups = low_opts.serves_any_grid = true;
+        nm::air::NmAirNirOutput any_grid = nm::air::lower_air_to_nir(comp_opts, *mod, *entry, low_opts);
+        if (any_grid.status == nm::air::NM_AIR_OK && any_grid.nir) {
+            ralloc_free(nir_out.nir);
+            nir_out = std::move(any_grid);
+        } else {
+            low_opts.partial_threadgroups = low_opts.serves_any_grid = false;
+        }
+    }
     nir_shader *nir = nir_out.nir;
     if (nir_out.meta.rt_mlas_levels > 4u) {
         ralloc_free(nir);
@@ -191,7 +207,8 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     aco_opts.gfx12_cs_divergent_wave32 = true;
     aco_opts.gfx12_cs_private_stack_opt = true;
     aco_opts.max_workgroup_size = nir_out.meta.max_total_threads_per_threadgroup;
-    aco_opts.partial_threadgroups = partial_threadgroups;
+    aco_opts.partial_threadgroups = low_opts.partial_threadgroups;
+    aco_opts.serves_any_grid = low_opts.serves_any_grid;
     aco_opts.dynamic_workgroup_size = dynamic_workgroup_size;
     aco_opts.fold_indirect_grid = fold_indirect_grid;
     aco_opts.enable_inline_buffer_sgprs = true;
@@ -205,23 +222,19 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         out_error = "gm_mesa_compile_compute_nir_gfx12 failed: " + compiled.error;
         return false;
     }
-    if (!gm_native_validate_compiled_wg_size(partial_threadgroups, dynamic_workgroup_size,
+    if (!gm_native_validate_compiled_wg_size(low_opts.partial_threadgroups, dynamic_workgroup_size,
                                              compiled.uses_grid_tiles, local_size,
                                              compiled.lowered_workgroup_size)) {
         out_error = "partial_threadgroups lowered workgroup_size disagrees with uses_grid_tiles";
         return false;
     }
-    /* Upload ISA into VRAM executable code heap with 256B alignment + 64B s_code_end guard. */
     const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
-    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
-    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
-    if (needed_end > code_heap_bo_.size) { out_error = "VRAM code heap exhausted"; return false; }
-    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
-    std::memcpy(dst, compiled.code.data(), code_bytes);
-    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
-    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i) guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
-    cpu_store_fence();
-    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+    std::unique_lock<std::mutex> upload_lock;
+    if (upload_mutex) upload_lock = std::unique_lock<std::mutex>(*upload_mutex);
+    uint64_t code_va = 0ull;
+    if (!code_heap_.upload_isa(compiled.code.data(), compiled.code.size(), code_va, out_error)) return false;
+    code_icache_dirty_ = true;
+    if (upload_lock) upload_lock.unlock();
 
     const uint32_t user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
     gm_native_shader_rsrc_input_t rsrc_in = {};
@@ -248,7 +261,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     }
 
     out_kernel.name = entry_name.empty() ? entry->func_name : entry_name;
-    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
+    out_kernel.code_va = code_va;
     out_kernel.code_size = static_cast<uint32_t>(code_bytes);
     out_kernel.wave_size = compiled.wave_size;
     out_kernel.num_vgprs = rsrc_in.num_vgprs;
@@ -266,7 +279,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
     out_kernel.uses_grid_tiles = compiled.uses_grid_tiles;
     out_kernel.is_partial_variant = partial_threadgroups;
     out_kernel.folded_indirect_grid = compiled.folded_indirect_grid;
-    out_kernel.bindings = kernel_bindings(nir_out.meta, compiled);
+    out_kernel.bindings = kernel_bindings(nir_out.meta, compiled, low_opts.serves_any_grid);
     if (nir_out.meta.mps_conv2d.eligible) {
         const auto &p = nir_out.meta.mps_conv2d;
         out_kernel.mps_conv2d = {p.eligible, p.conv_kind, p.epilogue, p.has_buf23, p.uses_2d_tiles, p.reads_fastdiv_hw, p.reads_in_dims, p.tile_n_shift, p.src_slot, p.wt_slot, p.out_slot, p.bias_slot, p.res_slot, p.buf23_min_bytes};
@@ -278,7 +291,7 @@ bool NativeComputeRunner::compile_air_bitcode_fc(
         if (!compile_air_bitcode_fc(bc_data, bc_size, entry_name, local_size, true, func_constants,
                                     *partial, partial_error, dynamic_workgroup_size, nullptr, nullptr,
                                     linked_function_names, external_linked_targets, enable_rt_sidecar,
-                                    linked_function_groups, false, false)) {
+                                    linked_function_groups, false, false, upload_mutex)) {
             out_error = "software partial workgroup variant failed: " + partial_error; return false;
         }
         out_kernel.software_partial_variant = std::move(partial);
@@ -453,22 +466,10 @@ bool NativeComputeRunner::compile_serialized_nir(const uint8_t *nir_bytes,
     }
 
     const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
-    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
-    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
-    if (needed_end > code_heap_bo_.size) {
-        out_error = "VRAM code heap exhausted";
+    uint64_t code_va = 0ull;
+    if (!code_heap_.upload_isa(compiled.code.data(), compiled.code.size(), code_va, out_error))
         return false;
-    }
-
-    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
-    std::memcpy(dst, compiled.code.data(), code_bytes);
-    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
-    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
-        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
-    cpu_store_fence();
     code_icache_dirty_ = true;
-
-    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
 
     const uint32_t user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
     gm_native_shader_rsrc_input_t rsrc_in = {};
@@ -494,7 +495,7 @@ bool NativeComputeRunner::compile_serialized_nir(const uint8_t *nir_bytes,
     }
 
     out_kernel.name = name;
-    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
+    out_kernel.code_va = code_va;
     out_kernel.code_size = static_cast<uint32_t>(code_bytes);
     out_kernel.wave_size = compiled.wave_size;
     out_kernel.num_vgprs = rsrc_in.num_vgprs;

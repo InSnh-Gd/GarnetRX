@@ -35,7 +35,6 @@ struct radeon_info;
 namespace gm::native {
 
 /* Runner resource sizing constants (tested offline). */
-inline constexpr uint64_t kNativeComputeCodeHeapBytes = 32ull * 1024ull * 1024ull;
 inline constexpr uint32_t kNativeComputeIbRingSlots   = 32u;
 inline constexpr uint32_t kNativeMaxHazardAccesses    = 64u;
 
@@ -667,7 +666,10 @@ public:
                                 std::string &out_error);
 
     /* Compile a Metal kernel from LLVM/AIR bitcode with real specialized
-     * MTLFunctionConstantValues forwarded into NmAirLoweringOptions::func_constants. */
+     * MTLFunctionConstantValues forwarded into NmAirLoweringOptions::func_constants.
+     * A large kernel compiles for many seconds. With `upload_mutex` (the lock that guards this
+     * runner) the caller must not hold that lock: only the upload takes it, so other threads keep
+     * compiling and submitting. Without it the caller holds the lock itself. */
     bool compile_air_bitcode_fc(const uint8_t *bc_data,
                                 size_t bc_size,
                                 const std::string &entry_name,
@@ -684,7 +686,8 @@ public:
                                 bool enable_rt_sidecar = false,
                                 const std::unordered_map<std::string, std::vector<std::string>> *linked_function_groups = nullptr,
                                 bool fold_indirect_grid = false,
-                                bool build_partial_variant = true);
+                                bool build_partial_variant = true,
+                                std::mutex *upload_mutex = nullptr);
 
     /* Compile a pure-native GFX12 Wave32 16x16x16 WMMA GEMM kernel directly from
      * NativeMetal-AMD gm_meta_build_mlx_gemm_wmma_nir (zero SPIR-V, zero m2v). */
@@ -871,8 +874,7 @@ private:
     gm_native_gpu_profile_t gpu_profile_ = {};
     std::string marketing_name_;
 
-    NativeBuffer code_heap_bo_ = {};
-    uint64_t     code_heap_cursor_ = 0;
+    NativeCodeHeap code_heap_;
 
     NativeBuffer zero_page_bo_ = {};
     NativeBuffer border_color_bo_ = {};

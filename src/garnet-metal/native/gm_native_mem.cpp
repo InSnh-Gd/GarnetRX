@@ -128,8 +128,6 @@ PlacementDecision choose_memory_placement(BarClass bar_class,
 }
 
 #ifdef HAVE_AMDGPU_DARWIN
-namespace {
-
 uint64_t to_amdgpu_vm_flags(uint64_t vm_flags) {
     uint64_t out = 0ull;
     if (vm_flags & kVmFlagReadable)
@@ -144,6 +142,8 @@ uint64_t to_amdgpu_vm_flags(uint64_t vm_flags) {
         out |= AMDGPU_VM_MTYPE_NC;
     return out;
 }
+
+namespace {
 
 bool darwin_alloc_bo(void *ctx,
                      uint64_t size_bytes,
@@ -759,43 +759,47 @@ NativeCodeHeap::~NativeCodeHeap() {
     shutdown();
 }
 
-bool NativeCodeHeap::init(NativeMemBackendOps ops, uint64_t capacity_bytes, std::string &out_error) {
+bool NativeCodeHeap::init(NativeMemBackendOps ops,
+                          uint64_t capacity_bytes,
+                          std::string &out_error) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (bo_.gpu_va != 0ull)
+    if (!chunks_.empty())
         return true;
-    if (!ops.alloc_bo || capacity_bytes < kPageBytes) {
+    if (!ops.alloc_bo || capacity_bytes <= kCodeChunkTailBytes) {
         out_error = "invalid NativeCodeHeap::init argument";
         return false;
     }
     ops_ = ops;
-    const uint64_t aligned_cap = align_up_u64(capacity_bytes, kPageBytes);
+    return add_chunk_locked(capacity_bytes, out_error);
+}
+
+bool NativeCodeHeap::add_chunk_locked(uint64_t bytes, std::string &out_error) {
     const uint64_t vm_flags =
         kVmFlagReadable | kVmFlagWriteable | kVmFlagExecutable | kVmFlagMtypeUc;
-
-    if (!ops_.alloc_bo(ops_.ctx, aligned_cap, kPageBytes, MemDomain::Vram,
-                       vm_flags, true, &bo_, &out_error)) {
-        bo_ = {};
+    Chunk chunk;
+    if (!ops_.alloc_bo(ops_.ctx, align_up_u64(bytes, kPageBytes), kPageBytes, MemDomain::Vram,
+                       vm_flags, true, &chunk.bo, &out_error))
         return false;
-    }
-    if (bo_.gpu_va == 0ull || !is_canonical_gpu_va(bo_.gpu_va) || !bo_.cpu ||
-        (bo_.vm_flags & kVmFlagExecutable) == 0ull) {
+    if (chunk.bo.gpu_va == 0ull || !is_canonical_gpu_va(chunk.bo.gpu_va) || !chunk.bo.cpu ||
+        (chunk.bo.vm_flags & kVmFlagExecutable) == 0ull) {
         if (ops_.free_bo)
-            ops_.free_bo(ops_.ctx, &bo_);
-        bo_ = {};
+            ops_.free_bo(ops_.ctx, &chunk.bo);
         out_error = "code heap BO missing canonical VA, CPU map, or EXECUTABLE VM flag";
         return false;
     }
-    cursor_ = 0ull;
+    auto *tail = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(chunk.bo.cpu) + chunk.bo.size -
+                                              kCodeChunkTailBytes);
+    std::fill_n(tail, kCodeChunkTailBytes / sizeof(uint32_t), kGfx12IsaCodeEnd);
+    chunks_.push_back(chunk);
     return true;
 }
 
 void NativeCodeHeap::shutdown() {
     std::lock_guard<std::mutex> lock(mu_);
-    if (bo_.gpu_va != 0ull && ops_.free_bo) {
-        ops_.free_bo(ops_.ctx, &bo_);
-    }
-    bo_ = {};
-    cursor_ = 0ull;
+    if (ops_.free_bo)
+        for (Chunk &chunk : chunks_)
+            ops_.free_bo(ops_.ctx, &chunk.bo);
+    chunks_.clear();
 }
 
 bool NativeCodeHeap::upload_isa(const uint32_t *code_words,
@@ -808,27 +812,37 @@ bool NativeCodeHeap::upload_isa(const uint32_t *code_words,
         return false;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    if (bo_.gpu_va == 0ull || !bo_.cpu) {
+    if (chunks_.empty()) {
         out_error = "NativeCodeHeap is not initialized";
         return false;
     }
 
     const uint64_t code_bytes = static_cast<uint64_t>(word_count) * sizeof(uint32_t);
-    const uint64_t aligned_off = align_up_u64(cursor_, kCodeAlignBytes);
-    if (aligned_off > bo_.size || code_bytes + kCodeGuardBytes > bo_.size - aligned_off) {
-        out_error = "executable VRAM code heap exhausted";
-        return false;
+    const uint64_t needed = align_up_u64(code_bytes + kCodeGuardBytes, kCodeAlignBytes);
+    uint64_t total = 0ull;
+    Chunk *chunk = nullptr;
+    for (Chunk &c : chunks_) {
+        total += c.bo.size;
+        if (!chunk && c.cursor + needed + kCodeChunkTailBytes <= c.bo.size)
+            chunk = &c;
+    }
+    if (!chunk) {
+        if (!add_chunk_locked(std::max(needed + kCodeChunkTailBytes, std::min(total, kMaxCodeChunkBytes)), out_error)) {
+            out_error = "no memory for shader code: " + out_error;
+            return false;
+        }
+        chunk = &chunks_.back();
     }
 
-    auto *dst = static_cast<uint8_t *>(bo_.cpu) + aligned_off;
+    auto *dst = static_cast<uint8_t *>(chunk->bo.cpu) + chunk->cursor;
     std::memcpy(dst, code_words, static_cast<size_t>(code_bytes));
     auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
     for (uint32_t i = 0u; i < kCodeGuardBytes / sizeof(uint32_t); ++i)
         guard[i] = kGfx12IsaCodeEnd;
     cpu_store_fence();
 
-    cursor_ = align_up_u64(aligned_off + code_bytes + kCodeGuardBytes, kCodeAlignBytes);
-    out_code_va = bo_.gpu_va + aligned_off;
+    out_code_va = chunk->bo.gpu_va + chunk->cursor;
+    chunk->cursor += needed;
     return true;
 }
 
