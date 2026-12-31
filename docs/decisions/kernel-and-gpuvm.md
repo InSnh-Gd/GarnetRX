@@ -312,7 +312,29 @@ Two, four and eight programs with only long jobs reach 436, 457 and 460 jobs/s i
 
 ---
 
+## 14. A Hung User Queue Costs Its Program, Not the GPU
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-31
+
+### Context
+With user queues a program writes to the hardware directly. A draw that never ends then holds the graphics engine, and the kernel queue of `WindowServer` waits behind it. The kernel saw only its own queue stand still, blamed `WindowServer`, and stopped all GPU work until reboot. The same draw on the kernel queue cost only the program that made it.
+
+MES cannot help here. It waits for the hung queue too: hang detection, a reset by doorbell and an ordinary remove all timed out.
+
+### Decision
+- When a kernel queue is due for recovery, look first at the queue the graphics engine works on (`CP_GFX_HPD_STATUS0`). If a user queue sits there and does not move, end the session that owns it and give the kernel queues a new period.
+- Reset a user queue that sits on a hardware slot through registers, as Linux does for GFX12, and only then ask MES to remove it. Any other queue is still reset by MES.
+- When MES does not answer the remove of a user queue within 300 ms, reset that queue through registers while the command waits. This covers a program that quits with an endless compute job, whose ring already looks drained.
+- Recover `WindowServer` like any other session, within the same budget, but do not refuse its later work. Stopping the GPU ended the desktop anyway.
+
+### Consequences
+Checked on an RX 9060 XT: an endless draw costs its program 2.3 to 2.7 s and an error, and the desktop goes on. An endless compute job does not disturb other programs and is removed when its program ends. Nothing stops such a job while its program goes on waiting for it.
+
+---
+
 ## Change Log
+- `2026-12-31`: Added Decision 14 on hung user queues.
 - `2026-12-29`: Added Decision 12 recording the `0.3.5` in-place sliding-window `RecoveryBudget`, tiered `8 s`/`20 s` hang thresholds, lock-free restart hook, selective quiesced S3 discard, driver allocation accounting, and deferral of opt-in Mode-1 TDR to `0.3.6`.
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.

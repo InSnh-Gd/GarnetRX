@@ -79,14 +79,6 @@ void rlc_get_csb_buffer(const CSSectionDef *csData, uint32_t *buffer) {
     buffer[0] = clusters;
 }
 
-bool rlc_safe_mode(const DeviceContext &dev, bool enter) {
-    const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_SAFE_MODE);
-    WREG32(dev, reg, enter ? rdna4pwr::kRlcSafeModeEnterVal : rdna4pwr::kRlcSafeModeExitVal);
-    if (!enter) return true;
-    uint32_t val = 0u;
-    return poll_reg_adaptive(dev, reg, rdna4pwr::kRlcSafeModeCmdMask, 0u, 100000u, &val);
-}
-
 } // namespace
 
 kern_return_t

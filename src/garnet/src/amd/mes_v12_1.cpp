@@ -13,6 +13,7 @@
 #include "amdgpu_gmc.h"
 #include "amdgpu_log.h"
 #include "amdgpu_psp.h"
+#include "amdgpu_rlc.h"
 #include "amdgpu_smu.h"
 
 #define MES_LOG(fmt, ...) AMDGPU_LOG("mes", fmt, ##__VA_ARGS__)
@@ -49,6 +50,15 @@ struct ScopedMesPipe {
     ScopedMesPipe(const ScopedMesPipe &) = delete;
     ScopedMesPipe &operator=(const ScopedMesPipe &) = delete;
     IOLock *lock;
+};
+
+// GRBM_GFX_CNTL selects the queue for the whole chip, so its users after boot take turns.
+volatile uint32_t gGrbmSelectBusy = 0u;
+struct ScopedGrbmSelect {
+    ScopedGrbmSelect() { while (__atomic_exchange_n(&gGrbmSelectBusy, 1u, __ATOMIC_ACQUIRE) != 0u) IOSleep(1); }
+    ~ScopedGrbmSelect() { __atomic_store_n(&gGrbmSelectBusy, 0u, __ATOMIC_RELEASE); }
+    ScopedGrbmSelect(const ScopedGrbmSelect &) = delete;
+    ScopedGrbmSelect &operator=(const ScopedGrbmSelect &) = delete;
 };
 
 inline uint32_t mes_reg(const DeviceContext &dev, MESRegs::Register reg) {
@@ -140,6 +150,7 @@ void mes_log_queue_state(const DeviceContext &dev, const MESInstance &inst, uint
         MES_LOG("pipe=%u queue state skipped (gc not awake)", pipe);
         return;
     }
+    const ScopedGrbmSelect select;
     grbm_select(dev, 3u, pipe, 0u, 0u);
     const uint32_t active   = RREG32(dev, mes_reg(dev, MESRegs::CP_HQD_ACTIVE));
     const uint32_t rptr     = RREG32(dev, mes_reg(dev, MESRegs::CP_HQD_PQ_RPTR));
@@ -154,6 +165,97 @@ void mes_log_queue_state(const DeviceContext &dev, const MESInstance &inst, uint
 }
 
 } // namespace
+
+namespace {
+
+bool gfx_index_mutex(const DeviceContext &dev, bool request) {
+    constexpr uint32_t kDriver = 4u << 1u; // CLIENTID of the driver
+    const uint32_t reg  = mes_reg(dev, MESRegs::CP_GFX_INDEX_MUTEX);
+    const uint32_t want = kDriver | (request ? 1u : 0u);
+    for (uint32_t i = 0u; i < 100000u; ++i) {
+        WREG32(dev, reg, want);
+        if (!request || RREG32(dev, reg) == want) return true;
+        IODelay(1);
+    }
+    return false;
+}
+
+UserHqdState read_user_hqd(const DeviceContext &dev, bool gfx, uint32_t pipe, uint32_t queue) {
+    using namespace MESRegs;
+    UserHqdState s {};
+    grbm_select(dev, gfx ? 0u : 1u, pipe, queue, 0u);
+    const uint32_t active = RREG32(dev, mes_reg(dev, gfx ? CP_GFX_HQD_ACTIVE : CP_HQD_ACTIVE));
+    const uint32_t db     = RREG32(dev, mes_reg(dev, gfx ? CP_RB_DOORBELL_CONTROL : CP_HQD_PQ_DOORBELL_CONTROL));
+    s.pipe     = pipe;
+    s.queue    = queue;
+    s.vmid     = RREG32(dev, mes_reg(dev, gfx ? CP_GFX_HQD_VMID : CP_HQD_VMID)) & 0xFu;
+    s.rptr     = RREG32(dev, mes_reg(dev, gfx ? CP_GFX_HQD_RPTR : CP_HQD_PQ_RPTR));
+    grbm_select(dev, 0u, 0u, 0u, 0u);
+    // Both doorbell registers have the same layout.
+    s.active   = active != 0xFFFFFFFFu && (active & 1u) != 0u &&
+                 (db & CP_HQD_PQ_DOORBELL_CONTROL__DOORBELL_EN_MASK) != 0u;
+    s.doorbell = REG_GET_FIELD(db, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_OFFSET);
+    return s;
+}
+
+} // namespace
+
+UserHqdState mes_mapped_gfx_hqd(const DeviceContext &dev) {
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) return {};
+    const ScopedGrbmSelect select;
+    grbm_select(dev, 0u, 0u, 0u, 0u);
+    const uint32_t st = RREG32(dev, mes_reg(dev, MESRegs::CP_GFX_HPD_STATUS0));
+    const uint32_t q  = (st >> 5u) & 0x7u;
+    if (st == 0xFFFFFFFFu || q == 0u) return {};
+    return read_user_hqd(dev, /*gfx=*/true, 0u, q);
+}
+
+// Same steps as Linux mes_v12_0_reset_queue_mmio().
+kern_return_t mes_reset_user_hqd(const DeviceContext &dev, uint32_t queueType, uint32_t doorbell) {
+    const bool gfx = queueType == kMESQueueType_GFX;
+    if (!gfx && queueType != kMESQueueType_COMPUTE) return kIOReturnNotFound;
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotFound;
+
+    const ScopedGrbmSelect select;
+    UserHqdState hqd {};
+    for (uint32_t pipe = 0u; pipe < (gfx ? 1u : 2u) && !hqd.active; ++pipe) {
+        for (uint32_t q = 1u; q < 8u && !hqd.active; ++q) { // queue 0 is the kernel's
+            const UserHqdState s = read_user_hqd(dev, gfx, pipe, q);
+            if (s.active && s.doorbell == doorbell) hqd = s;
+        }
+    }
+    if (!hqd.active || hqd.vmid == 0u) return kIOReturnNotFound;
+
+    if (!rlc_safe_mode(dev, true)) return kIOReturnTimeout;
+    bool requested = !gfx;
+    if (gfx && gfx_index_mutex(dev, true)) {
+        const uint32_t indexReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GFX_INDEX,
+                                                        GFXRegs::GRBM_GFX_INDEX);
+        const uint32_t index = RREG32(dev, indexReg);
+        grbm_select(dev, 0u, hqd.pipe, hqd.queue, 0u);
+        WREG32(dev, indexReg, 1u << 31u); // every shader engine takes the write
+        WREG32(dev, mes_reg(dev, MESRegs::CP_VMID_RESET), (1u << hqd.vmid) | (1u << (16u + hqd.queue)));
+        WREG32(dev, indexReg, index);
+        (void)gfx_index_mutex(dev, false);
+        requested = true;
+    }
+    grbm_select(dev, gfx ? 0u : 1u, hqd.pipe, hqd.queue, 0u);
+    if (!gfx) {
+        WREG32(dev, mes_reg(dev, MESRegs::CP_HQD_DEQUEUE_REQUEST), 2u); // reset the waves
+        WREG32(dev, mes_reg(dev, MESRegs::SPI_COMPUTE_QUEUE_RESET), 1u);
+    }
+    const uint32_t activeReg = mes_reg(dev, gfx ? MESRegs::CP_GFX_HQD_ACTIVE : MESRegs::CP_HQD_ACTIVE);
+    bool gone = false;
+    for (uint32_t i = 0u; requested && i < 100000u && !gone; ++i) {
+        gone = (RREG32(dev, activeReg) & 1u) == 0u;
+        if (!gone) IODelay(1);
+    }
+    grbm_select(dev, 0u, 0u, 0u, 0u);
+    (void)rlc_safe_mode(dev, false);
+    MES_LOG("%s queue %u.%u (vmid=%u rptr=%#x) reset by registers: %s", gfx ? "graphics" : "compute",
+            hqd.pipe, hqd.queue, hqd.vmid, hqd.rptr, gone ? "gone" : requested ? "still active" : "no index mutex");
+    return gone ? kIOReturnSuccess : kIOReturnTimeout;
+}
 
 bool mes_timeout_seen() {
     return __atomic_load_n(&gMesTimeouts, __ATOMIC_SEQ_CST) !=
@@ -506,7 +608,7 @@ kern_return_t mes_queue_init(const DeviceContext &dev, MESContext &mes, MESPipe 
 kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe pipe,
                              const uint32_t *pkt, uint32_t api_status_off_dw,
                              uint64_t timeout_us, bool callerHoldsGfxOff,
-                             bool teardownOwnsGfxOff) {
+                             bool teardownOwnsGfxOff, const MesStuckQueue *stuck) {
     const uint32_t p = static_cast<uint32_t>(pipe);
     if (p >= kMaxMESPipes) return kIOReturnBadArgument;
     MESInstance &inst = mes.pipe[p];
@@ -579,6 +681,10 @@ kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe 
         if (elapsed_us >= nextLinkProbeUs) {
             if (pcie_poll_link_lost(dev)) return kIOReturnNotAttached;
             nextLinkProbeUs += garnet_pcie::kSlowWaitProbeUs;
+        }
+        if (stuck != nullptr && elapsed_us >= kMesStuckQueueUs) {
+            (void)mes_reset_user_hqd(dev, stuck->queue_type, stuck->doorbell);
+            stuck = nullptr;
         }
         if (elapsed_us >= timeout_us) break;
         if (elapsed_us < 2000u) {

@@ -885,6 +885,7 @@ void     n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const cha
 
 void     hang_log(const char *tag, uint64_t emitted, uint64_t retired);
 void     hang_log_gpu_state(const char *why);
+bool     evict_hung_user_queue(const char *why, uint32_t sampleMs);
 void     hang_announce(const char *why);
 IOReturn hang_poll();
 uint64_t recovery_budget_used_now();

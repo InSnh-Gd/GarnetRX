@@ -520,6 +520,7 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
                     ScopedLock hl(gHangLock);
                     stalled = wait_cap_stalled(gHang, retired, __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE), nowNs, hangThreshNs);
                 }
+                if (stalled && evict_hung_user_queue("gfx-wait-timeout", 100u)) return kIOReturnTimeout;
                 if (stalled) return hang_from_wait(0u, kMaxSessions, 0u, "gfx-wait-timeout");
             }
             return kIOReturnTimeout;

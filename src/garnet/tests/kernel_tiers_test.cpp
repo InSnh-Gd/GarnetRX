@@ -84,9 +84,13 @@ kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAdd
 }
 
 kern_return_t mes_submit_pkt(const DeviceContext &, MESContext &, MESPipe,
-                             const uint32_t *, uint32_t, uint64_t, bool, bool) {
+                             const uint32_t *, uint32_t, uint64_t, bool, bool, const MesStuckQueue *) {
     return kIOReturnUnsupported;
 }
+
+static UserHqdState gMappedHqd {};
+UserHqdState mes_mapped_gfx_hqd(const DeviceContext &) { return gMappedHqd; }
+kern_return_t mes_reset_user_hqd(const DeviceContext &, uint32_t, uint32_t) { return kIOReturnUnsupported; }
 
 kern_return_t mes_remove_hw_queue_flags(const DeviceContext &, MESContext &,
                                         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool) {
@@ -2703,8 +2707,78 @@ static void test_mes_umq_unconfirmed_add_retains_backing() {
     mgr.shutdown(dev, gmc, mes);
 }
 
+void test_mes_umq_names_stuck_session() {
+    DeviceContext dev{};
+    dev.bar2Size = 2ull * 1024ull * 1024ull;
+    GMCContext gmc{};
+    gmc.vram_start = 0x8000000000ull;
+    gmc.vram_alloc.init(gmc.vram_start, 64ull * 1024ull * 1024ull);
+    MESContext mes{};
+
+    FakeUmqHw hw;
+    FakeUmqGart gart;
+    MesUmqHwOps ops{};
+    ops.ctx         = &hw;
+    ops.addQueue    = &FakeUmqHw::addQueue;
+    ops.resetQueue  = &FakeUmqHw::resetQueue;
+    ops.removeQueue = &FakeUmqHw::removeQueue;
+    ops.gfxOffCtrl  = &FakeUmqHw::gfxOffCtrl;
+    MesUmqGartHooks gartHooks{};
+    gartHooks.ctx       = &gart;
+    gartHooks.mapPage   = &FakeUmqGart::mapPage;
+    gartHooks.unmapPage = &FakeUmqGart::unmapPage;
+    gartHooks.baseMc    = FakeUmqGart::kBaseMc;
+    MesUmqManager mgr;
+    mgr.setHwOps(ops);
+    mgr.setGartHooks(gartHooks);
+    check(mgr.init(dev, mes) == kIOReturnSuccess, "hung queue manager initializes");
+
+    volatile uint32_t rptr = 0u;
+    volatile uint64_t wptr = 0ull;
+    const auto create = [&](uint32_t slot, uint64_t token, uint32_t type) {
+        UmqControlBacking c{};
+        c.rptrPhysPage = c.wptrPhysPage = 0x42000000ull;
+        c.wptrPageOff  = 64u;
+        c.rptrCpu      = &rptr;
+        c.wptrCpu      = &wptr;
+        rdna4n_umq_create_in in{};
+        in.abi             = GARNET_NATIVE_ABI_VERSION;
+        in.queue_type      = type;
+        in.ring_size_bytes = 65536u;
+        in.ring_gpu_va     = 0x20000000ull;
+        in.rptr_gpu_va     = 0x20020000ull;
+        in.wptr_gpu_va     = 0x20020040ull;
+        in.eop_gpu_va      = 0x20040000ull;
+        rdna4n_umq_create_out out{};
+        return mgr.createQueue(dev, gmc, mes, slot, token, 100u + slot, 0x100000000ull, in, c, &out);
+    };
+    check(create(0u, 0xC001ull, RDNA4N_UMQ_TYPE_GFX) == kIOReturnSuccess &&
+          create(0u, 0xC001ull, RDNA4N_UMQ_TYPE_COMPUTE) == kIOReturnSuccess &&
+          create(1u, 0xC002ull, RDNA4N_UMQ_TYPE_GFX) == kIOReturnSuccess, "two sessions own three queues");
+    const auto doorbell = [&](uint64_t token, uint32_t type) {
+        for (const auto &e : mgr.tableState().slots) {
+            if (e.active && e.session_token == token && e.queue_type == type) return e.doorbell_dword_offset;
+        }
+        return 0u;
+    };
+    const auto engineOn = [](uint32_t db) { gMappedHqd = { true, 0u, 3u, db, 4u, 0x30u }; };
+    check(mgr.findStuckGfxSession(dev, 0u) == 0ull, "the kernel's own queue on the engine names nobody");
+    engineOn(doorbell(0xC002ull, RDNA4N_UMQ_TYPE_GFX));
+    check(mgr.findStuckGfxSession(dev, 0u) == 0xC002ull, "the owner of the queue on the engine is named");
+    engineOn(doorbell(0xC001ull, RDNA4N_UMQ_TYPE_COMPUTE));
+    check(mgr.findStuckGfxSession(dev, 0u) == 0ull, "a doorbell of another queue type is not matched");
+    engineOn(doorbell(0xC001ull, RDNA4N_UMQ_TYPE_GFX));
+    check(mgr.findStuckGfxSession(dev, 0u) == 0xC001ull &&
+          mgr.releaseSession(dev, gmc, mes, 0xC001ull, false, true, true) &&
+          mgr.activeCount() == 1u && mgr.findStuckGfxSession(dev, 0u) == 0ull,
+          "an evicted session is not named again and the other one keeps its queue");
+    gMappedHqd = {};
+    mgr.shutdown(dev, gmc, mes);
+}
+
 int main() {
     test_mes_umq_unconfirmed_add_retains_backing();
+    test_mes_umq_names_stuck_session();
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();
