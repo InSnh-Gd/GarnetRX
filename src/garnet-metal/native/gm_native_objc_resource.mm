@@ -11,10 +11,14 @@
 #import <objc/runtime.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
+#include <os/log.h>
+#include <string>
 
 #include "gm_native_managed_lifecycle.h"
 #include "gm_native_mem.h"
+#import "gm_native_objc_objects.h"
 #include "gm_native_objc_resource.h"
 
 @interface NSObject (GarnetNativeResourceProbe)
@@ -143,6 +147,36 @@ __attribute__((visibility("hidden")))
 - (void)waitUntilComplete { gm::native::mtl::resource_wait_until_unused(self); }
 
 @end
+
+namespace gm::native::mtl {
+
+void move_shared_buffer_for_cpu_read(GarnetDeviceCore *core, NativeBuffer &bo, std::mutex &bufferMutex,
+                                     const bool &contentsExposed, SharedContentsMoveInput use) {
+    if (!core) return;
+    {
+        std::lock_guard<std::mutex> lock(bufferMutex);
+        if (contentsExposed || !bo.is_vram) return;
+    }
+    static const bool kIsWs = is_current_process_window_server();
+    static const char *const kEnv = std::getenv(kSharedReadbackGttEnvVar);
+    use.is_window_server = kIsWs;
+    use.env_override = kEnv;
+    std::lock_guard<std::mutex> runLock(core->runnerMutex);
+    std::lock_guard<std::mutex> lock(bufferMutex);
+    use.bo_is_vram = bo.is_vram;
+    use.contents_exposed = contentsExposed;
+    use.gpu_busy = any_command_buffer_in_flight();
+    if (!plan_shared_contents_move(use) || !core->runner || !core->runner->is_initialized()) return;
+    std::string err;
+    if (!core->runner->move_to_host_memory(bo, err)) {
+        os_log_error(OS_LOG_DEFAULT, "GarnetMetal: moving a buffer for CPU reads failed: %{public}s", err.c_str());
+        return;
+    }
+    core->gl2CpuWaitEpoch.fetch_add(1ull, std::memory_order_release);
+    core->gl2ExternalDirtyGen.fetch_add(1ull, std::memory_order_release);
+}
+
+} // namespace gm::native::mtl
 
 static void gm_add_resource_methods(const char *className) {
     Class cls = objc_getClass(className);

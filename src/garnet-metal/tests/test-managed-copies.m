@@ -404,6 +404,80 @@ static void bench(void) {
     }
 }
 
+static id<MTLBuffer> shared_ones(NSUInteger n) {
+    id<MTLBuffer> b = buffer(n * 4, MTLResourceStorageModeShared);
+    fill(b, 0, n, 0);
+    return b;
+}
+
+static NSUInteger full_mismatch(const uint32_t *p, NSUInteger n, uint32_t base) {
+    for (NSUInteger i = 0; i < n; ++i) if (p[i] != base + (uint32_t)i) return i;
+    return n;
+}
+
+/* The CPU pointer of a Shared buffer is first taken after a shader wrote it: its memory may move, its GPU
+ * address and its contents may not change. */
+static void test_shared_first_read(void) {
+    const NSUInteger sizes[] = {16384, 16387, 262144, 4194304};
+    for (NSUInteger s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        const NSUInteger n = sizes[s];
+        id<MTLBuffer> src = shared_ones(n), dst = buffer(n * 4, MTLResourceStorageModeShared);
+        const uint64_t before = dst.gpuAddress;
+        id<MTLCommandBuffer> cb = [q1 commandBuffer];
+        dispatch_add(cb, src, dst, 3, n);
+        [cb commit];
+        CHECK(finish(cb), "shared %lu: %s", n, cb.error.description.UTF8String);
+        const CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        const uint32_t *p = (const uint32_t *)dst.contents;
+        const NSUInteger bad = full_mismatch(p, n, 3);
+        const double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3;
+        CHECK(bad == n, "shared %lu: element %lu is %u", n, bad, p[bad < n ? bad : 0]);
+        CHECK(n < 4194304 || ms < 200.0, "shared: reading 16 MiB took %.0f ms", ms);
+        if (n == 4194304) printf("  first read of 16 MiB: %.1f ms\n", ms);
+        CHECK(dst.gpuAddress == before, "shared %lu: the GPU address changed", n);
+        /* Both directions still work through the pointer the program now holds. */
+        for (uint32_t round = 0; round < 20; ++round) {
+            cb = [q1 commandBuffer];
+            dispatch_add(cb, src, dst, 100 + round, n);
+            [cb commit];
+            CHECK(finish(cb) && dst.contents == p && p[n - 1] == 100 + round + (uint32_t)(n - 1) && p[0] == 100 + round,
+                  "shared %lu: round %u is not visible", n, round);
+            ((uint32_t *)p)[1] = round;
+            cb = [q2 commandBuffer];
+            id<MTLBuffer> out = buffer(4096, MTLResourceStorageModeShared);
+            dispatch_add(cb, dst, out, 1, 64);
+            [cb commit];
+            CHECK(finish(cb) && ((const uint32_t *)out.contents)[1] == round + 1, "shared %lu: CPU write %u is lost", n, round);
+        }
+    }
+}
+
+/* Another part of the buffer is still being written when the pointer is taken. */
+static void test_shared_read_while_busy(void) {
+    const NSUInteger n = 1048576;
+    for (uint32_t round = 0; round < 40; ++round) {
+        id<MTLBuffer> src = shared_ones(n), dst = buffer(n * 4, MTLResourceStorageModeShared);
+        id<MTLCommandBuffer> first = [q1 commandBuffer], last = nil;
+        dispatch_add(first, src, dst, round, n / 2);
+        [first commit];
+        if (round & 1u) [first waitUntilCompleted];
+        for (uint32_t i = 0; i < 6; ++i) {
+            last = [q2 commandBuffer];
+            dispatch_add(last, src, dst, round, n);
+            [last commit];
+        }
+        const uint32_t *seen[4];
+        const uint32_t **out = seen;
+        dispatch_apply(4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { out[i] = (const uint32_t *)dst.contents; });
+        CHECK(seen[0] == seen[1] && seen[1] == seen[2] && seen[2] == seen[3], "shared busy: threads saw different pointers");
+        [first waitUntilCompleted];
+        CHECK(finish(last), "shared busy: %s", last.error.description.UTF8String);
+        for (NSUInteger i = 0; i < n; i += 9973)
+            if (seen[0][i] != round + (uint32_t)i) { CHECK(0, "shared busy: round %u element %lu is %u", round, i, seen[0][i]); break; }
+        ++g_checks;
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, NULL, _IOLBF, 0);
@@ -424,7 +498,8 @@ int main(int argc, char **argv) {
             {"compute", test_compute}, {"order", test_order_in_command_buffer}, {"partial", test_partial_upload},
             {"unwritten", test_sync_without_gpu_writes}, {"render", test_render}, {"queues", test_two_queues},
             {"event", test_event_between_queues}, {"mutual", test_queues_wait_for_each_other}, {"behind", test_sync_behind_wait},
-            {"newer", test_newer_upload_from_other_queue}, {"chain", test_long_chain}, {"clear", test_new_buffer_is_clear}, {"bench", bench},
+            {"newer", test_newer_upload_from_other_queue}, {"chain", test_long_chain}, {"clear", test_new_buffer_is_clear},
+            {"shared", test_shared_first_read}, {"busy", test_shared_read_while_busy}, {"bench", bench},
         };
         for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
             if (argc > 1 && strcmp(argv[1], tests[i].name) != 0) continue;

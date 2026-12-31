@@ -159,6 +159,7 @@ static void retire_staging_gen_locked(GarnetDeviceCore &core, uint64_t gen) {
 static std::mutex g_liveMutex;
 static std::condition_variable g_liveCV;
 static std::unordered_set<const void *> g_liveCommandBuffers;
+static std::atomic<uint32_t> g_committedInFlight{0u};
 
 /* Views share their storage with the texture or buffer they were made from. */
 static const void *gm_resource_root(id obj) {
@@ -594,6 +595,7 @@ static const void *gm_resource_root(id obj) {
     std::unordered_set<const void *> _committedRefs;
     BOOL _opaqueRefs;
     BOOL _refsReleased;
+    BOOL _countedInFlight;
     std::deque<std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>> _stagedRenderPrepares;
     std::shared_ptr<gm::native::mtl::PendingAsyncCompletion> _pendingRetire;
     std::atomic<bool> _retireClaimed;
@@ -1491,6 +1493,8 @@ static const void *gm_resource_root(id obj) {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _error = err;
         _status = err ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+        if (_countedInFlight && !_retirementUnconfirmed) g_committedInFlight.fetch_sub(1u);
+        _countedInFlight = NO;
         const double now = CACurrentMediaTime();
         if (_gpuStartTime.load() == 0.0) _gpuStartTime.store(now);
         _gpuEndTime.store(std::max(now, _gpuStartTime.load()));
@@ -2327,6 +2331,7 @@ static const void *gm_resource_root(id obj) {
                                 item.bufferRanges.empty() ? nullptr : item.bufferRanges.data(),
                                 item.bufferRanges.size())) {
                             batchHasCpuAccessibleWrite = true;
+                            [rb gmMarkSharedGpuWritten];
                         }
                     }
                 }
@@ -3133,7 +3138,8 @@ static bool cached_commit_hold_env_ready() {
         if (_committed) {
             return;
         }
-        _committed = YES;
+        _committed = _countedInFlight = YES;
+        g_committedInFlight.fetch_add(1u);
         if (_activeEncoder != nil) {
             immediateErr = gm::native::mtl::make_native_objc_error(
                 4, @"commit called while a command encoder is still active");
@@ -3463,6 +3469,8 @@ static bool gm_any_command_buffer_uses(const void *root, bool committedOnly) {
     }
     return false;
 }
+
+bool any_command_buffer_in_flight() { return g_committedInFlight.load() != 0u; }
 
 bool resource_in_use(id resource) {
     std::lock_guard<std::mutex> lock(g_liveMutex);

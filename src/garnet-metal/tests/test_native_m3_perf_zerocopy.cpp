@@ -3178,7 +3178,33 @@ static void test_draw_list() {
     CHECK(probe.use_count() == 1 && pools[0].capacity() <= List::kFew, "cleared draws are released");
 }
 
+static void test_shared_contents_move_policy() {
+    SharedContentsMoveInput ok{};
+    ok.bo_is_vram = true;
+    ok.length_bytes = kSharedReadbackGttMinBytes;
+    ok.gpu_written = true;
+    CHECK(plan_shared_contents_move(ok), "a Shared buffer a shader wrote moves before its first CPU read");
+    const auto refused = [&](auto change) {
+        SharedContentsMoveInput in = ok;
+        change(in);
+        return !plan_shared_contents_move(in);
+    };
+    CHECK(refused([](auto &i) { i.gpu_written = false; }), "a buffer the CPU fills first stays in VRAM");
+    CHECK(refused([](auto &i) { i.contents_exposed = true; }), "a CPU pointer the program holds stays valid");
+    CHECK(refused([](auto &i) { i.gpu_busy = true; }), "nothing moves while GPU work is outstanding");
+    CHECK(refused([](auto &i) { i.bo_is_vram = false; }), "host memory needs no move");
+    CHECK(refused([](auto &i) { i.storage_mode = StorageMode::Managed; }), "Managed buffers have their own copy");
+    CHECK(refused([](auto &i) { i.is_heap_backed = true; }), "heap memory is shared with other resources");
+    CHECK(refused([](auto &i) { i.is_nocopy = true; }), "the program owns the memory");
+    CHECK(refused([](auto &i) { i.is_write_combined = true; }), "write-combined means the CPU does not read");
+    CHECK(refused([](auto &i) { i.is_window_server = true; }), "WindowServer is left alone");
+    CHECK(refused([](auto &i) { i.length_bytes = kSharedReadbackGttMinBytes - 1u; }), "small buffers stay");
+    CHECK(refused([](auto &i) { i.length_bytes = kSharedContentsMoveMaxBytes + 1u; }), "very large buffers stay");
+    CHECK(refused([](auto &i) { i.env_override = "0"; }), "GARNET_SHARED_READBACK_GTT=0 disables");
+}
+
 int main() {
+    test_shared_contents_move_policy();
     test_draw_list();
     test_wc_bar0_memcpy_helpers();
     test_managed_gpu_dirty_range_readback();

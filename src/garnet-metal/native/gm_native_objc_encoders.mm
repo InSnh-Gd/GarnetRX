@@ -49,7 +49,13 @@ struct SlotBinding {
     uint64_t backingOffset = 0ull;
     uint64_t backingSpan = 0ull;
     bool isTransient = false;
-    const uint8_t *cpuPtr = nullptr;
+    const uint8_t *cpuPtr = nullptr; /* transient data; buffers are looked up when needed */
+
+    const uint8_t *cpu() const {
+        if (cpuPtr) return cpuPtr;
+        const auto *base = static_cast<const uint8_t *>([buffer gmCpuAddress]);
+        return base ? base + offset : nullptr;
+    }
 };
 
 } // namespace gm::native::mtl
@@ -236,9 +242,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     }
     slot.backingSpan = (slot.length > slot.offset) ? (slot.length - slot.offset) : 1ull;
     slot.isTransient = false;
-    slot.cpuPtr = (gbuf && [gbuf contents])
-                      ? (static_cast<const uint8_t *>([gbuf contents]) + offset)
-                      : nullptr;
+    slot.cpuPtr = nullptr;
     if (index + 1u > _maxBoundSlotPlusOne) {
         _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
     }
@@ -922,7 +926,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
         if (convProof.has_buf23 && !slotBound(23)) { logMpsConvOnce("SKIP", "buf23_unbound"); return NO; }
         if (sBias >= 0 && !slotBound(sBias)) { logMpsConvOnce("SKIP", "bias_unbound"); return NO; }
         if (sRes >= 0 && !slotBound(sRes)) { logMpsConvOnce("SKIP", "res_unbound"); return NO; }
-        if (!_slots[26].cpuPtr || (convProof.has_buf23 && !_slots[23].cpuPtr)) {
+        if (!_slots[26].cpu() || (convProof.has_buf23 && !_slots[23].cpu())) {
             logMpsConvOnce("SKIP", "no_param_cpu_ptr");
             return NO;
         }
@@ -941,12 +945,12 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
             return NO;
 
         gm::native::NativeMpsConv2dDispatchInput cin{};
-        cin.buf26 = _slots[26].cpuPtr;
+        cin.buf26 = _slots[26].cpu();
         cin.buf26_len = (_slots[26].length > _slots[26].offset)
                             ? static_cast<size_t>(_slots[26].length - _slots[26].offset)
                             : 0u;
         if (convProof.has_buf23) {
-            cin.buf23 = _slots[23].cpuPtr;
+            cin.buf23 = _slots[23].cpu();
             cin.buf23_len = (_slots[23].length > _slots[23].offset)
                                 ? static_cast<size_t>(_slots[23].length - _slots[23].offset)
                                 : 0u;
@@ -1047,7 +1051,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
                                                : sizeof(gm::native::NativeMlxGemmParams);
     if ((boundMask & reqMask) != reqMask ||
         [_slots[3].buffer gmIsReadOnly] ||
-        !_slots[4].cpuPtr || _slots[4].length < minParams) {
+        !_slots[4].cpu() || _slots[4].length < minParams) {
         return NO;
     }
 
@@ -1066,7 +1070,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     const uint32_t bSlot = match.is_mps_gemm ? 0u : 1u;
 
     gm::native::NativeWmmaDispatchInput win{};
-    win.params_ptr = _slots[4].cpuPtr;
+    win.params_ptr = _slots[4].cpu();
     win.params_len = static_cast<size_t>(_slots[4].length);
     win.orig_grid_x = static_cast<uint32_t>(grid.width);
     win.orig_grid_y = static_cast<uint32_t>(grid.height);

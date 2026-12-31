@@ -15,6 +15,7 @@
 #import "gm_native_objc_binary_archive.h"
 #import "gm_native_objc_heap.h"
 #import "gm_native_objc_ift.h"
+#import "gm_native_objc_resource.h"
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_sparse.h"
 #import "gm_native_objc_vft.h"
@@ -922,6 +923,7 @@ static bool probe_host_range_readonly(const void *ptr,
     bool _managedUploading; /* guarded by _managedMu */
     bool _contentsExposed;  /* guarded by _managedMu */
     bool _sharedGpuVaBound; /* guarded by _managedMu */
+    std::atomic<bool> _sharedGpuWritten;
     bool _hasCpuInitBytes;
     std::shared_ptr<gm::native::NativeTimelineEvent> _managedUploadTimeline; /* guarded by _managedMu */
     std::shared_ptr<gm::native::mtl::SparseResource> _sparse;
@@ -1373,27 +1375,23 @@ static bool probe_host_range_readonly(const void *ptr,
     return (a0 < b1 && b0 < a1) ? YES : NO;
 }
 
-- (BOOL)doesAliasAnyResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count {
-    if (!resources || count == 0) return NO;
-    for (NSUInteger i = 0; i < count; ++i) {
-        if ([self doesAliasResource:resources[i]]) return YES;
-    }
-    return NO;
-}
-
-- (BOOL)doesAliasAllResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count {
-    if (!resources || count == 0) return NO;
-    for (NSUInteger i = 0; i < count; ++i) {
-        if (![self doesAliasResource:resources[i]]) return NO;
-    }
-    return YES;
-}
-
 - (NSUInteger)length {
     return _logicalLength;
 }
 
+- (nullable const void *)gmCpuAddress {
+    std::lock_guard<std::mutex> lock(_managedMu);
+    return (_noCopyPromotedVram && _noCopyUserPtr != nullptr) ? _noCopyUserPtr : _bo.cpu;
+}
+
 - (nullable void *)contents {
+    if (_sharedGpuWritten.exchange(false, std::memory_order_relaxed)) {
+        gm::native::mtl::move_shared_buffer_for_cpu_read(
+            _core.get(), _bo, _managedMu, _contentsExposed,
+            {.storage_mode = static_cast<gm::native::StorageMode>(_storageMode), .length_bytes = _logicalLength,
+             .gpu_written = true, .is_heap_backed = _parentHeap != nil || _sparse, .is_nocopy = _noCopyUserPtr != nullptr,
+             .is_write_combined = _cpuCacheMode == MTLCPUCacheModeWriteCombined});
+    }
     std::lock_guard<std::mutex> lock(_managedMu);
     _contentsExposed = true;
     return (_noCopyPromotedVram && _noCopyUserPtr != nullptr) ? _noCopyUserPtr : _bo.cpu;
@@ -1652,6 +1650,8 @@ static bool probe_host_range_readonly(const void *ptr,
     }
     return YES;
 }
+
+- (void)gmMarkSharedGpuWritten { _sharedGpuWritten.store(true, std::memory_order_relaxed); }
 
 - (void)gmMarkManagedGpuWritten {
     std::lock_guard<std::mutex> lock(_managedMu);

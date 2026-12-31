@@ -62,6 +62,30 @@ One run of `run-uma-sampling.sh baseline` on macOS 26 with the default settings.
 - Non-Managed blit thresholds, WindowServer Shared placement, and already-exposed Shared buffers remain unchanged.
 - Live RX 9060 XT verification of all four optimizations (bandwidth, latency, `IRQFaults = 0`, `AutoDisarmCause = "none"`) is required before cutting `0.4.0-alpha`.
 
+---
+
+## 3. Shared Results of Compute Shaders Move to Host Memory at the First CPU Access (`0.4.0-alpha`)
+
+- **Status**: Accepted
+- **Date**: 2026-12-31
+- **Repos**: `Garnet` (`src/garnet-metal/native`)
+
+### Context
+Decision 2 moves only the destinations of blits. A buffer written by a compute shader stayed in VRAM, where the CPU reads 18 MB/s: 16 MiB of results took 3 s. The usual code is create, dispatch, wait, `contents`.
+
+### Decision
+- The first `contents` call after a shader wrote the buffer moves it to cached host memory (64 KiB to 256 MiB). SDMA copies the data and the kernel replaces the mapping, so the GPU address stays the same. This matters because the address may already be in argument buffers.
+- It happens only while no committed command buffer is outstanding. The count is raised before a submission takes `runnerMutex`, so the check under that lock is exact.
+- `GARNET_SHARED_READBACK_GTT=0` turns this off together with Decision 2.
+- Binding a buffer no longer counts as taking its CPU pointer.
+- `VTEncoderXPCService` gets all its Shared buffers in host memory. Apple's encoder takes the pointers when it creates the buffers and reads the statistics of every frame through them.
+
+### Consequences
+- The first read of 16 MiB takes 12 ms, with the move.
+- After the move the GPU reads and writes the buffer over PCIe (17 and 24 instead of 305 and 193 GB/s). A program that looks at a large buffer once and then only computes with it loses speed. It should copy the few values it needs to a small buffer.
+- Not covered: a buffer whose pointer the program took before the GPU wrote it. Its CPU address may be in use at any time, and swapping the memory below it could lose a CPU write.
+
 ## Change Log
 - `2026-12-30`: Added the first baseline.
 - `2026-12-30`: Added Decision 2 documenting Managed dirty-range readbacks (atomic take + cross-queue `WaitEvent`/`WaitFence` full-copy fallback), `<= 2 MiB` inline compute-copy fusion, conservative `>= 64 KiB` Shared readback GTT migration, and 256 KiB AMD x86_64 WC BAR0 chunking.
+- `2026-12-31`: Added Decision 3.

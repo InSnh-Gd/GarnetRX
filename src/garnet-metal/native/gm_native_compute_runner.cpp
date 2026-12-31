@@ -1016,6 +1016,52 @@ void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
     free_internal_bo(buf);
 }
 
+bool NativeComputeRunner::move_to_host_memory(NativeBuffer &buf, std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)buf;
+    out_error = "move_to_host_memory requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    const uint64_t size = buf.mapped_size != 0ull ? buf.mapped_size : buf.size;
+    if (!initialized_ || !buf.is_vram || buf.has_gfx12_dcc || !buf.kms_handle || !buf.bo_opaque || !buf.va_opaque ||
+        (buf.mapped_va != 0ull && buf.mapped_va != buf.gpu_va)) {
+        out_error = "buffer cannot be moved";
+        return false;
+    }
+    const uint64_t vm_flags = buf.vm_flags != 0ull
+        ? buf.vm_flags
+        : (AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC);
+    NativeBuffer host{};
+    if (!alloc_internal_bo(size, AMDGPU_GEM_DOMAIN_GTT, vm_flags, kPageBytes, true, host, out_error)) return false;
+    const auto copied = run_sdma_copies({{buf.gpu_va, host.gpu_va, size}});
+    if (!copied.ok) {
+        out_error = copied.error;
+        /* An unconfirmed copy may still write to the new memory. */
+        if (!copied.retirement_unconfirmed) free_internal_bo(host);
+        return false;
+    }
+    if (host.size != size || ac_drm_bo_va_op_raw(impl_->drm_dev, host.kms_handle, 0ull, size, buf.gpu_va, vm_flags,
+                                                AMDGPU_VA_OP_REPLACE) != 0) {
+        out_error = "replacing the mapping failed";
+        free_internal_bo(host);
+        return false;
+    }
+    ac_drm_bo old = {};
+    old.abo = static_cast<amdgpu_bo_handle>(buf.bo_opaque);
+    if (buf.cpu) ac_drm_bo_cpu_unmap(impl_->drm_dev, old);
+    ac_drm_bo_free(impl_->drm_dev, old);
+    live_ranges_.remove(host.gpu_va);
+    ac_drm_bo_va_op_raw(impl_->drm_dev, host.kms_handle, 0ull, size, host.gpu_va, 0ull, AMDGPU_VA_OP_UNMAP);
+    ac_drm_va_range_free(static_cast<amdgpu_va_handle>(host.va_opaque));
+    buf.cpu = host.cpu;
+    buf.kms_handle = host.kms_handle;
+    buf.bo_opaque = host.bo_opaque;
+    buf.is_vram = false;
+    buf.is_pool_eligible = false;
+    return true;
+#endif
+}
+
 void NativeComputeRunner::defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq) {
     if (!impl_) {
         free_buffer(buf);

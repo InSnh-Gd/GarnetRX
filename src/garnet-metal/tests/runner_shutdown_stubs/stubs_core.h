@@ -167,6 +167,7 @@ struct acd_cs_plan {
 #define AMDGPU_VM_MTYPE_UC (1ull << 5)
 #define AMDGPU_VA_OP_MAP 1u
 #define AMDGPU_VA_OP_UNMAP 2u
+#define AMDGPU_VA_OP_REPLACE 4u
 #define AMDGPU_CTX_PRIORITY_NORMAL 0
 #define AMDGPU_HW_IP_GFX 0u
 #define AMDGPU_HW_IP_COMPUTE 1u

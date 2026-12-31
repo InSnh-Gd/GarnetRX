@@ -717,6 +717,32 @@ inline bool plan_shared_readback_gtt_migration(const SharedReadbackGttPlanInput 
     return true;
 }
 
+inline constexpr uint64_t kSharedContentsMoveMaxBytes = 256ull << 20;
+
+struct SharedContentsMoveInput {
+    bool        is_window_server  = false;
+    StorageMode storage_mode      = StorageMode::Shared;
+    bool        bo_is_vram        = false;
+    uint64_t    length_bytes      = 0ull;
+    const char *env_override      = nullptr;
+    bool        contents_exposed  = false;
+    bool        gpu_written       = false;
+    bool        is_heap_backed    = false;
+    bool        is_nocopy         = false;
+    bool        is_write_combined = false;
+    bool        gpu_busy          = false;
+};
+
+/* A program that takes the CPU pointer of a Shared buffer only after a shader wrote it is about to
+ * read the results, and CPU reads of VRAM run at about 18 MB/s. */
+inline bool plan_shared_contents_move(const SharedContentsMoveInput &in) {
+    if (in.env_override && in.env_override[0] == '0' && in.env_override[1] == '\0') return false;
+    return !in.is_window_server && in.storage_mode == StorageMode::Shared && in.bo_is_vram &&
+           in.length_bytes >= kSharedReadbackGttMinBytes && in.length_bytes <= kSharedContentsMoveMaxBytes &&
+           in.gpu_written && !in.contents_exposed && !in.is_heap_backed && !in.is_nocopy &&
+           !in.is_write_combined && !in.gpu_busy;
+}
+
 struct BarClassification {
     BarClass bar_class       = BarClass::Unknown;
     uint64_t vram_size_kb    = 0;

@@ -103,6 +103,9 @@ struct FaultState {
     int fake_sdma_tl_rc = 0;
     int fake_tl_submit_calls = 0;
     bool fake_sdma_submit_ok = false;
+    bool fail_va_replace = false;
+    uint64_t last_replace_va = 0ull;
+    uint32_t last_replace_kms = 0u;
     int fake_sdma_submit_rc = -38;
     bool fake_meta_compile_ok = false;
     int sdma_const_fill_submits = 0;
@@ -490,6 +493,12 @@ int ac_drm_bo_va_op_raw(struct ac_drm_device *, uint32_t kms, uint64_t, uint64_t
             fb->mapped_size = size;
             fb->mapped = true;
         }
+    } else if (ops == AMDGPU_VA_OP_REPLACE) {
+        if (g_fault.fail_va_replace) return -22;
+        for (auto &[handle, bo] : g_kms_to_bo)
+            if (handle != kms && bo->mapped && bo->mapped_va == addr) bo->mapped = false;
+        g_fault.last_replace_va = addr;
+        g_fault.last_replace_kms = kms;
     } else if (ops == AMDGPU_VA_OP_UNMAP) {
         --g_fault.live_maps;
         check_inflight_scratch_freed("ac_drm_bo_va_op_raw(UNMAP)", addr, size);
@@ -1996,6 +2005,40 @@ int main() {
                   g_fault.bo_alloc_seq == allocs_before_p3 + 1 && r.recycle_pool_stats().async_zeroes == 1u,
               "RecyclePool: a failed Compute clear never hands out the dirty BO");
         r.free_buffer(p3);
+
+        /* A VRAM buffer moves to host memory behind the same GPU address. */
+        {
+            g_fault.submit_ok = true;
+            g_fault.fake_sdma_submit_ok = true;
+            NativeBuffer moved{};
+            check(r.alloc_buffer(262144ull, true, moved, err, 7ull) && moved.is_vram, "MoveToHost: VRAM buffer");
+            const NativeBuffer before = moved;
+            const int bos = g_fault.live_bos, vas = g_fault.live_vas, maps = g_fault.live_maps,
+                      cpu_maps = g_fault.live_cpu_maps;
+            const auto balanced = [&] {
+                return g_fault.live_bos == bos && g_fault.live_vas == vas && g_fault.live_maps == maps &&
+                       g_fault.live_cpu_maps == cpu_maps;
+            };
+            g_fault.fail_va_replace = true;
+            check(!r.move_to_host_memory(moved, err) && moved.is_vram && moved.cpu == before.cpu &&
+                      moved.kms_handle == before.kms_handle && balanced(),
+                  "MoveToHost: a refused mapping leaves the buffer as it was");
+            g_fault.fail_va_replace = false;
+            g_fault.fail_bo_alloc_at = g_fault.bo_alloc_seq;
+            check(!r.move_to_host_memory(moved, err) && moved.is_vram && moved.kms_handle == before.kms_handle && balanced(),
+                  "MoveToHost: without host memory the buffer stays");
+            g_fault.fail_bo_alloc_at = -1;
+            check(r.move_to_host_memory(moved, err) && !moved.is_vram && moved.gpu_va == before.gpu_va &&
+                      moved.kms_handle != before.kms_handle && moved.cpu != nullptr && moved.size == before.size,
+                  "MoveToHost: new memory, same GPU address");
+            check(g_fault.last_replace_va == before.gpu_va && g_fault.last_replace_kms == moved.kms_handle && balanced(),
+                  "MoveToHost: the old memory and the temporary mapping are gone");
+            check(!r.move_to_host_memory(moved, err), "MoveToHost: host memory does not move again");
+            check(!native_buffer_is_recycle_eligible(moved), "MoveToHost: a moved buffer is not reused as VRAM");
+            r.free_buffer(moved);
+            check(g_fault.live_bos == bos - 1 && g_fault.live_vas == vas - 1 && g_fault.live_maps == maps - 1 &&
+                      g_fault.live_cpu_maps == cpu_maps - 1, "MoveToHost: freeing releases everything");
+        }
 
         /* Universal SDMA -> Compute fallback on -ENOMEM (-12) for fills & linear copies; -EINVAL fails closed. */
         g_fault.submit_ok = true;

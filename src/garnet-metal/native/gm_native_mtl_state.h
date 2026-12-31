@@ -303,8 +303,22 @@ inline uint64_t shared_vram_min_bytes_from_env(const char *env_val) {
     return (kb >= 1ull) ? (kb * 1024ull) : kSharedVramMinBytes;
 }
 
-/* Env gate matching 0.3.x: default ON; GARNET_SHARED_VRAM=0 or GARNET_MLX_VRAM_RESIDENCY=0 disables. */
-inline bool shared_vram_env_enabled(const char *shared_vram_env, const char *mlx_vram_env) {
+inline const char *current_process_name() {
+#if defined(__APPLE__)
+    return getprogname();
+#else
+    return nullptr;
+#endif
+}
+
+/* Env gate matching 0.3.x: default ON; GARNET_SHARED_VRAM=0 or GARNET_MLX_VRAM_RESIDENCY=0 disables.
+ * Off in the system's video encoder service: Apple's encoder takes the CPU pointers when it creates its
+ * buffers and then reads the statistics of every frame through them. GARNET_SHARED_VRAM=1 forces it on. */
+inline bool shared_vram_env_enabled(const char *shared_vram_env, const char *mlx_vram_env,
+                                    const char *process_name = current_process_name()) {
+    if (process_name && std::strcmp(process_name, "VTEncoderXPCService") == 0 &&
+        !(shared_vram_env && shared_vram_env[0] == '1' && shared_vram_env[1] == '\0'))
+        return false;
     if (shared_vram_env && shared_vram_env[0] == '0' && shared_vram_env[1] == '\0')
         return false;
     if (mlx_vram_env && mlx_vram_env[0] == '0' && mlx_vram_env[1] == '\0')

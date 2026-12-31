@@ -639,6 +639,9 @@ public:
     }
     void free_buffer(NativeBuffer &buf);
     /* Retain a buffer until the GPU retirement ticket is proven (caller holds runnerMutex). */
+    /* Moves a VRAM buffer to cached host memory. Its GPU address stays valid, its CPU address changes.
+     * No GPU work may use the buffer. On failure the buffer is unchanged. */
+    bool move_to_host_memory(NativeBuffer &buf, std::string &out_error);
     void defer_free_buffer(NativeBuffer &buf, uint64_t retire_seq);
 
     /* Upload a precompiled GFX12 ACO shader binary directly into the executable VRAM code heap. */

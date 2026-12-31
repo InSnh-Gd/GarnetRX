@@ -365,6 +365,10 @@ __attribute__((visibility("hidden")))
 - (BOOL)gmSyncManagedUploadIfNeeded:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmConsumeManagedNeedsGl2Inv;
 - (void)gmMarkManagedGpuWritten;
+/* A shader may write this Shared buffer. */
+- (void)gmMarkSharedGpuWritten;
+/* The CPU address for the driver itself. It can change until the program has called -contents. */
+- (nullable const void *)gmCpuAddress;
 - (void)gmRecordManagedGpuDirtyOffset:(uint64_t)offset length:(uint64_t)length;
 - (BOOL)gmSyncManagedReadbackIfNeeded:(NSError * _Nullable * _Nullable)error;
 - (BOOL)gmTryMigrateSharedForReadbackFromNonShared:(BOOL)srcIsNonShared
