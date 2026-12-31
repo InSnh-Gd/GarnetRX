@@ -1560,6 +1560,16 @@ public enum DiagnosticsManager {
         return truncated ? "[truncated to last \(maxBytes) bytes]\n\(text)" : text
     }
 
+    /// Why `readRegularFileTail` returned nothing; a file the user may not read is not a missing one.
+    private static func missingFileReason(at url: URL) -> String {
+        var st = stat()
+        if lstat(url.path, &st) != 0 {
+            return errno == EACCES ? "permission_denied" : "absent_or_nonregular"
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return "absent_or_nonregular" }
+        return access(url.path, R_OK) == 0 ? "unreadable" : "permission_denied"
+    }
+
     private static func readRegularFilePrefix(at url: URL, maxBytes: Int) -> (data: Data, fileSize: Int64)? {
         guard maxBytes > 0 else { return (Data(), 0) }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
@@ -2828,7 +2838,7 @@ public enum DiagnosticsManager {
             if let text = readRegularFileTail(at: u, maxBytes: logTailLimit) {
                 writeText(dstName, text)
             } else {
-                summaryLines.append("artifact.\(dstName)=absent_or_nonregular(\(srcAbs))")
+                summaryLines.append("artifact.\(dstName)=\(missingFileReason(at: u))(\(srcAbs))")
             }
         }
 
@@ -2886,7 +2896,7 @@ public enum DiagnosticsManager {
             if let text = readRegularFileTail(at: u, maxBytes: logTailLimit) {
                 writeText(lf.name, text)
             } else {
-                summaryLines.append("artifact.\(lf.name)=absent_or_nonregular(\(lf.path))")
+                summaryLines.append("artifact.\(lf.name)=\(missingFileReason(at: u))(\(lf.path))")
             }
         }
 

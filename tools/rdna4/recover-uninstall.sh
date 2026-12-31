@@ -72,9 +72,17 @@ nvram_value() {
     }'
 }
 
+# launchd creates a missing log directory with mode 0744, which hides every log from the
+# diagnostics export of a normal user.
+open_logs_dir() {
+    [ -d "$LOGS_DIR" ] && [ ! -L "$LOGS_DIR" ] || return 0
+    chmod 755 "$LOGS_DIR" 2>/dev/null || true
+}
+
 prepare_logs() {
     [ ! -L "$LOGS_DIR" ] || return 1
     mkdir -p "$LOGS_DIR"
+    open_logs_dir
     LOG_FILE="$LOGS_DIR/recovery.log"
     COMPLETE_FILE="$LOGS_DIR/recovery-complete.txt"
     [ ! -L "$LOG_FILE" ] && [ ! -L "$COMPLETE_FILE" ] || return 1
@@ -907,7 +915,9 @@ save_driver_log() {
     [ -x "$GARNETTEST_BIN" ] && [ ! -L "$GARNETTEST_BIN" ] || return 0
     rm -f "$out.new" || return 0
     printf 'saved %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" > "$out.new" || return 0
-    chmod 640 "$out.new" # administrators can read it, it can hold kernel addresses
+    # Administrators can read it; it can hold kernel addresses.
+    chgrp admin "$out.new" 2>/dev/null || true
+    chmod 640 "$out.new"
     "$GARNETTEST_BIN" log >> "$out.new" 2>&1 &
     while [ -n "$(jobs -r)" ]; do
         if [ "$waited" -ge "$DRIVER_LOG_WAIT_SEC" ]; then
@@ -1080,6 +1090,7 @@ run_watchdog_phase() {
     exit 0
 }
 
+open_logs_dir
 run_denylist_sync_phase || true
 action=$(nvram_value "$ACTION_KEY")
 if [ "$action" = "uninstall" ]; then
