@@ -992,6 +992,7 @@ struct GarnetCoreTestsRunner {
                     stderr: ""
                 )
             }
+            if arguments == ["video-smoke"] { return CommandResult(exitCode: 0, stdout: "PASS encode 30 frames\nPASS decode 30 frames\n", stderr: "") }
             if executable.hasSuffix("garnettest") {
                 if failGarnetTest { return CommandResult(exitCode: 1, stdout: "", stderr: "mock fail") }
                 if arguments.contains("vramstat") { return CommandResult(exitCode: 0, stdout: "vram=16384MB used=512MB", stderr: "") }

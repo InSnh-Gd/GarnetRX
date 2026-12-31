@@ -38,7 +38,6 @@ public enum GarnetPaths {
     public static let displayAudioExecutableName = "GarnetDisplayAudio"
     public static let displayAudioBundlePath = audioHalDir + "/GarnetDisplayAudio.driver"
     public static let displayAudioPayloadRelPath = "optional/GarnetDisplayAudio.driver"
-    public static let videoSmokeBinPath = nativeSupportDir + "/garnet-vt-smoke"
     public static let appInstallPath = "/Applications/Garnet.app"
     public static let mediaExtensionBundleRelPath = "Contents/PlugIns/GarnetVideoDecoder.appex"
     public static let mediaExtensionBundleID = "org.garnet.app.videodecoder"

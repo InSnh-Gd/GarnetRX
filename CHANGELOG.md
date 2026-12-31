@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Fixed a small memory leak for every shader function created with function constants.
 - WindowServer no longer keeps up to 192 MB of recording memory after window animations; it grew by a few MB per animation.
 - Release builds of the Metal driver are now optimized with a profile of real shader compiles and Metal workloads.
+- `garnetctl verify --video` now encodes and decodes a short H.264 and HEVC clip on the GPU and compares the pictures. Before, it always skipped this check because the test program was not part of any release.
 - `garnetctl verify` no longer reports the Metal self-check as passed when macOS runs it on another GPU. `mtlprobe-direct` now honours `GARNET_METAL_BUNDLE`; before, it always checked the installed driver.
 - When the GPU firmware refuses to reset the direct queue of a program that quit or hit a page fault, the driver now removes that queue normally instead of giving it up. After a page fault, giving up stopped all GPU work until reboot.
 

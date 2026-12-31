@@ -694,7 +694,7 @@ public enum HardwareVideoSelfcheck {
                 let bridgeURL = env.url(forSystemPath: GarnetPaths.videoToolboxBridgePath)
                 do {
                     let plan = try VideoToolboxLaunch.prepare(
-                        ["--", smokeURL.path, "--decode", "--encode"],
+                        ["--", smokeURL.path] + smokeArguments,
                         environment: environment,
                         bridgePath: bridgeURL.path
                     )
@@ -704,7 +704,7 @@ public enum HardwareVideoSelfcheck {
                     }
                     smokeEnv["GARNET_VT"] = plan.optIn ? "1" : "0"
                     smokeEnv["GARNET_ALLOW"] = "1"
-                    let res = env.runner.run(smokeURL.path, arguments: ["--decode", "--encode"], environment: smokeEnv)
+                    let res = env.runner.run(smokeURL.path, arguments: smokeArguments, environment: smokeEnv)
                     let afterIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
                     irqAfter = parseIntProp("Garnet,IRQFaults", in: afterIoreg) ?? irqBefore
                     let parsed = parseVideoSmokeOutput(res.stdout)
@@ -803,6 +803,15 @@ public enum HardwareVideoSelfcheck {
         case symlinkRefused(String)
     }
 
+    static let smokeArguments = ["video-smoke"]
+
+    /// The `garnetctl` that runs now, or the one inside the running Garnet.app. Its version matches this code.
+    private static func runningCLI() -> URL? {
+        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return nil }
+        if executable.lastPathComponent == "garnetctl" { return executable }
+        return Bundle.main.url(forResource: "garnetctl", withExtension: nil)
+    }
+
     private static func resolveSmokeBinary(
         env: HostEnvironment,
         environment: [String: String]
@@ -811,7 +820,7 @@ public enum HardwareVideoSelfcheck {
         if let overridePath = environment["GARNET_VIDEO_SMOKE_BIN"], !overridePath.isEmpty {
             candidateURL = URL(fileURLWithPath: overridePath)
         } else {
-            candidateURL = env.url(forSystemPath: GarnetPaths.videoSmokeBinPath)
+            candidateURL = runningCLI() ?? env.url(forSystemPath: GarnetPaths.selfContainedCLIPath)
         }
         var st = stat()
         guard lstat(candidateURL.path, &st) == 0 else {

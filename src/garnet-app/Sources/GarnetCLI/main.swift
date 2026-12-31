@@ -62,6 +62,8 @@ struct GarnetCLI {
                 return try cmdWatchdog(rest)
             case "vt-run":
                 try VideoToolboxLaunch.prepare(rest, environment: ProcessInfo.processInfo.environment).execute()
+            case "video-smoke":
+                return VideoSmokeProbe.run()
             case "app-profile":
                 return try cmdAppProfile(rest)
             case "launch":
