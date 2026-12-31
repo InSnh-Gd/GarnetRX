@@ -72,6 +72,7 @@ OPS_HEADER_PAIRS: tuple[tuple[str, str], ...] = (
     ("src/garnet/src/GarnetBootArgs.h", "src/garnet-accel/src/GarnetBootArgs.h"),
     ("src/garnet/src/GarnetPciIds.h", "src/garnet-accel/src/GarnetPciIds.h"),
     ("src/garnet/src/GarnetUserspaceABI.h", "src/garnet-accel/src/GarnetUserspaceABI.h"),
+    ("src/garnet/src/GarnetKextLock.h", "src/garnet-accel/src/GarnetKextLock.h"),
 )
 
 BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
