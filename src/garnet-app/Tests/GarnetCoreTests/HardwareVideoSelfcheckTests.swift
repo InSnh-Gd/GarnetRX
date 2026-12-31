@@ -81,7 +81,7 @@ private final class VideoSelfcheckMockRunner: CommandRunning, @unchecked Sendabl
                 stderr: ""
             )
         }
-        if executable.hasSuffix("/garnet-vt-smoke") {
+        if arguments == ["video-smoke"] {
             didRunSmoke = true
             lastSmokeEnv = environment
             return CommandResult(exitCode: smokeExitCode, stdout: smokeStdout, stderr: smokeStderr)
@@ -246,13 +246,13 @@ func runHardwareVideoSelfcheckTests(tempRoot: URL, check: (String, Bool) -> Void
     let env = HostEnvironment(sysRoot: sysRoot, runner: mock, effectiveUID: 501)
 
     let repAbsentSmoke = HardwareVideoSelfcheck.run(env: env, runLiveSmoke: true, requireFullStack: true, environment: [:])
-    check("HardwareVideoSelfcheck passes and gracefully skips smoke when vt-run test binary is absent",
+    check("HardwareVideoSelfcheck passes and skips the smoke test when garnetctl is absent",
           repAbsentSmoke.passed && repAbsentSmoke.vcnActive && repAbsentSmoke.gvaActive
           && repAbsentSmoke.macfAllowlistActive && repAbsentSmoke.vaDriverInstalled && repAbsentSmoke.vaDriverOwnershipModeOK
           && repAbsentSmoke.mediaExtension.enabled && repAbsentSmoke.smokeTestStatus == .skipped)
 
     // 6. Live smoke binary present + IRQFaults == 0 -> smoke PASS and vt-run env wired.
-    let smokeBin = sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/garnet-vt-smoke")
+    let smokeBin = sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/garnetctl")
     try fm.createDirectory(at: smokeBin.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data("#!/bin/sh\nexit 0\n".utf8).write(to: smokeBin)
     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: smokeBin.path)
