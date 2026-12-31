@@ -1951,10 +1951,15 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
                   NativePurgeableState::NonVolatile &&
               pt.state == NativePurgeableState::Empty,
           "Purgeable: NonVolatile -> Empty returns NonVolatile");
-    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::NonVolatile)) ==
+    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::Volatile)) ==
                   NativePurgeableState::Empty &&
               pt.state == NativePurgeableState::Empty,
-          "Purgeable: Empty stays Empty on NonVolatile request");
+          "Purgeable: Volatile does not hide that the contents are gone");
+    CHECK(pt.set_state(static_cast<uint32_t>(NativePurgeableState::NonVolatile)) ==
+                  NativePurgeableState::Empty &&
+              pt.set_state(static_cast<uint32_t>(NativePurgeableState::KeepCurrent)) ==
+                  NativePurgeableState::NonVolatile,
+          "Purgeable: NonVolatile reports Empty once, then the resource is usable again");
 
     /* 9. Drawable present sync mode selection. */
     CHECK(resolve_drawable_present_sync_mode(true, true, false) ==

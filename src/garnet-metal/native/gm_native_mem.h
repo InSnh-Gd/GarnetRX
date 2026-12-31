@@ -1071,8 +1071,8 @@ struct NativePurgeableTracker {
     /* Metal setPurgeableState: contract:
      * - Returns the previous state.
      * - KeepCurrent (1) queries without modifying state and is never stored.
-     * - NonVolatile (2) <-> Volatile (3) -> Empty (4); once Empty, contents are
-     *   discarded so state remains Empty.
+     * - NonVolatile (2) <-> Volatile (3) -> Empty (4). NonVolatile leaves Empty: its return value tells
+     *   the caller once that the contents are gone. Volatile does not, or that answer would be lost.
      * - Any invalid enum value fails closed (leaves state unchanged, returns current). */
     NativePurgeableState set_state(uint32_t requested_raw) {
         const NativePurgeableState prev = state;
@@ -1084,7 +1084,8 @@ struct NativePurgeableTracker {
             requested_raw != static_cast<uint32_t>(NativePurgeableState::Empty)) {
             return prev;
         }
-        if (state == NativePurgeableState::Empty) {
+        if (state == NativePurgeableState::Empty &&
+            requested_raw == static_cast<uint32_t>(NativePurgeableState::Volatile)) {
             return prev;
         }
         state = static_cast<NativePurgeableState>(requested_raw);
