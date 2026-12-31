@@ -587,6 +587,24 @@ void garnet_vt_destroy_session(const struct garnet_video_device *device, struct 
     *session = (struct garnet_vt_session){0};
 }
 
+VkResult garnet_vt_replace_session_parameters(const struct garnet_video_device *device,
+                                              struct garnet_vt_session *session, const void *codecParameters) {
+    if (!device->device || !device->getDeviceProcAddr || !session->handle) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkCreateVideoSessionParametersKHR create = DeviceProc(vkCreateVideoSessionParametersKHR);
+    PFN_vkDestroyVideoSessionParametersKHR destroy = DeviceProc(vkDestroyVideoSessionParametersKHR);
+    if (!create || !destroy) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkVideoSessionParametersCreateInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, .pNext = codecParameters,
+        .videoSession = session->handle,
+    };
+    VkVideoSessionParametersKHR next = VK_NULL_HANDLE;
+    const VkResult result = create(device->device, &info, NULL, &next);
+    if (result != VK_SUCCESS) return result;
+    if (session->parameters) destroy(device->device, session->parameters, NULL);
+    session->parameters = next;
+    return VK_SUCCESS;
+}
+
 static VkResult check_video_format(const struct garnet_video_device *device, const VkVideoProfileInfoKHR *profile,
                                   VkImageUsageFlagBits usage, VkFormat format) {
     if (format == VK_FORMAT_UNDEFINED) return VK_ERROR_FORMAT_NOT_SUPPORTED;

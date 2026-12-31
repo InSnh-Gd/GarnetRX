@@ -124,9 +124,21 @@
 - **Decision**: Keep publishing `IOGVAHEVCEncode`. The default case works, and a session that requires hardware has no other encoder at that moment.
 - **Rejected**: Declaring the Garnet encoders in a plug-in under `/Library/Video/Plug-Ins`. VideoToolbox did not find a test plug-in there.
 
+## 9. H.264 Parameter Changes and Scaling Lists From AppleGVA (`0.4.0-alpha`)
+
+- **Status**: Accepted (verified live on RX 9060 XT: 14 progressive conformance and encoder streams match a software decoder in every frame)
+- **Date**: 2026-12-31
+- **Context**: Some H.264 files decoded without an error but showed black frames. Two causes:
+  1. A stream may bring a new PPS at any picture. The bridge rebuilt the whole session for every changed header and lost the reference pictures, so each later P or B picture failed until the next IDR picture.
+  2. `garnet_avd_avc_headers()` refused SPS and PPS records with scaling lists.
+- **Decision**: The bridge puts changed headers in front of the access unit and leaves the rest to `garnet_vt_decode_engine_submit()`. The engine rebuilds the session only for a new VPS or SPS. For a new PPS it waits for the frames in flight and replaces only the `VkVideoSessionParametersKHR`. H.264 keeps earlier PPS ids, so a stream that alternates between two of them does not wait. HEVC replaces the whole set each time.
+- **Record layout** (32-bit words, read from live records of streams with known lists): the scaling block starts at SPS `+0x40` and PPS `+0xbc`. It holds the matrix flag, eight list flags, six 4x4 and two 8x8 lists in coded order, and eight default flags.
+- **Limits**: AppleGVA does not offer interlaced, monochrome or multi-slice-group H.264 to this driver. macOS decodes those in software.
+
 ---
 
 ## Change Log
+- `2026-12-31`: Recorded H.264 parameter changes without a session rebuild and the scaling list layout.
 - `2026-12-31`: Recorded how the first encode session of a program without Metal works.
 - `2026-12-30`: Corrected the JPEG 5.0 kernel sequence and bitstream alignment, and added a live decode test.
 - `2026-12-29`: Moved the shared RADV dylib to `GarnetVulkan.bundle` so sandboxed video processes can read it.

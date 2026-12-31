@@ -2364,6 +2364,51 @@ static void test_avc_parsed_parameters(void) {
     assert(decoded.sps.pic_width_in_mbs_minus1 == 119 && decoded.sps.frame_crop_bottom_offset == 4);
     assert(decoded.pps.pic_parameter_set_id == 7 && decoded.pps.seq_parameter_set_id == 2);
     assert(decoded.pps.flags.entropy_coding_mode_flag);
+
+    /* Scaling lists: one in full with a jump of more than 127, one that ends early, one default, the rest inherited. */
+    uint32_t scalingSequence[0x850 / 4], scalingPicture[0x484 / 4];
+    memcpy(scalingSequence, sequence, sizeof(sequence));
+    memcpy(scalingPicture, picture, sizeof(picture));
+    uint32_t *const spsLists = scalingSequence + 0x64 / 4, *const ppsLists = scalingPicture + 0xe0 / 4;
+    scalingSequence[0x40 / 4] = 1;
+    scalingSequence[0x44 / 4] = 1;
+    for (unsigned i = 0; i < 16; ++i) spsLists[i] = i & 1 ? 255 : 1 + i;
+    scalingSequence[0x44 / 4 + 1] = 1;
+    spsLists[16] = 9;
+    spsLists[17] = 40;
+    scalingSequence[0x44 / 4 + 7] = 1;
+    for (unsigned i = 0; i < 64; ++i) spsLists[96 + 64 + i] = 10 + i;
+    scalingPicture[0xb8 / 4] = 1;
+    scalingPicture[0xbc / 4] = 1;
+    scalingPicture[0xc0 / 4 + 3] = 1;
+    scalingPicture[0x460 / 4 + 3] = 1;
+    scalingPicture[0xc0 / 4 + 6] = 1;
+    for (unsigned i = 0; i < 64; ++i) ppsLists[96 + i] = 200 - i;
+    scalingPicture[0x480 / 4] = (uint32_t)-2;
+    command[GARNET_AVD_H264_DEC_PIC_PARAMS_OFF / sizeof(void *)] = scalingSequence;
+    command[GARNET_AVD_H264_DEC_PPS_OFF / sizeof(void *)] = scalingPicture;
+    assert(garnet_avd_avc_headers(command, 1920, 1080, &headers));
+    assert(garnet_vt_h264_parameters_init(&decoded, headers.bytes + 4, headers.length[0] - 4,
+        headers.bytes + headers.length[0] + 4, headers.length[1] - 4) == VK_SUCCESS);
+    const StdVideoH264ScalingLists *lists = decoded.sps.pScalingLists;
+    assert(lists && lists->scaling_list_present_mask == 0x83 && !lists->use_default_scaling_matrix_mask);
+    for (unsigned i = 0; i < 16; ++i) {
+        assert(lists->ScalingList4x4[0][i] == (i & 1 ? 255 : 1 + i));
+        assert(lists->ScalingList4x4[1][i] == (i ? 40 : 9));
+    }
+    for (unsigned i = 0; i < 64; ++i) assert(lists->ScalingList8x8[1][i] == 10 + i);
+    lists = decoded.pps.pScalingLists;
+    assert(lists && lists->scaling_list_present_mask == 0x48 && lists->use_default_scaling_matrix_mask == 0x8);
+    for (unsigned i = 0; i < 64; ++i) assert(lists->ScalingList8x8[0][i] == 200 - i);
+    assert(decoded.pps.second_chroma_qp_index_offset == -2);
+    /* The 8x8 lists are only there with the 8x8 transform. */
+    scalingPicture[0xb8 / 4] = 0;
+    assert(garnet_avd_avc_headers(command, 1920, 1080, &headers));
+    assert(garnet_vt_h264_parameters_init(&decoded, headers.bytes + 4, headers.length[0] - 4,
+        headers.bytes + headers.length[0] + 4, headers.length[1] - 4) == VK_SUCCESS);
+    assert(decoded.pps.pScalingLists->scaling_list_present_mask == 0x8 && decoded.pps.second_chroma_qp_index_offset == -2);
+    spsLists[3] = 256;
+    assert(!garnet_avd_avc_headers(command, 1920, 1080, &headers));
 }
 
 static void test_hevc_parsed_parameters(void) {
