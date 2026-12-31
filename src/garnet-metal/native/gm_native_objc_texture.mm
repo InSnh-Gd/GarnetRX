@@ -89,6 +89,32 @@ static void cpu_barrier_acquire() {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
 
+/* A buffer-backed texture that the GPU cannot use in place has an aligned copy. XR10 rows are also
+ * converted, because the copy is RGBA16Float. */
+static void gm_copy_buffer_rows_to_shadow(const gm::native::mtl::ValidatedTexDesc &desc,
+                                          const uint8_t *buffer, uint64_t bufferPitch,
+                                          uint8_t *shadow, uint64_t shadowPitch) {
+    const bool xr10 = gm::native::xr10::is_xr10_mtl_format(desc.pixel_format);
+    for (uint64_t y = 0; y < desc.height; ++y) {
+        const uint8_t *src = buffer + y * bufferPitch;
+        uint8_t *dst = shadow + y * shadowPitch;
+        if (xr10) gm::native::xr10::transcode_xr10_row_to_rgba16f(desc.pixel_format, src, dst, desc.width);
+        else std::memcpy(dst, src, static_cast<size_t>(static_cast<uint64_t>(desc.width) * desc.bpe));
+    }
+}
+
+static void gm_copy_shadow_rows_to_buffer(const gm::native::mtl::ValidatedTexDesc &desc,
+                                          const uint8_t *shadow, uint64_t shadowPitch,
+                                          uint8_t *buffer, uint64_t bufferPitch) {
+    const bool xr10 = gm::native::xr10::is_xr10_mtl_format(desc.pixel_format);
+    for (uint64_t y = 0; y < desc.height; ++y) {
+        const uint8_t *src = shadow + y * shadowPitch;
+        uint8_t *dst = buffer + y * bufferPitch;
+        if (xr10) gm::native::xr10::transcode_rgba16f_row_to_xr10(desc.pixel_format, src, dst, desc.width);
+        else std::memcpy(dst, src, static_cast<size_t>(static_cast<uint64_t>(desc.width) * desc.bpe));
+    }
+}
+
 /* Metal's zero stride means tight packing, including 2D and 3D regions. Keep
  * this normalization at the ObjC boundary so both tiled and linear paths use
  * exactly the same pitch/slice arithmetic. */
@@ -1499,10 +1525,13 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     gm::native::mtl::TexDescInput in;
     in.texture_type = static_cast<uint64_t>(td.textureType);
     in.pixel_format = static_cast<uint32_t>(td.pixelFormat);
-    if (gm::native::xr10::is_xr10_mtl_format(in.pixel_format)) {
+    /* The GPU has no XR10 format: such a texture is an RGBA16Float copy, converted row by row by the
+     * CPU, so the buffer needs CPU memory. */
+    const bool xr10 = gm::native::xr10::is_xr10_mtl_format(in.pixel_format);
+    if (xr10 && !subBO.cpu) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
-                5, @"buffer-backed XR10 texture aliasing is unsupported on GFX12");
+                5, @"XR10 texture over a buffer without CPU memory");
         }
         return nil;
     }
@@ -1542,20 +1571,23 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         }
         return nil;
     }
-    const uint64_t minRow = static_cast<uint64_t>(_desc.width) * _desc.bpe;
+    const uint32_t bufferBpe = xr10 ? gm::native::xr10::xr10_logical_bpe(in.pixel_format) : _desc.bpe;
+    const uint64_t minRow = static_cast<uint64_t>(_desc.width) * bufferBpe;
     if (texelBuffer && !bytesPerRow) bytesPerRow = minRow;
-    if (bytesPerRow < minRow || (bytesPerRow % _desc.bpe) != 0u || _desc.height == 0u) {
+    if (bytesPerRow < minRow || (bytesPerRow % bufferBpe) != 0u || _desc.height == 0u ||
+        (xr10 && texelBuffer)) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(5, @"invalid buffer texture bytesPerRow");
         }
         return nil;
     }
-    const bool needsRepitch = gm::native::buffer_texture_needs_shadow_repitch(
+    const bool needsRepitch = xr10 || gm::native::buffer_texture_needs_shadow_repitch(
         texelBuffer, subBO.gpu_va, static_cast<uint64_t>(offset), static_cast<uint64_t>(bytesPerRow));
+    const uint64_t shadowRow = xr10 ? static_cast<uint64_t>(_desc.width) * _desc.bpe : bytesPerRow;
     const uint64_t effectiveBpr =
-        needsRepitch ? ((bytesPerRow + 255ull) & ~255ull) : bytesPerRow;
+        needsRepitch ? ((shadowRow + 255ull) & ~255ull) : bytesPerRow;
     const uint64_t rowCount = static_cast<uint64_t>(_desc.height);
-    if (effectiveBpr > UINT32_MAX || effectiveBpr < bytesPerRow ||
+    if (effectiveBpr > UINT32_MAX || effectiveBpr < shadowRow ||
         rowCount - 1u > (UINT64_MAX - minRow) / bytesPerRow ||
         rowCount > UINT64_MAX / effectiveBpr) {
         if (error) {
@@ -1629,11 +1661,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         if (subBO.cpu) {
             const uint8_t *srcBase = static_cast<const uint8_t *>(subBO.cpu) + offset;
             uint8_t *dstBase = static_cast<uint8_t *>(shadowBo.cpu);
-            for (uint64_t y = 0; y < rowCount; ++y) {
-                std::memcpy(dstBase + y * effectiveBpr,
-                            srcBase + y * bytesPerRow,
-                            static_cast<size_t>(minRow));
-            }
+            gm_copy_buffer_rows_to_shadow(_desc, srcBase, bytesPerRow, dstBase, effectiveBpr);
         } else {
             constexpr uint64_t kMaxBatch = 256ull;
             std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> rowCopies;
@@ -1863,16 +1891,11 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     root->_parentCopyRun = tParentCopyRun;
     root->_parentChanged.store(false, std::memory_order_release);
     void *parentCpu = [root->_parentBuffer contents];
-    const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
-    const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
     const uint64_t effBpr = root->_linearLayout.mips[0].pitch_bytes;
-    const uint64_t srcBpr = root->_bufferBytesPerRow;
     if (parentCpu) {
         const uint8_t *srcBase = static_cast<const uint8_t *>(parentCpu) + root->_bufferOffset;
         uint8_t *dstBase = static_cast<uint8_t *>(root->_bo.cpu);
-        for (uint64_t y = 0; y < rowCount; ++y) {
-            std::memcpy(dstBase + y * effBpr, srcBase + y * srcBpr, static_cast<size_t>(minRow));
-        }
+        gm_copy_buffer_rows_to_shadow(root->_desc, srcBase, root->_bufferBytesPerRow, dstBase, effBpr);
         cpu_barrier_release();
     }
 }
@@ -1901,17 +1924,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     std::lock_guard<std::mutex> lock(root->_repitchMu);
     if (![root->_parentBuffer gmIsReadOnly]) {
         void *parentCpu = [root->_parentBuffer contents];
-        const uint64_t minRow = static_cast<uint64_t>(root->_desc.width) * root->_desc.bpe;
-        const uint64_t rowCount = static_cast<uint64_t>(root->_desc.height);
         const uint64_t effBpr = root->_linearLayout.mips[0].pitch_bytes;
-        const uint64_t dstBpr = root->_bufferBytesPerRow;
         if (parentCpu) {
             cpu_barrier_acquire();
             const uint8_t *srcBase = static_cast<const uint8_t *>(root->_bo.cpu);
             uint8_t *dstBase = static_cast<uint8_t *>(parentCpu) + root->_bufferOffset;
-            for (uint64_t y = 0; y < rowCount; ++y) {
-                std::memcpy(dstBase + y * dstBpr, srcBase + y * effBpr, static_cast<size_t>(minRow));
-            }
+            gm_copy_shadow_rows_to_buffer(root->_desc, srcBase, effBpr, dstBase, root->_bufferBytesPerRow);
         }
     }
 }
