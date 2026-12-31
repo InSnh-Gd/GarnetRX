@@ -1658,6 +1658,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
         if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
 
+        if (ar.uhbrTrain.phyStep != 0u) {
+            RDNA4LOG("primary-fb: DP 128b/132b training otg=%u status=%u step=%u eqLoops=%u ffe=%u -> uhbr=%u",
+                     otg, static_cast<unsigned>(ar.uhbrTrain.status), static_cast<unsigned>(ar.uhbrTrain.phyStep),
+                     ar.uhbrTrain.eqLoops, static_cast<unsigned>(ar.uhbrTrain.finalFfePreset),
+                     ar.uhbrActive ? 1u : 0u);
+        }
         if (ar.status == rdna4modeset::kOk) {
             fLinkBpc         = ar.bpcUsed ? ar.bpcUsed : 8u;
             fTrainedLinkRate = ar.trainedLinkRate ? ar.trainedLinkRate : fDpcdCaps.curLinkBwSet;

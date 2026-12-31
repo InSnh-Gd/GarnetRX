@@ -262,6 +262,8 @@ struct DpSavedState {
 	uint8_t laneCount { 0u };
 	bool fecEnabled { false };
 	bool isHpo { false };
+	rdna4uhbr::PayloadPlan hpoPayload {};
+	uint16_t hpoHblankMinSym { 0u };
 };
 
 struct HdmiSavedState {
@@ -344,6 +346,12 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 	// 1. Blank DP video stream (HPO DP_SYM32_ENC or DIO DP_VID_STREAM_CNTL).
 	if (out.isHpo && out.hpoStreamEnc < 4u) {
 		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+		if (saved && saved->valid) {
+			const uint32_t hb = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0HblankCntl +
+			                                                out.hpoStreamEnc * rdna4uhbr::kSeg2HpoStride);
+			saved->hpoPayload = rdna4uhbr::readUhbrPayload(hpoHw, out.hpoStreamEnc, out.hpoLinkEnc);
+			saved->hpoHblankMinSym = static_cast<uint16_t>(hb & 0xffffu);
+		}
 		res.streamBlanked = rdna4uhbr::blankHpoStream(hpoHw, out.hpoStreamEnc);
 		if (res.streamBlanked) hw.delayUs(hw.cookie, kBlankSettleUs);
 	} else {
@@ -377,7 +385,13 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 		                                        kDpcdSetPowerState, &d3, 1u);
 	}
 
-	// 3. Disable PHY transmitter via DMUB DIG1_TRANSMITTER_CONTROL (action=2 -> DISABLE).
+	// 3. Disable PHY transmitter via DMUB DIG1_TRANSMITTER_CONTROL (action=2 -> DISABLE). The HPO encoders
+	//    leave its symbol clock first: they hang the bus when the clock stops under them.
+	if (out.isHpo && out.hpoLinkEnc < 4u) {
+		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+		(void)rdna4uhbr::disableHpoLink(hpoHw, out.hpoLinkEnc);
+		(void)rdna4uhbr::stopHpoSymbolClocks(hpoHw, out.hpoStreamEnc, out.hpoLinkEnc);
+	}
 	if (hw.phyControl) {
 		res.phyDisabled = hw.phyControl(hw.cookie, 2u, 0u, 0u, 0u,
 		                                out.isHpo ? static_cast<uint8_t>(out.hpoLinkEnc & 3u) : 0u);
@@ -387,10 +401,7 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 			res.phyDisabled = hw.dmubSubmit(hw.cookie, cmd.dw);
 		}
 	}
-	if (out.isHpo && out.hpoLinkEnc < 4u) {
-		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
-		(void)rdna4uhbr::disableHpoLink(hpoHw, out.hpoLinkEnc);
-	} else {
+	if (!out.isHpo || out.hpoLinkEnc >= 4u) {
 		(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0TrainPatSel + be, 0u);
 		const uint32_t lc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0LinkCntl + be);
 		if (lc != 0xffffffffu) {
@@ -481,6 +492,8 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 		if (tr.status != rdna4uhbr::kTrainOk) return res;
 		res.linkTrained = true;
 		res.streamUnblanked = rdna4uhbr::enableHpoStream(hpoHw, out.hpoStreamEnc, out.hpoLinkEnc) &&
+		                      rdna4uhbr::programUhbrPayload(hpoHw, out, out.hpoStreamEnc, out.hpoLinkEnc,
+		                                                    saved.hpoPayload, saved.hpoHblankMinSym) &&
 		                      rdna4uhbr::unblankHpoStream(hpoHw, out.hpoStreamEnc, out.otg);
 		if (!res.streamUnblanked) return res;
 		res.underflowFree = detail::verify_optc_no_underflow(hw, out.otg);
