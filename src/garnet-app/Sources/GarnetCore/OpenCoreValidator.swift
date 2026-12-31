@@ -2304,8 +2304,19 @@ public enum OpenCoreValidator {
         installMode: OpenCoreInstallMode = .auxkc,
         keepFsSipUnlockedForInstall: Bool = false,
         espAvailableCapacityOverrideBytes: Int64? = nil,
-        env: HostEnvironment? = nil
+        env: HostEnvironment? = nil,
+        payloadIsPrivateCopy: Bool = false
     ) throws -> OpenCoreConfigureResult {
+        if let payloadURL, !payloadIsPrivateCopy {
+            return try PayloadSnapshot.with(payloadURL, env: env ?? HostEnvironment()) {
+                try configure(
+                    targetURL: targetURL, mode: mode, amfiMode: amfiMode, payloadURL: $0, powerOptions: powerOptions,
+                    sealSSV: sealSSV, installMode: installMode, keepFsSipUnlockedForInstall: keepFsSipUnlockedForInstall,
+                    espAvailableCapacityOverrideBytes: espAvailableCapacityOverrideBytes,
+                    env: env, payloadIsPrivateCopy: true
+                )
+            }
+        }
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
         let ocDir = configURL.deletingLastPathComponent()

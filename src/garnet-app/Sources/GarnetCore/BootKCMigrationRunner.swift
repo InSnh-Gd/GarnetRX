@@ -674,12 +674,25 @@ public enum BootKCMigrationRunner {
         allowUntrustedPayload: Bool = false,
         signerChainVerifier: (@Sendable (URL, GarnetPinnedRootAnchor) throws -> Void)? = nil,
         env: HostEnvironment = HostEnvironment(),
-        statePath: String? = nil
+        statePath: String? = nil,
+        payloadIsPrivateCopy: Bool = false
     ) throws -> BootKCMigrationExecutionResult {
         let isSandbox = env.sysRoot.path != "/"
         let requireRoot = !isSandbox || !allowNonRootSandbox
         if !dryRun && requireRoot && env.effectiveUID != 0 {
             throw BootKCMigrationError.statePersistenceFailed("Step 1 (stage BootKC) requires root privileges")
+        }
+        if !dryRun && !payloadIsPrivateCopy {
+            return try PayloadSnapshot.with(payloadURL, env: env) {
+                try stageBootKC(
+                    configURL: configURL, payloadURL: $0, useAMFIAnchor: useAMFIAnchor,
+                    includeOptionalHDAUKext: includeOptionalHDAUKext, dryRun: false,
+                    verifyCodeSignatures: verifyCodeSignatures, allowNonRootSandbox: allowNonRootSandbox,
+                    expectedRootAnchor: expectedRootAnchor, allowUntrustedPayload: allowUntrustedPayload,
+                    signerChainVerifier: signerChainVerifier,
+                    env: env, statePath: statePath, payloadIsPrivateCopy: true
+                )
+            }
         }
 
         let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
