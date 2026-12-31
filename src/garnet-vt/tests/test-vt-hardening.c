@@ -451,7 +451,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mk_wait_sems(VkDevice d, const VkSemaphore
 static VKAPI_ATTR VkResult VKAPI_CALL mk_create_buf(VkDevice d, const VkBufferCreateInfo *i,
                                                     const VkAllocationCallbacks *a, VkBuffer *o) {
     (void)d; (void)a;
-    uint64_t *meta = calloc(1, sizeof(uint64_t));
+    uint64_t *meta = calloc(3, sizeof(uint64_t)); /* size, memory, offset */
     assert(meta != NULL);
     *meta = i->size;
     *o = (VkBuffer)(uintptr_t)meta;
@@ -473,7 +473,11 @@ static VKAPI_ATTR void VKAPI_CALL mk_buf_mem_reqs2(VkDevice d, const VkBufferMem
     o->memoryRequirements = (VkMemoryRequirements){ .size = sz, .alignment = 4096, .memoryTypeBits = 1 };
 }
 static VKAPI_ATTR VkResult VKAPI_CALL mk_bind_buf(VkDevice d, VkBuffer b, VkDeviceMemory mem, VkDeviceSize off) {
-    (void)d; (void)b; (void)mem; (void)off; return VK_SUCCESS;
+    (void)d;
+    uint64_t *meta = (uint64_t *)(uintptr_t)b;
+    meta[1] = (uint64_t)(uintptr_t)mem;
+    meta[2] = off;
+    return VK_SUCCESS;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL mk_host_ptr_props(VkDevice d, VkExternalMemoryHandleTypeFlagBits h,
                                                         const void *ptr, VkMemoryHostPointerPropertiesEXT *o) {
@@ -608,6 +612,20 @@ static VKAPI_ATTR void VKAPI_CALL mk_destroy_qpool(VkDevice d, VkQueryPool q, co
 static VKAPI_ATTR void VKAPI_CALL mk_reset_qpool(VkDevice d, VkQueryPool q, uint32_t f, uint32_t c) {
     (void)d; (void)q; (void)f; (void)c;
 }
+static const uint8_t mk_parameter_sets[] = { 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0, 0, 0, 1, 0x68, 0xee, 0x3c };
+static VKAPI_ATTR VkResult VKAPI_CALL mk_get_encoded_params(VkDevice d,
+                                                            const VkVideoEncodeSessionParametersGetInfoKHR *info,
+                                                            VkVideoEncodeSessionParametersFeedbackInfoKHR *feedback,
+                                                            size_t *bytes, void *data) {
+    (void)d; (void)feedback;
+    const VkVideoEncodeH264SessionParametersGetInfoKHR *h264 = info->pNext;
+    assert(h264->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_SESSION_PARAMETERS_GET_INFO_KHR);
+    assert(h264->writeStdSPS && h264->writeStdPPS);
+    if (data) memcpy(data, mk_parameter_sets, sizeof(mk_parameter_sets));
+    *bytes = sizeof(mk_parameter_sets);
+    return VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL mk_get_qpool(VkDevice d, VkQueryPool q, uint32_t first, uint32_t count,
                                                    size_t dataSize, void *data, VkDeviceSize stride,
                                                    VkQueryResultFlags flags) {
@@ -643,6 +661,10 @@ static VKAPI_ATTR void VKAPI_CALL mk_encode_video(VkCommandBuffer c, const VkVid
     atomic_fetch_add(&m.encodeSubmitCount, 1);
     /* An IDR picture references nothing; a P picture references one slot. */
     m.lastEncodeRefCount = i->referenceSlotCount;
+    const uint64_t *meta = (const uint64_t *)(uintptr_t)i->dstBuffer;
+    const struct mock_mem *mm = (const struct mock_mem *)(uintptr_t)meta[1];
+    assert(mm && meta[2] + i->dstBufferOffset + m.encodePayloadLen <= mm->bytes);
+    memcpy((uint8_t *)mm->buf + meta[2] + i->dstBufferOffset, m.encodePayload, m.encodePayloadLen);
 }
 static VKAPI_ATTR void VKAPI_CALL mk_begin_query(VkCommandBuffer c, VkQueryPool q, uint32_t idx, VkQueryControlFlags f) {
     (void)c; (void)q; (void)idx; (void)f;
@@ -693,6 +715,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mk_dev_proc(VkDevice dev, const 
     if (!strcmp(name, "vkDestroyQueryPool")) return (PFN_vkVoidFunction)mk_destroy_qpool;
     if (!strcmp(name, "vkResetQueryPool")) return (PFN_vkVoidFunction)mk_reset_qpool;
     if (!strcmp(name, "vkGetQueryPoolResults")) return (PFN_vkVoidFunction)mk_get_qpool;
+    if (!strcmp(name, "vkGetEncodedVideoSessionParametersKHR")) return (PFN_vkVoidFunction)mk_get_encoded_params;
     if (!strcmp(name, "vkCmdPipelineBarrier2")) return (PFN_vkVoidFunction)mk_barrier2;
     if (!strcmp(name, "vkCmdCopyImageToBuffer")) return (PFN_vkVoidFunction)mk_copy_img_to_buf;
     if (!strcmp(name, "vkCmdCopyBufferToImage")) return (PFN_vkVoidFunction)mk_copy_buf_to_img;
@@ -1901,7 +1924,7 @@ static void test_shared_va_gva_engine(void) {
     for (unsigned f = 0; f < 3; ++f) {
         size_t bytesOut = 0;
         assert(garnet_vt_encode_engine_query_fence(enc, encFences[f], true, GARNET_VT_DEFAULT_TIMEOUT_NS,
-                                                   &st, &bytesOut) == VK_SUCCESS);
+                                                   &st, &bytesOut, NULL) == VK_SUCCESS);
         assert(st == GARNET_VT_FENCE_COMPLETE && bytesOut == m.encodePayloadLen);
     }
     assert(m.lastEncodeRefCount == 1);
@@ -1917,7 +1940,7 @@ static void test_shared_va_gva_engine(void) {
     assert(garnet_vt_encode_engine_submit(enc, &overflow, &overflowFence) == VK_SUCCESS);
     size_t overflowBytes = 1;
     const VkResult overflowResult = garnet_vt_encode_engine_query_fence(enc, overflowFence, true,
-                                                                        GARNET_VT_DEFAULT_TIMEOUT_NS, &st, &overflowBytes);
+                                                                        GARNET_VT_DEFAULT_TIMEOUT_NS, &st, &overflowBytes, NULL);
     assert(overflowResult != VK_SUCCESS && st == GARNET_VT_FENCE_ERROR && overflowBytes == 0);
     for (size_t i = 0; i < sizeof(small); ++i) assert(small[i] == 0xa5);
     overflow.outBitstream = outBs[0];
@@ -1925,6 +1948,44 @@ static void test_shared_va_gva_engine(void) {
     assert(garnet_vt_encode_engine_submit(enc, &overflow, &overflowFence) == VK_SUCCESS);
     assert(m.lastEncodeRefCount == 0);
     assert(garnet_vt_encode_engine_flush(enc, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    garnet_vt_encode_engine_destroy(enc);
+
+    /* A ring reader sees each frame right behind the previous one, wrapped at the end, with SPS/PPS on keyframes. */
+    struct garnet_vt_encode_config ringCfg = encCfg;
+    ringCfg.inBandParameterSets = true;
+    ringCfg.ringBitstream = true;
+    assert(garnet_vt_encode_engine_create(encDev, &ringCfg, &enc) == VK_SUCCESS);
+    uint8_t ring[160];
+    const size_t headerLen = sizeof(mk_parameter_sets);
+    assert(headerLen + m.encodePayloadLen < sizeof(ring));
+    size_t cursor = 0;
+    unsigned wraps = 0;
+    for (unsigned f = 0; f < 12; ++f) {
+        const bool key = f % 5 == 0;
+        const struct garnet_vt_encode_submit sub = {
+            .inputSurface = &encSurf, .forceKeyframe = key,
+            .outBitstream = ring, .outBitstreamCapacity = sizeof(ring),
+        };
+        uint64_t fence = 0;
+        size_t bytesOut = 0, at = SIZE_MAX;
+        assert(garnet_vt_encode_engine_submit(enc, &sub, &fence) == VK_SUCCESS);
+        assert(garnet_vt_encode_engine_query_fence(enc, fence, true, GARNET_VT_DEFAULT_TIMEOUT_NS,
+                                                   &st, &bytesOut, &at) == VK_SUCCESS);
+        const size_t skip = key ? headerLen : 0;
+        assert(st == GARNET_VT_FENCE_COMPLETE && at == cursor && bytesOut == skip + m.encodePayloadLen);
+        for (size_t i = 0; i < bytesOut; ++i)
+            assert(ring[(at + i) % sizeof(ring)] == (i < skip ? mk_parameter_sets[i] : m.encodePayload[i - skip]));
+        wraps += at + bytesOut > sizeof(ring);
+        cursor = (at + bytesOut) % sizeof(ring);
+    }
+    assert(wraps > 0);
+    struct garnet_vt_encode_submit full = {
+        .inputSurface = &encSurf, .outBitstream = ring, .outBitstreamCapacity = m.encodePayloadLen,
+    };
+    uint64_t fullFence = 0;
+    assert(garnet_vt_encode_engine_submit(enc, &full, &fullFence) == VK_SUCCESS);
+    assert(garnet_vt_encode_engine_query_fence(enc, fullFence, true, GARNET_VT_DEFAULT_TIMEOUT_NS,
+                                               &st, NULL, NULL) != VK_SUCCESS);
     garnet_vt_encode_engine_destroy(enc);
     free(encBacking);
     garnet_vt_release_shared_device(sharedEnc);

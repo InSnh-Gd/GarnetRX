@@ -39,9 +39,11 @@ struct garnet_va_gva_submit_desc {
     uint32_t sliceCount;
     uint32_t sliceOffsets[GARNET_AVD_MAX_SLICES];
     bool forceKeyframe;
+    uint32_t encodeQp;                /* 0 when the client gave none */
+    uint32_t encodeProfileIdc;        /* H.264 profile_idc, 0 when the client gave none */
     uint8_t *encodeOutData;
     uint32_t encodeOutCapacity;
-    uint32_t *encodeOutBytesDst;
+    uint32_t *encodeRingDst;          /* {start, end} of the frame in the output ring; NULL for HEVC */
     uint32_t *encodeFeedbackBitsDst;
 };
 
