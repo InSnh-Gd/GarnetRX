@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased — `cutting-edge`]
 
+- Fixed a red color cast in HDR on some monitors after the color depth or another display setting changed. macOS repeats the current brightness, contrast and volume at such a change, and these monitors change their colors when they receive a contrast setting, even an unchanged one. The driver no longer sends values the monitor already has.
 - Fixed wrong colors followed by a sudden restart when a program ran a single compute task of more than about two seconds. The driver took the waiting desktop for a GPU hang and stopped all GPU work. The desktop can still pause while such a task runs.
 - Fixed a rare hang at the boot progress bar. The display and accelerator drivers could block each other and every other driver that loaded at the same moment.
 - Fixed windows and animations becoming slow after the Mac had been in use for a while. Background processes such as the icon service kept every small surface they had drawn, until a kernel table shared by all programs was full; from then on the CPU copied each window and each displayed frame. The surface caches are now limited by count and age, the table holds four times as many surfaces, and a surface that cannot get shared video memory is used in place instead of copied.

@@ -450,6 +450,9 @@ struct VcpChannelState {
     uint64_t lastWriteMs = 0u;
     uint32_t writeRetries = 0u;
     uint64_t retryAtMs = 0u;
+    // Last value the monitor itself reported or accepted, as opposed to the requested one above.
+    bool monitorValueKnown = false;
+    uint16_t monitorValue = 0u;
 };
 
 struct PendingWrite {
@@ -458,7 +461,30 @@ struct PendingWrite {
     uint16_t wireValue = 0u;
     uint16_t logicalValue = 0u;
     bool isHdrBrightness = false;
+    // The monitor should already hold this value: read it first and write only if it differs.
+    bool confirmFirst = false;
+    bool lastAttempt = false;
 };
+
+enum class ConfirmResult : uint8_t { kAlreadyHeld, kWrite, kReadLater };
+
+// Decide from the Get VCP reply whether a repeated value still has to be written. A monitor that is
+// switching to a new signal garbles or refuses reads for a while, so an unreadable value waits in the
+// queue and is written only when the retries run out.
+constexpr ConfirmResult confirm_result(const PendingWrite &w, XferStatus st, const VcpReply &reply) {
+    if (st == XferStatus::kOk && vcp_reply_sane(reply)) {
+        return reply.curValue == w.wireValue ? ConfirmResult::kAlreadyHeld : ConfirmResult::kWrite;
+    }
+    if (is_transient_probe_status(st) || !w.lastAttempt) return ConfirmResult::kReadLater;
+    return ConfirmResult::kWrite;
+}
+
+constexpr uint8_t vcp_of_param(ParamId p) {
+    return p == kParamBrightness      ? kVcpBrightness
+           : p == kParamContrast      ? kVcpContrast
+           : p == kParamSpeakerVolume ? kVcpSpeakerVolume
+                                      : kVcpAudioMute;
+}
 
 struct DisplayDdcState {
     VcpChannelState ch[kParamCount] {};
@@ -482,6 +508,24 @@ struct DisplayDdcState {
     bool commitPending = false;
     uint64_t lastCommitRequestMs = 0u;
     uint64_t lastSaveSentMs = 0u;
+    bool unsavedWrite = false;
+
+    void note_monitor_value(uint8_t vcp, uint16_t value) {
+        for (uint32_t i = 0u; i < kParamCount; ++i) {
+            if (vcp_of_param(static_cast<ParamId>(i)) != vcp) continue;
+            ch[i].monitorValueKnown = true;
+            ch[i].monitorValue = value;
+        }
+    }
+
+    bool monitor_should_hold(uint8_t vcp, uint16_t value) const {
+        for (uint32_t i = 0u; i < kParamCount; ++i) {
+            if (vcp_of_param(static_cast<ParamId>(i)) == vcp) {
+                return ch[i].monitorValueKnown && ch[i].monitorValue == value;
+            }
+        }
+        return false;
+    }
 
     bool is_hdr_slider_bridged() const {
         return hdr10Active && hdrSliderBridgeEnabled &&
@@ -512,6 +556,7 @@ struct DisplayDdcState {
         commitPending = false;
         lastCommitRequestMs = 0u;
         lastSaveSentMs = 0u;
+        unsavedWrite = false;
     }
 
     void reset_probe_retries() {
@@ -671,6 +716,7 @@ struct DisplayDdcState {
         }
         ch[p].supported = true;
         ch[p].maxValue = reply.maxValue;
+        note_monitor_value(vcp_of_param(p), reply.curValue);
         if (!busy && !in_write_cooldown(p, nowMs)) {
             ch[p].cachedValue = reply.curValue;
             ch[p].targetValue = reply.curValue;
@@ -706,6 +752,7 @@ struct DisplayDdcState {
             muteViaVcp8D = true;
             muteFallbackToVol62 = false;
             const uint16_t cur = static_cast<uint16_t>(reply8D.curValue & 0xFFu);
+            note_monitor_value(kVcpAudioMute, cur);
             ch[kParamAudioMute].supported = true;
             ch[kParamAudioMute].maxValue = kAudioMuteOff;
             if (!muteProtected) {
@@ -798,9 +845,14 @@ struct DisplayDdcState {
         return true;
     }
 
-    void mark_save_sent(uint64_t nowMs) {
+    // Consume the save request. Returns false when no value changed since the last save, so there is
+    // nothing to send.
+    bool mark_save_sent(uint64_t nowMs) {
         commitPending = false;
+        if (!unsavedWrite) return false;
+        unsavedWrite = false;
         lastSaveSentMs = nowMs;
+        return true;
     }
 
     // Pop one dirty coalesced write for the async worker; translates mute 0x8D fallback to VCP 0x62.
@@ -858,6 +910,8 @@ struct DisplayDdcState {
                 }
             }
 
+            out->confirmFirst = monitor_should_hold(out->vcp, out->wireValue);
+            out->lastAttempt = ch[p].writeRetries >= kWriteRetryMax;
             ch[p].pendingDirty = false;
             ch[p].writeInFlight = true;
             return true;
@@ -890,7 +944,8 @@ struct DisplayDdcState {
 
     void complete_write(const PendingWrite &w, XferStatus st, uint64_t nowMs,
                         bool *outHdrLockedNow = nullptr,
-                        uint32_t *outBridgeTargetNits = nullptr) {
+                        uint32_t *outBridgeTargetNits = nullptr,
+                        bool alreadyHeld = false) {
         if (outHdrLockedNow) *outHdrLockedNow = false;
         if (outBridgeTargetNits) *outBridgeTargetNits = 0u;
         if (w.param < kParamCount) {
@@ -901,6 +956,8 @@ struct DisplayDdcState {
             return;
         }
         if (st == XferStatus::kOk) {
+            note_monitor_value(w.vcp, w.wireValue);
+            if (!alreadyHeld) unsavedWrite = true;
             if (w.param < kParamCount) {
                 if (!ch[w.param].pendingDirty) ch[w.param].retryAtMs = 0u;
                 ch[w.param].lastWriteMs = nowMs;
@@ -987,6 +1044,7 @@ struct DisplayDdcState {
                 savedVolumeBeforeMute = clamped;
             }
         }
+        note_monitor_value(vcp, clamped);
         ch[p].cachedValue = clamped;
         ch[p].targetValue = clamped;
         ch[p].lastWriteMs = nowMs;
