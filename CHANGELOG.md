@@ -38,6 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A GPU page fault in one program no longer restarts the Mac. The driver removed the program's queue with a request meant for a different kind of queue; the GPU firmware refused it and then failed itself.
 - Programs start faster: the first Metal pipeline of a program took 0.17 s when the shader cache was large, because every program read the whole cache folder once. Now one program a day does.
 - Programs that create the same render pipelines again and again no longer use more and more video memory.
+- Programs no longer crash when they read `requiredThreadsPerThreadgroup`, `shaderValidation` or `allocatedSize` of a compute pipeline, or the sparse tier or compression type of a buffer or texture.
+- Compute pipelines now report the threadgroup limit that a kernel declares with `max_total_threads_per_threadgroup` or `required_threads_per_threadgroup`.
 - After a page fault the program now gets an error. Before, the faulty job was reported as finished and the next one waited forever.
 
 ## [0.4.0-alpha] - 2026-12-30

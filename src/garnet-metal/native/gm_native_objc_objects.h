@@ -490,8 +490,10 @@ __attribute__((visibility("hidden")))
               externalLinkedTargets:(const std::vector<gm::native::NativeExternalLinkedTarget> * _Nullable)externalTargets
         supportIndirectCommandBuffers:(BOOL)supportIcb
                                 error:(NSError * _Nullable * _Nullable)error;
-/* Apply the descriptor's maxTotalThreadsPerThreadgroup; 0 keeps the compiled limit. */
+/* 0 keeps the compiled limit. */
 - (void)gmLimitTotalThreads:(NSUInteger)limit;
+/* The limits of the descriptor, and the descriptor itself if the pipeline accepts more binary functions. */
+- (void)gmApplyDescriptor:(MTLComputePipelineDescriptor *)descriptor;
 - (nullable id)functionHandleWithFunction:(id)function;
 - (nullable id)functionHandleWithName:(NSString *)name;
 - (nullable id)newVisibleFunctionTableWithDescriptor:(id)descriptor;

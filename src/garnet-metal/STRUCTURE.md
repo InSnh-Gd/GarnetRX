@@ -78,6 +78,7 @@ Zero-Vulkan, zero-`metal2vulkan`, zero-runtime-SPIR-V, zero-`libLLVM` pure-nativ
 | `native/gm_native_objc_color_map.mm` | Reads color attachment maps and records which pipelines inherit them. |
 | `native/gm_native_objc_sample_positions.mm` | Reads the sample positions of render passes and writes them into the stage table for shaders. |
 | `native/gm_native_objc_parallel_render.mm` | Parallel render encoders: children record on their own, one pass takes their draws in creation order. |
+| `native/gm_native_objc_compute_pipeline_spi.mm` | Queries of compute pipelines, buffers and textures that Metal declares as required, and pipelines extended with binary functions. |
 | `native/gm_native_objc_render_pipeline_spi.{h,mm}` | Queries shared by vertex, mesh and tile pipelines, and pipelines extended with binary functions. |
 | `native/gm_native_{mem,cache,surface,iosurface,sync,hazard}.h` and their `.cpp` | VRAM and system memory pools, disk cache of compiled shaders, surface layout, IOSurface import, kernel timeline events, and hazard tracking. |
 | `native/gm_native_compute_{bindings,descriptors}.h`, `native/gm_native_kernel_bindings.h`, `native/gm_native_inline_sampler.h` | Stage tables and descriptors of compute dispatches. |

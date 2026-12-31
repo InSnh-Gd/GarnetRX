@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* The render objects answer every method of their Metal protocols. */
+/* Metal objects answer every method of their protocols. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
@@ -46,8 +46,48 @@ int main(int argc, const char **argv) {
              "[[mesh]] void m(mesh<V, void, 3, 1, topology::triangle> o) { o.set_primitive_count(0); }\n"
              "struct B { float4 c [[color(0)]]; };\n"
              "kernel void t(imageblock<B> b, ushort2 at [[thread_position_in_threadgroup]]) { B x = b.read(at); b.write(x, at); }\n"
+             "[[max_total_threads_per_threadgroup(64)]] kernel void limited(device uint *o [[buffer(0)]]) { o[0] = 1; }\n"
+             "kernel void plain(device uint *o [[buffer(0)]]) { o[0] = 1; }\n"
             options:nil error:&error];
         if (!lib) printf("library: %s\n", error.description.UTF8String);
+        id<MTLComputePipelineState> plain = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"plain"] error:&error];
+        id<MTLComputePipelineState> limited = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"limited"] error:&error];
+        conforms("compute pipeline", plain, @protocol(MTLComputePipelineState));
+        if (limited.maxTotalThreadsPerThreadgroup != 64 || plain.maxTotalThreadsPerThreadgroup <= 64) {
+            ++failures;
+            printf("the limit of a kernel: %lu, without one %lu\n", limited.maxTotalThreadsPerThreadgroup,
+                   plain.maxTotalThreadsPerThreadgroup);
+        }
+        conforms("buffer", [dev newBufferWithLength:64 options:0], @protocol(MTLBuffer));
+        conforms("function", [lib newFunctionWithName:@"plain"], @protocol(MTLFunction));
+        conforms("library", lib, @protocol(MTLLibrary));
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.size = 1 << 20;
+        hd.storageMode = MTLStorageModePrivate;
+        conforms("heap", [dev newHeapWithDescriptor:hd], @protocol(MTLHeap));
+        if (@available(macOS 26.0, *)) {
+            MTLCompileOptions *options = [MTLCompileOptions new];
+            options.languageVersion = MTLLanguageVersion4_0;
+            id<MTLLibrary> fixed = [dev newLibraryWithSource:
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                 "[[required_threads_per_threadgroup(8, 4, 2)]] kernel void k(device uint *o [[buffer(0)]]) { o[0] = 1; }\n"
+                options:options error:&error];
+            id<MTLComputePipelineState> p = fixed ? [dev newComputePipelineStateWithFunction:[fixed newFunctionWithName:@"k"] error:&error] : nil;
+            const MTLSize s = p.requiredThreadsPerThreadgroup, none = plain.requiredThreadsPerThreadgroup;
+            if (s.width != 8 || s.height != 4 || s.depth != 2 || p.maxTotalThreadsPerThreadgroup != 64 || none.width) {
+                ++failures;
+                printf("the size a kernel requires: %lu %lu %lu, limit %lu\n", s.width, s.height, s.depth, p.maxTotalThreadsPerThreadgroup);
+            }
+            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+            cd.computeFunction = [lib newFunctionWithName:@"plain"];
+            cd.requiredThreadsPerThreadgroup = MTLSizeMake(4, 4, 1);
+            p = [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&error];
+            if (p.requiredThreadsPerThreadgroup.width != 4 || p.maxTotalThreadsPerThreadgroup != 16) {
+                ++failures;
+                printf("the size a descriptor requires is lost\n");
+            }
+        }
+
         MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
         rd.vertexFunction = [lib newFunctionWithName:@"v"];
         rd.fragmentFunction = [lib newFunctionWithName:@"f"];
@@ -71,6 +111,7 @@ int main(int argc, const char **argv) {
         xd.storageMode = MTLStorageModePrivate;
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = [dev newTextureWithDescriptor:xd];
+        conforms("texture", rp.colorAttachments[0].texture, @protocol(MTLTexture));
         rp.colorAttachments[0].loadAction = MTLLoadActionClear;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];

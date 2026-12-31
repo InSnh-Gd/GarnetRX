@@ -1506,7 +1506,7 @@ static const CapabilityEnv &capability_env() {
            supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
                           archivePayload:payload
                                    error:error];
-                        [pso gmLimitTotalThreads:descriptor.maxTotalThreadsPerThreadgroup];
+                        [pso gmApplyDescriptor:descriptor];
                         return pso;
                     }
                 }
@@ -1522,7 +1522,7 @@ linkedFunctionGroups:linkedGroups.empty() ? nullptr : &linkedGroups
 externalLinkedTargets:extTargets.empty() ? nullptr : &extTargets
 supportIndirectCommandBuffers:(descriptor.supportIndirectCommandBuffers ? YES : NO)
                error:error];
-    [pso gmLimitTotalThreads:descriptor.maxTotalThreadsPerThreadgroup];
+    [pso gmApplyDescriptor:descriptor];
     return pso;
 }
 
