@@ -914,21 +914,32 @@ void testFailClosedUhbrGatingAndZeroNonUhbrWrites() {
 		DpcdCaps d = makeUhbrDpcd(0x07u, true, 0x03u);
 		struct { uint8_t cable; uint8_t mask; } const cases[] = {
 			{0x00u, 0x07u}, {0xffu, 0x07u}, {0x08u, 0x07u},
-			{0x01u, 0x01u}, {0x05u, 0x05u}, {0x04u, 0x05u}, {0x02u, 0x07u}, {0x06u, 0x07u},
+			{0x01u, 0x05u}, {0x09u, 0x05u}, {0x11u, 0x01u}, {0x19u, 0x01u}, // UHBR10: unknown, passive, active
+			{0x05u, 0x05u}, {0x04u, 0x05u}, {0x15u, 0x05u},
+			{0x02u, 0x07u}, {0x06u, 0x07u}, {0x12u, 0x03u}, {0x16u, 0x07u},
 		};
 		for (const auto &c : cases) {
 			d.cableAttributes = c.cable;
 			expect(validatedUhbrRatesMask(d) == c.mask, "Gate 6d: the cable rating limits the UHBR rates");
 		}
+		d.cableAttributes = 0x00u;
+		struct { uint32_t mbps; uint8_t mask; } const boards[] = {
+			{0u, 0x07u}, {8100u, 0x00u}, {10000u, 0x01u}, {13500u, 0x05u}, {20000u, 0x07u},
+		};
+		for (const auto &b : boards) {
+			d.boardMaxMbps = b.mbps;
+			expect(validatedUhbrRatesMask(d) == b.mask, "Gate 6d: the board rating limits the UHBR rates");
+		}
+		d.boardMaxMbps = 0u;
 		d.uhbrRates = 0x05u;
-		d.cableAttributes = 0x01u;
+		d.cableAttributes = 0x11u;
 		const auto p = rdna4modeset::planMode(t4k160, d, 1900000u, 1800000u, true, true, 10u, 10u);
 		expect(p.useUhbr && p.useDsc && p.bpc == 10u && p.targetLinkRate == kDpLinkRateUhbr10,
-		       "Gate 6d: 4K160 10 bpc on a UHBR10 cable uses UHBR10 with DSC, not UHBR13.5");
-		d.cableAttributes = 0x00u;
+		       "Gate 6d: 4K160 10 bpc on an active UHBR10 cable uses UHBR10 with DSC, not UHBR13.5");
+		d.cableAttributes = 0x01u;
 		const auto q = rdna4modeset::planMode(t4k160, d, 1900000u, 1800000u, true, true, 10u, 10u);
 		expect(q.useUhbr && !q.useDsc && q.bpc == 10u && q.targetLinkRate == kDpLinkRateUhbr13_5,
-		       "Gate 6d: with an unknown cable the same mode uses UHBR13.5 without DSC");
+		       "Gate 6d: on a passive UHBR10 cable the same mode uses UHBR13.5 without DSC");
 	}
 
 	// Case 7: garnet-uhbr=0 kill-switch -> UHBR disabled; default absent -> ON!
@@ -1368,7 +1379,7 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		mock.initLiveDio4k60();
 		const auto hw = mock.makeHw();
 		auto cable10 = dpcd;
-		cable10.cableAttributes = 0x01u;
+		cable10.cableAttributes = 0x11u;
 		const auto gsp11 = [&]() { return mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + 11u] & 1u; };
 		const auto pixFmtDsc = [&]() { return mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0PixFmt] & 1u; };
 		const ApplyResult r160 = applyMode(hw, out, cable10, t4k160, 1900000u, 1800000u, true, true, false, 10u, 10u);
@@ -1416,6 +1427,22 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		expect(rForce.status == rdna4modeset::kOk && rForce.uhbrActive && mock.hpoPhyEnableCalls == trainedOnce + 3u &&
 		       mock.hpoPhyOnTwice == 0u && mock.stoppedClockAccesses == 0u,
 		       "retraining a live UHBR link switches its transmitter off first");
+	}
+
+	// 4b0. Only UHBR13.5 fails, as on a UHBR10 cable that is too long for it: the same mode uses UHBR10 with DSC.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		mock.failUhbrMinKbpsTier = 2u;
+		DegradedLinkCap cap {};
+		const ApplyResult r = applyMode(mock.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
+		                                true, true, false, 10u, 10u, -1, nullptr, true, &cap);
+		expect(r.status == rdna4modeset::kOk && !r.rolledBack && r.uhbrActive &&
+		       r.trainedLinkRate == kDpLinkRateUhbr10 && r.dscBppX16 != 0u && mock.dpcd[0x0160u] == 1u,
+		       "a failed UHBR13.5 training falls back to UHBR10 with DSC");
+		expect(cap.active && !cap.allows(true, kDpLinkRateUhbr13_5) && cap.allows(true, kDpLinkRateUhbr10),
+		       "only UHBR13.5 is skipped until the next hot plug");
+		expect(mock.stoppedClockAccesses == 0u, "the fallback to UHBR10 keeps every clock it uses running");
 	}
 
 	// 4b. Dynamic fallback cascade: UHBR13.5 + UHBR10 fail LT -> resets 0x0108=0x01, tears down HPO, succeeds on HBR3+DSC!

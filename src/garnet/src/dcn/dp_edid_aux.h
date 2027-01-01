@@ -142,7 +142,8 @@ struct DpcdCaps {
 	uint8_t extDpcdRev;         // 0x2200
 	uint8_t extMaxLaneCountRaw; // 0x2202 raw (for stuck-high 0xFF validation)
 	uint8_t uhbrAuxRdInt;       // 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL)
-	uint8_t cableAttributes;    // 0x2217: [1:0] 1=UHBR10 2=UHBR20, [2]=UHBR13.5, 0=unknown
+	uint8_t cableAttributes;    // 0x2217: [1:0] 1=UHBR10 2=UHBR20, [2]=UHBR13.5, [5:3] type, 0=unknown
+	uint32_t boardMaxMbps;      // AtomBIOS rate limit of the connector per lane, 0=unknown
 	uint8_t sinkStatus;         // 0x0205 (bit 3 = INTRA_HOP_AUX_REPLY_INDICATION)
 	uint8_t mstmCtrl;           // 0x0021 (MSTM_CAP, read-only)
 	bool lttprPresent;          // 0xF0000..0xF0007 valid with repeaterCount 1..8
@@ -312,13 +313,34 @@ inline uint8_t parseLttprRepeaterCount(uint8_t raw) {
 	}
 }
 
-// UHBR rates the attached cable carries. Without a usable report every rate stays allowed.
+// UHBR rates the attached cable carries. Without a usable report every rate stays allowed. Passive
+// cables certified for UHBR10 (DP40, type 0 or 1) may also try UHBR13.5, active ones (type 2 up) not.
 constexpr uint8_t cableUhbrRatesMask(uint8_t cableAttributes) {
 	if (cableAttributes == 0xffu) return 0x07u;
-	if ((cableAttributes & 0x02u) != 0u) return 0x07u;                          // UHBR20
-	if ((cableAttributes & 0x04u) != 0u) return kUhbrRateBit10 | kUhbrRateBit13_5; // UHBR13.5
-	if ((cableAttributes & 0x01u) != 0u) return kUhbrRateBit10;                 // UHBR10
+	const bool active = ((cableAttributes >> 3) & 0x07u) >= 2u;
+	const bool rated13_5 = (cableAttributes & 0x04u) != 0u;
+	if ((cableAttributes & 0x02u) != 0u) {
+		return (active && !rated13_5) ? static_cast<uint8_t>(kUhbrRateBit10 | kUhbrRateBit20) : 0x07u;
+	}
+	if (rated13_5) return kUhbrRateBit10 | kUhbrRateBit13_5;
+	if ((cableAttributes & 0x01u) != 0u) {
+		return active ? kUhbrRateBit10 : static_cast<uint8_t>(kUhbrRateBit10 | kUhbrRateBit13_5);
+	}
 	return 0x07u;
+}
+
+// UHBR rates the connector of this board is built for. Boards without the record are not limited.
+constexpr uint8_t boardUhbrRatesMask(uint32_t maxMbps) {
+	if (maxMbps == 0u) return 0x07u;
+	return static_cast<uint8_t>((maxMbps >= 10000u ? kUhbrRateBit10 : 0u) |
+	                            (maxMbps >= 13500u ? kUhbrRateBit13_5 : 0u) |
+	                            (maxMbps >= 20000u ? kUhbrRateBit20 : 0u));
+}
+
+// Rate limit per AUX line, filled once from AtomBIOS before the first display probe.
+inline uint32_t gBoardDpMaxMbps[6] {};
+inline void setBoardDpMaxMbps(uint32_t auxInst, uint32_t maxMbps) {
+	if (auxInst < 6u) __atomic_store_n(&gBoardDpMaxMbps[auxInst], maxMbps, __ATOMIC_RELEASE);
 }
 
 // Strict fail-closed DP 2.0/2.1 UHBR capability gate.
@@ -336,7 +358,8 @@ inline uint8_t validatedUhbrRatesMask(const DpcdCaps &dpcd) {
 	if (dpcd.extMaxLaneCount != 1u && dpcd.extMaxLaneCount != 2u && dpcd.extMaxLaneCount != 4u) return 0u;
 	if (!dpcd.uhbrValid || dpcd.uhbrRates == 0x00u || dpcd.uhbrRates == 0xffu) return 0u;
 
-	uint8_t mask = dpcd.uhbrRates & 0x07u & cableUhbrRatesMask(dpcd.cableAttributes);
+	uint8_t mask = dpcd.uhbrRates & cableUhbrRatesMask(dpcd.cableAttributes) &
+	               boardUhbrRatesMask(dpcd.boardMaxMbps);
 	if (mask == 0u) return 0u;
 
 	if (dpcd.lttprPresent) {
@@ -1180,6 +1203,7 @@ inline bool dpcdWrite(const Io &io, uint32_t auxInst, uint32_t hpdIdx,
 inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, DpcdCaps *out) {
 	if (!out) return kInvalid;
 	*out = DpcdCaps {};
+	if (auxInst < 6u) out->boardMaxMbps = __atomic_load_n(&gBoardDpMaxMbps[auxInst], __ATOMIC_ACQUIRE);
 
 	Session s {};
 	s.io = io;
