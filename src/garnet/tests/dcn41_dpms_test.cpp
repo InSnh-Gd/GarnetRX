@@ -822,6 +822,76 @@ int main() {
 		       "DP primary dpStreamWake stays strictly within DCN41 allowlist");
 	}
 
+	// ---- MMIO 0xFFFFFFFF link-loss immediate poll exit (zero spin delays) ----
+	for (uint32_t dig = 0u; dig < 4u; ++dig) {
+		const uint32_t otg = (dig + 1u) & 3u;
+		const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
+		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+
+		struct LossHw {
+			uint32_t vidOff;
+			uint32_t fifoOff;
+			uint32_t otgOff;
+			uint32_t feClkOff;
+			uint32_t vidReads { 0u };
+			uint32_t fifoReads { 0u };
+			uint32_t pollTenUsDelays { 0u };
+		} loss {
+			rdna4modeset::kSeg2Dp0VidStreamCntl + db,
+			rdna4modeset::kSeg2Dig0FifoCtrl0 + db,
+			rdna4modeset::kSeg2Otg0Control + ob,
+			rdna4modeset::kSeg2Dig0FeClkCntl + db,
+		};
+
+		rdna4modeset::Hw hw {};
+		hw.cookie = &loss;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *st = static_cast<LossHw *>(c);
+			if (seg == 2u && off == st->vidOff) {
+				return (st->vidReads++ == 0u) ? 0x00010201u : 0xffffffffu;
+			}
+			if (seg == 2u && off == st->fifoOff) {
+				return (st->fifoReads++ < 2u) ? ((7u << 2) | 1u) : 0xffffffffu;
+			}
+			if (seg == 2u && off == st->otgOff) return 0x00010001u;
+			if (seg == 2u && off == st->feClkOff) return (3u) | 0x10u | (1u << 11);
+			return 0u;
+		};
+		hw.wrSeg = [](void *, uint32_t, uint32_t, uint32_t) -> bool { return true; };
+		hw.delayUs = [](void *c, uint32_t us) {
+			if (us == 10u) ++static_cast<LossHw *>(c)->pollTenUsDelays;
+		};
+		hw.dmubSubmit = [](void *, const uint32_t[16]) -> bool { return true; };
+
+		rdna4aux::ActiveOutput dpOut {};
+		dpOut.found = true;
+		dpOut.isDp = true;
+		dpOut.otg = otg;
+		dpOut.dig = dig;
+		dpOut.link = dig;
+		const OffResult offRes = dpStreamOff(hw, dpOut, nullptr);
+		expect(!offRes.streamBlanked && loss.pollTenUsDelays == 0u,
+		       "dpStreamOff exits DP_VID_STREAM_CNTL poll immediately on 0xFFFFFFFF without 10us spin");
+
+		rdna4aux::ActiveOutput hdmiOut {};
+		hdmiOut.found = true;
+		hdmiOut.isDp = false;
+		hdmiOut.otg = otg;
+		hdmiOut.dig = dig;
+		hdmiOut.link = dig;
+		hdmiOut.hpd = dig;
+		hdmiOut.digMode = kDigModeHdmiTmds;
+		HdmiSavedState hSaved {};
+		hSaved.valid = true;
+		hSaved.pllIdx = static_cast<uint8_t>(dig);
+		hSaved.digMode = kDigModeHdmiTmds;
+		hSaved.pixelClockKhz = 148500u;
+		loss.pollTenUsDelays = 0u;
+		const HdmiWakeResult hWake = hdmiTmdsWake(hw, hdmiOut, hSaved);
+		expect(!hWake.ok && !hWake.streamUnblanked && loss.pollTenUsDelays == 0u,
+		       "hdmiTmdsWake exits DIG_FIFO_CTRL0 reset poll immediately on 0xFFFFFFFF without 10us spin");
+	}
+
 	std::printf("dcn41_dpms_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

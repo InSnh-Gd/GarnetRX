@@ -64,6 +64,7 @@ struct mock_hw {
     uint32_t       rptr_advance_after;
     uint32_t       rptr_target;
     uint32_t       rptr_polls;
+    uint32_t       dead_read_addr;
 
     uint8_t        vram[MOCK_VRAM_BYTES];
     uint64_t       vram_base;
@@ -90,6 +91,7 @@ static void hw_clear_log(struct mock_hw *hw)
     hw->rptr_advance_after = 0u;
     hw->rptr_target = 0u;
     hw->rptr_polls = 0u;
+    hw->dead_read_addr = 0u;
     hw->corrupt_readback = false;
     hw->corrupt_mc = 0u;
     hw->vram_writes = 0u;
@@ -110,7 +112,9 @@ static uint32_t hw_rreg(void *ctx, uint32_t addr)
     struct mock_hw *hw = (struct mock_hw *)ctx;
     uint32_t val = (addr < MOCK_MMIO_DWORDS) ? hw->regs[addr] : 0xffffffffu;
 
-    if (hw->gpint_clear_after != 0u && addr == 0x36b8u) {
+    if (hw->dead_read_addr != 0u && addr == hw->dead_read_addr) {
+        val = 0xffffffffu;
+    } else if (hw->gpint_clear_after != 0u && addr == 0x36b8u) {
         hw->gpint_polls++;
         if (hw->gpint_polls >= hw->gpint_clear_after) {
             val &= ~DCN41_DMUB_GPINT_STATUS_MASK;
@@ -398,6 +402,13 @@ static void test_gpint_mailbox(struct mock_hw *hw)
     EXPECT_EQ_U64(count_kind(hw, 'W'), 1u);
     EXPECT_EQ_U64(count_kind(hw, 'D'), 5u);
     EXPECT_EQ_U64(count_kind(hw, 'R'), 5u);
+
+    /* MMIO link loss (0xFFFFFFFF) exits on first GPINT poll instead of spinning limit_us */
+    hw_clear_log(hw);
+    hw->dead_read_addr = 0x36b8u;
+    EXPECT_EQ_INT(dcn41_dmub_gpint(&dev, 0x002u, 0x0000u, 50000u), DCN41_E_HW);
+    EXPECT_EQ_U64(count_kind(hw, 'D'), 1u);
+    EXPECT_EQ_U64(count_kind(hw, 'R'), 1u);
 
     /* Out-of-range command code >= 0x1000 refused with zero I/O */
     hw_clear_log(hw);

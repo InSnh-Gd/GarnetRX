@@ -854,7 +854,10 @@ inline bool probe_optc_underflow(const Hw &hw, uint32_t pipe, uint32_t dwellUs, 
 	for (;;) {
 		const uint32_t observed = hw.rdSeg2(hw.cookie, reg);
 		if (outReg) *outReg = observed;
-		if (observed & (kOptcUnderflowMask | kOptcUnderflowClear | kOptcSoftResetBit)) return true;
+		if (observed == UINT32_MAX ||
+		    (observed & (kOptcUnderflowMask | kOptcUnderflowClear | kOptcSoftResetBit)) != 0u) {
+			return true;
+		}
 		if (!dwellUs) return false;
 		const uint32_t stepUs = dwellUs < 1000u ? dwellUs : 1000u;
 		hw.delayUs(hw.cookie, stepUs);

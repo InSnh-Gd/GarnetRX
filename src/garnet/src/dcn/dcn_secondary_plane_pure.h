@@ -256,10 +256,10 @@ inline bool safe_wr(const PlaneHw &hw, uint32_t segIdx, uint32_t off, uint32_t v
 // Adaptive VUPDATE poll: 10 us fast phase for the first 2 ms, then 1000 us sleep
 // phase up to kDetPollBudgetUs (50 ms = ~3 frames at 60 Hz).
 template <typename Pred>
-inline bool poll_vupdate_adaptive(const PlaneHw &hw, Pred &&ready) {
+inline bool poll_vupdate_adaptive(const PlaneHw &hw, Pred &&ready, const bool *abortFlag = nullptr) {
 	for (uint32_t elapsed = 0u; ; ) {
 		if (ready()) return true;
-		if (elapsed >= rdna4det::kDetPollBudgetUs) return false;
+		if ((abortFlag && *abortFlag) || elapsed >= rdna4det::kDetPollBudgetUs) return false;
 		const uint32_t step = (elapsed < kVupdateFastPollUs) ? 10u : 1000u;
 		if (hw.delayUs) hw.delayUs(hw.cookie, step);
 		elapsed += step;
@@ -395,7 +395,8 @@ inline bool wait_hubp_no_outstanding_req(const PlaneHw &hw, uint32_t pipe) {
 	const uint32_t reg = kSeg2Hubp0Cntl + pipe * kSeg2HubpStride;
 	for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
 		const uint32_t v = safe_rd(hw, 2u, reg);
-		if (v != 0xFFFFFFFFu && (v & kHubpNoOutstandingReq) != 0u) return true;
+		if (v == 0xFFFFFFFFu) return false;
+		if ((v & kHubpNoOutstandingReq) != 0u) return true;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
 	return false;
@@ -468,11 +469,12 @@ inline RollbackResult rollback_secondary_plane(const PlaneHw &hw, uint32_t pipe,
 						if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 					}
 					if (safe_wr(hw, 2u, detReg, detRaw & ~rdna4det::kDetSizeMask)) {
+						bool detLost = false;
 						r.detZeroed = poll_vupdate_adaptive(hw, [&]() {
 							const uint32_t cur = safe_rd(hw, 2u, detReg);
-							return cur != 0xFFFFFFFFu &&
-							       ((cur & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 0u;
-						});
+							if (cur == 0xFFFFFFFFu) { detLost = true; return false; }
+							return ((cur & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 0u;
+						}, &detLost);
 					}
 				}
 			}
@@ -494,7 +496,8 @@ inline RollbackResult rollback_secondary_plane(const PlaneHw &hw, uint32_t pipe,
 		}
 		for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
 			const uint32_t st = safe_rd(hw, 3u, kSeg3Mpcc0Status + mb);
-			if (st != 0xFFFFFFFFu && (st & kMpccStatusIdleDisMask) == kMpccStatusIdleDisVal) {
+			if (st == 0xFFFFFFFFu) break;
+			if ((st & kMpccStatusIdleDisMask) == kMpccStatusIdleDisVal) {
 				r.mpccIdle = true;
 				break;
 			}
@@ -508,7 +511,8 @@ inline RollbackResult rollback_secondary_plane(const PlaneHw &hw, uint32_t pipe,
 		}
 		for (uint32_t i = 0u; i < kLockPollIters; ++i) {
 			const uint32_t cur = safe_rd(hw, 2u, kSeg2Hubp0ClkCntl + hb);
-			if (cur != 0xFFFFFFFFu && (cur & kHubpClkStatusMask) == 0u) {
+			if (cur == 0xFFFFFFFFu) break;
+			if ((cur & kHubpClkStatusMask) == 0u) {
 				r.hubpClkOff = true;
 				break;
 			}
@@ -676,7 +680,8 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 		bool blanked = false;
 		for (uint32_t i = 0u; i < kLockPollIters; ++i) {
 			const uint32_t v = safe_rd(hw, 2u, kSeg2Hubp0Cntl + hb);
-			if (v != 0xFFFFFFFFu && (v & kHubpBlankEnMask) != 0u) {
+			if (v == 0xFFFFFFFFu) break;
+			if ((v & kHubpBlankEnMask) != 0u) {
 				blanked = true;
 				break;
 			}
@@ -849,7 +854,8 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	bool locked = false;
 	for (uint32_t i = 0u; i < kLockPollIters; ++i) {
 		const uint32_t lv = safe_rd(hw, 2u, kSeg2Otg0MasterLock + ob);
-		if (lv != 0xFFFFFFFFu && (lv & kOtgLockStatusMask) != 0u) {
+		if (lv == 0xFFFFFFFFu) break;
+		if ((lv & kOtgLockStatusMask) != 0u) {
 			locked = true;
 			break;
 		}
@@ -900,7 +906,7 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 		const bool flipSettled = poll_vupdate_adaptive(hw, [&]() {
 			const uint32_t fc = safe_rd(hw, 2u, kSeg2HubpReq0FlipCtrl + hb);
 			return fc != 0xFFFFFFFFu && (fc & kFlipPendingMask) == 0u;
-		});
+		}, &fault.lost);
 		if (!flipSettled) return fail(Status::FlipPendingTimeout);
 
 		const bool earliestOk = poll_vupdate_adaptive(hw, [&]() {
@@ -910,13 +916,13 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 			const uint64_t curMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | lo;
 			res.observedEarliestMc = curMc;
 			return curMc == cfg.buffers.mcA;
-		});
+		}, &fault.lost);
 		if (!earliestOk) return fail(Status::EarliestMismatch);
 
 		uint32_t pipeDetCur = 0u;
 		const bool detOk = poll_vupdate_adaptive(hw, [&]() {
 			return verify_det_within_budget(hw, p, detPlanned[idx], &pipeDetCur);
-		});
+		}, &fault.lost);
 		if (idx == 0u) res.observedDetCur = pipeDetCur;
 		if (!detOk) return fail(Status::DetBudgetMismatch);
 	}
@@ -931,7 +937,7 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 		const bool dpgClear = poll_vupdate_adaptive(hw, [&]() {
 			const uint32_t st = safe_rd(hw, 2u, kSeg2Dpg0Status + dpgB);
 			return st != 0xFFFFFFFFu && (st & kDpgPendingMask) == 0u;
-		});
+		}, &fault.lost);
 		if (!dpgClear) return fail(Status::DpgPendingTimeout);
 	}
 
@@ -988,17 +994,19 @@ inline bool flip_secondary_plane(const PlaneHw &hw, uint32_t pipe, uint64_t targ
 	    !safe_wr(hw, 2u, kSeg2HubpReq0PriAddrLo + hb, static_cast<uint32_t>(targetMc & 0xFFFFFFFFULL))) {
 		return false;
 	}
+	bool mmioLost = false;
 	return poll_vupdate_adaptive(hw, [&]() {
 		const uint32_t fc = safe_rd(hw, 2u, kSeg2HubpReq0FlipCtrl + hb);
 		const uint32_t lo = safe_rd(hw, 2u, kSeg2HubpReq0EarliestLo + hb);
 		const uint32_t hi = safe_rd(hw, 2u, kSeg2HubpReq0EarliestHi + hb);
-		if (fc == 0xFFFFFFFFu || (fc & kFlipPendingMask) != 0u ||
-		    lo == 0xFFFFFFFFu || hi == 0xFFFFFFFFu) {
+		if (fc == 0xFFFFFFFFu || lo == 0xFFFFFFFFu || hi == 0xFFFFFFFFu) {
+			mmioLost = true;
 			return false;
 		}
+		if ((fc & kFlipPendingMask) != 0u) return false;
 		const uint64_t cur = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | lo;
 		return cur == targetMc;
-	});
+	}, &mmioLost);
 }
 
 inline bool set_secondary_plane_blank(const PlaneHw &hw, uint32_t pipe, bool blank,

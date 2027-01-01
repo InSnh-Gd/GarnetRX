@@ -1808,6 +1808,63 @@ void testHpoPacketsAudioVrrAndDmub() {
 	       "dcn41_dmub_build_transmitter_control_uhbr packs exact UHBR20 DMUB wire fields");
 }
 
+void testHpoMmioLinkLossEarlyExit() {
+	using namespace rdna4uhbr;
+
+	struct LossCtx {
+		uint32_t targetOff { 0u };
+		uint32_t initialVal { 0u };
+		uint32_t failAfterReads { 1u };
+		uint32_t targetReads { 0u };
+		uint32_t delays { 0u };
+	};
+	auto makeLossHw = [](LossCtx *ctx) {
+		HpoHw hw {};
+		hw.cookie = ctx;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *st = static_cast<LossCtx *>(c);
+			if (seg == 2u && off == st->targetOff) {
+				if (st->targetReads++ >= st->failAfterReads) return 0xffffffffu;
+				return st->initialVal;
+			}
+			return 0u;
+		};
+		hw.wrSeg = [](void *, uint32_t, uint32_t, uint32_t) -> bool { return true; };
+		hw.delayUs = [](void *c, uint32_t) { ++static_cast<LossCtx *>(c)->delays; };
+		return hw;
+	};
+
+	for (uint32_t se = 0u; se < 4u; ++se) {
+		const uint32_t off = se * kSeg2HpoStride;
+		{
+			LossCtx ctx { kSeg2DpSym32Enc0VidStream + off, 0x101u, 1u, 0u, 0u };
+			expect(!blankHpoStream(makeLossHw(&ctx), se) && ctx.delays == 0u,
+			       "blankHpoStream exits immediately on 0xFFFFFFFF without spinning 5000x10us");
+		}
+		{
+			LossCtx ctx { kSeg2DpSym32Enc0Control + off, 0u, 1u, 0u, 0u };
+			expect(!enableHpoStream(makeLossHw(&ctx), se, se) && ctx.delays == 0u,
+			       "enableHpoStream exits immediately on 0xFFFFFFFF reset poll");
+		}
+		{
+			LossCtx ctx { kSeg2DpSym32Enc0VidFifo + off, 0u, 1u, 0u, 0u };
+			expect(!unblankHpoStream(makeLossHw(&ctx), se, se) && ctx.delays == 0u,
+			       "unblankHpoStream exits immediately on 0xFFFFFFFF FIFO reset poll");
+		}
+		{
+			LossCtx ctx { kSeg2Vpg5MemPwr + off, 0x300u, 1u, 0u, 0u };
+			expect(!wakeHpoVpgSram(makeLossHw(&ctx), se) && ctx.delays == 0u,
+			       "wakeHpoVpgSram exits immediately on 0xFFFFFFFF SRAM poll");
+		}
+		{
+			uint32_t words[9] {};
+			LossCtx ctx { kSeg2Vpg5Status + off, 1u, 0u, 0u, 0u };
+			expect(!writeHpoVpgSlotWords(makeLossHw(&ctx), se, 0u, words, true) && ctx.delays == 0u,
+			       "writeHpoVpgSlotWords exits immediately on 0xFFFFFFFF lock status poll");
+		}
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -1819,6 +1876,7 @@ int main() {
 	testLiveHpoFallbackAndRollback();
 	testUefiHpoDetectOutputForOtg();
 	testHpoPacketsAudioVrrAndDmub();
+	testHpoMmioLinkLossEarlyExit();
 	printf("dcn41_uhbr_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

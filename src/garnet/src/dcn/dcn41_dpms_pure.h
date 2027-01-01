@@ -367,7 +367,8 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 			if (hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, v)) {
 				for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 					const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
-					if (r != 0xffffffffu && (r & (1u << 16)) == 0u) {
+					if (r == 0xffffffffu) break;
+					if ((r & (1u << 16)) == 0u) {
 						res.streamBlanked = true;
 						break;
 					}
@@ -549,7 +550,8 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	bool fifoAck = false;
 	for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 		const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
-		if (r != 0xffffffffu && (r & (1u << 20)) != 0u) {
+		if (r == 0xffffffffu) return res;
+		if ((r & (1u << 20)) != 0u) {
 			fifoAck = true;
 			break;
 		}
@@ -559,7 +561,8 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	fifoAck = false;
 	for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 		const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
-		if (r != 0xffffffffu && (r & (1u << 20)) == 0u) {
+		if (r == 0xffffffffu) return res;
+		if ((r & (1u << 20)) == 0u) {
 			fifoAck = true;
 			break;
 		}
@@ -573,7 +576,8 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	    hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, vid | 1u)) {
 		for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
-			if (r != 0xffffffffu && (r & 0x10001u) == 0x10001u) {
+			if (r == 0xffffffffu) return res;
+			if ((r & 0x10001u) == 0x10001u) {
 				res.streamUnblanked = true;
 				break;
 			}
@@ -810,7 +814,8 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 		bool resetSeen = false;
 		for (uint32_t i = 0u; i < kHdmiFifoResetPolls; ++i) {
 			const uint32_t fc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
-			if (fc != 0xffffffffu && (fc & (1u << 20)) != 0u) { resetSeen = true; break; }
+			if (fc == 0xffffffffu) break;
+			if ((fc & (1u << 20)) != 0u) { resetSeen = true; break; }
 			hw.delayUs(hw.cookie, 10u);
 		}
 		unblankOk &= resetSeen;
@@ -822,7 +827,8 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 		bool clearSeen = false;
 		for (uint32_t i = 0u; i < kHdmiFifoResetPolls; ++i) {
 			const uint32_t fc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
-			if (fc != 0xffffffffu && (fc & (1u << 20)) == 0u) { clearSeen = true; break; }
+			if (fc == 0xffffffffu) break;
+			if ((fc & (1u << 20)) == 0u) { clearSeen = true; break; }
 			hw.delayUs(hw.cookie, 10u);
 		}
 		unblankOk &= clearSeen;

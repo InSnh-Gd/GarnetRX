@@ -58,6 +58,7 @@ struct mock_hw {
     uint32_t       lock_poll_addr;
     uint32_t       lock_rise_on_read;
     uint32_t       lock_reads_seen;
+    uint32_t       dead_read_addr;
 };
 
 static const uint32_t k_std_segs[DCN41_NUM_SEGS] = {
@@ -75,6 +76,7 @@ static void mock_clear_log(struct mock_hw *hw)
     hw->lock_poll_addr = 0u;
     hw->lock_rise_on_read = 0u;
     hw->lock_reads_seen = 0u;
+    hw->dead_read_addr = 0u;
 }
 
 static void mock_record(struct mock_hw *hw, char kind, uint32_t addr, uint32_t val)
@@ -92,7 +94,9 @@ static uint32_t mock_rreg(void *ctx, uint32_t dword_addr)
     struct mock_hw *hw = (struct mock_hw *)ctx;
     uint32_t val = (dword_addr < MOCK_MMIO_DWORDS) ? hw->regs[dword_addr] : 0xffffffffu;
 
-    if (hw->lock_rise_on_read != 0u && dword_addr == hw->lock_poll_addr) {
+    if (hw->dead_read_addr != 0u && dword_addr == hw->dead_read_addr) {
+        val = 0xffffffffu;
+    } else if (hw->lock_rise_on_read != 0u && dword_addr == hw->lock_poll_addr) {
         hw->lock_reads_seen++;
         if (hw->lock_reads_seen >= hw->lock_rise_on_read) {
             val |= DCN41_OTG_OTG_MASTER_UPDATE_LOCK__UPDATE_LOCK_STATUS_MASK;
@@ -709,6 +713,22 @@ static void test_otg_operations(struct mock_hw *hw)
     /* OTG unlock clears lock bit */
     EXPECT_EQ_INT(dcn41_otg_unlock(&dev, 1u), DCN41_OK);
     EXPECT_EQ_U64(hw->regs[0x34c0u + DCN41_OTG_OTG_MASTER_UPDATE_LOCK(1u)] & 1u, 0u);
+
+    /* MMIO link loss (0xFFFFFFFF) during OTG lock poll fails closed with DCN41_E_HW and zero udelay spins */
+    {
+        uint32_t lock_addr = 0x34c0u + DCN41_OTG_OTG_MASTER_UPDATE_LOCK(3u);
+        uint32_t delays = 0u;
+        mock_clear_log(hw);
+        hw->dead_read_addr = lock_addr;
+        EXPECT_EQ_INT(dcn41_otg_lock(&dev, 3u), DCN41_E_HW);
+        for (uint32_t i = 0u; i < hw->nops; i++) {
+            if (hw->log[i].kind == 'D') {
+                delays++;
+            }
+        }
+        EXPECT_EQ_U64(delays, 0u);
+        hw->dead_read_addr = 0u;
+    }
 
     /* Position and 24-bit frame count */
     hw->regs[0x500au] = (1234u << 16) | 567u;

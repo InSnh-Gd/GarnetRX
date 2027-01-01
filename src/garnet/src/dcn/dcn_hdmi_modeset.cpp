@@ -346,7 +346,8 @@ static uint32_t scdc_wake_and_arbitrate(ScdcI2cBus &bus, uint32_t setupReg, uint
     if (pwrCtrl != 0xFFFFFFFFu && (pwrCtrl & 1u) != 0u) {
         bus.wr2(RDNA4DR_DIO_MEM_PWR_CTRL, pwrCtrl & ~1u);
         for (int tries = 0; tries < 10; ++tries) {
-            if ((bus.rd(2u, RDNA4DR_DIO_MEM_PWR_STATUS) & 1u) == 0u) {
+            const uint32_t pwrSt = bus.rd(2u, RDNA4DR_DIO_MEM_PWR_STATUS);
+            if (pwrSt == 0xFFFFFFFFu || (pwrSt & 1u) == 0u) {
                 break;
             }
             bus.delay_us(1u);
@@ -485,7 +486,7 @@ bool hdmi_i2c_write_slave_bytes(void *opaque, uint32_t lineIdx, uint8_t slaveAdd
     // I2C operations never observe a transient SW_BUSY immediately after SW_DONE_USING.
     for (uint32_t settle = 0u; settle < 50u; ++settle) {
         const uint32_t arbAfter = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
-        if (rdna4dr_arb_entry(arbAfter) == 0u) break;
+        if (arbAfter == 0xFFFFFFFFu || rdna4dr_arb_entry(arbAfter) == 0u) break;
         bus.delay_us(10u);
     }
     const uint32_t finalStatus = (xferRc == RDNA4DR_OK && bus.refused()) ? RDNA4DR_WRITE_REFUSED : xferRc;

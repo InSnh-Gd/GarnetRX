@@ -649,7 +649,8 @@ inline ClearFifoResult clear_dig_fifo_error(const Seg2Hw &hw, uint32_t dig, uint
 	if (!hw.wrSeg2(hw.cookie, reg, base | kDigFifoResetMask)) return res;
 	for (uint32_t i = 0u; i < kDigResetPolls; ++i) {
 		const uint32_t r = hw.rdSeg2(hw.cookie, reg);
-		if (r != 0xffffffffu && (r & kDigFifoResetDoneMask) != 0u) {
+		if (r == 0xffffffffu) return res;
+		if ((r & kDigFifoResetDoneMask) != 0u) {
 			res.resetDoneSeen = true;
 			break;
 		}
@@ -660,7 +661,8 @@ inline ClearFifoResult clear_dig_fifo_error(const Seg2Hw &hw, uint32_t dig, uint
 	if (!hw.wrSeg2(hw.cookie, reg, base & ~kDigFifoResetMask)) return res;
 	for (uint32_t i = 0u; i < kDigResetPolls; ++i) {
 		const uint32_t r = hw.rdSeg2(hw.cookie, reg);
-		if (r != 0xffffffffu && (r & kDigFifoResetDoneMask) == 0u) {
+		if (r == 0xffffffffu) return res;
+		if ((r & kDigFifoResetDoneMask) == 0u) {
 			res.resetClearSeen = true;
 			break;
 		}

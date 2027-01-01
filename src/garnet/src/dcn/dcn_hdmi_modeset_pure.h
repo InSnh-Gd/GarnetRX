@@ -1618,7 +1618,8 @@ inline bool reset_and_enable_dig_fifo(const HdmiHw &hw, uint32_t digBase, uint32
 		bool done = false;
 		for (uint32_t i = 0u; i < kMaxFifoPollIters; ++i) {
 			const uint32_t fc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase);
-			if (fc != 0xFFFFFFFFu && (fc & (1u << 20)) != 0u) {
+			if (fc == 0xFFFFFFFFu) return false;
+			if ((fc & (1u << 20)) != 0u) {
 				done = true;
 				break;
 			}
@@ -2059,7 +2060,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		bool optcOn = false;
 		for (uint32_t i = 0u; i < 200u; ++i) {
 			const uint32_t r = rd2(rdna4modeset::kSeg2OptcInClkCtrl + odmOff);
-			if (r != 0xFFFFFFFFu && (r & 4u) != 0u) {
+			if (r == 0xFFFFFFFFu) return false;
+			if ((r & 4u) != 0u) {
 				optcOn = true;
 				break;
 			}
@@ -2070,7 +2072,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		bool otgOn = false;
 		for (uint32_t i = 0u; i < 200u; ++i) {
 			const uint32_t r = rd2(rdna4modeset::kSeg2Otg0ClkCtrl + otgOff);
-			if (r != 0xFFFFFFFFu && (r & (1u << 8)) != 0u) {
+			if (r == 0xFFFFFFFFu) return false;
+			if ((r & (1u << 8)) != 0u) {
 				otgOn = true;
 				break;
 			}
@@ -2795,7 +2798,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		for (uint32_t i = 0u; i < 200u; ++i) {
 			const uint32_t r = rd2(rdna4modeset::kSeg2OptcInClkCtrl + odmOff);
 			lastOptcClk = r;
-			if (r != 0xFFFFFFFFu && (r & 4u) != 0u) {
+			if (r == 0xFFFFFFFFu) break;
+			if ((r & 4u) != 0u) {
 				optcClkOn = true;
 				break;
 			}
@@ -2821,7 +2825,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		for (uint32_t i = 0u; i < 200u; ++i) {
 			const uint32_t r = rd2(rdna4modeset::kSeg2Otg0ClkCtrl + otgOff);
 			lastOtgClk = r;
-			if (r != 0xFFFFFFFFu && (r & (1u << 8)) != 0u) {
+			if (r == 0xFFFFFFFFu) break;
+			if ((r & (1u << 8)) != 0u) {
 				otgClkOn = true;
 				break;
 			}
@@ -3517,21 +3522,27 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		const uint32_t pollUs = rdna4modeset::frame_verify_poll_us(wantMilliHz);
 		const uint64_t t0 = hw.nowUs(hw.cookie);
 		const uint32_t f0 = rd2(rdna4modeset::kSeg2Otg0StatusFrame + otgOff);
+		bool mmioLost = (f0 == UINT32_MAX);
 		rdna4modeset::FrameVerify fv { f0, 0u, 0ULL, 0u, false };
 		uint64_t t1 = t0;
 		uint32_t f1 = f0;
-		while (f1 != UINT32_MAX && t1 >= t0 && (t1 - t0) < budgetUs) {
+		while (!mmioLost && t1 >= t0 && (t1 - t0) < budgetUs) {
 			hw.delayUs(hw.cookie, pollUs);
 			t1 = hw.nowUs(hw.cookie);
 			f1 = rd2(rdna4modeset::kSeg2Otg0StatusFrame + otgOff);
+			if (f1 == UINT32_MAX) { mmioLost = true; break; }
 			if (rdna4modeset::frame_verify_step(fv, f1, t1)) break;
 		}
-		const uint32_t df = (fv.synced && fv.frames >= rdna4modeset::kFrameVerifyMinFrames && t1 > fv.tEdgeUs)
-		                        ? fv.frames
-		                        : (f1 - f0);
-		const uint64_t dtUs = (fv.synced && fv.frames >= rdna4modeset::kFrameVerifyMinFrames && t1 > fv.tEdgeUs)
-		                          ? (t1 - fv.tEdgeUs)
-		                          : ((t1 > t0) ? (t1 - t0) : 0ULL);
+		uint32_t df = 0u;
+		uint64_t dtUs = 0ULL;
+		if (!mmioLost) {
+			df = (fv.synced && fv.frames >= rdna4modeset::kFrameVerifyMinFrames && t1 > fv.tEdgeUs)
+			         ? fv.frames
+			         : (f1 - f0);
+			dtUs = (fv.synced && fv.frames >= rdna4modeset::kFrameVerifyMinFrames && t1 > fv.tEdgeUs)
+			           ? (t1 - fv.tEdgeUs)
+			           : ((t1 > t0) ? (t1 - t0) : 0ULL);
+		}
 		auto captureRateDiag = [&]() {
 			res.rateDiagOtgCtrl = rd2(rdna4modeset::kSeg2Otg0Control + otgOff);
 			res.rateDiagOtgClk  = rd2(rdna4modeset::kSeg2Otg0ClkCtrl + otgOff);
@@ -3541,7 +3552,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			res.rateDiagDtUs    = static_cast<uint32_t>(dtUs & 0xFFFFFFFFULL);
 			res.diagReg         = res.rateDiagOtgClk;
 		};
-		if (f1 == UINT32_MAX || df == 0u || dtUs == 0ULL) {
+		if (mmioLost || df == 0u || dtUs == 0ULL) {
 			captureRateDiag();
 			res.status = HdmiSwitchStatus::RateMismatch;
 			rollback();
