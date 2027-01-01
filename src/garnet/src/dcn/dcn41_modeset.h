@@ -3100,6 +3100,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 				eo.linkReady = true;
 			} else {
 				const auto setSinkDsc = [&](bool on) -> bool {
+					(void)rdna4uhbr::wakeUhbrSink(hpoHw, out);
 					const uint8_t v = on ? 1u : 0u;
 					return rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &v, 1u);
 				};
@@ -3693,6 +3694,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				if (hpoCurrentlyActive) {
 					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
 				}
+				(void)rdna4uhbr::wakeUhbrSink(hpoHw, out);
 				const uint8_t priorSinkDsc = snap.dscWasOn ? 1u : 0u;
 				restored &= rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &priorSinkDsc, 1u);
 				const auto rbTr = rdna4uhbr::trainUhbrLink(
