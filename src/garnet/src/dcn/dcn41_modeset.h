@@ -913,7 +913,7 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 			if (bpc > topBpc || bpc < minBpc || !pconAllowsTiming(bpc)) continue;
 			const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
 			const bool fits = isUhbr
-			                      ? uhbrLinkFitsBandwidth(rateCode, lanes, rawRgbKbps, 1003ULL, 1000ULL)
+			                      ? uhbrLinkFitsBandwidth(rateCode, lanes, rawRgbKbps, rdna4uhbr::kUhbrSpreadMarginPermille, 1000ULL)
 			                      : linkFitsBandwidth(rateCode, lanes, rawRgbKbps, 1003ULL, 1000ULL, false);
 			if (!fits) continue;
 			ModePlan p = basePlan;
@@ -978,7 +978,7 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 				if (bpc > topBpc || bpc < minBpc || !pconAllowsTiming(bpc)) continue;
 				const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
 				uint8_t rate = 0u, lanes = 0u;
-				if (selectMinUhbrLink(dpcd, rawRgbKbps, 1003ULL, 1000ULL, maxLanes, &rate, &lanes, degradedCap)) {
+				if (selectMinUhbrLink(dpcd, rawRgbKbps, rdna4uhbr::kUhbrSpreadMarginPermille, 1000ULL, maxLanes, &rate, &lanes, degradedCap)) {
 					primary = basePlan;
 					primary.tier = uhbrTierForRate(rate);
 					primary.useUhbr = true;
@@ -1200,7 +1200,7 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 		                                                                  : rdna4aux::kDpLinkRateUhbr10);
 		const uint8_t uhbrLanes = rdna4aux::effectiveMaxLanes(dpcd);
 		const uint64_t uhbrKbps = rdna4aux::payloadKbps128b132b(bestUhbr, uhbrLanes);
-		const uint64_t uhbrRawHz = (uhbrKbps * 1000ULL * 1000ULL) / (24ULL * 1003ULL);
+		const uint64_t uhbrRawHz = (uhbrKbps * 1000ULL * 1000ULL) / (24ULL * rdna4uhbr::kUhbrSpreadMarginPermille);
 		if (uhbrRawHz > linkCapHz) linkCapHz = uhbrRawHz;
 		DscSinkStatic dscStat {};
 		if (dscAllowed && validateDscSinkStatic(dpcd, 8u, 8u * 16u, &dscStat, allowOdmCombine)) {

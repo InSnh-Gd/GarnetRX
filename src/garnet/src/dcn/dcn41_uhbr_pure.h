@@ -246,21 +246,26 @@ inline PayloadPlan computeUhbrPayloadSlots(uint64_t requiredKbps, uint8_t rateCo
 	return p;
 }
 
+// DP 2.1 2.6.4.1: 5300 ppm downspread plus 300 ppm reference clock tolerance.
+constexpr uint64_t kUhbrSpreadMarginPermille = 1006ULL;
+
 // Bandwidth a stream needs on a 128b/132b link: pixels plus end-of-chunk padding per DSC slice and
 // line, or an active line rounded up to whole 128-bit symbols (dc_bandwidth_in_kbps_from_timing).
-// Without it the throttled rate is too low and the pixel-to-symbol FIFO overflows.
+// The link itself runs up to 0.6 % below its nominal rate. Without both the throttled rate is too low and the pixel-to-symbol FIFO overflows.
 inline uint64_t uhbrStreamKbps(const rdna4edidmodes::DetailedTiming &t, uint32_t bpc,
                                bool useDsc, uint32_t dscSlicesH, uint32_t dscBppX16) {
 	const uint64_t bppX16 = useDsc ? dscBppX16 : bpc * 3ULL * 16ULL;
-	const uint64_t kbps = (t.pixelClockHz * bppX16 + 15999ULL) / 16000ULL;
+	uint64_t kbps = (t.pixelClockHz * bppX16 + 15999ULL) / 16000ULL;
 	if (kbps == 0ULL || t.hTotal() == 0u || t.width == 0u) return kbps;
 	if (useDsc) {
 		const uint64_t lineHz = static_cast<uint64_t>(t.hTotal()) * 1000ULL;
-		return kbps + (dscSlicesH * 256ULL * t.pixelClockHz + lineHz - 1ULL) / lineHz;
+		kbps += (dscSlicesH * 256ULL * t.pixelClockHz + lineHz - 1ULL) / lineHz;
+	} else {
+		const uint64_t lineBits = static_cast<uint64_t>(t.width) * bpc * 3ULL;
+		const uint64_t symBits = ((lineBits + 127ULL) / 128ULL) * 128ULL;
+		kbps = (kbps * symBits + lineBits - 1ULL) / lineBits;
 	}
-	const uint64_t lineBits = static_cast<uint64_t>(t.width) * bpc * 3ULL;
-	const uint64_t symBits = ((lineBits + 127ULL) / 128ULL) * 128ULL;
-	return (kbps * symBits + lineBits - 1ULL) / lineBits;
+	return (kbps * kUhbrSpreadMarginPermille + 999ULL) / 1000ULL;
 }
 
 // Blanking symbols the stream's own share of the link carries (set_hpo_dp_hblank_min_symbol_width).

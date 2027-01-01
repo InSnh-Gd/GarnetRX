@@ -1003,13 +1003,21 @@ void test128b132bTrainingAndPayloadMath() {
 		dsc160.vBlank = 40u;
 		dsc160.pixelClockHz = 1408000000ULL;
 		const uint64_t dscKbps = uhbrStreamKbps(dsc160, 10u, true, 4u, 15u * 16u);
-		expect(dscKbps == 21120000ULL + 360448ULL, "DSC stream carries 256 bits per slice and line on top of the pixels");
+		// (21120000 kbps of pixels + 360448 kbps of slice padding) * 1.006
+		expect(dscKbps == 21609331ULL, "DSC stream carries 256 bits per slice and line on top of the pixels");
+		// 4K@120 CTA timing, 30 bpp: 58.97 slots at the nominal link rate, 59.3 on a downspread link.
+		rdna4edidmodes::DetailedTiming raw120 = dsc160;
+		raw120.hBlank = 560u;
+		raw120.vBlank = 90u;
+		raw120.pixelClockHz = 1188000000ULL;
+		expect(computeUhbrPayloadSlots(uhbrStreamKbps(raw120, 10u, false, 0u, 0u), kDpLinkRateUhbr10, 4u).slots == 60u,
+		       "uncompressed 4K@120 on UHBR10 leaves room for spread spectrum");
 		expect(computeUhbrPayloadSlots(dscKbps, kDpLinkRateUhbr10, 4u).slots == 36u, "4K@160 DSC on UHBR10 gets 36 slots");
 		expect(computeHblankMinSymbolWidth(dsc160, dscKbps) == 19u, "4K@160 DSC blanking carries 19 symbols");
 		// 1366 px * 24 bpp = 256.125 symbols, sent as 257.
 		dsc160.width = 1366u;
 		dsc160.pixelClockHz = 100000000ULL;
-		expect(uhbrStreamKbps(dsc160, 8u, false, 0u, 0u) == 2408200ULL, "an uncompressed line is rounded up to whole symbols");
+		expect(uhbrStreamKbps(dsc160, 8u, false, 0u, 0u) == 2422650ULL, "an uncompressed line is rounded up to whole symbols");
 	}
 
 	// Full 128b/132b LT state machine (TPS1 -> 2x TPS2+FFE -> CDS -> exit+ACTIVE) + LTTPR non-transparent
