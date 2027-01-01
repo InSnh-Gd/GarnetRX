@@ -167,6 +167,7 @@ struct MockUhbrDcn {
 	bool failUhbrAll = false;
 	uint8_t failUhbrMinKbpsTier = 0u; // 1=fail UHBR20, 2=fail UHBR13.5+20, 3=fail all UHBR
 	bool injectLtFailed = false;
+	bool injectFrameStall = false;
 	bool fail8bAll = false;
 	uint32_t fail8bMaxPhyEnables = 0u;
 	uint32_t eqLoopsBeforePass = 1u;
@@ -314,6 +315,7 @@ struct MockUhbrDcn {
 
 	void advanceTime(uint32_t us) {
 		nowUs += us;
+		if (injectFrameStall) return;
 		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
 		const uint64_t hTot = (regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal + ob] & 0x7fffu) + 1ULL;
 		const uint64_t vTot = (regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotal + ob] & 0x7fffu) + 1ULL;
@@ -507,7 +509,7 @@ struct MockUhbrDcn {
 				}
 			}
 		}
-		if (seg == 2u && off == rdna4uhbr::kSeg2DpDphySym320Status + rdna4uhbr::kSeg2HpoStride) {
+		if (seg == 2u && off == rdna4uhbr::kSeg2DpDphySym320Status + dig * rdna4uhbr::kSeg2HpoStride) {
 			if (dphyStopReads != 0u && --dphyStopReads == 0u) dphyStatus &= ~1u;
 			return (regs.count(absDw) ? regs[absDw] : 0u) | dphyStatus;
 		}
@@ -522,12 +524,12 @@ struct MockUhbrDcn {
 			++deniedWrites;
 			return false;
 		}
-		if (off == rdna4uhbr::kSeg2DpDphySym320Control + rdna4uhbr::kSeg2HpoStride && seg == 2u) {
+		if (off == rdna4uhbr::kSeg2DpDphySym320Control + dig * rdna4uhbr::kSeg2HpoStride && seg == 2u) {
 			if ((val & 2u) != 0u) { ++dphyResets; dphyStatus = 2u; }
 			else if ((val & 1u) != 0u) { dphyStatus = 1u; }
 			else { dphyStatus &= 1u; dphyStopReads = 3u; }
 		}
-		if (off == rdna4uhbr::kSeg2DpLinkEnc0ClkCntl + rdna4uhbr::kSeg2HpoStride && seg == 2u &&
+		if (off == rdna4uhbr::kSeg2DpLinkEnc0ClkCntl + dig * rdna4uhbr::kSeg2HpoStride && seg == 2u &&
 		    (val & 1u) == 0u && (dphyStatus & 1u) != 0u) ++dphyClockCuts;
 		if (seg == 2u) {
 			const uint32_t ab = rdna4aux::kAuxBase0 + aux * rdna4aux::kAuxStride;
@@ -556,17 +558,20 @@ struct MockUhbrDcn {
 				else if (val & 0x20000u) regs[absDw] = 0u;
 				return true;
 			}
-			// VPG5 (HPO stream encoder 0): only bits 7:0 select the word, which then advances by itself
-			if (off == rdna4uhbr::kSeg2Vpg5AccessCtrl) {
-				hpoVpgIdx = val & 0xffu;
-				regs[absDw] = val;
-				return true;
-			}
-			if (off == rdna4uhbr::kSeg2Vpg5Data) {
-				if (hpoVpgIdx < 15u * 9u) hpoVpg[hpoVpgIdx / 9u][hpoVpgIdx % 9u] = val;
-				++hpoVpgIdx;
-				regs[absDw] = val;
-				return true;
+			// VPG5..8 (HPO stream encoders 0..3): bits 7:0 select the word, which then advances by itself
+			for (uint32_t se = 0u; se < 4u; ++se) {
+				const uint32_t voff = se * rdna4uhbr::kSeg2HpoStride;
+				if (off == rdna4uhbr::kSeg2Vpg5AccessCtrl + voff) {
+					hpoVpgIdx = val & 0xffu;
+					regs[absDw] = val;
+					return true;
+				}
+				if (off == rdna4uhbr::kSeg2Vpg5Data + voff) {
+					if (hpoVpgIdx < 15u * 9u) hpoVpg[hpoVpgIdx / 9u][hpoVpgIdx % 9u] = val;
+					++hpoVpgIdx;
+					regs[absDw] = val;
+					return true;
+				}
 			}
 			if (off == rdna4modeset::kSeg2Vpg0AccessCtrl + dig * rdna4modeset::kSeg2DigStride) {
 				vpgAccessIdx = val & 0xffu;
@@ -682,7 +687,7 @@ struct MockUhbrDcn {
 				if (m->hpoPhyOn) ++m->hpoPhyOnTwice;
 				m->hpoPhyOn = true;
 				m->sinkDscAtTrain = m->dpcd[0x0160u];
-				m->phyD32On = m->deadPhyD32 ? -1 : 1; // makeDpOut() drives PHY 1
+				m->phyD32On = m->deadPhyD32 ? -1 : static_cast<int>(m->dig);
 			}
 			if (action == 2u) {
 				++m->hpoPhyDisableCalls;
@@ -1531,6 +1536,124 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		       mock.dpcd[0x0160u] == 0x00u && mock.deniedWrites == 0u,
 		       "Atomic rollback restores exact pre-modeset HBR2 4K@60Hz OTG/DTO/DPCD state");
 	}
+
+}
+
+__attribute__((noinline)) void testLiveHpoFallbackAndRollback() {
+	using namespace rdna4modeset;
+	using namespace rdna4aux;
+
+	MockUhbrDcn mock;
+	mock.otg = 1u;
+	mock.dig = 2u;
+	mock.aux = 2u;
+	mock.hpd = 2u;
+	mock.initLiveDio4k60();
+	const auto hw = mock.makeHw();
+	const auto dioOut = makeDpOut(1u, 2u, 2u, /*isHpo=*/false, /*se=*/1u, /*le=*/2u);
+	const auto hpoOut = makeDpOut(1u, 2u, 2u, /*isHpo=*/true, /*se=*/1u, /*le=*/2u);
+	const uint32_t seOff = 1u * rdna4uhbr::kSeg2HpoStride;
+	const uint32_t leOff = 2u * rdna4uhbr::kSeg2HpoStride;
+	const auto tUw180 = rdna4edidmodes::makeCvtRb2Timing(5120u, 1440u, 180u, 440000u, 1500000000ULL);
+	const auto t4k120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u, 352000u, 1420000000ULL);
+	const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	auto dpcd135 = makeUhbrDpcd(0x05u, true, 0x03u); // UHBR10 + UHBR13.5
+	dpcd135.dprxFeature = 0x08u;
+	const HdrMeta hdrMeta = defaultBt2020HdrMeta();
+
+	const ApplyResult rUp = applyMode(hw, dioOut, dpcd135, tUw180, 1900000u, 1800000u,
+	                                  true, true, false, 10u, 10u, 1, nullptr, true, nullptr,
+	                                  &hdrMeta, /*hdrStateChanged=*/true);
+	expect(rUp.status == rdna4modeset::kOk && rUp.uhbrActive && rUp.trainedLinkRate == kDpLinkRateUhbr13_5 &&
+	       rUp.dscBppX16 == 0u && rUp.hdr10Applied,
+	       "Bring up live uncompressed UHBR13.5 + HDR10 on OTG1/SE1/LE2");
+	const uint8_t savedSlots135 = mock.dpcd[0x01c2u];
+	const uint32_t savedSat135 = mock.regs[kSeg2 + rdna4uhbr::kSeg2DpDphySym320SatVc0 + leOff];
+	const uint32_t savedRate135 = mock.regs[kSeg2 + rdna4uhbr::kSeg2DpDphySym320VcRate0 + leOff + 1u];
+	const uint32_t savedMsa4 = mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seOff + 4u];
+	const uint32_t savedMsa7 = mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seOff + 7u];
+	const uint32_t savedPixFmt135 = mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0PixFmt + seOff];
+
+	auto live135 = dpcd135;
+	live135.curLinkBwSet = kDpLinkRateUhbr13_5;
+	live135.curCodingSet = rdna4uhbr::kDpCoding128b132b;
+	mock.failUhbrMinKbpsTier = 2u;
+	mock.injectFrameStall = true;
+	auto hwStallRb = hw;
+	hwStallRb.delayUs = [](void *c, uint32_t us) {
+		auto *m = static_cast<MockUhbrDcn *>(c);
+		if (m->injectFrameStall && m->dpcd[0x0100u] == rdna4aux::kDpLinkRateUhbr10 &&
+		    m->dpcd[0x01c2u] != 0u) {
+			m->failUhbrMinKbpsTier = 0u;
+		}
+		m->advanceTime(us);
+	};
+	const ApplyResult rRb135 = applyMode(hwStallRb, hpoOut, live135, t4k160, 1900000u, 1800000u,
+	                                     true, true, false, 10u, 10u, 1);
+	mock.injectFrameStall = false;
+	mock.failUhbrMinKbpsTier = 0u;
+	expect(rRb135.status == kRateMismatch && rRb135.rolledBack,
+	       "Post-DSC failure on live UHBR13.5 -> UHBR10+DSC fallback rolls back cleanly");
+	expect(mock.dpcd[0x0108u] == 0x02u && mock.dpcd[0x0100u] == kDpLinkRateUhbr13_5 &&
+	       mock.dpcd[0x0160u] == 0u && mock.dpcd[0x01c2u] == savedSlots135 &&
+	       mock.regs[kSeg2 + rdna4uhbr::kSeg2DpDphySym320SatVc0 + leOff] == savedSat135 &&
+	       mock.regs[kSeg2 + rdna4uhbr::kSeg2DpDphySym320VcRate0 + leOff + 1u] == savedRate135,
+	       "Live HPO rollback restores UHBR13.5 link, sink DSC=0, and exact MTP time-slot payload");
+	expect((mock.regs[kSeg2 + rdna4uhbr::kSeg2DpStreamEnc0ClkCntl + seOff] & 1u) == 1u &&
+	       (mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0Control + seOff] & 1u) == 1u &&
+	       (mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidStream + seOff] & 0x101u) == 0x101u &&
+	       mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0PixFmt + seOff] == savedPixFmt135 &&
+	       mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seOff + 4u] == savedMsa4 &&
+	       mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seOff + 7u] == savedMsa7 &&
+	       (mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seOff + 0u] & 1u) == 1u &&
+	       (mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seOff + 3u] & 1u) == 1u &&
+	       (mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seOff + 11u] & 1u) == 0u &&
+	       mock.stoppedClockAccesses == 0u && mock.hpoPhyOnTwice == 0u &&
+	       mock.hpoOffUnclean == 0u && mock.deniedWrites == 0u,
+	       "Live HPO rollback re-enables stream encoder, restores MSA/HDR10, clears temporary DSC, 0 stopped-clock hits");
+
+	mock.failUhbrMinKbpsTier = 2u;
+	DegradedLinkCap liveCap {};
+	const ApplyResult rLiveFb = applyMode(hw, hpoOut, live135, t4k160, 1900000u, 1800000u,
+	                                      true, true, false, 10u, 10u, 1, nullptr, true, &liveCap);
+	mock.failUhbrMinKbpsTier = 0u;
+	expect(rLiveFb.status == rdna4modeset::kOk && !rLiveFb.rolledBack && rLiveFb.uhbrActive &&
+	       rLiveFb.trainedLinkRate == kDpLinkRateUhbr10 && rLiveFb.dscBppX16 != 0u &&
+	       mock.dpcd[0x0160u] == 1u && mock.dpcd[0x01c2u] > 0u &&
+	       (mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seOff + 11u] & 1u) == 1u &&
+	       mock.stoppedClockAccesses == 0u && mock.hpoPhyOnTwice == 0u && mock.hpoOffUnclean == 0u,
+	       "Live HPO UHBR13.5 failure falls back cleanly to UHBR10+DSC with 0 stopped-clock accesses");
+
+	uint32_t savedPpsSlots[4][9] {};
+	memcpy(savedPpsSlots, &mock.hpoVpg[11], sizeof(savedPpsSlots));
+	const uint8_t savedSlots10 = mock.dpcd[0x01c2u];
+	const uint32_t savedDscPps1 = mock.regs[kSeg2 + kSeg2Dscc0Pps0 + 1u * kSeg2DscStride + 1u];
+	auto live10Dsc = dpcd135;
+	live10Dsc.curLinkBwSet = kDpLinkRateUhbr10;
+	live10Dsc.curCodingSet = rdna4uhbr::kDpCoding128b132b;
+	live10Dsc.curDscEnable = 1u;
+	memset(&mock.hpoVpg[11], 0, sizeof(savedPpsSlots));
+	mock.injectFrameStall = true;
+	const ApplyResult rRbDsc = applyMode(hw, hpoOut, live10Dsc, t4k120, 1900000u, 1800000u,
+	                                     true, true, false, 10u, 10u, 1);
+	mock.injectFrameStall = false;
+	expect(rRbDsc.status == kRateMismatch && rRbDsc.rolledBack,
+	       "Failed switch off live UHBR10+DSC rolls back compressed UHBR10 stream");
+	expect(mock.dpcd[0x0160u] == 1u && mock.dpcd[0x0100u] == kDpLinkRateUhbr10 &&
+	       mock.dpcd[0x01c2u] == savedSlots10 &&
+	       mock.regs[kSeg2 + kSeg2Dscc0Pps0 + 1u * kSeg2DscStride + 1u] == savedDscPps1 &&
+	       (mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0PixFmt + seOff] & 1u) == 1u &&
+	       (mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seOff + 11u] & 1u) == 1u &&
+	       memcmp(savedPpsSlots, &mock.hpoVpg[11], sizeof(savedPpsSlots)) == 0 &&
+	       mock.stoppedClockAccesses == 0u && mock.deniedWrites == 0u,
+	       "Live HPO DSC rollback restores DSCC registers, bit-exact VPG PPS slots 11..14, GSP11, and payload");
+
+	mock.disconnectHpdOnTraining = true;
+	const ApplyResult rDisc = applyMode(hw, hpoOut, live10Dsc, t4k120, 1900000u, 1800000u,
+	                                    true, true, false, 10u, 10u, 1);
+	expect(rDisc.status == kLinkTrainFailed && !rDisc.rolledBack &&
+	       mock.stoppedClockAccesses == 0u && mock.deniedWrites == 0u,
+	       "HPD disconnect during live-HPO modeset fails closed with 0 stopped-clock accesses");
 }
 
 // 5. UEFI-booted HPO DP detection in detectOutputForOtg()
@@ -1693,6 +1816,7 @@ int main() {
 	test128b132bTrainingAndPayloadMath();
 	testHpoClockOrder();
 	testModesetUhbrFallbackLadderAndRollback();
+	testLiveHpoFallbackAndRollback();
 	testUefiHpoDetectOutputForOtg();
 	testHpoPacketsAudioVrrAndDmub();
 	printf("dcn41_uhbr_test: %d checks, %d failed\n", gChecks, gFail);
