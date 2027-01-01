@@ -103,6 +103,12 @@ bool uhbr_boot_arg_allowed() {
     return rdna4uhbr::boot_arg_enabled(present, arg);
 }
 
+bool dp_dsc_boot_arg_allowed() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-dp-dsc", &arg, sizeof(arg));
+    return rdna4uhbr::dp_dsc_boot_arg_enabled(present, arg);
+}
+
 uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
                                     const rdna4aux::DpcdCaps &dpcd,
                                     const rdna4hdmiauto::HdmiSinkCaps &hdmiCaps,
@@ -110,10 +116,11 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
     const bool canDpSwitch = activeOut.found && activeOut.isDp && activeOut.auxValid && dpcd.valid;
     const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
     const bool allowUhbr = uhbr_boot_arg_allowed();
+    const bool allowDpDsc = dp_dsc_boot_arg_allowed();
     uint64_t maxPclk = 600000000ULL;
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
-            dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm, allowUhbr);
+            dpcd, maxDispClkKhz, maxDppClkKhz, true, allowDpDsc, allowOdm, allowUhbr);
     } else if (activeOut.found && !activeOut.isDp) {
         const bool allowHdmiFrl = rdna4dcn::hdmiFrlAllowedFor(activeOut.dig);
         const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();

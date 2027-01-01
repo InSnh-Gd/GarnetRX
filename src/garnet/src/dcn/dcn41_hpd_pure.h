@@ -198,9 +198,18 @@ constexpr uint32_t dig_fifo_clean_base(uint32_t cur, uint32_t pixPerCycleCode) {
 	       ((pixPerCycleCode & 3u) << kDigFifoPixPerCycShift);
 }
 
-// DPCD 0x0202..0x0204 link status check (CR + Channel EQ + Symbol Lock + Interlane Align).
-inline bool dpcd_link_ok(const uint8_t laneStatus[3], uint8_t lanes) {
+// DPCD 0x0202..0x0204 link status check (8b/10b CR+EQ+SYM+ALIGN or 128b/132b EQ+CDS+!LT_FAILED).
+inline bool dpcd_link_ok(const uint8_t laneStatus[3], uint8_t lanes, bool isUhbr = false) {
 	if (!laneStatus || lanes == 0u || lanes > 4u) return false;
+	if (isUhbr) {
+		if ((laneStatus[2] & 0x10u) != 0u) return false;
+		if ((laneStatus[2] & 0x0cu) != 0x0cu) return false;
+		for (uint8_t l = 0u; l < lanes; ++l) {
+			const uint8_t nib = (laneStatus[l / 2u] >> ((l & 1u) * 4u)) & 0x0fu;
+			if ((nib & 0x06u) != 0x06u) return false;
+		}
+		return true;
+	}
 	if ((laneStatus[2] & 0x01u) == 0u) return false; // INTERLANE_ALIGN_DONE
 	for (uint8_t l = 0u; l < lanes; ++l) {
 		const uint8_t nib = (laneStatus[l / 2u] >> ((l & 1u) * 4u)) & 0x0fu;

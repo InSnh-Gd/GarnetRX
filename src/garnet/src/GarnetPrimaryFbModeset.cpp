@@ -49,6 +49,12 @@ bool uhbr_boot_arg_allowed() {
     return rdna4uhbr::boot_arg_enabled(present, arg);
 }
 
+bool dp_dsc_boot_arg_allowed() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-dp-dsc", &arg, sizeof(arg));
+    return rdna4uhbr::dp_dsc_boot_arg_enabled(present, arg);
+}
+
 rdna4dml::Link dp_rate_to_dml_link(uint8_t rateCode) {
     switch (rateCode) {
     case 0x06u: return rdna4dml::Link::DpRbr;
@@ -84,7 +90,9 @@ bool odm_apply_modeset_hook(void *cookie,
 bool hw_reg_needs_rmw_lease(uint32_t segIdx, uint32_t off) {
     return segIdx == 1u ||
            (segIdx == 2u && (off == rdna4hdmiauto::kSeg2DccgGateDisable3 ||
-                             off == rdna4modeset::kSeg2DcIpReqCntl));
+                             off == rdna4modeset::kSeg2DcIpReqCntl)) ||
+           (segIdx == 3u && (off == rdna4uhbr::kSeg3HpoTopClkCntl ||
+                             off == rdna4uhbr::kSeg3HpoTopHwCntl));
 }
 
 uint32_t hw_rd_seg(void *cookie, uint32_t segIdx, uint32_t off) {
@@ -1340,6 +1348,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const uint32_t targetPitchPixels = targetPx.bytesPerRow / 4u;
     const bool allowOdm = rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
     const bool allowUhbr = uhbr_boot_arg_allowed();
+    const bool allowDpDsc = dp_dsc_boot_arg_allowed();
     rdna4modeset::DegradedLinkCap *degradedCap =
         (lockedAux < 4u) ? &sDegradedLinkCaps[lockedAux] : nullptr;
     rdna4modeset::ModePlan prePlan {};
@@ -1359,7 +1368,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const uint8_t sinkMaxBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
         prePlan = rdna4modeset::planMode(
             timing, fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
-            /*allowRetrain=*/true, /*allowDsc=*/true, sinkMaxBpc, effectiveLinkBpcCap,
+            /*allowRetrain=*/true, /*allowDsc=*/allowDpDsc, sinkMaxBpc, effectiveLinkBpcCap,
             allowOdm, allowUhbr, degradedCap);
         if (prePlan.tier == rdna4modeset::LinkTier::Unsupported) {
             RDNA4LOG("primary-fb: DP modeset refused before teardown: unsupported %ux%u@%u.%03uHz pclk=%lluHz",
@@ -1644,7 +1653,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const int32_t planeDepth = static_cast<int32_t>(depth);
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
             hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
-            /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
+            /*allowRetrain=*/true, /*allowDsc=*/allowDpDsc, forceRetrain,
             fSinkMaxBpc, effectiveLinkBpcCap, planeDepth, needResizePath ? &geom : nullptr,
             allowUhbr, degradedCap, dpWantHdr ? &fHdrMeta : nullptr, dpHdrStateChanged);
 

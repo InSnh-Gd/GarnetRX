@@ -893,7 +893,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                                 const uint8_t lanes = (fTrainedLanes >= 1u && fTrainedLanes <= 4u)
                                                           ? fTrainedLanes
                                                           : 4u;
-                                linkHealthy = rdna4hpd::dpcd_link_ok(&st[1], lanes);
+                                linkHealthy = rdna4hpd::dpcd_link_ok(&st[1], lanes, fActiveOutput.isHpo);
                             } else {
                                 linkHealthy = false;
                             }

@@ -18,6 +18,11 @@ inline bool boot_arg_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
 }
 
+// Boot-arg `garnet-dp-dsc` (default ON unless explicitly set to 0 for triage).
+constexpr bool dp_dsc_boot_arg_enabled(bool present, uint32_t value) {
+	return !present || value != 0u;
+}
+
 // ---- Verified DCN 4.01 (DMU segments 1, 2, 3) register offsets & fields ----
 // DMU Segment 1 (DCCG HPO clocks)
 constexpr uint32_t kSeg1DpstreamclkCntl       = 0x004au; // [i*4 +: 3]=SRC_SEL, [i*4+3]=EN
