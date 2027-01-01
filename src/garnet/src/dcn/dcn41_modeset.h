@@ -1833,7 +1833,7 @@ __attribute__((noinline)) inline bool trainDpLink(const Hw &hw, const rdna4aux::
 				(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0DphyCntl + be, dphyNow);
 				for (uint32_t i = 0u; i < 20u; ++i) {
 					const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0DphyCntl + be);
-					if (r != 0xffffffffu && (r & (1u << 6)) != 0u) break;
+					if (r == 0xffffffffu || (r & (1u << 6)) != 0u) break;
 					hw.delayUs(hw.cookie, 100u);
 				}
 			}
@@ -1938,7 +1938,7 @@ inline void setDscPowerGate(const Hw &hw, uint32_t dscInst, bool powerOn) {
 		const uint32_t wantState = powerOn ? 0u : 2u;
 		for (uint32_t i = 0u; i < 1000u; ++i) {
 			const uint32_t st = hw.rdSeg(hw.cookie, 2u, pgStatReg);
-			if (st != 0xffffffffu && ((st >> 30) & 3u) == wantState) break;
+			if (st == 0xffffffffu || ((st >> 30) & 3u) == wantState) break;
 			hw.delayUs(hw.cookie, 1u);
 		}
 	}
@@ -3602,19 +3602,20 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		bool idle = false;
 		for (uint32_t i = 0u; i < 5000u; ++i) {
 			v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-			if (v != 0xffffffffu && (v & (1u << 16)) == 0u) { idle = true; break; }
+			if (v == 0xffffffffu) return false;
+			if ((v & (1u << 16)) == 0u) { idle = true; break; }
 			hw.delayUs(hw.cookie, 10u);
 		}
 		if (!idle) {
 			// Fallback to immediate disable (DIS_DEFER=0) if frame-end defer timed out
 			// on a mismatched/wedged OTG pixel clock.
-			if (v == 0xffffffffu ||
-			    !hw.wrSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db, v & ~(1u | (3u << 8)))) {
+			if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db, v & ~(1u | (3u << 8)))) {
 				return false;
 			}
 			for (uint32_t i = 0u; i < 2000u; ++i) {
 				v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-				if (v != 0xffffffffu && (v & (1u << 16)) == 0u) { idle = true; break; }
+				if (v == 0xffffffffu) return false;
+				if ((v & (1u << 16)) == 0u) { idle = true; break; }
 				hw.delayUs(hw.cookie, 10u);
 			}
 		}
@@ -3651,7 +3652,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		uint32_t i = 0u;
 		for (; i < 500u; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-			if (r != 0xffffffffu && (r & (1u << 16)) == 0u) break;
+			if (r == 0xffffffffu) return false;
+			if ((r & (1u << 16)) == 0u) break;
 			hw.delayUs(hw.cookie, 100u);
 		}
 		if (i == 500u) return false;
@@ -3678,13 +3680,15 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df | 2u)) return false;
 		for (i = 0u; i < 2000u; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-			if (r != 0xffffffffu && (r & (1u << 20)) != 0u) break;
+			if (r == 0xffffffffu) return false;
+			if ((r & (1u << 20)) != 0u) break;
 			hw.delayUs(hw.cookie, 10u);
 		}
 		if (i == 2000u || !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df & ~2u)) return false;
 		for (i = 0u; i < 2000u; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-			if (r != 0xffffffffu && (r & (1u << 20)) == 0u) break;
+			if (r == 0xffffffffu) return false;
+			if ((r & (1u << 20)) == 0u) break;
 			hw.delayUs(hw.cookie, 10u);
 		}
 		if (i == 2000u || !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, (df & ~2u) | 1u)) return false;
@@ -3695,7 +3699,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db, v | 1u)) return false;
 		for (uint32_t i = 0u; i < 1000u; ++i) {
 			v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-			if (v != 0xffffffffu && (v & 0x10001u) == 0x10001u) return true;
+			if (v == 0xffffffffu) return false;
+			if ((v & 0x10001u) == 0x10001u) return true;
 			hw.delayUs(hw.cookie, 100u);
 		}
 		return false;
@@ -4434,13 +4439,15 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const uint32_t pollUs = frame_verify_poll_us(wantMilliHz);
 	const uint64_t t0 = hw.nowUs(hw.cookie);
 	const uint32_t f0 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+	bool mmioLost = (f0 == 0xffffffffu);
 	FrameVerify fv { f0, 0u, 0ULL, 0u, false };
 	uint64_t t1 = t0;
 	uint32_t f1 = f0;
-	while (t1 >= t0 && (t1 - t0) < budgetUs) {
+	while (!mmioLost && t1 >= t0 && (t1 - t0) < budgetUs) {
 		hw.delayUs(hw.cookie, pollUs);
 		t1 = hw.nowUs(hw.cookie);
 		f1 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+		if (f1 == 0xffffffffu) { mmioLost = true; break; }
 		if (frame_verify_step(fv, f1, t1)) break;
 	}
 	uint32_t df = 0u;
@@ -4452,7 +4459,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		df = f1 - f0;
 		dtUs = (t1 > t0) ? (t1 - t0) : 0ULL;
 	}
-	if (df == 0u || dtUs == 0ULL) {
+	if (mmioLost || df == 0u || dtUs == 0ULL) {
 		res.status = kRateMismatch;
 		rollback();
 		return res;
