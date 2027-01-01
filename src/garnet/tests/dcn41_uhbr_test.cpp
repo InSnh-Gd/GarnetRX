@@ -118,6 +118,8 @@ struct MockUhbrDcn {
 	uint32_t phyDisableCalls = 0u;
 	uint32_t phyDriveCalls = 0u;
 	uint32_t hpoPhyEnableCalls = 0u;
+	uint32_t hpoPhyOnTwice = 0u; // enabled while it was already on
+	bool hpoPhyOn = false;
 	uint32_t hpoPhyDisableCalls = 0u;
 	uint32_t hpoPhyFfeCalls = 0u;
 	uint8_t lastFfePreset = 0u;
@@ -652,10 +654,13 @@ struct MockUhbrDcn {
 			m->lastHpoInstance = hpoInst;
 			if (action == 1u) {
 				++m->hpoPhyEnableCalls;
+				if (m->hpoPhyOn) ++m->hpoPhyOnTwice;
+				m->hpoPhyOn = true;
 				m->phyD32On = m->deadPhyD32 ? -1 : 1; // makeDpOut() drives PHY 1
 			}
 			if (action == 2u) {
 				++m->hpoPhyDisableCalls;
+				m->hpoPhyOn = false;
 				m->phyD32On = -1;
 			}
 			if (action == 3u) {
@@ -1275,6 +1280,51 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		expect(mock.deniedWrites == 0u, "HPO->DIO transition zero denied writes");
 		expect(mock.stoppedClockAccesses == 0u, "DIO->HPO->DIO never touches an HPO encoder on a stopped clock");
 		expect((mock.regs[kSeg1 + rdna4uhbr::kSeg1DtbclkPCntl] & 7u) == 4u, "HPO->DIO keeps the pixel clock source");
+	}
+
+	// 4a2. Mode changes on a live UHBR10 link: DSC goes off and on again with the mode, and a forced
+	//      retrain takes the running link down first.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		const auto hw = mock.makeHw();
+		auto cable10 = dpcd;
+		cable10.cableAttributes = 0x01u;
+		const auto gsp11 = [&]() { return mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + 11u] & 1u; };
+		const auto pixFmtDsc = [&]() { return mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0PixFmt] & 1u; };
+		const ApplyResult r160 = applyMode(hw, out, cable10, t4k160, 1900000u, 1800000u, true, true, false, 10u, 10u);
+		expect(r160.status == rdna4modeset::kOk && r160.uhbrActive && r160.trainedLinkRate == kDpLinkRateUhbr10 &&
+		       r160.dscBppX16 != 0u && mock.dpcd[0x0160u] == 1u && gsp11() == 1u && pixFmtDsc() == 1u,
+		       "4K@160 on a UHBR10 cable uses DSC");
+
+		auto hpoOut = out;
+		hpoOut.isHpo = true;
+		hpoOut.outMux = rdna4uhbr::kOtgOutMuxHpoDp;
+		hpoOut.hpoStreamEnc = 0u;
+		hpoOut.hpoLinkEnc = 1u;
+		auto live10 = cable10;
+		live10.curLinkBwSet = kDpLinkRateUhbr10;
+		live10.curCodingSet = rdna4uhbr::kDpCoding128b132b;
+		live10.curDscEnable = 1u;
+		const auto t4k120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u, 352000u, 1420000000ULL);
+		const uint32_t trainedOnce = mock.hpoPhyEnableCalls;
+		const ApplyResult r120 = applyMode(hw, hpoOut, live10, t4k120, 1900000u, 1800000u, true, true, false, 10u, 10u);
+		expect(r120.status == rdna4modeset::kOk && r120.uhbrActive && r120.dscBppX16 == 0u && pixFmtDsc() == 0u,
+		       "4K@120 fits UHBR10 without DSC");
+		expect(mock.dpcd[0x0160u] == 0u && gsp11() == 0u, "leaving DSC on a live UHBR link turns it off in the sink");
+		expect(mock.hpoPhyEnableCalls == trainedOnce, "a mode change at the same rate keeps the trained link");
+
+		live10.curDscEnable = 0u;
+		const ApplyResult rBack = applyMode(hw, hpoOut, live10, t4k160, 1900000u, 1800000u, true, true, false, 10u, 10u);
+		expect(rBack.status == rdna4modeset::kOk && rBack.dscBppX16 != 0u && mock.dpcd[0x0160u] == 1u &&
+		       gsp11() == 1u && pixFmtDsc() == 1u, "going back to 4K@160 turns DSC on again");
+
+		mock.hpoPhyOnTwice = 0u;
+		live10.curDscEnable = 1u;
+		const ApplyResult rForce = applyMode(hw, hpoOut, live10, t4k160, 1900000u, 1800000u, true, true, true, 10u, 10u);
+		expect(rForce.status == rdna4modeset::kOk && rForce.uhbrActive && mock.hpoPhyEnableCalls == trainedOnce + 1u &&
+		       mock.hpoPhyOnTwice == 0u && mock.stoppedClockAccesses == 0u,
+		       "retraining a live UHBR link switches its transmitter off first");
 	}
 
 	// 4b. Dynamic fallback cascade: UHBR13.5 + UHBR10 fail LT -> resets 0x0108=0x01, tears down HPO, succeeds on HBR3+DSC!

@@ -2955,7 +2955,12 @@ __attribute__((noinline)) inline bool captureSnapshot(const Hw &hw, const rdna4a
 	s->cnvcFmtCntl      = s->planeSnaps[0].cnvcFmtCntl;
 	s->cnvcAlpha2BitLut = s->planeSnaps[0].cnvcAlpha2BitLut;
 	const uint32_t dphy = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0DphyCntl + be);
-	s->dscWasOn = (s->pixelFmt != 0xffffffffu) && ((s->pixelFmt & 1u) != 0u);
+	// Each path has its own pixel format register; DP0's says nothing about a live UHBR stream.
+	const uint32_t streamFmt = (s->wasHpo && s->hpoStreamEnc < 4u)
+	                               ? hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmt +
+	                                                             s->hpoStreamEnc * rdna4uhbr::kSeg2HpoStride)
+	                               : s->pixelFmt;
+	s->dscWasOn = (streamFmt != 0xffffffffu) && ((streamFmt & 1u) != 0u);
 	s->fecWasOn = (dphy != 0xffffffffu) && ((dphy & (1u << 4)) != 0u);
 	s->valid = (s->dtoModulo != 0u && s->dtoModulo != 0xffffffffu && s->hTotal != 0xffffffffu);
 	return s->valid;
@@ -3083,8 +3088,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(target, streamKbps);
 
 			const bool reuseLiveUhbr = (rungIdx == 0u) && !forceRetrain && snap.wasHpo &&
-			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&
-			                           snap.dscWasOn == cand.useDsc;
+			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes;
 			if (reuseLiveUhbr) {
 				if (rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, ladderDeadlineUs)) {
 					eo.linkReady = true;
@@ -3092,7 +3096,11 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 			} else {
 				eo.linkTrainingAttempted = true;
 				eo.hpoTouched = true;
-				if (!dioPhyDisabled && !eo.hpoCurrentlyActive && hw.phyControl) {
+				if (eo.hpoCurrentlyActive) {
+					// Training restarts the transmitter and its clocks: stop the running link first.
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/false);
+					eo.hpoCurrentlyActive = false;
+				} else if (!dioPhyDisabled && hw.phyControl) {
 					(void)hw.phyControl(hw.cookie, 2u, snap.linkRate, snap.lanes, 0u, 0u);
 					dioPhyDisabled = true;
 				}
@@ -3672,6 +3680,9 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			if (!rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd) || hw.nowUs(hw.cookie) >= totalDeadlineUs) {
 				restored = false;
 			} else if (snap.wasHpo) {
+				if (hpoCurrentlyActive) {
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/false);
+				}
 				const auto rbTr = rdna4uhbr::trainUhbrLink(
 				    hpoHw, out, dpcd, snap.linkRate, snap.lanes, activeSe, activeLe, totalDeadlineUs);
 				restored &= (rbTr.status == rdna4uhbr::kTrainOk);
