@@ -1659,9 +1659,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
 
         if (ar.uhbrTrain.phyStep != 0u) {
-            RDNA4LOG("primary-fb: DP 128b/132b training otg=%u status=%u step=%u eqLoops=%u ffe=%u -> uhbr=%u",
+            RDNA4LOG("primary-fb: DP 128b/132b training otg=%u status=%u step=%u eqLoops=%u ffe=%u sink=%02x %02x %02x %02x -> uhbr=%u",
                      otg, static_cast<unsigned>(ar.uhbrTrain.status), static_cast<unsigned>(ar.uhbrTrain.phyStep),
                      ar.uhbrTrain.eqLoops, static_cast<unsigned>(ar.uhbrTrain.finalFfePreset),
+                     ar.uhbrTrain.sinkStatus[0], ar.uhbrTrain.sinkStatus[1],
+                     ar.uhbrTrain.sinkStatus[2], ar.uhbrTrain.sinkStatus[3],
                      ar.uhbrActive ? 1u : 0u);
         }
         if (ar.status == rdna4modeset::kOk) {
