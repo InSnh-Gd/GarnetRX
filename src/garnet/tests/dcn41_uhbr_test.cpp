@@ -378,7 +378,7 @@ struct MockUhbrDcn {
 							dpcd[0x0203u] = 0x00u;
 							dpcd[0x0204u] = 0x00u;
 						}
-					} else if (pat == 0x07u) { // 128b/132b CDS
+					} else if (pat == 0x03u) { // 128b/132b TPS2_CDS (7 is 8b/10b TPS4)
 						cdsPollsSeen = 0u;
 						dpcd[0x0202u] = 0x22u;
 						dpcd[0x0203u] = 0x22u;
@@ -412,8 +412,8 @@ struct MockUhbrDcn {
 			auxRx[0] = 0x00u;
 			auxRxLen = 1u;
 		} else if (cmd == 0x9u) { // Native DPCD read
-			// Simulate CDS convergence on 0x0202..0x0204 read during pattern 7
-			if (addr == 0x0202u && dpcd[0x0108u] == 0x02u && (dpcd[0x0102u] & 0x0fu) == 0x07u) {
+			// Simulate CDS convergence on 0x0202..0x0204 read during TPS2_CDS (3)
+			if (addr == 0x0202u && dpcd[0x0108u] == 0x02u && (dpcd[0x0102u] & 0x0fu) == 0x03u) {
 				++cdsPollsSeen;
 				if (!uhbrRateShouldFail(dpcd[0x0100u]) && cdsPollsSeen >= cdsPollsBeforePass) {
 					dpcd[0x0202u] = 0x66u; // CHANNEL_EQ_DONE | SYMBOL_LOCKED
@@ -1001,8 +1001,8 @@ void test128b132bTrainingAndPayloadMath() {
 		expect(mock.wroteDpcd(0x0108u, 0x02u), "DPCD 0x0108=0x02 (128b/132b coding) written");
 		expect(mock.wroteDpcd(0x0100u, kDpLinkRateUhbr20), "DPCD 0x0100=0x02 (UHBR20) written");
 		expect(mock.wroteDpcd(0x0102u, 0x01u) && mock.wroteDpcd(0x0102u, 0x02u) &&
-		       mock.wroteDpcd(0x0102u, 0x07u) && mock.wroteDpcd(0x0102u, 0x00u),
-		       "DPCD 0x0102 transitioned cleanly through TPS1(1) -> TPS2(2) -> CDS(7) -> OFF(0)");
+		       mock.wroteDpcd(0x0102u, 0x03u) && !mock.wroteDpcd(0x0102u, 0x07u) && mock.wroteDpcd(0x0102u, 0x00u),
+		       "DPCD 0x0102 transitioned cleanly through TPS1(1) -> TPS2(2) -> CDS(3) -> OFF(0)");
 		expect(mock.hpoPhyFfeCalls >= 2u && mock.lastFfePreset == 3u,
 		       "TX FFE preset loop updated DMUB action=3 to sink-requested preset 3");
 		expect((mock.regs[kSeg2 + kSeg2DpDphySym320Control + 1u * kSeg2HpoStride] & 0x33u) ==

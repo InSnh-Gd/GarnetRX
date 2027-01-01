@@ -108,7 +108,7 @@ constexpr uint8_t  kDpCoding128b132b          = 0x02u;
 constexpr uint8_t  kDpTp128b132bDisable       = 0x00u;
 constexpr uint8_t  kDpTp128b132bTps1          = 0x01u;
 constexpr uint8_t  kDpTp128b132bTps2          = 0x02u;
-constexpr uint8_t  kDpTp128b132bTps2Cds       = 0x07u;
+constexpr uint8_t  kDpTp128b132bTps2Cds       = 0x03u; // not 7, that is 8b/10b TPS4
 constexpr uint8_t  kLttprModeNonTransparent   = 0xAAu;
 constexpr uint8_t  kLttprModeTransparent      = 0x55u;
 
@@ -154,6 +154,7 @@ enum TrainStatus : uint32_t {
 };
 
 struct TrainResult {
+	uint8_t sinkStatus[6] {}; // last DPCD 0x0202..0x0207
 	TrainStatus status { kTrainInvalid };
 	uint8_t finalFfePreset { 0u };
 	uint32_t eqLoops { 0u };
@@ -462,7 +463,7 @@ __attribute__((noinline)) inline TrainResult trainUhbrLink(const HpoHw &hw, cons
 	(void)auxRd(kDpcdUhbrAuxRdInt, &rdIntRaw, 1u);
 	uint32_t auxRdUs = rdna4aux::dpcdAuxRdIntervalUs128b132b(rdIntRaw);
 
-	uint8_t laneSt[6] {};
+	uint8_t (&laneSt)[6] = res.sinkStatus;
 	if (!auxRd(kDpcdLane01Status, laneSt, 6u)) {
 		return abortCleanup(kTrainAuxDead);
 	}
@@ -537,7 +538,7 @@ __attribute__((noinline)) inline TrainResult trainUhbrLink(const HpoHw &hw, cons
 	}
 	res.eqDone = true;
 
-	// Phase 3: 128b/132b CDS (0x0102 = 0x07), poll SYMBOL_LOCKED + CDS_INTERLANE_ALIGN_DONE.
+	// Phase 3: 128b/132b CDS (0x0102 = 0x03), poll SYMBOL_LOCKED + CDS_INTERLANE_ALIGN_DONE.
 	const uint8_t tpCds = kDpTp128b132bTps2Cds;
 	if (!auxWr(kDpcdTrainingPatternSet, &tpCds, 1u)) {
 		return abortCleanup(kTrainAuxDead);
