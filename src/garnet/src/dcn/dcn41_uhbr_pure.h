@@ -882,13 +882,15 @@ inline bool writeHpoVpgSlotWords(const HpoHw &hw, uint32_t se, uint32_t slot,
                                  const uint32_t words[9], bool immediate) {
 	if (se >= 4u || slot >= 15u || !words) return false;
 	const uint32_t off = se * kSeg2HpoStride;
-	const uint32_t statusMask = 1u << (slot + 16u);
+	// GENERIC_STATUS: LOCK_STATUS[0], CONFLICT_CLR[4]
 	for (uint32_t p = 0u; p < 100u; ++p) {
 		const uint32_t st = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg5Status + off);
-		if (st != 0xffffffffu && (st & statusMask) == 0u) break;
+		if (st != 0xffffffffu && (st & 1u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg5AccessCtrl + off, (slot & 0x0fu) << 8)) return false;
+	if (!detail::updSeg(hw, 2u, kSeg2Vpg5Status + off, 0x10u, 0x10u)) return false;
+	// GENERIC_DATA_INDEX[7:0] counts words: 9 per slot, same as VPG0..3.
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg5AccessCtrl + off, slot * 9u)) return false;
 	for (uint32_t w = 0u; w < 9u; ++w) {
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg5Data + off, words[w])) return false;
 	}

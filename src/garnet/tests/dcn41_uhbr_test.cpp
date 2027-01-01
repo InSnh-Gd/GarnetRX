@@ -184,6 +184,8 @@ struct MockUhbrDcn {
 	uint32_t azIndex = 0u;
 	uint32_t vpgSlots[15][9] {};
 	uint32_t vpgAccessIdx = 0u;
+	uint32_t hpoVpg[15][9] {};
+	uint32_t hpoVpgIdx = 0u;
 
 	void initLiveDio4k60() {
 		regs.clear();
@@ -525,6 +527,18 @@ struct MockUhbrDcn {
 			if (off == ab + rdna4aux::kAuxRegArb) {
 				if (val & 0x10000u) regs[absDw] = 0x00010004u;
 				else if (val & 0x20000u) regs[absDw] = 0u;
+				return true;
+			}
+			// VPG5 (HPO stream encoder 0): only bits 7:0 select the word, which then advances by itself
+			if (off == rdna4uhbr::kSeg2Vpg5AccessCtrl) {
+				hpoVpgIdx = val & 0xffu;
+				regs[absDw] = val;
+				return true;
+			}
+			if (off == rdna4uhbr::kSeg2Vpg5Data) {
+				if (hpoVpgIdx < 15u * 9u) hpoVpg[hpoVpgIdx / 9u][hpoVpgIdx % 9u] = val;
+				++hpoVpgIdx;
+				regs[absDw] = val;
 				return true;
 			}
 			if (off == rdna4modeset::kSeg2Vpg0AccessCtrl + dig * rdna4modeset::kSeg2DigStride) {
@@ -1042,6 +1056,28 @@ void test128b132bTrainingAndPayloadMath() {
 		expect(((mock.regs[kSeg2 + kSeg2DpDphySym320SatVc0 + 1u * kSeg2HpoStride] >> 8) & 0x7fu) == pp.slots,
 		       "DP_DPHY_SYM32_SAT_VC0 programmed with exact slot count");
 		expect(mock.deniedWrites == 0u, "programUhbrPayload stays 100% inside DCN41 allowlist");
+	}
+
+	// Every HPO packet lands in its own VPG slot: DSC parameters in 11..14, others untouched by them.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		const auto hpoHw = rdna4modeset::makeHpoHw(mock.makeHw());
+		uint8_t pps[128];
+		for (uint32_t i = 0u; i < 128u; ++i) pps[i] = static_cast<uint8_t>(i + 1u);
+		const uint8_t hdr[4] = { 0x00u, 0x87u, 0x1du, 0x4cu };
+		const uint8_t body[32] = { 0x01u, 0x1au };
+		expect(configureHpoDscPps(hpoHw, 0u, true, pps) && uploadHpoVpgGenericPacket(hpoHw, 0u, 3u, hdr, body, true),
+		       "HPO DSC parameters and HDR packet uploaded");
+		bool ppsOk = true;
+		for (uint32_t i = 0u; i < 128u; ++i) {
+			const uint32_t w = mock.hpoVpg[11u + i / 32u][1u + (i % 32u) / 4u];
+			ppsOk &= ((w >> ((i % 4u) * 8u)) & 0xffu) == pps[i];
+		}
+		for (uint32_t i = 0u; i < 4u; ++i) ppsOk &= mock.hpoVpg[11u + i][0] == 0x007f1000u;
+		expect(ppsOk, "VPG slots 11..14 hold the 128-byte PPS with its SDP header");
+		expect(mock.hpoVpg[3][0] == 0x4c1d8700u && mock.hpoVpg[3][1] == 0x00001a01u && mock.hpoVpg[0][0] == 0u,
+		       "the HDR packet goes to slot 3 and leaves slot 0 alone");
 	}
 
 	// A repeater left in non-transparent mode by 128b/132b training goes back to transparent
