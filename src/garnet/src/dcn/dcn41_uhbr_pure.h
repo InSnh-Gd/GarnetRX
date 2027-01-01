@@ -174,6 +174,17 @@ inline bool updSeg(const HpoHw &hw, uint32_t seg, uint32_t off, uint32_t mask, u
 	return hw.wrSeg(hw.cookie, seg, off, (cur & ~mask) | (val & mask));
 }
 
+// DP_DPHY_SYM32_STATUS of the link encoder at `off`: up to 1 ms, reads only. The encoder clock must run.
+inline bool waitDphyStatus(const HpoHw &hw, uint32_t off, uint32_t mask, uint32_t want) {
+	for (uint32_t i = 0u; i < 100u; ++i) {
+		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpDphySym320Status + off);
+		if (v == 0xffffffffu) return false;
+		if ((v & mask) == want) return true;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+	return false;
+}
+
 inline bool hpdConnected(const HpoHw &hw, uint32_t hpd) {
 	if (!hw.rdSeg || hpd >= 4u) return false;
 	const uint32_t hs = hw.rdSeg(hw.cookie, 2u, kSeg2HpdStatus0 + hpd * kSeg2HpdStride);
@@ -350,13 +361,12 @@ inline bool enableHpoLink(const HpoHw &hw, uint32_t le, uint8_t lanes) {
 		(void)detail::updSeg(hw, 2u, kSeg2DpLinkEnc0ClkCntl + off, 1u, 0u);
 		return false;
 	}
-	const uint32_t sts = hw.rdSeg(hw.cookie, 2u, kSeg2DpDphySym320Status + off);
-	if (sts == 0xffffffffu) return false;
-	const bool alreadyOn = (sts & 1u) != 0u;
-	if (!alreadyOn) {
-		if (!detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 2u, 2u)) return false;
-		if (!detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 2u, 0u)) return false;
-	}
+	// Always reset: the transmitter firmware may hand the encoder over already enabled, and then it still
+	// holds the scheduler state of the previous link.
+	if (!detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 3u, 2u)) return false;
+	(void)detail::waitDphyStatus(hw, off, 2u, 2u);
+	if (!detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 2u, 0u)) return false;
+	(void)detail::waitDphyStatus(hw, off, 2u, 0u);
 	const uint32_t laneEnc = (lanes == 1u) ? 0u : (lanes == 2u ? 1u : 3u);
 	return detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 0x305u,
 	                      1u | (1u << 2) | (laneEnc << 8));
@@ -375,6 +385,8 @@ inline bool disableHpoLink(const HpoHw &hw, uint32_t le) {
 	if (clk == 0xffffffffu) return false;
 	if ((clk & 1u) == 0u) return true; // never started
 	bool ok = detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 1u, 0u);
+	// The encoder stops at a symbol boundary. Without its clock it would stay enabled.
+	(void)detail::waitDphyStatus(hw, off, 1u, 0u);
 	ok &= detail::updSeg(hw, 2u, kSeg2DpLinkEnc0ClkCntl + off, 1u, 0u);
 	return ok;
 }
