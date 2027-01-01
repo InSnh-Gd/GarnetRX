@@ -3428,6 +3428,113 @@ void testLiveOtgPixRateDivRmwPreservesSiblingNibble() {
 	}
 }
 
+static void testMmioAllOnesFailsClosedWithoutSpin() {
+	using namespace rdna4modeset;
+	const auto out = makeOut();
+	const auto dpcd = makeMiMonitorDpcd(0x1eu);
+	const auto t120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u, 352000u, 1420000000ULL);
+	const uint32_t db = out.dig * kSeg2DigStride;
+	const uint32_t ob = out.otg * kSeg2OtgStride;
+
+	enum class DropPoint { BlankStream, UnblankFifo, FrameVerify };
+	struct LinkLossInjector {
+		MockDcn *mock;
+		Hw orig;
+		DropPoint point;
+		bool dropped;
+		uint32_t vidStreamReads;
+		uint32_t fifoCtrlReads;
+		uint32_t frameReads;
+		uint64_t totalDelayUs;
+		uint32_t db;
+		uint32_t ob;
+	};
+	auto makeHw = [](LinkLossInjector &inj) -> Hw {
+		Hw hw = inj.orig;
+		hw.cookie = &inj;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *inj = static_cast<LinkLossInjector *>(c);
+			if (seg == 2u && off == kSeg2Dp0VidStreamCntl + inj->db) ++inj->vidStreamReads;
+			if (seg == 2u && off == kSeg2Dig0FifoCtrl0 + inj->db) ++inj->fifoCtrlReads;
+			if (seg == 2u && off == kSeg2Otg0StatusFrame + inj->ob) {
+				++inj->frameReads;
+				if (inj->point == DropPoint::FrameVerify) inj->dropped = true;
+			}
+			if (inj->dropped) return 0xffffffffu;
+			return inj->orig.rdSeg(inj->mock, seg, off);
+		};
+		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
+			auto *inj = static_cast<LinkLossInjector *>(c);
+			if (inj->dropped) return true;
+			const bool ok = inj->orig.wrSeg(inj->mock, seg, off, val);
+			if (seg == 2u && inj->point == DropPoint::BlankStream &&
+			    off == kSeg2Dp0VidStreamCntl + inj->db && (val & 1u) == 0u) {
+				inj->dropped = true;
+			} else if (seg == 2u && inj->point == DropPoint::UnblankFifo &&
+			           off == kSeg2Dig0FifoCtrl0 + inj->db && (val & 2u) != 0u) {
+				inj->dropped = true;
+			}
+			return ok;
+		};
+		hw.nowUs = [](void *c) {
+			auto *inj = static_cast<LinkLossInjector *>(c);
+			return inj->orig.nowUs(inj->mock);
+		};
+		hw.delayUs = [](void *c, uint32_t us) {
+			auto *inj = static_cast<LinkLossInjector *>(c);
+			inj->totalDelayUs += us;
+			inj->orig.delayUs(inj->mock, us);
+		};
+		hw.raiseClocks = [](void *c, uint32_t d, uint32_t p) {
+			auto *inj = static_cast<LinkLossInjector *>(c);
+			return inj->orig.raiseClocks(inj->mock, d, p);
+		};
+		hw.phyControl = [](void *c, uint32_t a, uint8_t r, uint8_t l, uint8_t s, uint8_t p) {
+			auto *inj = static_cast<LinkLossInjector *>(c);
+			return inj->orig.phyControl(inj->mock, a, r, l, s, p);
+		};
+		hw.hpoPhyControl = [](void *c, uint32_t a, uint8_t r, uint8_t l, uint8_t s, uint8_t p) {
+			auto *inj = static_cast<LinkLossInjector *>(c);
+			return inj->orig.hpoPhyControl(inj->mock, a, r, l, s, p);
+		};
+		return hw;
+	};
+
+	// 1. Link loss during blankStream() exits on the first 0xFFFFFFFF read (never 5000+2000 spins).
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		LinkLossInjector inj { &mock, mock.makeHw(), DropPoint::BlankStream, false, 0u, 0u, 0u, 0ULL, db, ob };
+		const auto res = applyMode(makeHw(inj), out, dpcd, t120, 1900000u, 1800000u, true, true);
+		assert(inj.dropped);
+		assert(res.status == kBlankTimeout);
+		assert(inj.vidStreamReads <= 8u);
+		assert(inj.totalDelayUs < 20000ULL);
+	}
+
+	// 2. Link loss during resyncAndUnblank() DIG FIFO reset exits immediately (never 2000+1000 spins).
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		LinkLossInjector inj { &mock, mock.makeHw(), DropPoint::UnblankFifo, false, 0u, 0u, 0u, 0ULL, db, ob };
+		const auto res = applyMode(makeHw(inj), out, dpcd, t120, 1900000u, 1800000u, true, true);
+		assert(inj.dropped);
+		assert(res.status == kUnblankTimeout);
+		assert(inj.fifoCtrlReads <= 8u);
+	}
+
+	// 3. Link loss during frame_verify exits immediately without burning budgetUs.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		LinkLossInjector inj { &mock, mock.makeHw(), DropPoint::FrameVerify, false, 0u, 0u, 0u, 0ULL, db, ob };
+		const auto res = applyMode(makeHw(inj), out, dpcd, t120, 1900000u, 1800000u, true, true);
+		assert(inj.dropped);
+		assert(res.status == kRateMismatch);
+		assert(inj.frameReads <= 2u);
+	}
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -3461,6 +3568,7 @@ int main() {
 	testAtomicPreUnblankHdr10ModesetAndRollback();
 	testCmHardeningFmtBpcAndDpHdrBlankDwell();
 	testLiveOtgPixRateDivRmwPreservesSiblingNibble();
+	testMmioAllOnesFailsClosedWithoutSpin();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }
