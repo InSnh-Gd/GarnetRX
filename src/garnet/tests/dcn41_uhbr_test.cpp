@@ -120,6 +120,7 @@ struct MockUhbrDcn {
 	uint32_t hpoPhyEnableCalls = 0u;
 	uint32_t hpoPhyOnTwice = 0u; // enabled while it was already on
 	bool hpoPhyOn = false;
+	uint8_t sinkDscAtTrain = 0xffu; // DPCD 0x0160 when the UHBR transmitter was last enabled
 	uint32_t hpoPhyDisableCalls = 0u;
 	uint32_t hpoPhyFfeCalls = 0u;
 	uint8_t lastFfePreset = 0u;
@@ -656,6 +657,7 @@ struct MockUhbrDcn {
 				++m->hpoPhyEnableCalls;
 				if (m->hpoPhyOn) ++m->hpoPhyOnTwice;
 				m->hpoPhyOn = true;
+				m->sinkDscAtTrain = m->dpcd[0x0160u];
 				m->phyD32On = m->deadPhyD32 ? -1 : 1; // makeDpOut() drives PHY 1
 			}
 			if (action == 2u) {
@@ -1290,8 +1292,8 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		expect((mock.regs[kSeg1 + rdna4uhbr::kSeg1DtbclkPCntl] & 7u) == 4u, "HPO->DIO keeps the pixel clock source");
 	}
 
-	// 4a2. Mode changes on a live UHBR10 link: DSC goes off and on again with the mode, and a forced
-	//      retrain takes the running link down first.
+	// 4a2. Mode changes on a live UHBR10 link: every one trains again, with the sink DSC state set
+	//      before the training, and takes the running link down first.
 	{
 		MockUhbrDcn mock;
 		mock.initLiveDio4k60();
@@ -1320,17 +1322,26 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		expect(r120.status == rdna4modeset::kOk && r120.uhbrActive && r120.dscBppX16 == 0u && pixFmtDsc() == 0u,
 		       "4K@120 fits UHBR10 without DSC");
 		expect(mock.dpcd[0x0160u] == 0u && gsp11() == 0u, "leaving DSC on a live UHBR link turns it off in the sink");
-		expect(mock.hpoPhyEnableCalls == trainedOnce, "a mode change at the same rate keeps the trained link");
+		expect(mock.hpoPhyEnableCalls == trainedOnce + 1u && mock.sinkDscAtTrain == 0u && mock.hpoPhyOnTwice == 0u,
+		       "4K@160 to 4K@120 stops the link, turns sink DSC off and trains again");
 
 		live10.curDscEnable = 0u;
 		const ApplyResult rBack = applyMode(hw, hpoOut, live10, t4k160, 1900000u, 1800000u, true, true, false, 10u, 10u);
 		expect(rBack.status == rdna4modeset::kOk && rBack.dscBppX16 != 0u && mock.dpcd[0x0160u] == 1u &&
 		       gsp11() == 1u && pixFmtDsc() == 1u, "going back to 4K@160 turns DSC on again");
+		expect(mock.hpoPhyEnableCalls == trainedOnce + 2u && mock.sinkDscAtTrain == 1u && mock.hpoPhyOnTwice == 0u,
+		       "4K@120 to 4K@160 turns sink DSC on before it trains again");
 
 		mock.hpoPhyOnTwice = 0u;
 		live10.curDscEnable = 1u;
+		const HdrMeta hdrOn = defaultBt2020HdrMeta();
+		const ApplyResult rHdrOn = applyMode(hw, hpoOut, live10, t4k160, 1900000u, 1800000u, true, true, false, 10u, 10u,
+		                                     1, nullptr, true, nullptr, &hdrOn, /*hdrStateChanged=*/true);
+		expect(rHdrOn.status == rdna4modeset::kOk && rHdrOn.uhbrActive && rHdrOn.hdr10Applied &&
+		       mock.hpoPhyEnableCalls == trainedOnce + 2u && mock.dpcd[0x0160u] == 1u && gsp11() == 1u,
+		       "an HDR switch in the same mode keeps the link and DSC");
 		const ApplyResult rForce = applyMode(hw, hpoOut, live10, t4k160, 1900000u, 1800000u, true, true, true, 10u, 10u);
-		expect(rForce.status == rdna4modeset::kOk && rForce.uhbrActive && mock.hpoPhyEnableCalls == trainedOnce + 1u &&
+		expect(rForce.status == rdna4modeset::kOk && rForce.uhbrActive && mock.hpoPhyEnableCalls == trainedOnce + 3u &&
 		       mock.hpoPhyOnTwice == 0u && mock.stoppedClockAccesses == 0u,
 		       "retraining a live UHBR link switches its transmitter off first");
 	}
@@ -1357,6 +1368,18 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		       "UHBR->8b/10b fallback keeps every clock it uses running");
 		expect(cap.active && !cap.allows(true, kDpLinkRateUhbr10) && cap.allows(false, 0x1eu),
 		       "DegradedLinkCap records UHBR failure ceiling while keeping HBR3 allowed");
+
+		// A mode that needs DSC only on UHBR must not leave it on in the sink after the fallback.
+		{
+			MockUhbrDcn back;
+			back.initLiveDio4k60();
+			back.failUhbrAll = true;
+			const ApplyResult rNone = applyMode(back.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
+			                                    true, true, false, 10u, 10u);
+			expect(rNone.status == rdna4modeset::kOk &&
+			       back.dpcd[0x0160u] == (rNone.dscBppX16 != 0u ? 1u : 0u),
+			       "sink DSC state matches the mode after a failed UHBR training");
+		}
 
 		// Next modeset with same DegradedLinkCap skips UHBR immediately (0 HPO calls, 0 fallback steps!)
 		const uint32_t prevHpoCalls = mock.hpoPhyEnableCalls;
