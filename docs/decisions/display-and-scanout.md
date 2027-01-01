@@ -389,8 +389,8 @@ External HDR10 monitors frequently lock OSD and DDC/CI luminance (`VCP 0x10` NAK
 ## 15. DPMS Wake Without the Display Lease and the DP 2.x MST Enable (`0.3.1`)
 
 - **Decision**: A DPMS wake that cannot get the display lease falls back to the full modeset. If that fails, the display stays recorded blanked and the wake is retried once after 500 ms. Cold-wake failures for other reasons keep the previous behaviour (recorded unblanked) so a replug is not left black.
-- **Decision**: 128b/132b links write the MST enable to `MSTM_CTRL` (0x0111). The earlier address, 0x0021, is the read-only `MSTM_CAP`. The bit is cleared before 8b/10b training.
-- **Open**: The enable is written after link training. Linux writes it earlier for MST. No UHBR display was available to test either order.
+- **Decision**: a single 128b/132b stream keeps `MSTM_CTRL` (0x0111) at 0 and uses VC 1 from time slot 0, as Linux does. The MST enable written until `0.3.2` left an SST-only monitor black although the link had trained. 0x0021 is the read-only `MSTM_CAP`.
+- **Open**: MST over 128b/132b (several streams on one connector) is not implemented and would need the enable before training.
 
 ## 16. Turning Off a Secondary HDMI 2.1 FRL Head (`0.3.1`)
 

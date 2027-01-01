@@ -965,14 +965,32 @@ void test128b132bTrainingAndPayloadMath() {
 		const PayloadPlan pBad = computeUhbrPayloadSlots(requiredRgbKbps(2124000000ULL, 10u), kDpLinkRateUhbr10, 4u);
 		expect(!pBad.valid, "Oversubscribed payload (>63 slots) cleanly rejected");
 
-		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u);
+		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, uhbrStreamKbps(t160, 10u, false, 0u, 0u));
 		expect(hblankSym == t160.hBlank * 30u / 128u, "HBLANK_MIN_SYMBOL_WIDTH follows the stream's own slots");
 		// Same values as set_hpo_dp_hblank_min_symbol_width() for an 80-pixel CVT-RB2 HBLANK.
 		rdna4edidmodes::DetailedTiming rb2 {};
+		rb2.width = 1280u; // a whole number of 128-bit symbols at every depth below
 		rb2.hBlank = 80u;
-		expect(computeHblankMinSymbolWidth(rb2, 10u, false, 0u) == 18u, "10 bpc RGB: 80 px * 30 bpp");
-		expect(computeHblankMinSymbolWidth(rb2, 8u, false, 0u) == 15u, "8 bpc RGB: 80 px * 24 bpp");
-		expect(computeHblankMinSymbolWidth(rb2, 10u, true, 12u * 16u) == 7u, "DSC: 80 px * 12 bpp");
+		rb2.pixelClockHz = 100000000ULL;
+		expect(computeHblankMinSymbolWidth(rb2, uhbrStreamKbps(rb2, 10u, false, 0u, 0u)) == 18u, "10 bpc RGB: 80 px * 30 bpp");
+		expect(computeHblankMinSymbolWidth(rb2, uhbrStreamKbps(rb2, 8u, false, 0u, 0u)) == 15u, "8 bpc RGB: 80 px * 24 bpp");
+		expect(computeHblankMinSymbolWidth(rb2, uhbrStreamKbps(rb2, 10u, true, 0u, 12u * 16u)) == 7u, "DSC: 80 px * 12 bpp");
+
+		// 4K@160 10 bpc at 15 bpp in 4 slices needs 36 slots; the bare pixel rate gives 35 and overflows.
+		rdna4edidmodes::DetailedTiming dsc160 {};
+		dsc160.width = 3840u;
+		dsc160.height = 2160u;
+		dsc160.hBlank = 160u;
+		dsc160.vBlank = 40u;
+		dsc160.pixelClockHz = 1408000000ULL;
+		const uint64_t dscKbps = uhbrStreamKbps(dsc160, 10u, true, 4u, 15u * 16u);
+		expect(dscKbps == 21120000ULL + 360448ULL, "DSC stream carries 256 bits per slice and line on top of the pixels");
+		expect(computeUhbrPayloadSlots(dscKbps, kDpLinkRateUhbr10, 4u).slots == 36u, "4K@160 DSC on UHBR10 gets 36 slots");
+		expect(computeHblankMinSymbolWidth(dsc160, dscKbps) == 19u, "4K@160 DSC blanking carries 19 symbols");
+		// 1366 px * 24 bpp = 256.125 symbols, sent as 257.
+		dsc160.width = 1366u;
+		dsc160.pixelClockHz = 100000000ULL;
+		expect(uhbrStreamKbps(dsc160, 8u, false, 0u, 0u) == 2408200ULL, "an uncompressed line is rounded up to whole symbols");
 	}
 
 	// Full 128b/132b LT state machine (TPS1 -> 2x TPS2+FFE -> CDS -> exit+ACTIVE) + LTTPR non-transparent
@@ -1014,13 +1032,13 @@ void test128b132bTrainingAndPayloadMath() {
 		// Program SST MST-framed payload + SAT + ACT + VC_RATE + HBLANK
 		const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
 		const PayloadPlan pp = computeUhbrPayloadSlots(requiredRgbKbps(t160.pixelClockHz, 10u), kDpLinkRateUhbr20, 4u);
-		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u);
+		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, uhbrStreamKbps(t160, 10u, false, 0u, 0u));
 		expect(programUhbrPayload(hpoHw, out, 0u, 1u, pp, hblankSym),
 		       "programUhbrPayload writes MSTM_CTRL, 0x2C0/0x1C0..0x1C2, SAT_VC0, SAT_UPDATE, ACT, VC_RATE");
-		expect(mock.wroteDpcd(0x0111u, 0x01u), "Mandatory SST MST framing DPCD 0x0111=1 written");
+		expect(mock.dpcd[0x0111u] == 0u && !mock.wroteDpcd(0x0111u, 0x01u), "one stream never switches the sink to MST (0x0111 stays 0)");
 		expect(!mock.wroteDpcdAddr(0x0021u), "read-only MSTM_CAP (0x0021) is never written");
-		expect(mock.wroteDpcd(0x01c0u, 0x01u) && mock.dpcd[0x01c1u] == 1u && mock.dpcd[0x01c2u] == pp.slots,
-		       "DPCD payload table 0x01C0..0x01C2 allocated VCID=1 start=1 slots=pp.slots");
+		expect(mock.wroteDpcd(0x01c0u, 0x01u) && mock.dpcd[0x01c1u] == 0u && mock.dpcd[0x01c2u] == pp.slots,
+		       "DPCD payload table 0x01C0..0x01C2 allocated VCID=1 start=0 slots=pp.slots");
 		expect(((mock.regs[kSeg2 + kSeg2DpDphySym320SatVc0 + 1u * kSeg2HpoStride] >> 8) & 0x7fu) == pp.slots,
 		       "DP_DPHY_SYM32_SAT_VC0 programmed with exact slot count");
 		expect(mock.deniedWrites == 0u, "programUhbrPayload stays 100% inside DCN41 allowlist");
@@ -1152,7 +1170,8 @@ void testHpoClockOrder() {
 		mock.dpcdWriteLog.clear();
 		(void)rdna4dpms::dpStreamWake(hw, out, nullptr, saved);
 		expect(mock.stoppedClockAccesses == 0u, "display wake never touches an HPO encoder on a stopped clock");
-		expect(mock.wroteDpcd(0x0111u, 0x01u) && mock.wroteDpcd(0x01c0u, 0x01u) && mock.dpcd[0x01c2u] == pp.slots,
+		expect(!mock.wroteDpcd(0x0111u, 0x01u) && mock.wroteDpcd(0x01c0u, 0x01u) && mock.dpcd[0x01c1u] == 0u &&
+		       mock.dpcd[0x01c2u] == pp.slots,
 		       "display wake gives the sink its payload table back");
 	}
 }

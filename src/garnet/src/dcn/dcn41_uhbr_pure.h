@@ -246,13 +246,27 @@ inline PayloadPlan computeUhbrPayloadSlots(uint64_t requiredKbps, uint8_t rateCo
 	return p;
 }
 
-// HBLANK_MINIMUM_SYMBOL_WIDTH: 128-bit units of its own payload that the stream gets in one HBLANK.
-// The MTPs per HBLANK times the slots per MTP (set_hpo_dp_hblank_min_symbol_width) reduce to
-// hBlank * bpp / 128, so link rate and lanes cancel.
-inline uint16_t computeHblankMinSymbolWidth(const rdna4edidmodes::DetailedTiming &t, uint32_t bpc,
-                                            bool useDsc, uint32_t dscBppX16) {
-	const uint64_t bppX16 = useDsc ? dscBppX16 : bpc * 3u * 16u;
-	const uint64_t minSym = (static_cast<uint64_t>(t.hBlank) * bppX16) / (128ULL * 16ULL);
+// Bandwidth a stream needs on a 128b/132b link: pixels plus end-of-chunk padding per DSC slice and
+// line, or an active line rounded up to whole 128-bit symbols (dc_bandwidth_in_kbps_from_timing).
+// Without it the throttled rate is too low and the pixel-to-symbol FIFO overflows.
+inline uint64_t uhbrStreamKbps(const rdna4edidmodes::DetailedTiming &t, uint32_t bpc,
+                               bool useDsc, uint32_t dscSlicesH, uint32_t dscBppX16) {
+	const uint64_t bppX16 = useDsc ? dscBppX16 : bpc * 3ULL * 16ULL;
+	const uint64_t kbps = (t.pixelClockHz * bppX16 + 15999ULL) / 16000ULL;
+	if (kbps == 0ULL || t.hTotal() == 0u || t.width == 0u) return kbps;
+	if (useDsc) {
+		const uint64_t lineHz = static_cast<uint64_t>(t.hTotal()) * 1000ULL;
+		return kbps + (dscSlicesH * 256ULL * t.pixelClockHz + lineHz - 1ULL) / lineHz;
+	}
+	const uint64_t lineBits = static_cast<uint64_t>(t.width) * bpc * 3ULL;
+	const uint64_t symBits = ((lineBits + 127ULL) / 128ULL) * 128ULL;
+	return (kbps * symBits + lineBits - 1ULL) / lineBits;
+}
+
+// Blanking symbols the stream's own share of the link carries (set_hpo_dp_hblank_min_symbol_width).
+inline uint16_t computeHblankMinSymbolWidth(const rdna4edidmodes::DetailedTiming &t, uint64_t streamKbps) {
+	if (t.pixelClockHz == 0ULL) return 0u;
+	const uint64_t minSym = (static_cast<uint64_t>(t.hBlank) * streamKbps * 1000ULL) / (t.pixelClockHz * 128ULL);
 	return static_cast<uint16_t>(minSym > 0xffffULL ? 0xffffULL : minSym);
 }
 
@@ -611,11 +625,11 @@ __attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const 
 	const uint32_t loff = le * kSeg2HpoStride;
 	const uint32_t soff = se * kSeg2HpoStride;
 
-	// 1. Sink DPCD: MSTM_CTRL (0x0111) = 1 (SST MST-framed), clear 0x02C0, write 0x01C0..0x01C2.
-	const uint8_t mstmEn = 0x01u;
+	// 1. Sink DPCD: MSTM_CTRL (0x0111) = 0 (one stream is not MST), clear 0x02C0, write 0x01C0..0x01C2.
+	const uint8_t mstmOff = 0x00u;
 	const uint8_t clrUpd = 0x01u;
-	const uint8_t alloc[3] = { 1u, 1u, static_cast<uint8_t>(plan.slots) }; // VCID=1, start=1, count=slots
-	if (!rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmEn, 1u) ||
+	const uint8_t alloc[3] = { 1u, 0u, static_cast<uint8_t>(plan.slots) }; // VCID=1, start=0 (no MTP header slot), count=slots
+	if (!rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmOff, 1u) ||
 	    !rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrUpd, 1u) ||
 	    !rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadAllocateSet, alloc, 3u)) {
 		return false;
