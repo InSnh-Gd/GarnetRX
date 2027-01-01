@@ -120,6 +120,9 @@ struct MockUhbrDcn {
 	uint32_t hpoPhyEnableCalls = 0u;
 	uint32_t hpoPhyOnTwice = 0u; // enabled while it was already on
 	bool hpoPhyOn = false;
+	uint32_t hpoOffUnclean = 0u; // transmitter off while the sink still held time slots or was not in D3
+	uint32_t writesWhileAsleep = 0u;
+	uint32_t trainedAsleep = 0u; // training pattern requested from a sink in D3
 	uint8_t sinkDscAtTrain = 0xffu; // DPCD 0x0160 when the UHBR transmitter was last enabled
 	uint32_t hpoPhyDisableCalls = 0u;
 	uint32_t hpoPhyFfeCalls = 0u;
@@ -339,6 +342,10 @@ struct MockUhbrDcn {
 		const uint32_t len = (numBytes >= 4u) ? (static_cast<uint32_t>(auxTx[3]) + 1u) : 0u;
 		if (cmd == 0x8u) { // Native DPCD write
 			for (uint32_t i = 0u; i < len && (4u + i) < sizeof(auxTx); ++i) {
+				if (dpcd[0x0600u] == 2u && addr + i != 0x0600u) {
+					++writesWhileAsleep; // a sink in D3 may drop these
+					continue;
+				}
 				dpcd[addr + i] = auxTx[4u + i];
 				dpcdWriteLog.push_back({ addr + i, auxTx[4u + i] });
 			}
@@ -355,6 +362,7 @@ struct MockUhbrDcn {
 					regs[kSeg2 + rdna4aux::kHpdStatus0 + hpd * rdna4aux::kHpdStride] = 0u;
 				}
 				const uint8_t pat = dpcd[0x0102u] & 0x0fu;
+				if (pat != 0u && dpcd[0x0600u] == 2u) ++trainedAsleep;
 				const bool is128 = (dpcd[0x0108u] == 0x02u);
 				if (is128) {
 					if (pat == 0x01u) { // 128b/132b TPS1
@@ -662,6 +670,7 @@ struct MockUhbrDcn {
 			}
 			if (action == 2u) {
 				++m->hpoPhyDisableCalls;
+				if (m->hpoPhyOn && (m->dpcd[0x01c2u] != 0u || m->dpcd[0x0600u] != 2u)) ++m->hpoOffUnclean;
 				m->hpoPhyOn = false;
 				m->phyD32On = -1;
 			}
@@ -1332,6 +1341,9 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		expect(mock.hpoPhyEnableCalls == trainedOnce + 2u && mock.sinkDscAtTrain == 1u && mock.hpoPhyOnTwice == 0u,
 		       "4K@120 to 4K@160 turns sink DSC on before it trains again");
 
+		expect(mock.hpoOffUnclean == 0u && mock.trainedAsleep == 0u &&
+		       mock.writesWhileAsleep == 0u && mock.dpcd[0x0600u] == 1u,
+		       "a mode change frees the time slots and puts the sink in D3 before the link stops");
 		mock.hpoPhyOnTwice = 0u;
 		live10.curDscEnable = 1u;
 		const HdrMeta hdrOn = defaultBt2020HdrMeta();

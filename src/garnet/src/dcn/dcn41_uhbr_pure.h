@@ -93,6 +93,7 @@ constexpr uint32_t kDpcdMstmCtrl              = 0x0111u; // 0x0021 is the read-o
 constexpr uint32_t kDpcdLinkBwSet             = 0x0100u;
 constexpr uint32_t kDpcdLaneCountSet          = 0x0101u;
 constexpr uint32_t kDpcdTrainingPatternSet    = 0x0102u;
+constexpr uint32_t kDpcdSinkPower             = 0x0600u; // 1 = D0, 2 = D3
 constexpr uint32_t kDpcdTrainingLane0Set      = 0x0103u;
 constexpr uint32_t kDpcdDownspreadCtrl        = 0x0107u;
 constexpr uint32_t kDpcdMainLinkChannelCoding = 0x0108u;
@@ -620,20 +621,16 @@ inline PayloadPlan readUhbrPayload(const HpoHw &hw, uint32_t se, uint32_t le) {
 	return p;
 }
 
-// ---- Mandatory DP 2.0 SST-over-MST Payload Table + SAT + ACT + VC_RATE Allocation ----
-__attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
-                               uint32_t se, uint32_t le, const PayloadPlan &plan,
-                               uint16_t hblankMinSym, uint64_t deadlineUs = 0ULL) {
-	if (!plan.valid || plan.slots == 0u || plan.slots > 63u || se >= 4u || le >= 4u || !out.auxValid) {
-		return false;
-	}
+// Give the single stream (VC 1) `slots` time slots in the sink and the link encoder; 0 frees them.
+__attribute__((noinline)) inline bool updateUhbrTimeSlots(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
+                               uint32_t se, uint32_t le, uint32_t slots, uint64_t deadlineUs = 0ULL) {
+	if (slots > 63u || se >= 4u || le >= 4u || !out.auxValid) return false;
 	const uint32_t loff = le * kSeg2HpoStride;
-	const uint32_t soff = se * kSeg2HpoStride;
 
 	// 1. Sink DPCD: MSTM_CTRL (0x0111) = 0 (one stream is not MST), clear 0x02C0, write 0x01C0..0x01C2.
 	const uint8_t mstmOff = 0x00u;
 	const uint8_t clrUpd = 0x01u;
-	const uint8_t alloc[3] = { 1u, 0u, static_cast<uint8_t>(plan.slots) }; // VCID=1, start=0 (no MTP header slot), count=slots
+	const uint8_t alloc[3] = { 1u, 0u, static_cast<uint8_t>(slots) }; // VCID=1, start=0 (no MTP header slot), count=slots
 	if (!rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmOff, 1u) ||
 	    !rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrUpd, 1u) ||
 	    !rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadAllocateSet, alloc, 3u)) {
@@ -653,7 +650,7 @@ __attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const 
 
 	// 2. Hardware SAT_VC0..3 + SAT_UPDATE=1 (with ACT trigger) + wait SAT_UPDATE_PENDING==0.
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff,
-	              (se & 7u) | ((plan.slots & 0x7fu) << 8)) ||
+	              (se & 7u) | ((slots & 0x7fu) << 8)) ||
 	    !hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff + 1u, 0u) ||
 	    !hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff + 2u, 0u) ||
 	    !hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff + 3u, 0u)) {
@@ -683,6 +680,16 @@ __attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const 
 	if (!actHandled) return false;
 	const uint8_t clrAct = 0x03u;
 	(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrAct, 1u);
+	return true;
+}
+
+// ---- Mandatory DP 2.0 SST-over-MST Payload Table + SAT + ACT + VC_RATE Allocation ----
+__attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
+                               uint32_t se, uint32_t le, const PayloadPlan &plan,
+                               uint16_t hblankMinSym, uint64_t deadlineUs = 0ULL) {
+	if (!plan.valid || plan.slots == 0u || !updateUhbrTimeSlots(hw, out, se, le, plan.slots, deadlineUs)) return false;
+	const uint32_t loff = le * kSeg2HpoStride;
+	const uint32_t soff = se * kSeg2HpoStride;
 
 	// 3. Program throttled VC rate X.Y and poll RATE_UPDATE_PENDING (bit 12) == 0.
 	const uint32_t vcRate = ((plan.x & 0x7fu) << 25) | (plan.y & 0x01ffffffu);
@@ -840,12 +847,31 @@ inline bool disableHpoStream(const HpoHw &hw, uint32_t se) {
 // Cleanly tear down HPO DP back to DIO (8b/10b) and optionally reset DPCD 0x0108 = 0x01.
 __attribute__((noinline)) inline void teardownHpoToDio(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
                              uint32_t se, uint32_t le, bool resetDpcdTo8b10b) {
+	const bool sinkPresent = out.auxValid && detail::hpdConnected(hw, out.hpd);
 	if (se < 4u) {
 		const uint32_t clk = hw.rdSeg(hw.cookie, 2u, kSeg2DpStreamEnc0ClkCntl + se * kSeg2HpoStride);
 		if (clk != 0xffffffffu && (clk & 1u) != 0u) {
 			(void)blankHpoStream(hw, se);
+			// Tell the sink that its stream ends before the link does. A monitor that loses a running
+			// 128b/132b link may keep the old stream state.
+			if (le < 4u && sinkPresent) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320VcRate0 + le * kSeg2HpoStride + se, 0u);
+				(void)updateUhbrTimeSlots(hw, out, se, le, 0u);
+			}
 			(void)disableHpoStream(hw, se);
 		}
+	}
+	if (sinkPresent) {
+		if (resetDpcdTo8b10b) {
+			const uint8_t tpOff = kDpTp128b132bDisable;
+			const uint8_t mstmOff = 0x00u;
+			const uint8_t coding8b = kDpCoding8b10b;
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdTrainingPatternSet, &tpOff, 1u);
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmOff, 1u);
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMainLinkChannelCoding, &coding8b, 1u);
+		}
+		const uint8_t d3 = 0x02u;
+		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdSinkPower, &d3, 1u);
 	}
 	if (le < 4u) {
 		(void)disableHpoLink(hw, le);
@@ -858,14 +884,16 @@ __attribute__((noinline)) inline void teardownHpoToDio(const HpoHw &hw, const rd
 		(void)setOtgOutMux(hw, out.otg, kOtgOutMuxDio);
 	}
 	(void)stopHpoStreamClocks(hw, se, le);
-	if (resetDpcdTo8b10b && out.auxValid && detail::hpdConnected(hw, out.hpd)) {
-		const uint8_t tpOff = kDpTp128b132bDisable;
-		const uint8_t mstmOff = 0x00u;
-		const uint8_t coding8b = kDpCoding8b10b;
-		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdTrainingPatternSet, &tpOff, 1u);
-		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmOff, 1u);
-		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMainLinkChannelCoding, &coding8b, 1u);
+}
+
+// Wake the sink. In D3 it may miss the first request, and may drop writes to any other register.
+inline bool wakeUhbrSink(const HpoHw &hw, const rdna4aux::ActiveOutput &out) {
+	const uint8_t d0 = 0x01u;
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		if (rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdSinkPower, &d0, 1u)) return true;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 1000u);
 	}
+	return false;
 }
 
 // ---- HPO VPG5..8 Generic Packet Upload & DSC PPS (GSP11..14) ----
