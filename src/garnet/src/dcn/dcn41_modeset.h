@@ -3072,16 +3072,15 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 			}
 		}
 		const uint8_t candBpc = cand.bpc ? cand.bpc : 8u;
-		const uint64_t reqKbps = cand.useDsc
-		                             ? ((target.pixelClockHz * static_cast<uint64_t>(dscParamsOut->bppX16) + 15999ULL) / 16000ULL)
-		                             : rdna4aux::requiredRgbKbps(target.pixelClockHz, candBpc);
 
 		if (cand.useUhbr) {
+			const uint64_t streamKbps = rdna4uhbr::uhbrStreamKbps(
+			    target, candBpc, cand.useDsc, cand.useDsc ? cand.dscSlicesH : 0u,
+			    cand.useDsc ? dscParamsOut->bppX16 : 0u);
 			const rdna4uhbr::PayloadPlan pp =
-			    rdna4uhbr::computeUhbrPayloadSlots(reqKbps, cand.targetLinkRate, cand.targetLanes);
+			    rdna4uhbr::computeUhbrPayloadSlots(streamKbps, cand.targetLinkRate, cand.targetLanes);
 			if (!pp.valid) continue;
-			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(
-			    target, candBpc, cand.useDsc, cand.useDsc ? dscParamsOut->bppX16 : 0u);
+			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(target, streamKbps);
 
 			const bool reuseLiveUhbr = (rungIdx == 0u) && !forceRetrain && snap.wasHpo &&
 			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&
