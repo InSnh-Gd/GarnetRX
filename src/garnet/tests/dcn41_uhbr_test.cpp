@@ -1237,6 +1237,24 @@ void testHpoClockOrder() {
 		}
 	}
 
+	// Allocating time slots writes the table and nothing else. A monitor that handles MSTM_CTRL or a second
+	// status clear late would drop the table it just got.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		const auto hpoHw = rdna4modeset::makeHpoHw(mock.makeHw());
+		const auto out = makeDpOut();
+		const PayloadPlan pp = computeUhbrPayloadSlots(20000000ULL, kDpLinkRateUhbr10, 4u);
+		mock.dpcd[0x0111u] = 1u;
+		expect(trainUhbrLink(hpoHw, out, dpcd, kDpLinkRateUhbr10, 4u, 0u, 1u).status == kTrainOk &&
+		       mock.dpcd[0x0111u] == 0u, "training clears a stale MSTM_CTRL");
+		mock.dpcdWriteLog.clear();
+		expect(enableHpoStream(hpoHw, 0u, 1u) && programUhbrPayload(hpoHw, out, 0u, 1u, pp, 7u), "payload allocated");
+		const std::vector<std::pair<uint32_t, uint8_t>> want = {
+			{ 0x02c0u, 1u }, { 0x01c0u, 1u }, { 0x01c1u, 0u }, { 0x01c2u, static_cast<uint8_t>(pp.slots) } };
+		expect(mock.dpcdWriteLog == want, "the payload allocation writes the table and nothing else");
+	}
+
 	// Display sleep and wake on a live 128b/132b link.
 	{
 		MockUhbrDcn mock;

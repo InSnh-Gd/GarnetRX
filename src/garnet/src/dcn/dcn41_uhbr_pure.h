@@ -473,6 +473,9 @@ __attribute__((noinline)) inline TrainResult trainUhbrLink(const HpoHw &hw, cons
 	res.phyStep = 4u;
 
 	// Write DPCD link configuration: 0x0108=0x02 (128b/132b), 0x0100=rate, 0x0101=lanes|ENHANCED, 0x0107=downspread.
+	// One stream is not MST: MSTM_CTRL (0x0111) = 0, here and not next to the payload allocation.
+	const uint8_t mstmOff = 0x00u;
+	(void)auxWr(kDpcdMstmCtrl, &mstmOff, 1u);
 	const uint8_t coding = kDpCoding128b132b;
 	const uint8_t bwAndLanes[2] = { rateCode, static_cast<uint8_t>(lanes | 0x80u) };
 	const uint8_t downspread = (dpcd.maxDownspread & 1u) ? 0x10u : 0x00u;
@@ -639,12 +642,11 @@ __attribute__((noinline)) inline bool updateUhbrTimeSlots(const HpoHw &hw, const
 	if (slots > 63u || se >= 4u || le >= 4u || !out.auxValid) return false;
 	const uint32_t loff = le * kSeg2HpoStride;
 
-	// 1. Sink DPCD: MSTM_CTRL (0x0111) = 0 (one stream is not MST), clear 0x02C0, write 0x01C0..0x01C2.
-	const uint8_t mstmOff = 0x00u;
+	// 1. Sink DPCD: clear 0x02C0, write 0x01C0..0x01C2. Nothing else: a monitor may act on a write to
+	// MSTM_CTRL (0x0111), or on another 0x02C0 clear after the ACT, later and then drop the new table.
 	const uint8_t clrUpd = 0x01u;
 	const uint8_t alloc[3] = { 1u, 0u, static_cast<uint8_t>(slots) }; // VCID=1, start=0 (no MTP header slot), count=slots
-	if (!rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmOff, 1u) ||
-	    !rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrUpd, 1u) ||
+	if (!rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrUpd, 1u) ||
 	    !rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadAllocateSet, alloc, 3u)) {
 		return false;
 	}
@@ -680,7 +682,7 @@ __attribute__((noinline)) inline bool updateUhbrTimeSlots(const HpoHw &hw, const
 	}
 	if (!hwSatDone) return false;
 
-	// Poll sink ACT handled (0x02C0 bit 1), then clear latched status bits.
+	// Poll sink ACT handled (0x02C0 bit 1).
 	bool actHandled = false;
 	for (uint32_t p = 0u; p < 30u; ++p) {
 		uint8_t st = 0u;
@@ -689,10 +691,7 @@ __attribute__((noinline)) inline bool updateUhbrTimeSlots(const HpoHw &hw, const
 		if (detail::budgetExpired(hw, deadlineUs)) return false;
 		detail::sleepBounded(hw, 1000u, deadlineUs);
 	}
-	if (!actHandled) return false;
-	const uint8_t clrAct = 0x03u;
-	(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrAct, 1u);
-	return true;
+	return actHandled;
 }
 
 // ---- Mandatory DP 2.0 SST-over-MST Payload Table + SAT + ACT + VC_RATE Allocation ----
