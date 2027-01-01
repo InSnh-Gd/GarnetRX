@@ -60,9 +60,9 @@ constexpr uint32_t kSeg2DpSym32Enc0HblankCntl = 0x366bu; // HBLANK_MINIMUM_SYMBO
 constexpr uint32_t kSeg2DpSym32Enc0SdpGsp0    = 0x366cu; // + slot (0..14)
 constexpr uint32_t kSeg2DpSym32Enc0SdpCntl    = 0x367bu; // SDP_STREAM_ENABLE[0]
 constexpr uint32_t kSeg2DpSym32Enc0SdpAudio0  = 0x367cu; // ASP[0], ATP[1], AIP[2], ACM[3]
+constexpr uint32_t kSeg2DpSym32Enc0VidCrc     = 0x3687u; // CRC_ENABLE[0], CONT_MODE[4]; results follow
 constexpr uint32_t kSeg2DpSym32Enc0VidVbid    = 0x3684u; // SOF_REF[0], LINE_NUMBER[31:16]
 constexpr uint32_t kSeg2DpSym32Enc0VidStream  = 0x3685u; // ENABLE[0], DIS_DEFER[5:4], STATUS[8]
-constexpr uint32_t kSeg2DpSym32Enc0VidCrc     = 0x3687u; // CRC_ENABLE[0], CONT[4]
 constexpr uint32_t kSeg2DpLinkEnc0ClkCntl     = 0x369fu; // DP_LINK_ENC_CLOCK_EN[0]
 constexpr uint32_t kSeg2DpDphySym320Control   = 0x36b4u; // EN[0], RST[1], PRECODER[2], MODE[5:4], LANES[9:8]
 constexpr uint32_t kSeg2DpDphySym320Status    = 0x36b5u; // STATUS[0], RATE_PEND[12], SAT_PEND[17:16]
@@ -816,6 +816,8 @@ inline bool unblankHpoStream(const HpoHw &hw, uint32_t se, uint32_t otg) {
 		if (v != 0xffffffffu && (v & 0x100000u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
+	// Running CRC of the encoder output: tells a dead stream from a sink that does not take it.
+	(void)detail::updSeg(hw, 2u, kSeg2DpSym32Enc0VidCrc + off, 0x11u, 0x11u);
 	ok &= detail::updSeg(hw, 2u, kSeg2DpStreamEnc0RampFifo0 + off, 1u, 1u);
 	return ok;
 }
