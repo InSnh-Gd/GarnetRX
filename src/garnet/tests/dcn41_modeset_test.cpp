@@ -3249,6 +3249,17 @@ void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
 			hpoMock.regs[kSeg2 + gsp0Reg] = 0u;
 			hpoMock.regs[kSeg2 + gsp3Reg] = 0u;
 
+			// The link already carries 4K@160 10 bpc: only the HDR state changes below.
+			TimingRegs live160 {};
+			const uint32_t vUpd = hpoMock.regs[kSeg2 + kSeg2Otg0VUpdate], vRdy = hpoMock.regs[kSeg2 + kSeg2Otg0VReady];
+			assert(computeTimingRegs(t4k160, resolveDpDtoModuloHz(hpoMock.makeHw().dpRefClkHz,
+			                         hpoMock.regs[kSeg1 + kSeg1DpDto0Modulo]), vUpd, vRdy, &live160));
+			hpoMock.regs[kSeg1 + kSeg1DpDto0Phase] = live160.dtoPhase;
+			hpoMock.regs[kSeg1 + kSeg1DpDto0Modulo] = live160.dtoModulo;
+			hpoMock.regs[kSeg2 + kSeg2Otg0HTotal] = live160.hTotal;
+			hpoMock.regs[kSeg2 + kSeg2Otg0VTotal] = live160.vTotal;
+			hpoMock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0PixFmt] = 0x200u;
+
 			const auto rHpoEnter = applyMode(hpoMock.makeHw(), hpoOut, uhbrDpcd, t4k160, 1900000u, 1800000u,
 			                                 true, true, false, 10u, 10u, 1, nullptr, /*allowUhbr=*/true,
 			                                 nullptr, &meta, /*hdrStateChanged=*/true);

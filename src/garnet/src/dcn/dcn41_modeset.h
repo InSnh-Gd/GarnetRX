@@ -2819,6 +2819,7 @@ struct Snapshot {
 	uint32_t otg, dig, link;
 	uint8_t linkRate, lanes;
 	bool dscWasOn, fecWasOn;
+	uint32_t streamFmt; // pixel format register of the path in use (DP0 or HPO)
 	bool wasHpo;
 	uint32_t hpoStreamEnc, hpoLinkEnc, otgCtrl;
 	uint32_t dtoPhase, dtoModulo, pixRateDiv;
@@ -2960,6 +2961,7 @@ __attribute__((noinline)) inline bool captureSnapshot(const Hw &hw, const rdna4a
 	                               ? hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmt +
 	                                                             s->hpoStreamEnc * rdna4uhbr::kSeg2HpoStride)
 	                               : s->pixelFmt;
+	s->streamFmt = streamFmt;
 	s->dscWasOn = (streamFmt != 0xffffffffu) && ((streamFmt & 1u) != 0u);
 	s->fecWasOn = (dphy != 0xffffffffu) && ((dphy & (1u << 4)) != 0u);
 	s->valid = (s->dtoModulo != 0u && s->dtoModulo != 0xffffffffu && s->hTotal != 0xffffffffu);
@@ -3048,7 +3050,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
     uint8_t sinkMaxBpc, uint8_t capBpc, bool allowOdm, bool allowUhbr,
     DegradedLinkCap *degradedCap,
     uint32_t activeSe, uint32_t activeLe, uint32_t link, uint32_t db, uint32_t be,
-    DscParams *dscParamsOut,
+    DscParams *dscParamsOut, bool sameTiming,
     uint64_t ladderDeadlineUs = 0ULL) {
 	LinkLadderExecOut eo {};
 	eo.hpoCurrentlyActive = snap.wasHpo;
@@ -3087,23 +3089,30 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 			if (!pp.valid) continue;
 			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(target, streamKbps);
 
-			const bool reuseLiveUhbr = (rungIdx == 0u) && !forceRetrain && snap.wasHpo &&
-			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes;
-			if (reuseLiveUhbr) {
-				if (rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, ladderDeadlineUs)) {
-					eo.linkReady = true;
-				}
+			// Only an unchanged stream (an HDR switch) may keep the running link and its payload.
+			// A monitor does not pick up a DSC change on a running 128b/132b link, and expects its
+			// DSC state before the training.
+			const uint32_t depthCode = candBpc <= 6u ? 0u : candBpc < 10u ? 1u : candBpc == 10u ? 2u : 3u;
+			if (rungIdx == 0u && !forceRetrain && snap.wasHpo && sameTiming &&
+			    snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&
+			    snap.dscWasOn == cand.useDsc && snap.streamFmt != 0xffffffffu &&
+			    ((snap.streamFmt >> 8) & 3u) == depthCode) {
+				eo.linkReady = true;
 			} else {
+				const auto setSinkDsc = [&](bool on) -> bool {
+					const uint8_t v = on ? 1u : 0u;
+					return rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &v, 1u);
+				};
 				eo.linkTrainingAttempted = true;
 				eo.hpoTouched = true;
 				if (eo.hpoCurrentlyActive) {
-					// Training restarts the transmitter and its clocks: stop the running link first.
-					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/false);
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
 					eo.hpoCurrentlyActive = false;
 				} else if (!dioPhyDisabled && hw.phyControl) {
 					(void)hw.phyControl(hw.cookie, 2u, snap.linkRate, snap.lanes, 0u, 0u);
 					dioPhyDisabled = true;
 				}
+				(void)setSinkDsc(cand.useDsc);
 				const uint64_t now = hw.nowUs(hw.cookie);
 				uint64_t rungDeadline = now + rdna4uhbr::kDefaultTrainBudgetUs;
 				if (rungDeadline > ladderDeadlineUs) rungDeadline = ladderDeadlineUs;
@@ -3119,6 +3128,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe,
 					                            /*resetDpcdTo8b10b=*/!trRes.auxDead);
 					eo.hpoCurrentlyActive = false;
+					if (!trRes.auxDead) (void)setSinkDsc(snap.dscWasOn);
 					if (degradedCap && !trRes.auxDead) {
 						degradedCap->recordFailure(true, cand.targetLinkRate);
 					}
@@ -3681,8 +3691,10 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				restored = false;
 			} else if (snap.wasHpo) {
 				if (hpoCurrentlyActive) {
-					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/false);
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
 				}
+				const uint8_t priorSinkDsc = snap.dscWasOn ? 1u : 0u;
+				restored &= rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &priorSinkDsc, 1u);
 				const auto rbTr = rdna4uhbr::trainUhbrLink(
 				    hpoHw, out, dpcd, snap.linkRate, snap.lanes, activeSe, activeLe, totalDeadlineUs);
 				restored &= (rbTr.status == rdna4uhbr::kTrainOk);
@@ -3723,6 +3735,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				rbOut.isHpo = activeUseUhbr;
 				rbOut.hpoStreamEnc = activeSe;
 				restored &= configureDscHardware(hw, rbOut, false, nullptr, targetPartner, primaryPipe);
+				if (snap.dscWasOn) restored = false; // no copy of the prior DSC setup: do not claim it is back
 			}
 		}
 		restore(1u, kSeg1DpDto0Phase + out.otg * 4u, snap.dtoPhase);
@@ -3879,7 +3892,10 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	    hw, hpoHw, out, dpcd, target, snap, plan,
 	    maxDispClkKhz, maxDppClkKhz, allowRetrain, allowDsc, forceRetrain,
 	    sinkMaxBpc, capBpc, allowOdm, allowUhbr, degradedCap,
-	    activeSe, activeLe, link, db, be, &dscParams, ladderDeadlineUs);
+	    activeSe, activeLe, link, db, be, &dscParams,
+	    snap.dtoPhase == tr.dtoPhase && snap.dtoModulo == tr.dtoModulo &&
+	        snap.hTotal == tr.hTotal && snap.vTotal == tr.vTotal,
+	    ladderDeadlineUs);
 	linkTrainingAttempted = eo.linkTrainingAttempted;
 	hpoTouched = eo.hpoTouched;
 	hpoCurrentlyActive = eo.hpoCurrentlyActive;
