@@ -722,7 +722,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
         rdna4dcn::ScopedDisplayTransition transGuard;
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (txn.ok) {
-            rdna4disp_on_primary_modeset(true);
             const uint64_t clearBytes64 =
                 (fConsoleRow != 0u && fConsoleH != 0u)
                     ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
@@ -730,15 +729,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
                                             ? 0xFFFFFFFFu
                                             : static_cast<uint32_t>(clearBytes64);
-            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
-            const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
-            // Zero console BEFORE switching ARGB8888 <-> ARGB2101010 so 0xFFxxxxxx boot logo /
-            // progress bar pixels are never scanned out as red-shifted 10-bit RGB; skip repeated
-            // 33 MB WC clears once already clean while DisplayPipe owns scanout.
+            // Zero dirty console VRAM before rdna4disp_on_primary_modeset(true) points live HUBP0
+            // back to fConsoleVram; under HDR10 PQ MPCC_OGAM is unblanked 10,000-nit bypass.
             if (rdna4fbprimary::should_clear_console_vram(/*geomChanged=*/false, isConsoleCleanLocked(),
                                                           rdna4disp_is_armed())) {
                 clearConsoleVram(clearBytes);
             }
+            rdna4disp_on_primary_modeset(true);
+            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
+            const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             const uint8_t fmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
             const bool fmtIsDvi = activeOutputIsDviLocked();
             const bool fmtIsRgb = activeOutputIsRgbLocked();
@@ -1594,9 +1593,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnBusy;
     }
 
-    rdna4disp_on_primary_modeset(true);
-    teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
-
     const bool needConsoleClear = (depth != fHwCommittedDepth) ||
                                   (targetPx.activeWidth != fConsoleW ||
                                    targetPx.activeHeight != fConsoleH ||
@@ -1606,15 +1602,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
                                     ? 0xFFFFFFFFu
                                     : static_cast<uint32_t>(clearBytes64);
+    if (rdna4fbprimary::should_clear_console_vram(needConsoleClear || geomChanged,
+                                                  isConsoleCleanLocked(),
+                                                  rdna4disp_is_armed())) {
+        // Clear console VRAM before rdna4disp_on_primary_modeset(true) switches live HUBP0
+        // back to fConsoleVram; under HDR10 PQ MPCC_OGAM is unblanked so dirty bytes flash white.
+        clearConsoleVram(clearBytes);
+    }
+
+    rdna4disp_on_primary_modeset(true);
+    teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
 
     const uint32_t otg = activeOtg();
     const uint32_t modesetPriorPartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
     rdna4dcn::vblInvalidateOtg(otg);
-    if (needConsoleClear &&
-        rdna4fbprimary::should_clear_console_vram(geomChanged, isConsoleCleanLocked(), rdna4disp_is_armed())) {
-        // Clear console BEFORE switching plane depth or geometry so stale-format pixels never flash.
-        clearConsoleVram(clearBytes);
-    }
     const uint32_t refreshMilliHz = timing.refreshMilliHz();
     IOReturn rc = kIOReturnUnsupported;
 
