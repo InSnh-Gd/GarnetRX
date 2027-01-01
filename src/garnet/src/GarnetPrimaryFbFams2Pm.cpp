@@ -1267,6 +1267,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                 syncHardwareVbl(false, drv);
                 vblDispatchDrain();
                 suspendCursorForDpms(drv);
+                if (!isConsoleCleanLocked()) {
+                    const uint64_t clearBytes64 =
+                        (fConsoleRow != 0u && fConsoleH != 0u)
+                            ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
+                            : fConsoleLen;
+                    clearConsoleVram((clearBytes64 > 0xFFFFFFFFull)
+                                         ? 0xFFFFFFFFu
+                                         : static_cast<uint32_t>(clearBytes64));
+                }
                 rdna4disp_on_primary_modeset(true);
 
                 if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
