@@ -54,7 +54,8 @@ inline DdcResult i2c_xfer(E &e, uint32_t lineIdx, const rdna4dr_plan &p, unsigne
     if (sramPwr != 0xFFFFFFFFu && (sramPwr & 1u) != 0u) {
         e.wr2(RDNA4DR_DIO_MEM_PWR_CTRL, sramPwr & ~1u);
         for (int tries = 0; tries < 10; ++tries) {
-            if ((e.rd(2u, RDNA4DR_DIO_MEM_PWR_STATUS) & 1u) == 0u) {
+            const uint32_t pwrSt = e.rd(2u, RDNA4DR_DIO_MEM_PWR_STATUS);
+            if (pwrSt == 0xFFFFFFFFu || (pwrSt & 1u) == 0u) {
                 break;
             }
             e.delay_us(1u);

@@ -4881,6 +4881,117 @@ void test_secondary_frl_dsc_odm_teardown_order_and_pg_guard() {
 	}
 }
 
+void test_hdmi_mmio_link_loss_early_exit() {
+	using namespace rdna4hdmi;
+
+	// 1. detail::reset_and_enable_dig_fifo exits immediately on 0xFFFFFFFF without spinning kMaxFifoPollIters.
+	for (uint32_t dig = 0u; dig < 4u; ++dig) {
+		const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
+		struct FifoLoss {
+			uint32_t fifoOff;
+			uint32_t feClkOff;
+			uint32_t fifoReads { 0u };
+			uint32_t delays { 0u };
+		} ctx {
+			rdna4modeset::kSeg2Dig0FifoCtrl0 + db,
+			rdna4modeset::kSeg2Dig0FeClkCntl + db,
+		};
+		HdmiHw hw {};
+		hw.cookie = &ctx;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *st = static_cast<FifoLoss *>(c);
+			if (seg == 2u && off == st->feClkOff) return (1u << 11) | 0x13u;
+			if (seg == 2u && off == st->fifoOff) {
+				return (st->fifoReads++ < 2u) ? ((7u << 2) | 1u) : 0xFFFFFFFFu;
+			}
+			return 0u;
+		};
+		hw.wrSeg = [](void *, uint32_t, uint32_t, uint32_t) -> bool { return true; };
+		hw.delayUs = [](void *c, uint32_t) { ++static_cast<FifoLoss *>(c)->delays; };
+		expect(!detail::reset_and_enable_dig_fifo(hw, db, 0u) && ctx.delays == 0u,
+		       "HDMI reset_and_enable_dig_fifo exits immediately on 0xFFFFFFFF without spinning");
+	}
+
+	// 2. switch_hdmi_mode frame verification fails closed as RateMismatch (no wraparound pass)
+	//    when OTG_STATUS_FRAME drops to 0xFFFFFFFF mid-verification.
+	{
+		const HdmiRoute route { 2u, 2u, 2u, 2u, 2u, 2u };
+		const auto t1080p60 = make_timing(1920u, 1080u, 280u, 45u, 148500000ULL);
+		const auto t1440p120 = make_timing(2560u, 1440u, 160u, 85u, 497750000ULL);
+		const auto caps20 = make_hdmi21_caps(0u, 600000u);
+		const auto scdcOk = make_scdc_ok();
+		HdmiPriorLink prior {};
+		prior.transport = HdmiTransport::HdmiTmds;
+		prior.pixelClockKhz = 148500u;
+		prior.bpc = 8u;
+		prior.scdcPresent = true;
+		const AviInfoParams avi { HdmiPixelEncoding::Rgb444, HdmiColorimetry::Bt709, HdmiQuantRange::Full };
+
+		FakeHdmiHw fake {};
+		fake.init_active_route(route.otg, route.dig, route.link, t1080p60);
+		struct FrameLossWrap {
+			FakeHdmiHw *inner;
+			HdmiHw base;
+			uint32_t frameOff;
+			uint32_t frameReads { 0u };
+			uint32_t framePollDelays { 0u };
+		} wrap {
+			&fake,
+			fake.iface(),
+			rdna4modeset::kSeg2Otg0StatusFrame + route.otg * rdna4modeset::kSeg2OtgStride,
+		};
+		HdmiHw hw = wrap.base;
+		hw.cookie = &wrap;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *w = static_cast<FrameLossWrap *>(c);
+			if (seg == 2u && off == w->frameOff) {
+				// Settle loop reads twice (fSettle0 + fNow), then verify reads f0 (3rd) and f1 (4th -> link lost).
+				const uint32_t idx = w->frameReads++;
+				if (idx == 0u) return 10u;
+				if (idx == 1u || idx == 2u) return 11u;
+				return 0xFFFFFFFFu;
+			}
+			return w->base.rdSeg(w->base.cookie, seg, off);
+		};
+		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
+			auto *w = static_cast<FrameLossWrap *>(c);
+			return w->base.wrSeg(w->base.cookie, seg, off, val);
+		};
+		hw.nowUs = [](void *c) -> uint64_t {
+			auto *w = static_cast<FrameLossWrap *>(c);
+			return w->base.nowUs(w->base.cookie);
+		};
+		hw.delayUs = [](void *c, uint32_t us) {
+			auto *w = static_cast<FrameLossWrap *>(c);
+			if (w->frameReads >= 3u) ++w->framePollDelays;
+			w->base.delayUs(w->base.cookie, us);
+		};
+		hw.dmubSubmit = [](void *c, const uint32_t dw[16]) -> bool {
+			auto *w = static_cast<FrameLossWrap *>(c);
+			return w->base.dmubSubmit(w->base.cookie, dw);
+		};
+		hw.scdcRead = [](void *c, uint32_t l, uint8_t o, uint8_t *d, uint32_t n) -> bool {
+			auto *w = static_cast<FrameLossWrap *>(c);
+			return w->base.scdcRead(w->base.cookie, l, o, d, n);
+		};
+		hw.scdcWrite = [](void *c, uint32_t l, uint8_t o, const uint8_t *s, uint32_t n) -> bool {
+			auto *w = static_cast<FrameLossWrap *>(c);
+			return w->base.scdcWrite(w->base.cookie, l, o, s, n);
+		};
+		hw.raiseClocks = [](void *c, uint32_t disp, uint32_t dpp) -> bool {
+			auto *w = static_cast<FrameLossWrap *>(c);
+			return !w->base.raiseClocks || w->base.raiseClocks(w->base.cookie, disp, dpp);
+		};
+		hw.frlPhyOp = nullptr;
+		hw.scdcLastErr = nullptr;
+
+		const auto plan = plan_hdmi_mode(t1440p120, caps20, scdcOk, 8u, false, false);
+		const auto res = switch_hdmi_mode(hw, route, t1440p120, plan, prior, avi);
+		expect(res.status == HdmiSwitchStatus::RateMismatch && wrap.framePollDelays == 1u,
+		       "HDMI frame verify aborts immediately on first 0xFFFFFFFF OTG_STATUS_FRAME read without UINT32_MAX wraparound");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -4910,6 +5021,7 @@ int main() {
 	test_uefi_hdmi_prior_hydration_global_sync_and_single_pipe_optc_width();
 	test_quiesce_hdmi_frl_for_shutdown();
 	test_secondary_frl_dsc_odm_teardown_order_and_pg_guard();
+	test_hdmi_mmio_link_loss_early_exit();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

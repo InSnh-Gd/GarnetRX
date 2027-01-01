@@ -768,6 +768,59 @@ void test_connect_owed_async_replay_latch() {
 	expect(!latch.owed, "record_missed while stopping stays clear");
 }
 
+void test_dig_fifo_mmio_link_loss_early_exit() {
+	using namespace rdna4hpd;
+
+	for (uint32_t dig = 0u; dig < kMaxDigInsts; ++dig) {
+		const uint32_t reg = dig_fifo_ctrl0_reg(dig);
+		struct LossFifo {
+			uint32_t targetOff;
+			uint32_t failOnRead;
+			uint32_t reads { 0u };
+			uint32_t delays { 0u };
+		};
+
+		// Loss during RESET_DONE assertion poll (2nd read of DIG_FIFO_CTRL0).
+		{
+			LossFifo ctx { reg, 1u };
+			Seg2Hw hw {
+				&ctx,
+				[](void *c, uint32_t off) -> uint32_t {
+					auto *st = static_cast<LossFifo *>(c);
+					if (off == st->targetOff && st->reads++ >= st->failOnRead) return 0xffffffffu;
+					return 0x0000011du;
+				},
+				[](void *, uint32_t, uint32_t) -> bool { return true; },
+				[](void *c, uint32_t) { ++static_cast<LossFifo *>(c)->delays; },
+			};
+			const ClearFifoResult r = clear_dig_fifo_error(hw, dig, 1u);
+			expect(!r.ok && !r.resetDoneSeen && ctx.delays == 0u,
+			       "clear_dig_fifo_error exits RESET_DONE poll immediately on 0xFFFFFFFF with zero delays");
+		}
+
+		// Loss during RESET_DONE clear poll (3rd read after initial + resetDoneSeen).
+		{
+			LossFifo ctx { reg, 2u };
+			Seg2Hw hw {
+				&ctx,
+				[](void *c, uint32_t off) -> uint32_t {
+					auto *st = static_cast<LossFifo *>(c);
+					const uint32_t idx = st->reads++;
+					if (off != st->targetOff) return 0u;
+					if (idx == 0u) return 0x0000011du;
+					if (idx == 1u) return 0x0000011du | kDigFifoResetDoneMask;
+					return 0xffffffffu;
+				},
+				[](void *, uint32_t, uint32_t) -> bool { return true; },
+				[](void *c, uint32_t) { ++static_cast<LossFifo *>(c)->delays; },
+			};
+			const ClearFifoResult r = clear_dig_fifo_error(hw, dig, 1u);
+			expect(!r.ok && r.resetDoneSeen && !r.resetClearSeen && ctx.delays == 0u,
+			       "clear_dig_fifo_error exits RESET_DONE clear poll immediately on 0xFFFFFFFF with zero delays");
+		}
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -783,6 +836,7 @@ int main() {
 	test_offline_to_online_gamma_reset_edge();
 	test_healed_hpd_coalescing();
 	test_connect_owed_async_replay_latch();
+	test_dig_fifo_mmio_link_loss_early_exit();
 	std::printf("dcn41_hpd_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

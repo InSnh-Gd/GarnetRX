@@ -1323,6 +1323,45 @@ void test_secondary_aperture_hidpi_sizing_and_asymmetric_buffers() {
 	       "undersized allocB frameBytesB rejected fail-closed before MMIO");
 }
 
+void test_mmio_link_loss_early_exit() {
+	using namespace rdna4secplane;
+
+	for (uint32_t pipe = 1u; pipe < kNumPipes; ++pipe) {
+		const uint32_t hb = pipe * kSeg2HubpStride;
+		struct LossPlane {
+			uint32_t hubpCntlOff;
+			uint32_t cntlReads { 0u };
+			uint32_t delays { 0u };
+		} ctx { kSeg2Hubp0Cntl + hb };
+
+		PlaneHw hw {
+			&ctx,
+			[](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+				auto *st = static_cast<LossPlane *>(c);
+				if (seg == 2u && off == st->hubpCntlOff) {
+					return (st->cntlReads++ == 0u) ? 0u : 0xFFFFFFFFu;
+				}
+				return 0xFFFFFFFFu;
+			},
+			[](void *, uint32_t, uint32_t, uint32_t) -> bool { return true; },
+			[](void *c, uint32_t) { ++static_cast<LossPlane *>(c)->delays; },
+		};
+
+		expect(!set_secondary_plane_blank(hw, pipe, true) && ctx.delays == 0u,
+		       "set_secondary_plane_blank exits drain poll immediately on 0xFFFFFFFF without 50ms spin");
+
+		ctx.cntlReads = 0u;
+		ctx.delays = 0u;
+		const RollbackResult rb = rollback_secondary_plane(hw, pipe, pipe, 1920u, 1080u);
+		expect(!rb.drainedOk && !rb.mpccIdle && !rb.hubpClkOff && ctx.delays == 0u,
+		       "rollback_secondary_plane exits HUBP/MPCC/clock polls immediately on 0xFFFFFFFF with zero delays");
+
+		ctx.delays = 0u;
+		expect(!flip_secondary_plane(hw, pipe, 0x8004000000ULL) && ctx.delays == 0u,
+		       "flip_secondary_plane exits adaptive VUPDATE poll immediately on 0xFFFFFFFF with zero delays");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -1338,6 +1377,7 @@ int main() {
 	test_secondary_odm_2to1_bringup_blank_and_rollback();
 	test_secondary_plane_cm_identity_init_and_fail_closed();
 	test_secondary_aperture_hidpi_sizing_and_asymmetric_buffers();
+	test_mmio_link_loss_early_exit();
 	std::printf("dcn_secondary_plane_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

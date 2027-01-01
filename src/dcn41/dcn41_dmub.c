@@ -330,6 +330,9 @@ int dcn41_dmub_gpint(struct dcn41_dev *dev, uint32_t cmd_code,
         if (rc != DCN41_OK) {
             return rc;
         }
+        if (cur == DMUB_BUS_DEAD) {
+            return DCN41_E_HW;
+        }
         if (cur == cleared) {
             return DCN41_OK;
         }
@@ -937,10 +940,13 @@ int dcn41_dmub_stop_and_reset(struct dcn41_dev *dev, uint32_t limit_us)
         if (poll_err != DCN41_OK) {
             break;
         }
+        if (cur_scratch == DMUB_BUS_DEAD || cur_cntl == DMUB_BUS_DEAD) {
+            poll_err = DCN41_E_HW;
+            break;
+        }
 
         if (cur_gpint == stop_cmd &&
             cur_scratch == DCN41_DMUB_GPINT_STOP_FW_RESPONSE &&
-            cur_cntl != DMUB_BUS_DEAD &&
             DCN41_FG(DCN41_DMCUB_CNTL, DMCUB_PWAIT_MODE_STATUS, cur_cntl) != 0u) {
             cntl = cur_cntl;
             parked = true;
@@ -1420,7 +1426,10 @@ int dcn41_dmub_release_and_wait(struct dcn41_dev *dev, uint32_t psp_ver,
         if (rc != DCN41_OK) {
             return rc;
         }
-        if (boot != DMUB_BUS_DEAD && (boot & ready_bits) == ready_bits) {
+        if (boot == DMUB_BUS_DEAD) {
+            return DCN41_E_HW;
+        }
+        if ((boot & ready_bits) == ready_bits) {
             return DCN41_OK;
         }
         dev->udelay(dev->cookie, 1u);

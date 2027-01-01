@@ -1034,7 +1034,8 @@ inline bool program_dcn_vm_context15(const rdna4det::Hw &hw, uint64_t rootWalker
 	if (!enable || !hw.rdSeg2) return true;
 	for (uint32_t i = 0u; i < 2000u; ++i) {
 		const uint32_t lo = hw.rdSeg2(hw.cookie, kSeg2DcnVmCtx15BaseLo);
-		if (lo != UINT32_MAX && (lo & 1u) != 0u) return true;
+		if (lo == UINT32_MAX) return false;
+		if ((lo & 1u) != 0u) return true;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 5u);
 	}
 	return false;

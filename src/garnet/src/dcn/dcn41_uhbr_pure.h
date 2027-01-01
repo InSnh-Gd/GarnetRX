@@ -730,13 +730,15 @@ inline bool enableHpoStream(const HpoHw &hw, uint32_t se, uint32_t le) {
 	if (!detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 0x10u, 0x10u)) return false;
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0Control + off);
-		if (v != 0xffffffffu && (v & 0x100u) != 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) != 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	if (!detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 0x10u, 0u)) return false;
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0Control + off);
-		if (v != 0xffffffffu && (v & 0x100u) == 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	return detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 1u, 1u);
@@ -808,13 +810,15 @@ inline bool unblankHpoStream(const HpoHw &hw, uint32_t se, uint32_t otg) {
 	ok &= detail::updSeg(hw, 2u, kSeg2DpSym32Enc0VidFifo + off, 0x10u, 0x10u);
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0VidFifo + off);
-		if (v != 0xffffffffu && (v & 0x100u) != 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) != 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpSym32Enc0VidFifo + off, 0x10u, 0u);
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0VidFifo + off);
-		if (v != 0xffffffffu && (v & 0x100u) == 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpSym32Enc0VidFifo + off, 1u, 1u);
@@ -823,13 +827,15 @@ inline bool unblankHpoStream(const HpoHw &hw, uint32_t se, uint32_t otg) {
 	ok &= detail::updSeg(hw, 2u, kSeg2DpStreamEnc0RampFifo0 + off, 0x10u, 0x10u);
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpStreamEnc0RampFifo0 + off);
-		if (v != 0xffffffffu && (v & 0x100000u) != 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100000u) != 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpStreamEnc0RampFifo0 + off, 0x10u, 0u);
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpStreamEnc0RampFifo0 + off);
-		if (v != 0xffffffffu && (v & 0x100000u) == 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100000u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	// Running CRC of the encoder output: tells a dead stream from a sink that does not take it.
@@ -845,7 +851,8 @@ inline bool blankHpoStream(const HpoHw &hw, uint32_t se) {
 	bool idle = false;
 	for (uint32_t i = 0u; i < 5000u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0VidStream + off);
-		if (v != 0xffffffffu && (v & 0x100u) == 0u) { idle = true; break; }
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) == 0u) { idle = true; break; }
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
 	(void)detail::updSeg(hw, 2u, kSeg2DpSym32Enc0SdpCntl + off, 1u, 0u);
@@ -923,7 +930,8 @@ inline bool wakeHpoVpgSram(const HpoHw &hw, uint32_t se) {
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg5MemPwr + off, (mp & ~0x30u) | 1u)) return false;
 	for (uint32_t i = 0u; i < 200u; ++i) {
 		const uint32_t cur = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg5MemPwr + off);
-		if (cur != 0xffffffffu && ((cur >> 8) & 3u) == 0u) return true;
+		if (cur == 0xffffffffu) return false;
+		if (((cur >> 8) & 3u) == 0u) return true;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
 	return false;
@@ -936,7 +944,8 @@ inline bool writeHpoVpgSlotWords(const HpoHw &hw, uint32_t se, uint32_t slot,
 	// GENERIC_STATUS: LOCK_STATUS[0], CONFLICT_CLR[4]
 	for (uint32_t p = 0u; p < 100u; ++p) {
 		const uint32_t st = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg5Status + off);
-		if (st != 0xffffffffu && (st & 1u) == 0u) break;
+		if (st == 0xffffffffu) return false;
+		if ((st & 1u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
 	if (!detail::updSeg(hw, 2u, kSeg2Vpg5Status + off, 0x10u, 0x10u)) return false;
