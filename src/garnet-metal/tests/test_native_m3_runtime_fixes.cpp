@@ -15,6 +15,7 @@
 #include "native/gm_native_sync.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -162,7 +163,7 @@ static void test_compute_kernel_wait_planning() {
           ">max_gpu_waits spills prefix 2 to CPU and keeps 8 on GPU");
 
     /* Poisoned or null event MUST fail closed. */
-    backend.force_wait_rc = -125; /* -ECANCELED poisons event on device loss */
+    backend.force_wait_rc = -ECANCELED; /* -ECANCELED poisons event on device loss */
     (void)ev_pend.wait(99ull, 1000ull, nullptr);
     backend.force_wait_rc = 0;
     CHECK(ev_pend.is_poisoned(), "ev_pend poisoned by -ECANCELED wait");
