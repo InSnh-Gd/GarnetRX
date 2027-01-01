@@ -1267,7 +1267,16 @@ void testHpoClockOrder() {
 		       enableHpoStream(hpoHw, 0u, 1u) && programUhbrPayload(hpoHw, out, 0u, 1u, pp, 7u) &&
 		       unblankHpoStream(hpoHw, 0u, 0u), "live UHBR10 link");
 		rdna4dpms::DpSavedState saved {};
+		mock.dpcdWriteLog.clear();
 		(void)rdna4dpms::dpStreamOff(hw, out, &saved);
+		size_t freedAt = SIZE_MAX, d3At = SIZE_MAX;
+		for (size_t i = 0u; i < mock.dpcdWriteLog.size(); ++i) {
+			const auto &w = mock.dpcdWriteLog[i];
+			if (w.first == 0x01c2u && w.second == 0u) freedAt = i;
+			if (w.first == 0x0600u && w.second == 2u && d3At == SIZE_MAX) d3At = i;
+		}
+		expect(freedAt < d3At && d3At != SIZE_MAX, "display sleep frees the time slots before the sink goes to D3");
+		expect(saved.hpoPayload.valid && saved.hpoPayload.slots == pp.slots, "display sleep remembers the payload");
 		(void)hpoHw.rdSeg(hpoHw.cookie, 2u, kSeg2DpDphySym320Status + kSeg2HpoStride);
 		(void)hpoHw.rdSeg(hpoHw.cookie, 2u, kSeg2DpSym32Enc0Control);
 		expect(mock.stoppedClockAccesses == 0u, "display sleep parks the HPO clocks before the PHY goes off");

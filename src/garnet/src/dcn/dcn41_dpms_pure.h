@@ -353,6 +353,13 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 		}
 		res.streamBlanked = rdna4uhbr::blankHpoStream(hpoHw, out.hpoStreamEnc);
 		if (res.streamBlanked) hw.delayUs(hw.cookie, kBlankSettleUs);
+		// The same order as a mode switch: free the time slots in the sink and the encoder while the link runs.
+		if (out.hpoLinkEnc < 4u && out.auxValid && rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd)) {
+			(void)hw.wrSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpDphySym320VcRate0 +
+			                                  out.hpoLinkEnc * rdna4uhbr::kSeg2HpoStride + out.hpoStreamEnc, 0u);
+			(void)rdna4uhbr::updateUhbrTimeSlots(hpoHw, out, out.hpoStreamEnc, out.hpoLinkEnc, 0u);
+		}
+		(void)rdna4uhbr::disableHpoStream(hpoHw, out.hpoStreamEnc);
 	} else {
 		uint32_t v = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
 		if (v != 0xffffffffu) {
