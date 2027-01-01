@@ -149,7 +149,7 @@ extern const GarnetFwManifestEntry g_garnet_fw_manifest[garnet_fw::kFwChips][gar
 FwBlob   gExtBlobs[kChipCount][kBlobCount] {};
 bool     gExtInit      = false;
 bool     gExtPublished = false;
-uint32_t gExtChip      = 0u;
+[[maybe_unused]] uint32_t gExtChip      = 0u;
 
 void ensure_external_table() {
     if (gExtInit) return;
