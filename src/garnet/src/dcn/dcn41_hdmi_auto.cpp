@@ -13,6 +13,7 @@
 #include "dcn41_hdcp_hw.hpp"
 #include "dcn_hdr_refwhite.hpp"
 #include "dcn41_hdmi_auto_pure.h"
+#include "dcn41_sec_dp_pure.h"
 #include "dcn41_hpd_pure.h"
 #include "dcn41_i2c_aux_xfer.hpp"
 #include "dcn41_multihead_dml.h"
@@ -51,6 +52,8 @@ struct ActiveSecondarySlot {
 	uint32_t                          plannedDetSegsPartner { 0u };
 	int32_t                           planeDepth { 0 };
 	uint8_t                           ctaMaxLumCode { 0u };
+	bool                              dpmsLinkOff { false };
+	rdna4dpms::DpSavedState           dpmsSavedDp {};
 	rdna4hdmiauto::SecondaryScanoutSlot scanout {};
 };
 
@@ -177,8 +180,10 @@ void format_active_summary_locked() {
 	const uint32_t hz = (first->mode.timing.refreshMilliHz() + 500u) / 1000u;
 	const bool firstFrl = !first->mode.isDp &&
 	                      (first->hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+	const uint8_t firstRate = first->trainedRate ? first->trainedRate : first->mode.dpLinkRate;
+	const bool firstDpUhbr = first->mode.isDp && rdna4aux::isUhbrRateCode(firstRate);
 	const char *transport = rdna4hdmiauto::secondary_transport_label(
-	    first->mode.isDp, first->mode.isHdmiMode, firstFrl);
+	    first->mode.isDp, first->mode.isHdmiMode, firstFrl, firstDpUhbr);
 	const char *rangeStr = first->mode.hdrEnabled ? "HDR10" : "SDR";
 	if (n == 1u) {
 		snprintf(gAutoModeStr, sizeof(gAutoModeStr), "2 displays (%ux%u@%uHz %ubpc %s %s)",
@@ -193,7 +198,9 @@ void format_active_summary_locked() {
 		const uint32_t shz = (sl->mode.timing.refreshMilliHz() + 500u) / 1000u;
 		const bool slFrl = !sl->mode.isDp &&
 		                   (sl->hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
-		const char *st = rdna4hdmiauto::secondary_short_transport_label(sl->mode.isDp, slFrl);
+		const uint8_t slRate = sl->trainedRate ? sl->trainedRate : sl->mode.dpLinkRate;
+		const bool slDpUhbr = sl->mode.isDp && rdna4aux::isUhbrRateCode(slRate);
+		const char *st = rdna4hdmiauto::secondary_short_transport_label(sl->mode.isDp, slFrl, slDpUhbr);
 		const int w = snprintf(gAutoModeStr + pos, sizeof(gAutoModeStr) - pos, "%s%ux%u@%uHz %s",
 		                       i > 0u ? ", " : "", sl->mode.timing.width, sl->mode.timing.height, shz, st);
 		if (w <= 0) break;
@@ -273,18 +280,16 @@ bool hpd_suppressed_for_modeset_locked(uint32_t hpd, uint64_t nowMs) {
 	return ((gModesetHpdMask & (1u << hpd)) != 0u) || (nowMs < gModesetGraceUntilMs[hpd]);
 }
 
-uint8_t select_min_dp_link_rate(uint64_t pixelClockHz, uint8_t bpc, uint8_t lanes, uint8_t maxRate) {
-	const uint8_t effBpc = (bpc == 10u || bpc == 12u) ? bpc : 8u;
-	const uint64_t reqKbps = rdna4aux::requiredRgbKbps(pixelClockHz, effBpc);
-	const uint8_t clampedMax = rdna4modeset::clamp8b10bRate(maxRate);
-	static constexpr uint8_t kRates[4] = { 0x06u, 0x0au, 0x14u, 0x1eu };
-	for (uint8_t r : kRates) {
-		if (r > clampedMax) break;
-		if (rdna4modeset::linkFitsBandwidth(r, lanes, reqKbps, 1003ULL, 1000ULL, false)) {
-			return r;
-		}
-	}
-	return clampedMax;
+bool uhbr_boot_arg_allowed() {
+	uint32_t arg = 1u;
+	const bool present = PE_parse_boot_argn("garnet-uhbr", &arg, sizeof(arg));
+	return rdna4uhbr::boot_arg_enabled(present, arg);
+}
+
+bool dp_dsc_boot_arg_allowed() {
+	uint32_t arg = 1u;
+	const bool present = PE_parse_boot_argn("garnet-dp-dsc", &arg, sizeof(arg));
+	return rdna4uhbr::dp_dsc_boot_arg_enabled(present, arg);
 }
 
 void ensure_sm_inited_locked() {
@@ -391,14 +396,26 @@ bool read_primary_output_ro(uint32_t primaryOtg, rdna4aux::ActiveOutput *out) {
 	if (!out || !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || !gDcn.dev) return false;
 	struct RoCtx {
 		amdgpu::DeviceContext *dev;
+		uint32_t seg1;
 		uint32_t seg2;
-	} ro { gDcn.dev, gDcn.seg[2] };
+		uint32_t seg3;
+	} ro { gDcn.dev, gDcn.seg[1], gDcn.seg[2], gDcn.seg[3] };
 	rdna4aux::Io io {};
 	io.cookie = &ro;
 	io.read = [](void *c, uint32_t seg2Off) -> uint32_t {
 		const auto *r = static_cast<const RoCtx *>(c);
+		if (rdna4modeset::is_read_hazard_seg(2u, seg2Off)) return 0xFFFFFFFFu;
 		const uint32_t absDw = r->seg2 + seg2Off;
 		if (!r->dev || !r->dev->rmmio || absDw >= (r->dev->rmmioSize / 4u)) return 0xFFFFFFFFu;
+		return amdgpu::RREG32(*r->dev, absDw);
+	};
+	io.readSeg = [](void *c, uint32_t segIdx, uint32_t off) -> uint32_t {
+		const auto *r = static_cast<const RoCtx *>(c);
+		if (!r || rdna4modeset::is_read_hazard_seg(segIdx, off)) return 0xFFFFFFFFu;
+		const uint32_t base = (segIdx == 1u) ? r->seg1 : ((segIdx == 3u) ? r->seg3 : ((segIdx == 2u) ? r->seg2 : 0u));
+		if (base == 0u || !r->dev || !r->dev->rmmio) return 0xFFFFFFFFu;
+		const uint32_t absDw = base + off;
+		if (absDw >= (r->dev->rmmioSize / 4u)) return 0xFFFFFFFFu;
 		return amdgpu::RREG32(*r->dev, absDw);
 	};
 	*out = rdna4aux::detectOutputForOtg(io, primaryOtg);
@@ -413,8 +430,13 @@ bool read_primary_exclusion(uint32_t primaryOtg,
 	const bool liveFound = read_primary_output_ro(primaryOtg, out);
 	uint32_t resOtg = 0xFFu, resDig = 0xFFu, resLink = 0xFFu, resHpd = 0xFFu;
 	const bool resValid = garnet_primary_fb_reserved_output(&resOtg, &resDig, &resLink, &resHpd);
+	// detectOutputForOtg reports activeSe in out->dig for HPO DP; use the connector's DIO DIG
+	// for DIO connector exclusion and track HPO SE/LE separately via HpoEncoderExclusion.
+	const uint32_t liveDioDig = (liveFound && out->isDp && out->isHpo)
+	                                ? ((resValid && resLink == out->link && resDig < 4u) ? resDig : out->link)
+	                                : out->dig;
 	const rdna4hdmiauto::PrimaryExclusion ex = rdna4hdmiauto::resolve_primary_exclusion(
-	    liveFound, out->otg, out->dig, out->link, out->hpd,
+	    liveFound, out->otg, liveDioDig, out->link, out->hpd,
 	    resValid, resOtg, resDig, resLink, resHpd);
 	if (exOut) *exOut = ex;
 	return liveFound;
@@ -463,7 +485,9 @@ struct SecDpHwCookie {
 bool sec_dp_reg_needs_rmw_lease(uint32_t segIdx, uint32_t off) {
 	return segIdx == 1u ||
 	       (segIdx == 2u && (off == rdna4hdmiauto::kSeg2DccgGateDisable3 ||
-	                         off == rdna4modeset::kSeg2DcIpReqCntl));
+	                         off == rdna4modeset::kSeg2DcIpReqCntl)) ||
+	       (segIdx == 3u && (off == rdna4uhbr::kSeg3HpoTopClkCntl ||
+	                         off == rdna4uhbr::kSeg3HpoTopHwCntl));
 }
 
 uint32_t sec_dp_rd_seg(void *cookie, uint32_t segIdx, uint32_t off) {
@@ -578,6 +602,22 @@ bool sec_dp_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t
 	return dmubSubmitRaw(c->drv, cmd.dw);
 }
 
+bool sec_dp_hpo_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t lanes,
+                            uint8_t ffePreset, uint8_t hpoInstance) {
+	auto *c = static_cast<SecDpHwCookie *>(cookie);
+	if (!c || !c->out.found) return false;
+	if (c->lease && !c->lease->ensure()) return false;
+	rdna4aux::ActiveOutput hpoOut = c->out;
+	hpoOut.isHpo = true;
+	hpoOut.outMux = rdna4uhbr::kOtgOutMuxHpoDp;
+	hpoOut.hpoLinkEnc = hpoInstance & 3u;
+	rdna4dpms::DmubCmd cmd {};
+	if (!rdna4dpms::build_phy_control_cmd(&cmd, hpoOut, action, rateCode, lanes, ffePreset, 0u, 0u)) {
+		return false;
+	}
+	return dmubSubmitRaw(c->drv, cmd.dw);
+}
+
 bool sec_dp_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
 	auto *c = static_cast<SecDpHwCookie *>(cookie);
 	if (c && c->lease && !c->lease->ensure()) return false;
@@ -593,7 +633,7 @@ void sec_dp_sleep_ms(void *cookie, uint32_t ms) {
 }
 
 rdna4aux::Io make_sec_aux_io(SecDpHwCookie *cookie) {
-	return rdna4aux::Io { cookie, sec_dp_rd_seg2, sec_dp_wr_seg2, sec_dp_now_us, sec_dp_delay_us };
+	return rdna4aux::Io { cookie, sec_dp_rd_seg2, sec_dp_wr_seg2, sec_dp_now_us, sec_dp_delay_us, sec_dp_rd_seg };
 }
 
 rdna4ddcpad::DdcPadHw make_sec_pad_hw(SecDpHwCookie *cookie) {
@@ -607,6 +647,7 @@ rdna4modeset::Hw make_sec_dp_hw(SecDpHwCookie *cookie) {
 	hw.wrSeg = sec_dp_wr_seg;
 	hw.raiseClocks = sec_dp_raise_clocks;
 	hw.phyControl = sec_dp_phy_control;
+	hw.hpoPhyControl = sec_dp_hpo_phy_control;
 	hw.nowUs = sec_dp_now_us;
 	hw.delayUs = sec_dp_delay_us;
 	hw.auxIo = make_sec_aux_io(cookie);
@@ -860,7 +901,7 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 				    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
 				    sl.mode.dpLanes,
 				    sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl,
-				    !sl.route.isDp && sl.mode.dscEnabled,
+				    sl.mode.dscEnabled,
 				    rollbackPipe,
 				    rollbackPartner);
 				if (rollbackPartner < rdna4det::kNumPipes) {
@@ -960,7 +1001,12 @@ bool probe_secondary_dp_sink(GarnetDriver *owner,
 		}
 	}
 
-	rdna4hdmiauto::build_dp_fallback_ladder_into(edid, *edidLenOut, *dpcdOut, cand.maxLinkRateMbps, ladderOut);
+	*dpcdOut = rdna4secdp::apply_board_cap_to_dpcd(*dpcdOut, cand.maxLinkRateMbps);
+	uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
+	(void)resolve_live_dpref_clk_hz(owner, garnet_primary_fb_active_otg(), &maxDispKhz, &maxDppKhz);
+	rdna4secdp::build_sec_dp_cold_ladder_into(
+	    edid, *edidLenOut, *dpcdOut, cand.maxLinkRateMbps, ladderOut,
+	    uhbr_boot_arg_allowed(), dp_dsc_boot_arg_allowed(), maxDispKhz, maxDppKhz);
 	return ladderOut->count > 0u && ladderOut->modes[0].ok;
 }
 
@@ -1181,6 +1227,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
                                     const rdna4hdmiauto::ScdcProbe &scdc,
                                     const rdna4aux::DpcdCaps &dpcd,
                                     bool allowFrl,
+                                    const rdna4secdp::HpoEncoderExclusion &hpoExcl,
                                     const rdna4mhdml::JointPlan &jointPlan,
                                     const uint8_t *edid,
                                     uint32_t edidLen,
@@ -1213,7 +1260,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 	// 1. Train/enable the secondary link BEFORE mutating multi-head CRB/DET so a cold-start
 	//    link failure never leaves secondary DET dirty or triggers collateral primary fallback.
 	if (route.isDp) {
-		// 1a. Secondary DisplayPort cold-start bringup on allocated OTG/DIG/PHY.
+		// 1a. Secondary DisplayPort cold-start bringup on allocated OTG/DIG/PHY (DIO 8b/10b or HPO UHBR).
 		rdna4hdmiauto::SecondaryRoute resolved = route;
 		resolved.otg = static_cast<uint8_t>(secPipe->otg);
 		resolved.dig = static_cast<uint8_t>(secPipe->dig);
@@ -1223,18 +1270,25 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		const uint32_t dprefClkHz =
 		    resolve_live_dpref_clk_hz(owner, primaryOtg, &maxDispKhz, &maxDppKhz);
 
+		const bool wantHpo = rdna4aux::isUhbrRateCode(mode.dpLinkRate);
+		rdna4secdp::SecDpBringupOptions dpOpts {};
+		dpOpts.primaryPipe = secPipe->hubp;
+		dpOpts.hpoExclusion = hpoExcl;
+
 		SecDpLeaseHolder lease;
 		SecDpHwCookie ck {
 			owner,
-			rdna4hdmiauto::active_output_for_route(resolved, false),
+			rdna4secdp::make_secondary_dp_output(
+			    resolved, wantHpo, resolved.otg & 3u, resolved.link & 3u),
 			&lease,
 			maxDispKhz,
 			maxDppKhz,
 		};
 		const rdna4modeset::Hw dpHw = make_sec_dp_hw(&ck);
 		rdna4hdmiauto::SecondaryDpBringupDiag diag {};
-		const bool dpOk = rdna4hdmiauto::bringup_secondary_dp_link(
-		    dpHw, resolved, dpcd, mode, dprefClkHz, &trainedRate, &diag, &solvedSec->globalSync);
+		const bool dpOk = rdna4secdp::bringup_secondary_dp_link_ex(
+		    dpHw, resolved, dpcd, mode, dprefClkHz, &trainedRate, &diag,
+		    &solvedSec->globalSync, &dpOpts);
 		lease.release();
 		if (!dpOk) {
 			if (diag.fault.lost) {
@@ -1255,8 +1309,10 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 			return rdna4hdmiauto::Reason::PipeBringupFailed;
 		}
 		if (trainedRateOut) *trainedRateOut = trainedRate;
-		RDNA4LOG("multi-display: DP secondary link trained rate=%#x lanes=%u on OTG%u DIG%u AUX%u (%ux%u@%ukHz, dpref=%uHz)",
-		         trainedRate, mode.dpLanes, resolved.otg, resolved.dig, resolved.auxLine,
+		RDNA4LOG("multi-display: DP secondary link trained %s rate=%#x lanes=%u dsc=%u on OTG%u DIG%u PHY%u AUX%u (%ux%u@%ukHz, dpref=%uHz)",
+		         rdna4aux::isUhbrRateCode(trainedRate) ? "UHBR" : "8b/10b",
+		         trainedRate, mode.dpLanes, mode.dscEnabled ? 1u : 0u,
+		         resolved.otg, resolved.dig, resolved.link, resolved.auxLine,
 		         mode.timing.width, mode.timing.height, mode.pixelClockKhz, dprefClkHz);
 	} else {
 		// 1b. Secondary HDMI bringup enforcing single-FRL-encoder silicon limit.
@@ -1330,7 +1386,10 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		         static_cast<unsigned>(crbSt));
 		rollback_blanked_secondary_det_hw(owner, secPipe->hubp);
 		if (!disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
-		                               trainedRate, mode.dpLanes, linkIsFrl)) return rdna4hdmiauto::Reason::MmioUnavailable;
+		                               trainedRate, mode.dpLanes, linkIsFrl,
+		                               mode.dscEnabled, secPipe->hubp)) {
+			return rdna4hdmiauto::Reason::MmioUnavailable;
+		}
 		rollback_secondary_det_hw(owner, secPipe->hubp);
 		return rdna4hdmiauto::Reason::CrbBudgetInsufficient;
 	}
@@ -1345,7 +1404,10 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		// Zero blanked HUBP DET while OTG is still ticking so DET_SIZE_CURRENT drains to 0 cleanly.
 		rollback_blanked_secondary_det_hw(owner, secPipe->hubp);
 		if (!disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
-		                               trainedRate, mode.dpLanes, linkIsFrl)) return rdna4hdmiauto::Reason::MmioUnavailable;
+		                               trainedRate, mode.dpLanes, linkIsFrl,
+		                               mode.dscEnabled, secPipe->hubp)) {
+			return rdna4hdmiauto::Reason::MmioUnavailable;
+		}
 		rollback_secondary_det_hw(owner, secPipe->hubp);
 		if (owner && !owner->s3SuspendedOrQuarantined() &&
 		    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
@@ -1366,6 +1428,9 @@ struct PrimaryPlanContext {
 	uint32_t priHpd { 0xFFu };
 	rdna4hdmiauto::PrimaryPipeTopology priTopo {};
 	rdna4hdmiauto::PrimaryLiveTiming priLive {};
+	bool priIsHpo { false };
+	uint8_t priHpoSe { 0xFFu };
+	uint8_t priHpoLe { 0xFFu };
 	bool priDscActive { false };
 	uint8_t priDscSlicesH { 0u };
 	uint16_t priDscBppX16 { 0u };
@@ -1471,31 +1536,42 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 	}
 
 	uint8_t priBpc = 8u;
+	bool priIsHpo = false;
+	uint8_t priHpoSe = 0xFFu;
+	uint8_t priHpoLe = 0xFFu;
 	bool priDscActive = false;
 	uint8_t priDscSlicesH = 0u;
 	uint16_t priDscBppX16 = 0u;
 	bool primaryIsHdmiFrl = false;
 	bool primaryIsYCbCr420 = false;
-	if (priFound && priOut.isDp && priDig < 4u) {
-		const uint32_t pf = dcn_rreg(
-		    &gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dp0PixelFormat + priDig * rdna4modeset::kSeg2DigStride);
-		if (pf != 0xFFFFFFFFu) {
-			priBpc = rdna4modeset::decodeDpPixelFormatBpc(pf);
-			if ((pf & 1u) != 0u && priTopo.primaryPipe < DCN41_NUM_PIPES) {
-				const uint32_t dscBase = priTopo.primaryPipe * rdna4modeset::kSeg2DscStride;
-				const uint32_t dscCfg0 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Cfg0 + dscBase);
-				const uint32_t dscPps1 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Pps0 + dscBase + 1u);
-				if (dscCfg0 != 0xFFFFFFFFu && dscPps1 != 0xFFFFFFFFu) {
-					const uint32_t perOpp = ((dscCfg0 >> 4u) & 3u) + 1u;
-					const uint32_t slices = priTopo.odmActive ? (perOpp * 2u) : perOpp;
-					const uint16_t bppX16 = static_cast<uint16_t>(dscPps1 & 0x3FFu);
-					const bool validSlices = (slices == 1u || slices == 2u || slices == 4u || slices == 8u);
-					if (validSlices && bppX16 >= 128u && bppX16 <= 256u &&
-					    priW >= slices * 2u && (priW % slices) == 0u) {
-						priDscActive = true;
-						priDscSlicesH = static_cast<uint8_t>(slices);
-						priDscBppX16 = bppX16;
-					}
+	if (priFound && priOut.isDp) {
+		priIsHpo = priOut.isHpo && (priOut.hpoStreamEnc < 4u);
+		priHpoSe = priIsHpo ? static_cast<uint8_t>(priOut.hpoStreamEnc) : 0xFFu;
+		priHpoLe = (priIsHpo && priOut.hpoLinkEnc < 4u) ? static_cast<uint8_t>(priOut.hpoLinkEnc) : 0xFFu;
+		const uint32_t priHpoPf = priIsHpo
+		    ? dcn_rreg(&gDcn, gDcn.seg[2] + rdna4uhbr::kSeg2DpSym32Enc0PixFmt +
+		                          priOut.hpoStreamEnc * rdna4uhbr::kSeg2HpoStride)
+		    : 0xFFFFFFFFu;
+		const uint32_t priDioPf = (!priIsHpo && priDig < 4u)
+		    ? dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dp0PixelFormat +
+		                          priDig * rdna4modeset::kSeg2DigStride)
+		    : 0xFFFFFFFFu;
+		bool streamDsc = false;
+		rdna4secdp::decode_primary_dp_stream_format(priIsHpo, priHpoPf, priDioPf, &priBpc, &streamDsc);
+		if (streamDsc && priTopo.primaryPipe < DCN41_NUM_PIPES) {
+			const uint32_t dscBase = priTopo.primaryPipe * rdna4modeset::kSeg2DscStride;
+			const uint32_t dscCfg0 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Cfg0 + dscBase);
+			const uint32_t dscPps1 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Pps0 + dscBase + 1u);
+			if (dscCfg0 != 0xFFFFFFFFu && dscPps1 != 0xFFFFFFFFu) {
+				const uint32_t perOpp = ((dscCfg0 >> 4u) & 3u) + 1u;
+				const uint32_t slices = priTopo.odmActive ? (perOpp * 2u) : perOpp;
+				const uint16_t bppX16 = static_cast<uint16_t>(dscPps1 & 0x3FFu);
+				const bool validSlices = (slices == 1u || slices == 2u || slices == 4u || slices == 8u);
+				if (validSlices && bppX16 >= 128u && bppX16 <= 256u &&
+				    priW >= slices * 2u && (priW % slices) == 0u) {
+					priDscActive = true;
+					priDscSlicesH = static_cast<uint8_t>(slices);
+					priDscBppX16 = bppX16;
 				}
 			}
 		}
@@ -1553,6 +1629,9 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 	out->priHpd = priHpd;
 	out->priTopo = priTopo;
 	out->priLive = priLive;
+	out->priIsHpo = priIsHpo;
+	out->priHpoSe = priHpoSe;
+	out->priHpoLe = priHpoLe;
 	out->priDscActive = priDscActive;
 	out->priDscSlicesH = priDscSlicesH;
 	out->priDscBppX16 = priDscBppX16;
@@ -1561,6 +1640,47 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 	    primaryIsHdmiFrl ||
 	    (priFound && !priOut.isDp && !primaryIsYCbCr420 &&
 	     priLive.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
+}
+
+rdna4secdp::HpoEncoderExclusion build_hpo_exclusion(const PrimaryPlanContext &pctx,
+                                                    const ActiveSecondarySlot *slots,
+                                                    uint32_t slotCount,
+                                                    uint32_t skipDisplayIndex = 0u) {
+	rdna4secdp::HpoEncoderExclusion excl {};
+	if (pctx.priIsHpo) {
+		rdna4secdp::note_hpo_encoder_in_use(&excl, pctx.priHpoSe, pctx.priHpoLe);
+	}
+	for (uint32_t i = 0u; i < slotCount; ++i) {
+		const ActiveSecondarySlot &sl = slots[i];
+		if (!sl.active || sl.displayIndex == skipDisplayIndex || !sl.route.isDp) continue;
+		const uint8_t effRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
+		if (rdna4aux::isUhbrRateCode(effRate) && sl.otg < 4u && sl.route.link < 4u) {
+			rdna4secdp::note_hpo_encoder_in_use(&excl, sl.otg & 3u, sl.route.link & 3u);
+		}
+	}
+	return excl;
+}
+
+rdna4secdp::HpoEncoderExclusion collect_live_hpo_exclusion(uint32_t skipDisplayIndex = 0u) {
+	rdna4secdp::HpoEncoderExclusion excl {};
+	rdna4aux::ActiveOutput priOut {};
+	if (read_primary_output_ro(garnet_primary_fb_active_otg(), &priOut) &&
+	    priOut.isDp && priOut.isHpo) {
+		rdna4secdp::note_hpo_encoder_in_use(&excl, priOut.hpoStreamEnc, priOut.hpoLinkEnc);
+	}
+	if (gAutoLock) {
+		IOLockLock(gAutoLock);
+		for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
+			const ActiveSecondarySlot &sl = gActiveSlots[i];
+			if (!sl.active || sl.displayIndex == skipDisplayIndex || !sl.route.isDp) continue;
+			const uint8_t effRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
+			if (rdna4aux::isUhbrRateCode(effRate) && sl.otg < 4u && sl.route.link < 4u) {
+				rdna4secdp::note_hpo_encoder_in_use(&excl, sl.otg & 3u, sl.route.link & 3u);
+			}
+		}
+		IOLockUnlock(gAutoLock);
+	}
+	return excl;
 }
 
 rdna4mhdml::HeadStreamSpec build_primary_stream_spec(const PrimaryPlanContext &pctx) {
@@ -1706,10 +1826,23 @@ bool plan_and_try_rung(GarnetDriver *owner,
 	const bool allowFrl = !cand.isDp && !cand.isPassiveDpPlus && rdna4hdmiauto::allow_secondary_hdmi_frl(
 	    frlBudget, pctx.primaryIsHdmiFrl, static_cast<uint8_t>(pctx.priDig), cand.dig,
 	    hdmiFrlAllowedFor(cand.dig));
+	const rdna4secdp::HpoEncoderExclusion hpoExcl =
+	    build_hpo_exclusion(pctx, activeSnap, activeSnapCount);
 	rdna4hdmiauto::HdmiNegotiatedMode effMode = mode;
 	bool candIsFrl = !cand.isDp && allowFrl && !mode.useYCbCr420 &&
 	                 (mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
-	if (!cand.isDp) {
+	if (cand.isDp && rdna4aux::isUhbrRateCode(effMode.dpLinkRate) &&
+	    !rdna4secdp::resolve_secondary_hpo_encoders(secPrefOtg, cand.link, hpoExcl)) {
+		const rdna4secdp::SecDpPlan dioPlan = rdna4secdp::plan_sec_dp_mode(
+		    mode.timing, dpcd, cand.maxLinkRateMbps, 0u, 0u,
+		    /*desiredBpc=*/8u, /*allowSdrBpcFallback=*/true,
+			/*allowUhbr=*/false, dp_dsc_boot_arg_allowed(), /*allowDualDsc=*/false);
+		if (!dioPlan.ok) {
+			if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::NoSafeMode;
+			return false;
+		}
+		rdna4secdp::apply_plan_to_negotiated_mode(mode.timing, dioPlan, false, &effMode);
+	} else if (!cand.isDp) {
 		const rdna4hdmi::HdmiModePlan coldPlan = rdna4hdmi::plan_hdmi_mode(
 		    mode.timing, mode.caps, scdc, mode.bpc ? mode.bpc : 8u, /*hdr10=*/false,
 		    allowFrl, hdmiDscForcedBppX16(), /*allowDualDsc=*/false, /*singlePipeMaxClkKhz=*/0u,
@@ -1817,7 +1950,7 @@ bool plan_and_try_rung(GarnetDriver *owner,
 	rdna4multi::PipeTuple secPipe {};
 	const rdna4hdmiauto::Reason br = bringup_route(
 	    owner, cand, dispIdx, targetDisplayId, pctx.primaryOtg, effMode, scdc, dpcd,
-	    allowFrl, *jointPlan.ptr, edid, edidLen, &routeNubOk, &trainedRate, &secPipe);
+	    allowFrl, hpoExcl, *jointPlan.ptr, edid, edidLen, &routeNubOk, &trainedRate, &secPipe);
 	if (br == rdna4hdmiauto::Reason::Ok && routeNubOk) {
 		if (slotOut) {
 			ActiveSecondarySlot slot {};
@@ -1831,6 +1964,7 @@ bool plan_and_try_rung(GarnetDriver *owner,
 			slot.route.otg = static_cast<uint8_t>(secPipe.otg);
 			slot.route.dig = static_cast<uint8_t>(secPipe.dig);
 			slot.mode = effMode;
+			if (cand.isDp && trainedRate != 0u) slot.mode.dpLinkRate = trainedRate;
 			slot.trainedRate = trainedRate;
 			slot.dpcd = dpcd;
 			slot.scdc = scdc;
@@ -2404,11 +2538,13 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 	const uint32_t mask = gPendingCheckLinkHpdMask;
 	gPendingCheckLinkHpdMask = 0u;
 	for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
-		if (!gActiveSlots[i].active || !gActiveSlots[i].route.isDp || !gActiveSlots[i].mode.isDp) continue;
-		const uint32_t h = gActiveSlots[i].route.hpd;
+		const ActiveSecondarySlot &candSl = gActiveSlots[i];
+		if (!candSl.active || !candSl.route.isDp || !candSl.mode.isDp) continue;
+		if (candSl.dpmsLinkOff || candSl.scanout.hubpBlanked || candSl.scanout.unblankPending) continue;
+		const uint32_t h = candSl.route.hpd;
 		if (hpd_suppressed_for_modeset_locked(h, checkNowMs)) continue;
 		if (mask == 0u || (h < 32u && ((mask & (1u << h)) != 0u))) {
-			dpSlots[dpCount++] = gActiveSlots[i];
+			dpSlots[dpCount++] = candSl;
 		}
 	}
 	IOLockUnlock(gAutoLock);
@@ -2419,6 +2555,8 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 		const ActiveSecondarySlot &sl = dpSlots[i];
 		const rdna4hdmiauto::SecondaryRoute activeRt = sl.route;
 		const uint8_t activeLanes = sl.mode.dpLanes;
+		const uint8_t curRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
+		const bool curIsUhbr = rdna4aux::isUhbrRateCode(curRate);
 		if (activeLanes == 0u || activeLanes > 4u) continue;
 		// Abort link-status AUX read immediately if HPD already dropped.
 		if (rdna4hdmiauto::classify_hpd_sense(read_hpd_sense_ro(activeRt.hpd)) ==
@@ -2427,10 +2565,14 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 		auto readLinkStatus = [&](uint8_t laneStOut[3]) -> rdna4hdmiauto::SecondaryDpLinkCheck {
 			rdna4_display_fast_txn fastTxn(false);
 			if (!fastTxn.ok) return rdna4hdmiauto::SecondaryDpLinkCheck::AuxError;
-			SecDpHwCookie ck { owner, rdna4hdmiauto::active_output_for_route(activeRt, false), nullptr, 0u, 0u };
+			SecDpHwCookie ck {
+				owner,
+				rdna4secdp::make_secondary_dp_output(activeRt, curIsUhbr, sl.otg & 3u, activeRt.link & 3u),
+				nullptr, 0u, 0u,
+			};
 			const rdna4aux::Io auxIo = make_sec_aux_io(&ck);
-			return rdna4hdmiauto::probe_secondary_dp_link_status(
-			    auxIo, activeRt.auxLine, activeRt.hpd, activeLanes, laneStOut);
+			return rdna4secdp::probe_secondary_dp_link_status_ex(
+			    auxIo, activeRt.auxLine, activeRt.hpd, activeLanes, curIsUhbr, laneStOut);
 		};
 
 		uint8_t laneSt[3] {};
@@ -2462,6 +2604,14 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 		    garnet_primary_fb_transitions_blocked()) {
 			return;
 		}
+		bool enteredDpms = false;
+		if (sl.displayIndex >= 1u && sl.displayIndex <= kMaxSecondarySlots) {
+			IOLockLock(gAutoLock);
+			const ActiveSecondarySlot &liveNow = gActiveSlots[sl.displayIndex - 1u];
+			enteredDpms = !liveNow.active || liveNow.dpmsLinkOff || liveNow.scanout.hubpBlanked;
+			IOLockUnlock(gAutoLock);
+		}
+		if (enteredDpms) continue;
 		if (rdna4hdmiauto::classify_hpd_sense(read_hpd_sense_ro(activeRt.hpd)) ==
 		    rdna4hdmiauto::HpdSenseSample::Disconnected) continue;
 		if (readLinkStatus(laneSt) != rdna4hdmiauto::SecondaryDpLinkCheck::LinkLost) continue;
@@ -2477,31 +2627,54 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 			uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
 			const uint32_t dprefClkHz = resolve_live_dpref_clk_hz(owner, primaryOtg, &maxDispKhz, &maxDppKhz);
 			const uint8_t curBpc = sl.mode.bpc ? sl.mode.bpc : 8u;
-			const uint8_t maxRate = rdna4modeset::effectiveMax8b10bRate(
-			    sl.dpcd, sl.trainedRate ? sl.trainedRate : 0x1Eu);
+			const rdna4secdp::HpoEncoderExclusion hpoExcl = collect_live_hpo_exclusion(sl.displayIndex);
+			const bool allowUhbrNow =
+			    uhbr_boot_arg_allowed() &&
+			    rdna4secdp::resolve_secondary_hpo_encoders(sl.otg, activeRt.link, hpoExcl);
 			rdna4hdmiauto::HdmiNegotiatedMode retrainMode = sl.mode;
-			retrainMode.bpc = curBpc;
-			retrainMode.dpLinkRate = select_min_dp_link_rate(
-			    sl.mode.timing.pixelClockHz, curBpc, activeLanes, maxRate);
+			const rdna4secdp::SecDpPlan retrainPlan = rdna4secdp::plan_sec_dp_mode(
+			    sl.mode.timing, sl.dpcd, activeRt.maxLinkRateMbps, maxDispKhz, maxDppKhz,
+			    curBpc, !sl.mode.hdrEnabled, allowUhbrNow, dp_dsc_boot_arg_allowed(), sl.odmCombined);
+			if (retrainPlan.ok && retrainPlan.useOdmCombine == sl.odmCombined) {
+				rdna4secdp::apply_plan_to_negotiated_mode(
+				    sl.mode.timing, retrainPlan, sl.mode.hdrEnabled, &retrainMode);
+			} else {
+				retrainMode.bpc = curBpc;
+				retrainMode.dpLinkRate = curRate;
+			}
+
+			rdna4secdp::SecDpBringupOptions dpOpts {};
+			dpOpts.primaryPipe = sl.hubp;
+			dpOpts.partnerPipe = sl.odmCombined ? sl.partnerPipe : 0xFFFFFFFFu;
+			dpOpts.odmCombine = sl.odmCombined;
+			dpOpts.hpoExclusion = hpoExcl;
 
 			ScopedAuxExclusive auxTxn(activeRt.auxLine);
 			if (auxTxn.held()) ddc_aux_set_modeset_active(activeRt.auxLine, true);
-			(void)disable_secondary_link_hw(owner, activeRt, sl.otg, activeRt.dig, primaryOtg,
-			                                sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate, activeLanes);
+			(void)disable_secondary_link_hw(
+			    owner, activeRt, sl.otg, activeRt.dig, primaryOtg, curRate, activeLanes,
+			    /*hdmiFrl=*/false, sl.mode.dscEnabled, sl.hubp,
+			    sl.odmCombined ? sl.partnerPipe : 0xFFFFFFFFu);
 			SecDpLeaseHolder lease;
-			SecDpHwCookie ck { owner, rdna4hdmiauto::active_output_for_route(activeRt, false),
-			                   &lease, maxDispKhz, maxDppKhz };
+			SecDpHwCookie ck {
+				owner,
+				rdna4secdp::make_secondary_dp_output(
+				    activeRt, rdna4aux::isUhbrRateCode(retrainMode.dpLinkRate),
+				    sl.otg & 3u, activeRt.link & 3u),
+				&lease, maxDispKhz, maxDppKhz,
+			};
 			const rdna4modeset::Hw dpHw = make_sec_dp_hw(&ck);
 			rdna4hdmiauto::SecondaryDpBringupDiag diag {};
 			uint8_t newRate = retrainMode.dpLinkRate;
-			recoveredInPlace = rdna4hdmiauto::bringup_secondary_dp_link(
-			    dpHw, activeRt, sl.dpcd, retrainMode, dprefClkHz, &newRate, &diag);
-			if (recoveredInPlace && sl.mode.hdrEnabled && lease.ensure()) {
+			recoveredInPlace = rdna4secdp::bringup_secondary_dp_link_ex(
+			    dpHw, activeRt, sl.dpcd, retrainMode, dprefClkHz, &newRate, &diag, nullptr, &dpOpts);
+			if (recoveredInPlace && retrainMode.hdrEnabled && lease.ensure()) {
 				bool usedVsc = false;
 				const auto hdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+				const auto wokeOut = rdna4secdp::make_secondary_dp_output(
+				    activeRt, rdna4aux::isUhbrRateCode(newRate), sl.otg & 3u, activeRt.link & 3u);
 				(void)rdna4modeset::enterHdr10Signaling(
-				    dpHw, rdna4hdmiauto::active_output_for_route(activeRt, false),
-				    sl.dpcd, curBpc, hdrMeta, &usedVsc);
+				    dpHw, wokeOut, sl.dpcd, retrainMode.bpc ? retrainMode.bpc : curBpc, hdrMeta, &usedVsc);
 			}
 			lease.release();
 			if (auxTxn.held()) ddc_aux_set_modeset_active(activeRt.auxLine, false);
@@ -2509,11 +2682,18 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 				IOLockLock(gAutoLock);
 				if (sl.displayIndex >= 1u && sl.displayIndex <= kMaxSecondarySlots &&
 				    gActiveSlots[sl.displayIndex - 1u].active) {
-					gActiveSlots[sl.displayIndex - 1u].trainedRate = newRate;
+					ActiveSecondarySlot &live = gActiveSlots[sl.displayIndex - 1u];
+					live.mode = retrainMode;
+					live.mode.dpLinkRate = newRate;
+					live.trainedRate = newRate;
+					live.agdcState.trained_link_rate = newRate;
+					format_active_summary_locked();
 				}
 				IOLockUnlock(gAutoLock);
-				RDNA4LOG("multi-display: DP secondary AUX%u recovered in place (rate=%#x lanes=%u %ubpc)",
-				         activeRt.auxLine, newRate, activeLanes, static_cast<unsigned>(curBpc));
+				RDNA4LOG("multi-display: DP secondary AUX%u recovered in place (%s rate=%#x lanes=%u %ubpc dsc=%u)",
+				         activeRt.auxLine, rdna4aux::isUhbrRateCode(newRate) ? "UHBR" : "8b/10b",
+				         newRate, retrainMode.dpLanes, static_cast<unsigned>(retrainMode.bpc),
+				         retrainMode.dscEnabled ? 1u : 0u);
 			}
 		}
 		if (recoveredInPlace) continue;
@@ -3074,6 +3254,7 @@ bool autoSecondaryBeforePlaneUnblank(GarnetDriver *owner, uint32_t displayIndex)
 	    garnet_primary_fb_transitions_blocked()) {
 		return false;
 	}
+	bool needDpLinkWake = false;
 	IOLockLock(gAutoLock);
 	ActiveSecondarySlot &sl = gActiveSlots[displayIndex - 1u];
 	if (!sl.active) {
@@ -3086,16 +3267,10 @@ bool autoSecondaryBeforePlaneUnblank(GarnetDriver *owner, uint32_t displayIndex)
 	sl.scanout.unblankPending = true;
 	sl.scanout.flipsRetired = false;
 	sl.scanout.hubpBlanked = false;
+	needDpLinkWake = sl.route.isDp && sl.mode.isDp && sl.dpmsLinkOff;
 	IOLockUnlock(gAutoLock);
 
-	// Wake RunPM, raise active display count, and re-pin UCLK strictly outside gAutoLock
-	// and strictly before clearing secondary HUBP_BLANK_EN.
-	bool ok = (owner->ensureAwakeForDisplay() == kIOReturnSuccess);
-	if (ok) {
-		owner->notePrimaryDisplayActive(!garnet_primary_fb_dpms_blanked());
-		ok = garnet_primary_fb_prepare_for_secondary(owner, /*secondarySegs=*/0u);
-	}
-	if (!ok) {
+	auto rollbackPending = [&]() {
 		IOLockLock(gAutoLock);
 		ActiveSecondarySlot &cur = gActiveSlots[displayIndex - 1u];
 		if (cur.active) {
@@ -3105,15 +3280,126 @@ bool autoSecondaryBeforePlaneUnblank(GarnetDriver *owner, uint32_t displayIndex)
 		}
 		IOLockUnlock(gAutoLock);
 		schedule_sec_pm_sync_async();
+	};
+
+	// Wake RunPM, raise active display count, and re-pin UCLK strictly outside gAutoLock
+	// and strictly before waking any DPMS-asleep DP link or clearing HUBP_BLANK_EN.
+	bool ok = (owner->ensureAwakeForDisplay() == kIOReturnSuccess);
+	if (ok) {
+		owner->notePrimaryDisplayActive(!garnet_primary_fb_dpms_blanked());
+		ok = garnet_primary_fb_prepare_for_secondary(owner, /*secondarySegs=*/0u);
+	}
+	if (!ok) {
+		rollbackPending();
 		return false;
+	}
+
+	if (needDpLinkWake) {
+		if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+		    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
+			rollbackPending();
+			return false;
+		}
+		const auto *dev = owner->deviceContext();
+		if (!dev) {
+			rollbackPending();
+			return false;
+		}
+		struct ScopedSlotSnap {
+			ActiveSecondarySlot *ptr { nullptr };
+			~ScopedSlotSnap() {
+				if (ptr) IOFree(ptr, sizeof(ActiveSecondarySlot));
+			}
+		} snapGuard { static_cast<ActiveSecondarySlot *>(IOMalloc(sizeof(ActiveSecondarySlot))) };
+		if (!snapGuard.ptr) {
+			rollbackPending();
+			return false;
+		}
+		bzero(snapGuard.ptr, sizeof(ActiveSecondarySlot));
+
+		AutoHwLockGuard hwGuard;
+		bool stillNeedsWake = false;
+		IOLockLock(gAutoLock);
+		const ActiveSecondarySlot &cur = gActiveSlots[displayIndex - 1u];
+		if (cur.active && cur.route.isDp && cur.mode.isDp && cur.dpmsLinkOff) {
+			*snapGuard.ptr = cur;
+			stillNeedsWake = true;
+		}
+		IOLockUnlock(gAutoLock);
+
+		if (stillNeedsWake) {
+			const ActiveSecondarySlot &snap = *snapGuard.ptr;
+			if (rdna4hdmiauto::classify_hpd_sense(read_hpd_sense_ro(snap.route.hpd)) ==
+			    rdna4hdmiauto::HpdSenseSample::Disconnected) {
+				rollbackPending();
+				return false;
+			}
+			amdgpu::ScopedDfCstateGuard wakeDfGuard(dev);
+			amdgpu::ScopedGfxOffGuard wakeGfxGuard(*dev);
+			SecondaryModesetHpdGuard hpdGuard(snap.route.hpd);
+			uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
+			const uint32_t dprefClkHz =
+			    resolve_live_dpref_clk_hz(owner, garnet_primary_fb_active_otg(), &maxDispKhz, &maxDppKhz);
+			const rdna4secdp::HpoEncoderExclusion hpoExcl = collect_live_hpo_exclusion(displayIndex);
+			rdna4secdp::SecDpBringupOptions dpOpts {};
+			dpOpts.primaryPipe = snap.hubp;
+			dpOpts.partnerPipe = snap.odmCombined ? snap.partnerPipe : 0xFFFFFFFFu;
+			dpOpts.odmCombine = snap.odmCombined;
+			dpOpts.hpoExclusion = hpoExcl;
+
+			const uint8_t savedRate = snap.trainedRate ? snap.trainedRate : snap.mode.dpLinkRate;
+			const rdna4aux::ActiveOutput dpOut = rdna4secdp::make_secondary_dp_output(
+			    snap.route, rdna4aux::isUhbrRateCode(savedRate), snap.otg & 3u, snap.route.link & 3u);
+			ScopedAuxExclusive auxTxn(snap.route.auxLine);
+			if (auxTxn.held()) ddc_aux_set_modeset_active(snap.route.auxLine, true);
+			SecDpLeaseHolder lease;
+			SecDpHwCookie ck { owner, dpOut, &lease, maxDispKhz, maxDppKhz };
+			const rdna4modeset::Hw dpHw = make_sec_dp_hw(&ck);
+			const rdna4ddcpad::DdcPadHw padHw = make_sec_pad_hw(&ck);
+			uint8_t wokeRate = savedRate;
+			const bool woke = rdna4secdp::wake_secondary_dp_link_hw(
+			    dpHw, &padHw, snap.route, snap.dpcd, snap.mode, snap.dpmsSavedDp,
+			    dprefClkHz, &dpOpts, &wokeRate);
+			if (woke && snap.mode.hdrEnabled && lease.ensure()) {
+				bool usedVsc = false;
+				const auto wokeOut = rdna4secdp::make_secondary_dp_output(
+				    snap.route, rdna4aux::isUhbrRateCode(wokeRate), snap.otg & 3u, snap.route.link & 3u);
+				(void)rdna4modeset::enterHdr10Signaling(
+				    dpHw, wokeOut, snap.dpcd, snap.mode.bpc ? snap.mode.bpc : 10u,
+				    rdna4modeset::defaultBt2020HdrMeta(), &usedVsc);
+			}
+			lease.release();
+			if (auxTxn.held()) ddc_aux_set_modeset_active(snap.route.auxLine, false);
+			if (!woke) {
+				RDNA4LOG("multi-display: DP index=%u OTG%u AUX%u DPMS wake failed",
+				         displayIndex, snap.otg, snap.route.auxLine);
+				rollbackPending();
+				return false;
+			}
+			IOLockLock(gAutoLock);
+			ActiveSecondarySlot &live = gActiveSlots[displayIndex - 1u];
+			if (live.active && live.otg == snap.otg) {
+				live.dpmsLinkOff = false;
+				live.dpmsSavedDp = {};
+				live.trainedRate = wokeRate;
+				live.mode.dpLinkRate = wokeRate;
+				live.agdcState.trained_link_rate = wokeRate;
+				format_active_summary_locked();
+			}
+			IOLockUnlock(gAutoLock);
+			RDNA4LOG("multi-display: DP index=%u OTG%u AUX%u woke from DPMS D3 (%s rate=%#x dsc=%u)",
+			         displayIndex, snap.otg, snap.route.auxLine,
+			         rdna4aux::isUhbrRateCode(wokeRate) ? "UHBR" : "8b/10b",
+			         wokeRate, snap.mode.dscEnabled ? 1u : 0u);
+		}
 	}
 	return true;
 }
 
 void autoSecondaryOnPlanePowerDone(GarnetDriver *owner, uint32_t displayIndex,
                                    bool powerOn, bool flipsRetired, bool hwOk) {
-	(void)owner;
 	if (displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock) return;
+	bool wantDpLinkSleep = false;
 	IOLockLock(gAutoLock);
 	ActiveSecondarySlot &sl = gActiveSlots[displayIndex - 1u];
 	if (sl.active) {
@@ -3123,6 +3409,7 @@ void autoSecondaryOnPlanePowerDone(GarnetDriver *owner, uint32_t displayIndex,
 			if (flipsRetired && hwOk) {
 				sl.scanout.flipsRetired = true;
 				sl.scanout.hubpBlanked = true;
+				wantDpLinkSleep = (owner != nullptr) && sl.route.isDp && sl.mode.isDp && !sl.dpmsLinkOff;
 			} else {
 				sl.scanout.flipsRetired = false;
 				sl.scanout.hubpBlanked = false;
@@ -3132,12 +3419,83 @@ void autoSecondaryOnPlanePowerDone(GarnetDriver *owner, uint32_t displayIndex,
 			sl.scanout.hubpBlanked = false;
 			sl.scanout.prevFlipsRetired = false;
 			sl.scanout.prevHubpBlanked = false;
+			sl.dpmsLinkOff = false;
+			sl.dpmsSavedDp = {};
 		} else {
 			sl.scanout.flipsRetired = sl.scanout.prevFlipsRetired;
 			sl.scanout.hubpBlanked = sl.scanout.prevHubpBlanked;
 		}
 	}
 	IOLockUnlock(gAutoLock);
+
+	if (wantDpLinkSleep && owner &&
+	    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) == 0u &&
+	    !garnet_primary_fb_transitions_blocked() &&
+	    owner->ensureAwakeForDisplay() == kIOReturnSuccess &&
+	    bind(owner) == 0u) {
+		const auto *dev = owner->deviceContext();
+		struct ScopedSlotSnap {
+			ActiveSecondarySlot *ptr { nullptr };
+			~ScopedSlotSnap() {
+				if (ptr) IOFree(ptr, sizeof(ActiveSecondarySlot));
+			}
+		} snapGuard { static_cast<ActiveSecondarySlot *>(IOMalloc(sizeof(ActiveSecondarySlot))) };
+		if (dev && snapGuard.ptr) {
+			bzero(snapGuard.ptr, sizeof(ActiveSecondarySlot));
+			AutoHwLockGuard hwGuard;
+			bool canSleepLink = false;
+			IOLockLock(gAutoLock);
+			const ActiveSecondarySlot &cur = gActiveSlots[displayIndex - 1u];
+			if (cur.active && cur.route.isDp && cur.mode.isDp &&
+			    cur.scanout.hubpBlanked && !cur.scanout.unblankPending && !cur.dpmsLinkOff) {
+				*snapGuard.ptr = cur;
+				canSleepLink = true;
+			}
+			IOLockUnlock(gAutoLock);
+
+			if (canSleepLink) {
+				const ActiveSecondarySlot &snap = *snapGuard.ptr;
+				amdgpu::ScopedDfCstateGuard sleepDfGuard(dev);
+				amdgpu::ScopedGfxOffGuard sleepGfxGuard(*dev);
+				SecondaryModesetHpdGuard hpdGuard(snap.route.hpd);
+				const uint8_t curRate = snap.trainedRate ? snap.trainedRate : snap.mode.dpLinkRate;
+				const bool isHpo = rdna4aux::isUhbrRateCode(curRate);
+				const rdna4aux::ActiveOutput dpOut = rdna4secdp::make_secondary_dp_output(
+				    snap.route, isHpo, snap.otg & 3u, snap.route.link & 3u);
+				ScopedAuxExclusive auxTxn(snap.route.auxLine);
+				if (auxTxn.held()) ddc_aux_set_modeset_active(snap.route.auxLine, true);
+				SecDpLeaseHolder lease;
+				SecDpHwCookie ck { owner, dpOut, &lease, 0u, 0u };
+				const rdna4modeset::Hw dpHw = make_sec_dp_hw(&ck);
+				if (snap.mode.hdrEnabled && lease.ensure()) {
+					(void)rdna4modeset::exitHdr10Signaling(dpHw, dpOut, 0u);
+				}
+				rdna4dpms::DpSavedState saved {};
+				const rdna4dpms::OffResult offRes = rdna4dpms::dpStreamOff(dpHw, dpOut, &saved);
+				if (!saved.valid) {
+					saved.valid = true;
+					saved.linkRate = curRate;
+					saved.laneCount = snap.mode.dpLanes ? snap.mode.dpLanes : 4u;
+					saved.isHpo = isHpo;
+				}
+				lease.release();
+				if (auxTxn.held()) ddc_aux_set_modeset_active(snap.route.auxLine, false);
+				if (offRes.streamBlanked || offRes.phyDisabled || offRes.sinkD3Written) {
+					IOLockLock(gAutoLock);
+					ActiveSecondarySlot &live = gActiveSlots[displayIndex - 1u];
+					if (live.active && live.otg == snap.otg && live.scanout.hubpBlanked) {
+						live.dpmsLinkOff = true;
+						live.dpmsSavedDp = saved;
+					}
+					IOLockUnlock(gAutoLock);
+					RDNA4LOG("multi-display: DP index=%u OTG%u AUX%u entered DPMS D3 (%s rate=%#x d3=%u phyOff=%u)",
+					         displayIndex, snap.otg, snap.route.auxLine,
+					         isHpo ? "UHBR" : "8b/10b", curRate,
+					         offRes.sinkD3Written ? 1u : 0u, offRes.phyDisabled ? 1u : 0u);
+				}
+			}
+		}
+	}
 	// Dispatch UCLK / RunPM recompute asynchronously via thread_call outside gAutoLock and lease.
 	schedule_sec_pm_sync_async();
 }
@@ -3426,6 +3784,7 @@ SecondaryPlaneDmlInput make_sec_plane_dml_input(const rdna4mhdml::SolvedHead *so
 void ensure_secondary_dig_routing_hw(GarnetDriver *owner, const ActiveSecondarySlot &sl) {
 	if (!owner || sl.otg >= DCN41_NUM_PIPES || sl.route.dig >= 4u || sl.route.link >= 4u) return;
 	if (!sl.route.isDp && sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl) return;
+	if (sl.route.isDp && rdna4aux::isUhbrRateCode(sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate)) return;
 	if (bind(owner) != 0u) return;
 
 	SecDpLeaseHolder lease;
@@ -3524,6 +3883,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 	struct SwitchModeScratch {
 		ActiveSecondarySlot sl;
 		SecondaryPlaneInfo planeInfo;
+		rdna4secdp::SecDpPlanLadder dpLadder;
 	};
 	struct ScopedSwitchModeScratch {
 		SwitchModeScratch *ptr { nullptr };
@@ -4045,26 +4405,50 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			nextHdmiPrior.odmCombined = nextOdmCombined;
 		}
 	} else {
-		uint8_t dpBpc = desiredBpc;
-		const uint8_t maxLanes = rdna4modeset::effectiveMaxLanes(
-		    sl.dpcd, sl.mode.dpLanes ? sl.mode.dpLanes : 4u);
-		const uint8_t maxRate = rdna4modeset::effectiveMax8b10bRate(
-		    sl.dpcd, sl.trainedRate ? sl.trainedRate : 0x1Eu);
-		const uint64_t availBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(maxRate)) *
-		                          800ULL * static_cast<uint64_t>(maxLanes);
-		const uint64_t req10Bps = target.pixelClockHz * 30ULL;
-		const uint64_t req8Bps = target.pixelClockHz * 24ULL;
-		if (dpBpc >= 10u && (availBps == 0ULL || req10Bps > availBps)) {
-			if (wantHdr10) return false;
-			dpBpc = 8u;
+		const bool dpSwitchOk = [&]() __attribute__((noinline)) -> bool {
+		uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
+		const uint32_t dprefClkHz = resolve_live_dpref_clk_hz(owner, primaryOtg, &maxDispKhz, &maxDppKhz);
+		const rdna4secdp::HpoEncoderExclusion hpoExcl = collect_live_hpo_exclusion(displayIndex);
+		const bool allowUhbrNow =
+		    uhbr_boot_arg_allowed() &&
+		    rdna4secdp::resolve_secondary_hpo_encoders(sl.otg, sl.route.link, hpoExcl);
+		const bool allowDpDsc = dp_dsc_boot_arg_allowed();
+		const bool allowSecDualDsc =
+		    secondaryCanUseDualDsc(displayIndex) && odmCombineAllowed(/*modeRequired=*/true);
+
+		rdna4secdp::SecDpPlanLadder &dpLadder = modeScratchGuard.ptr->dpLadder;
+		dpLadder = rdna4secdp::build_sec_dp_plan_ladder(
+		    target, sl.dpcd, sl.route.maxLinkRateMbps, maxDispKhz, maxDppKhz,
+		    desiredBpc, /*allowSdrBpcFallback=*/!wantHdr10,
+		    allowUhbrNow, allowDpDsc, allowSecDualDsc);
+		if (dpLadder.count == 0u) {
+			RDNA4LOG("multi-display: DP index=%u mode switch rejected %ux%u@%lluHz bpc=%u hdr=%u uhbr=%u dsc=%u dual=%u",
+			         displayIndex, target.width, target.height,
+			         static_cast<unsigned long long>(target.pixelClockHz),
+			         static_cast<unsigned>(desiredBpc), wantHdr10 ? 1u : 0u,
+			         allowUhbrNow ? 1u : 0u, allowDpDsc ? 1u : 0u, allowSecDualDsc ? 1u : 0u);
+			return false;
 		}
-		if (availBps > 0ULL && req8Bps > availBps) return false;
 
-		const bool effectiveHdr = wantHdr10 && dpBpc >= 10u;
-		const bool needLinkRetrain = !sameTiming || (dpBpc != nextLinkBpc);
-		const rdna4aux::ActiveOutput dpOut = rdna4hdmiauto::active_output_for_route(sl.route, false);
+		const rdna4secdp::SecDpPlan &topPlan = dpLadder.rungs[0];
+		const bool topCompat = topPlan.ok &&
+		                       rdna4fbprimary::depth_supported_on_link(depth, topPlan.bpc) &&
+		                       (!wantHdr10 || topPlan.bpc >= 10u);
+		const bool curIsUhbr = rdna4aux::isUhbrRateCode(nextTrainedRate);
+		const bool sameWire =
+		    sameTiming && !sl.dpmsLinkOff && topCompat &&
+		    (topPlan.bpc == nextLinkBpc) &&
+		    (topPlan.useDsc == sl.mode.dscEnabled) &&
+		    (topPlan.useOdmCombine == sl.odmCombined) &&
+		    (topPlan.useUhbr == curIsUhbr) &&
+		    (!topPlan.useDsc || (topPlan.dscBppX16 == sl.mode.dscBppX16 &&
+		                         topPlan.dscSlicesH == sl.mode.dscSlices));
 
-		if (!needLinkRetrain) {
+		if (sameWire) {
+			const uint8_t dpBpc = topPlan.bpc;
+			const bool effectiveHdr = wantHdr10 && dpBpc >= 10u;
+			const rdna4aux::ActiveOutput dpOut =
+			    rdna4secdp::make_secondary_dp_output(sl.route, curIsUhbr, sl.otg & 3u, sl.route.link & 3u);
 			SecDpLeaseHolder lease;
 			if (!lease.ensure()) return false;
 			SecDpHwCookie ck { owner, dpOut, &lease, 0u, 0u };
@@ -4100,59 +4484,80 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			nextLinkBpc = dpBpc;
 			nextHdrActive = effectiveHdr && hdrOk;
 		} else {
-			rdna4hdmiauto::HdmiNegotiatedMode dpTarget = sl.mode;
-			dpTarget.timing = target;
-			dpTarget.pixelClockKhz = static_cast<uint32_t>((target.pixelClockHz + 500ULL) / 1000ULL);
-			dpTarget.bpc = dpBpc;
-			dpTarget.hdrEnabled = effectiveHdr;
-			dpTarget.dpLinkRate = select_min_dp_link_rate(target.pixelClockHz, dpBpc, maxLanes, maxRate);
-			dpTarget.dpLanes = maxLanes;
-
-			// Pre-flight joint DML 2.1 BEFORE touching any hardware registers.
+			// Pre-flight joint DML 2.1 across candidate DP rungs BEFORE touching hardware registers.
 			ScopedJointPlan targetPlan;
-			if (!targetPlan.ptr ||
-			    !solve_runtime_switch_joint_dml(owner, displayIndex, sl, target,
-			                                    dpBpc, maxLanes, dpTarget.dpLinkRate, false, depth, targetPlan.ptr)) {
-				RDNA4LOG("multi-display: DP index=%u mode switch %ux%u@%ukHz rejected by joint DML2.1 "
+			if (!targetPlan.ptr) return false;
+			size_t chosenIdx = dpLadder.count;
+			const rdna4mhdml::SolvedHead *solvedTarget = nullptr;
+			const rdna4multi::PipeTuple *targetPipe = nullptr;
+			for (size_t ri = 0u; ri < dpLadder.count; ++ri) {
+				const rdna4secdp::SecDpPlan &cand = dpLadder.rungs[ri];
+				if (!cand.ok || !rdna4fbprimary::depth_supported_on_link(depth, cand.bpc) ||
+				    (wantHdr10 && cand.bpc < 10u)) {
+					continue;
+				}
+				const uint32_t prefPartner = (cand.useOdmCombine && sl.odmCombined)
+				                                 ? sl.partnerPipe
+				                                 : rdna4multi::kPipeNone;
+				if (!solve_runtime_switch_joint_dml(
+				        owner, displayIndex, sl, target, cand.bpc, cand.lanes, cand.linkRate,
+				        false, depth, targetPlan.ptr,
+				        cand.useDsc ? cand.dscSlicesH : 0u,
+				        cand.useDsc ? cand.dscBppX16 : 0u,
+				        cand.useOdmCombine, prefPartner)) {
+					continue;
+				}
+				const rdna4mhdml::SolvedHead *sh =
+				    rdna4mhdml::find_solved_head(*targetPlan.ptr, targetDisplayId);
+				const rdna4multi::PipeTuple *pt =
+				    rdna4mhdml::find_pipe_tuple(*targetPlan.ptr, targetDisplayId);
+				if (!sh || !pt || sh->detSegments[0] == 0u) continue;
+				if (cand.useOdmCombine &&
+				    (!pt->odmCombine || pt->partnerPipe >= DCN41_NUM_PIPES || pt->partnerPipe == sl.hubp)) {
+					continue;
+				}
+				chosenIdx = ri;
+				solvedTarget = sh;
+				targetPipe = pt;
+				break;
+			}
+			if (chosenIdx >= dpLadder.count || !solvedTarget || !targetPipe) {
+				RDNA4LOG("multi-display: DP index=%u mode switch %ux%u@%lluHz rejected by joint DML2.1 "
 				         "(stage=%s idx=%u detail=%u topo=%s)",
-				         displayIndex, target.width, target.height, dpTarget.pixelClockKhz,
-				         targetPlan.ptr ? rdna4mhdml::fail_stage_name(targetPlan.ptr->failStage) : "oom",
-				         targetPlan.ptr ? targetPlan.ptr->failHeadIndex : 0u,
-				         targetPlan.ptr ? targetPlan.ptr->failDetail : 0u,
-				         targetPlan.ptr ? rdna4multi::alloc_status_name(targetPlan.ptr->topoStatus) : "oom");
+				         displayIndex, target.width, target.height,
+				         static_cast<unsigned long long>(target.pixelClockHz),
+				         rdna4mhdml::fail_stage_name(targetPlan.ptr->failStage),
+				         targetPlan.ptr->failHeadIndex, targetPlan.ptr->failDetail,
+				         rdna4multi::alloc_status_name(targetPlan.ptr->topoStatus));
 				return false;
 			}
-			const rdna4mhdml::SolvedHead *solvedTarget =
-			    rdna4mhdml::find_solved_head(*targetPlan.ptr, targetDisplayId);
-			if (!solvedTarget || solvedTarget->detSegments[0] == 0u) return false;
 
+			rdna4secdp::SecDpPlan chosenPlan = dpLadder.rungs[chosenIdx];
 			ScopedJointPlan rollbackPlan;
 			if (rollbackPlan.ptr) {
 				(void)solve_runtime_switch_joint_dml(
 				    owner, displayIndex, sl, sl.mode.timing,
-				    sl.mode.bpc ? sl.mode.bpc : 8u, sl.mode.dpLanes ? sl.mode.dpLanes : maxLanes,
-				    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate, false,
-				    sl.planeDepth, rollbackPlan.ptr);
+				    sl.mode.bpc ? sl.mode.bpc : 8u,
+				    sl.mode.dpLanes ? sl.mode.dpLanes : 4u,
+				    nextTrainedRate, false, sl.planeDepth, rollbackPlan.ptr,
+				    sl.mode.dscEnabled ? sl.mode.dscSlices : 0u,
+				    sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u,
+				    sl.odmCombined, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone);
 			}
 			const rdna4mhdml::SolvedHead *rbSolved =
 			    (rollbackPlan.ptr && rollbackPlan.ptr->ok)
 			        ? rdna4mhdml::find_solved_head(*rollbackPlan.ptr, targetDisplayId)
 			        : nullptr;
 
-			uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
-			const uint32_t dprefClkHz = resolve_live_dpref_clk_hz(owner, primaryOtg, &maxDispKhz, &maxDppKhz);
-
 			// Pre-flight DISPCLK/DPPCLK BEFORE shrinking primary DET0 or tearing down the live
 			// secondary DP plane so a clock failure leaves the active display untouched.
 			{
-				const uint32_t preNeedDispKhz = static_cast<uint32_t>(
-				    (static_cast<uint64_t>(dpTarget.pixelClockKhz) * 105ULL + 99ULL) / 100ULL);
-				const uint32_t preNeedDppKhz = static_cast<uint32_t>(
-				    (static_cast<uint64_t>(dpTarget.pixelClockKhz) * 103ULL + 99ULL) / 100ULL);
-				SecDpHwCookie preCk { owner, dpOut, nullptr, maxDispKhz, maxDppKhz };
-				if (!sec_dp_raise_clocks(&preCk, preNeedDispKhz, preNeedDppKhz)) {
-					RDNA4LOG("multi-display: DP index=%u mode switch %ux%u@%ukHz clock preflight failed; keeping active mode intact",
-					         displayIndex, target.width, target.height, dpTarget.pixelClockKhz);
+				const rdna4aux::ActiveOutput preOut = rdna4secdp::make_secondary_dp_output(
+				    sl.route, chosenPlan.useUhbr, sl.otg & 3u, sl.route.link & 3u);
+				SecDpHwCookie preCk { owner, preOut, nullptr, maxDispKhz, maxDppKhz };
+				if (!sec_dp_raise_clocks(&preCk, chosenPlan.needDispClkKhz, chosenPlan.needDppClkKhz)) {
+					RDNA4LOG("multi-display: DP index=%u mode switch %ux%u clock preflight failed; keeping active mode intact",
+					         displayIndex, target.width, target.height);
 					return false;
 				}
 			}
@@ -4165,43 +4570,153 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			if (!teardownSecondaryPlane(owner, displayIndex)) return false;
 			planeReplaced = true;
 			rollback_blanked_secondary_det_hw(owner, sl.hubp);
+			if (sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES && sl.partnerPipe != sl.hubp) {
+				rollback_blanked_secondary_det_hw(owner, sl.partnerPipe);
+			}
 
 			ScopedAuxExclusive auxTxn(sl.route.auxLine);
 			if (auxTxn.held()) ddc_aux_set_modeset_active(sl.route.auxLine, true);
-			(void)disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
-			                                sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
-			                                sl.mode.dpLanes ? sl.mode.dpLanes : maxLanes);
+			(void)disable_secondary_link_hw(
+			    owner, sl.route, sl.otg, sl.route.dig, primaryOtg, nextTrainedRate,
+			    sl.mode.dpLanes ? sl.mode.dpLanes : 4u, /*hdmiFrl=*/false,
+			    sl.mode.dscEnabled, sl.hubp,
+			    sl.odmCombined ? sl.partnerPipe : 0xFFFFFFFFu);
 			rollback_secondary_det_hw(owner, sl.hubp);
+			if (sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES && sl.partnerPipe != sl.hubp) {
+				rollback_secondary_det_hw(owner, sl.partnerPipe);
+			}
 
-			SecDpLeaseHolder lease;
-			SecDpHwCookie ck { owner, dpOut, &lease, maxDispKhz, maxDppKhz };
-			const rdna4modeset::Hw dpHw = make_sec_dp_hw(&ck);
-			rdna4hdmiauto::SecondaryDpBringupDiag diag {};
-			uint8_t newRate = dpTarget.dpLinkRate;
-			const bool dpOk = rdna4hdmiauto::bringup_secondary_dp_link(
-			    dpHw, sl.route, sl.dpcd, dpTarget, dprefClkHz, &newRate, &diag, &solvedTarget->globalSync);
-			if (!dpOk) {
+			auto restorePriorDpLink = [&](SecDpLeaseHolder &lease) {
+				rdna4secdp::SecDpBringupOptions rbOpts {};
+				rbOpts.primaryPipe = sl.hubp;
+				rbOpts.partnerPipe = sl.odmCombined ? sl.partnerPipe : 0xFFFFFFFFu;
+				rbOpts.odmCombine = sl.odmCombined;
+				rbOpts.hpoExclusion = hpoExcl;
+				SecDpHwCookie rbCk {
+					owner,
+					rdna4secdp::make_secondary_dp_output(
+					    sl.route, curIsUhbr, sl.otg & 3u, sl.route.link & 3u),
+					&lease, maxDispKhz, maxDppKhz,
+				};
+				const rdna4modeset::Hw rbHw = make_sec_dp_hw(&rbCk);
+				uint8_t restoreRate = nextTrainedRate;
+				rdna4hdmiauto::SecondaryDpBringupDiag restoreDiag {};
+				(void)rdna4secdp::bringup_secondary_dp_link_ex(
+				    rbHw, sl.route, sl.dpcd, sl.mode, dprefClkHz, &restoreRate, &restoreDiag,
+				    rbSolved ? &rbSolved->globalSync : nullptr, &rbOpts);
 				lease.release();
+			};
+
+			rdna4hdmiauto::HdmiNegotiatedMode dpTarget = sl.mode;
+			uint8_t newRate = chosenPlan.linkRate;
+			bool dpOk = false;
+			rdna4hdmiauto::SecondaryDpBringupDiag diag {};
+			for (size_t ri = chosenIdx; ri < dpLadder.count; ++ri) {
+				const rdna4secdp::SecDpPlan &tryPlan = dpLadder.rungs[ri];
+				if (!tryPlan.ok || !rdna4fbprimary::depth_supported_on_link(depth, tryPlan.bpc) ||
+				    (wantHdr10 && tryPlan.bpc < 10u)) {
+					continue;
+				}
+				if (ri != chosenIdx) {
+					ScopedJointPlan fbJointPlan;
+					const uint32_t prefPartner = (tryPlan.useOdmCombine && sl.odmCombined)
+					                                 ? sl.partnerPipe
+					                                 : rdna4multi::kPipeNone;
+					if (!fbJointPlan.ptr ||
+					    !solve_runtime_switch_joint_dml(
+					        owner, displayIndex, sl, target, tryPlan.bpc, tryPlan.lanes,
+					        tryPlan.linkRate, false, depth, fbJointPlan.ptr,
+					        tryPlan.useDsc ? tryPlan.dscSlicesH : 0u,
+					        tryPlan.useDsc ? tryPlan.dscBppX16 : 0u,
+					        tryPlan.useOdmCombine, prefPartner)) {
+						continue;
+					}
+					const rdna4mhdml::SolvedHead *fbSolved =
+					    rdna4mhdml::find_solved_head(*fbJointPlan.ptr, targetDisplayId);
+					const rdna4multi::PipeTuple *fbPipe =
+					    rdna4mhdml::find_pipe_tuple(*fbJointPlan.ptr, targetDisplayId);
+					if (!fbSolved || !fbPipe || fbSolved->detSegments[0] == 0u) continue;
+					if (tryPlan.useOdmCombine &&
+					    (!fbPipe->odmCombine || fbPipe->partnerPipe >= DCN41_NUM_PIPES ||
+					     fbPipe->partnerPipe == sl.hubp)) {
+						continue;
+					}
+					const uint32_t fbDet = rdna4mhdml::secondary_det_total(*fbJointPlan.ptr, 1u);
+					if (fbDet > 0u && !garnet_primary_fb_prepare_for_secondary(owner, fbDet)) {
+						continue;
+					}
+					*targetPlan.ptr = *fbJointPlan.ptr;
+					solvedTarget = rdna4mhdml::find_solved_head(*targetPlan.ptr, targetDisplayId);
+					targetPipe = rdna4mhdml::find_pipe_tuple(*targetPlan.ptr, targetDisplayId);
+					chosenPlan = tryPlan;
+				}
+				rdna4secdp::apply_plan_to_negotiated_mode(target, chosenPlan, wantHdr10, &dpTarget);
+				rdna4secdp::SecDpBringupOptions dpOpts {};
+				dpOpts.primaryPipe = sl.hubp;
+				dpOpts.partnerPipe =
+				    (chosenPlan.useOdmCombine && targetPipe) ? targetPipe->partnerPipe : 0xFFFFFFFFu;
+				dpOpts.odmCombine = chosenPlan.useOdmCombine;
+				dpOpts.allowUhbrFallbackToDio = !chosenPlan.useDsc;
+				dpOpts.hpoExclusion = hpoExcl;
+
+				SecDpLeaseHolder tryLease;
+				SecDpHwCookie tryCk {
+					owner,
+					rdna4secdp::make_secondary_dp_output(
+					    sl.route, chosenPlan.useUhbr, sl.otg & 3u, sl.route.link & 3u),
+					&tryLease, maxDispKhz, maxDppKhz,
+				};
+				const rdna4modeset::Hw tryHw = make_sec_dp_hw(&tryCk);
+				newRate = dpTarget.dpLinkRate;
+				dpOk = rdna4secdp::bringup_secondary_dp_link_ex(
+				    tryHw, sl.route, sl.dpcd, dpTarget, dprefClkHz, &newRate, &diag,
+				    solvedTarget ? &solvedTarget->globalSync : nullptr, &dpOpts);
+				tryLease.release();
+				if (dpOk) break;
+			}
+
+			if (!dpOk || !solvedTarget || !targetPipe) {
 				RDNA4LOG("multi-display: DP index=%u mode switch failed stage=%s; restoring previous link",
 				         displayIndex, rdna4hdmiauto::sec_dp_fail_stage_name(diag.stage));
-				uint8_t restoreRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
-				rdna4hdmiauto::SecondaryDpBringupDiag restoreDiag {};
-				(void)rdna4hdmiauto::bringup_secondary_dp_link(
-				    dpHw, sl.route, sl.dpcd, sl.mode, dprefClkHz, &restoreRate, &restoreDiag,
-				    rbSolved ? &rbSolved->globalSync : nullptr);
-				lease.release();
+				SecDpLeaseHolder rbLease;
+				restorePriorDpLink(rbLease);
 				if (auxTxn.held()) ddc_aux_set_modeset_active(sl.route.auxLine, false);
 				restore_previous_secondary_plane(owner, displayIndex, primaryOtg, sl, rollbackPlan.ptr, &planeInfo);
 				return false;
 			}
-			lease.release();
 
-			ensure_secondary_dig_routing_hw(owner, sl);
-			const rdna4det::Status crbSt = applyMultiHeadCrbPlan(owner, targetPlan.ptr->topoPlan, 1u << sl.hubp);
+			const bool newIsUhbr = rdna4aux::isUhbrRateCode(newRate);
+			const uint8_t dpBpc = dpTarget.bpc ? dpTarget.bpc : 8u;
+			const bool effectiveHdr = wantHdr10 && dpBpc >= 10u;
+			const uint32_t activePartnerPipe =
+			    (chosenPlan.useOdmCombine && targetPipe->odmCombine &&
+			     targetPipe->partnerPipe < DCN41_NUM_PIPES && targetPipe->partnerPipe != sl.hubp)
+			        ? targetPipe->partnerPipe
+			        : rdna4secplane::kNoPrimaryPipe;
+			if (!newIsUhbr) {
+				const uint8_t prevTrained = sl.trainedRate;
+				const uint8_t prevDpRate = sl.mode.dpLinkRate;
+				sl.trainedRate = newRate;
+				sl.mode.dpLinkRate = newRate;
+				ensure_secondary_dig_routing_hw(owner, sl);
+				sl.trainedRate = prevTrained;
+				sl.mode.dpLinkRate = prevDpRate;
+			}
+			const uint32_t crbUnclockedMask =
+			    (1u << sl.hubp) |
+			    ((activePartnerPipe < DCN41_NUM_PIPES) ? (1u << activePartnerPipe) : 0u);
+			const rdna4det::Status crbSt = applyMultiHeadCrbPlan(owner, targetPlan.ptr->topoPlan, crbUnclockedMask);
 			const uint32_t targetDet = solvedTarget->detSegments[0];
+			const uint32_t targetDetPartner =
+			    (activePartnerPipe < DCN41_NUM_PIPES)
+			        ? ((solvedTarget->detSegments[1] > 0u) ? solvedTarget->detSegments[1] : targetDet)
+			        : 0u;
 			const SecondaryPlaneDmlInput targetDml = make_sec_plane_dml_input(
 			    solvedTarget, targetPlan.ptr->dchubRefClkKhz, depth,
-			    /*isDp=*/true, /*isHdmiFrl=*/false, dpBpc, maxLanes, newRate);
+			    /*isDp=*/true, /*isHdmiFrl=*/false, dpBpc, dpTarget.dpLanes, newRate,
+			    dpTarget.dscEnabled ? dpTarget.dscSlices : 0u,
+			    dpTarget.dscEnabled ? dpTarget.dscBppX16 : 0u,
+			    activePartnerPipe, targetDetPartner);
 			const bool planeOk = (crbSt == rdna4det::kOk) &&
 			    (bringupSecondaryPlane(owner, displayIndex, sl.hubp, sl.otg, primaryOtg,
 			                           target, targetDet, &planeInfo, &targetDml) == rdna4secplane::Status::Ok);
@@ -4209,31 +4724,40 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				RDNA4LOG("multi-display: DP index=%u plane/CRB bringup failed (crb=%u); restoring prior mode",
 				         displayIndex, static_cast<unsigned>(crbSt));
 				rollback_blanked_secondary_det_hw(owner, sl.hubp);
-				(void)disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg, newRate, maxLanes);
+				if (activePartnerPipe < DCN41_NUM_PIPES) {
+					rollback_blanked_secondary_det_hw(owner, activePartnerPipe);
+				}
+				(void)disable_secondary_link_hw(
+				    owner, sl.route, sl.otg, sl.route.dig, primaryOtg, newRate, dpTarget.dpLanes,
+				    /*hdmiFrl=*/false, dpTarget.dscEnabled, sl.hubp, activePartnerPipe);
 				rollback_secondary_det_hw(owner, sl.hubp);
-				uint8_t restoreRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
-				rdna4hdmiauto::SecondaryDpBringupDiag restoreDiag {};
-				(void)rdna4hdmiauto::bringup_secondary_dp_link(
-				    dpHw, sl.route, sl.dpcd, sl.mode, dprefClkHz, &restoreRate, &restoreDiag,
-				    rbSolved ? &rbSolved->globalSync : nullptr);
-				lease.release();
+				if (activePartnerPipe < DCN41_NUM_PIPES) {
+					rollback_secondary_det_hw(owner, activePartnerPipe);
+				}
+				SecDpLeaseHolder rbLease;
+				restorePriorDpLink(rbLease);
 				if (auxTxn.held()) ddc_aux_set_modeset_active(sl.route.auxLine, false);
 				restore_previous_secondary_plane(owner, displayIndex, primaryOtg, sl, rollbackPlan.ptr, &planeInfo);
 				return false;
 			}
 
+			const rdna4aux::ActiveOutput finalDpOut =
+			    rdna4secdp::make_secondary_dp_output(sl.route, newIsUhbr, sl.otg & 3u, sl.route.link & 3u);
+			SecDpLeaseHolder lease;
+			SecDpHwCookie ck { owner, finalDpOut, &lease, maxDispKhz, maxDppKhz };
+			const rdna4modeset::Hw dpHw = make_sec_dp_hw(&ck);
 			bool hdrOk = true;
 			if (lease.ensure()) {
 				if (effectiveHdr) {
 					bool usedVsc = false;
-					hdrOk = rdna4modeset::enterHdr10Signaling(dpHw, dpOut, sl.dpcd, dpBpc, hdrMeta, &usedVsc);
+					hdrOk = rdna4modeset::enterHdr10Signaling(dpHw, finalDpOut, sl.dpcd, dpBpc, hdrMeta, &usedVsc);
 				} else if (sl.mode.hdrEnabled) {
 					(void)rdna4modeset::exitHdr10Signaling(
-					    dpHw, dpOut, rdna4modeset::hdr_exit_sdr_hold_us(target.refreshMilliHz()));
+					    dpHw, finalDpOut, rdna4modeset::hdr_exit_sdr_hold_us(target.refreshMilliHz()));
 				}
 				if (lease.ensure()) {
 					sync_secondary_hdr10_gamma_locked(
-					    displayIndex, sl.otg, rdna4multi::kPipeNone,
+					    displayIndex, sl.otg, activePartnerPipe,
 					    sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
 					    effectiveHdr && hdrOk, hdrMeta.maxLuminance, secCtaMaxLum);
 				}
@@ -4243,8 +4767,18 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			nextTrainedRate = newRate;
 			nextLinkBpc = dpBpc;
 			nextHdrActive = effectiveHdr && hdrOk;
+			nextDscEnabled = dpTarget.dscEnabled;
+			nextDscSlices = dpTarget.dscEnabled ? dpTarget.dscSlices : 0u;
+			nextDscBppX16 = dpTarget.dscEnabled ? dpTarget.dscBppX16 : 0u;
+			nextOdmCombined = (activePartnerPipe < DCN41_NUM_PIPES);
+			nextPartnerPipe = nextOdmCombined ? activePartnerPipe : rdna4multi::kPipeNone;
 			nextPlannedDetSegs = targetDet;
+			nextPlannedDetSegsPartner = nextOdmCombined ? targetDetPartner : 0u;
+			sl.mode.dpLanes = dpTarget.dpLanes;
 		}
+		return true;
+		}();
+		if (!dpSwitchOk) return false;
 	}
 
 	vblInvalidateOtg(sl.otg);
@@ -4294,6 +4828,10 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		live.mode.dscEnabled = nextDscEnabled;
 		live.mode.dscSlices = nextDscSlices;
 		live.mode.dscBppX16 = nextDscBppX16;
+		if (live.route.isDp) {
+			live.mode.dpLanes = sl.mode.dpLanes;
+			live.mode.dpLinkRate = nextTrainedRate;
+		}
 		live.odmCombined = nextOdmCombined;
 		live.partnerPipe = nextPartnerPipe;
 		live.trainedRate = nextTrainedRate;
@@ -4303,6 +4841,8 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		live.planeDepth = depth;
 		live.ctaMaxLumCode = secCtaMaxLum;
 		if (planeReplaced) {
+			live.dpmsLinkOff = false;
+			live.dpmsSavedDp = {};
 			live.scanout = rdna4hdmiauto::SecondaryScanoutSlot {};
 			live.scanout.active = true;
 		}
@@ -4396,8 +4936,11 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 
 	SecDpLeaseHolder lease;
 	if (!lease.ensure()) return false;
-	const rdna4aux::ActiveOutput out = rdna4hdmiauto::active_output_for_route(
-	    sl.route, !sl.route.isDp && sl.mode.isHdmiMode);
+	const uint8_t curRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
+	const rdna4aux::ActiveOutput out = sl.route.isDp
+	    ? rdna4secdp::make_secondary_dp_output(
+	          sl.route, rdna4aux::isUhbrRateCode(curRate), sl.otg & 3u, sl.route.link & 3u)
+	    : rdna4hdmiauto::active_output_for_route(sl.route, sl.mode.isHdmiMode);
 	SecDpHwCookie ck { owner, out, &lease, 0u, 0u };
 	const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
 
@@ -4405,6 +4948,8 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 		hdrOk = rdna4hdmi::sync_hdmi_hdr10_signaling(
 		    hw, sl.otg, sl.route.dig, effectiveHdr, hdrMeta,
 		    sl.hdmiPrior.pixelEncoding, sl.hubp, rdna4edidmodes::matchCtaVic(sl.mode.timing));
+	} else if (sl.dpmsLinkOff) {
+		hdrOk = effectiveHdr;
 	} else if (effectiveHdr) {
 		bool usedVsc = false;
 		hdrOk = rdna4modeset::enterHdr10Signaling(hw, out, sl.dpcd, curBpc, hdrMeta, &usedVsc);
