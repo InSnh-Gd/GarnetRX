@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased — `cutting-edge`]
 
+- DisplayPort 2.1 monitors can now use UHBR13.5 (54 Gbit/s). 4K at 160 Hz with 10-bit color then runs without compression (DSC). Cables that report only UHBR10 may also use it, unless they are active cables. The driver no longer tries a faster rate than the connector of the graphics card supports, and returns to UHBR10 if UHBR13.5 does not train.
 - Fixed the AuxKC installation of `0.4.0-alpha`, which stopped with "Failed to bind `_thread_call_cancel_wait`". The fan control used a kernel function that macOS reserves for its own drivers. The build now rejects such functions.
 - System Settings now offers the Variable refresh rate on DisplayPort monitors that describe their fastest mode in the DisplayID 2.0 format. macOS does not read this format, so the option was missing although the driver supported it. macOS does not offer it over HDMI.
 - Fixed a red color cast in HDR on some monitors after the color depth or another display setting changed. macOS repeats the current brightness, contrast and volume at such a change, and these monitors change their colors when they receive a contrast setting, even an unchanged one. The driver no longer sends values the monitor already has.

@@ -24,6 +24,8 @@
 #include "amd/native_s1c.h"
 #include "amd/pat_diag_pure.h"
 #include "amd/ramtop_pure.h"
+#include "dcn/dcn41_atom_pure.h"
+#include "dcn/dp_edid_aux.h"
 #include "dcn/primary_fb_pure.h"
 
 namespace {
@@ -712,6 +714,15 @@ void GarnetDriver::loadVfctAndAtomBoard() {
         atomBoardOk = true;
         RDNA4LOG("vfct: loaded AtomBIOS ROM from %s (%zu B, ch=%u width=%uB xtal=%u kHz)",
                  src, romLen, board.channels, board.channelWidthBytes, board.crystalKhz);
+        rdna4atom::DisplayTopology topo {};
+        if (rdna4atom::parse_display_topology(vfctCopy, vfctSize, topo)) {
+            for (uint8_t i = 0u; i < topo.count; ++i) {
+                const auto &c = topo.connectors[i];
+                if (c.kind != rdna4atom::ConnectorKind::DisplayPort && c.kind != rdna4atom::ConnectorKind::UsbC) continue;
+                rdna4aux::setBoardDpMaxMbps(c.ddcLine, c.maxLinkRateMbps);
+                RDNA4LOG("vfct: DP connector aux=%u max %u Mbps per lane", c.ddcLine, c.maxLinkRateMbps);
+            }
+        }
         return true;
     };
 
