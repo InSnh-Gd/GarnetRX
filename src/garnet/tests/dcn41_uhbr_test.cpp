@@ -134,6 +134,11 @@ struct MockUhbrDcn {
 	// With EN=1 it needs the selected PHY's PHYD32CLK, and DPSTREAMCLK needs a running DTBCLK_P.
 	// A register access on a stopped clock takes the whole GPU off the bus.
 	int phyD32On = -1;                 // PHY whose transmitter runs in 128b/132b mode, or -1
+	// Link encoder 1: STATUS follows ENABLE some reads later; RESET clears what the last link left.
+	uint32_t dphyStatus = 0u;
+	uint32_t dphyStopReads = 0u;
+	uint32_t dphyResets = 0u;
+	uint32_t dphyClockCuts = 0u;       // encoder clock switched off while the encoder still ran
 	bool deadPhyD32 = false;           // fault: transmitter command returns, but PHYD32CLK never starts
 	uint32_t stoppedClockAccesses = 0u;
 
@@ -502,6 +507,10 @@ struct MockUhbrDcn {
 				}
 			}
 		}
+		if (seg == 2u && off == rdna4uhbr::kSeg2DpDphySym320Status + rdna4uhbr::kSeg2HpoStride) {
+			if (dphyStopReads != 0u && --dphyStopReads == 0u) dphyStatus &= ~1u;
+			return (regs.count(absDw) ? regs[absDw] : 0u) | dphyStatus;
+		}
 		return regs.count(absDw) ? regs[absDw] : 0u;
 	}
 
@@ -513,6 +522,13 @@ struct MockUhbrDcn {
 			++deniedWrites;
 			return false;
 		}
+		if (off == rdna4uhbr::kSeg2DpDphySym320Control + rdna4uhbr::kSeg2HpoStride && seg == 2u) {
+			if ((val & 2u) != 0u) { ++dphyResets; dphyStatus = 2u; }
+			else if ((val & 1u) != 0u) { dphyStatus = 1u; }
+			else { dphyStatus &= 1u; dphyStopReads = 3u; }
+		}
+		if (off == rdna4uhbr::kSeg2DpLinkEnc0ClkCntl + rdna4uhbr::kSeg2HpoStride && seg == 2u &&
+		    (val & 1u) == 0u && (dphyStatus & 1u) != 0u) ++dphyClockCuts;
 		if (seg == 2u) {
 			const uint32_t ab = rdna4aux::kAuxBase0 + aux * rdna4aux::kAuxStride;
 			if (off == ab + rdna4aux::kAuxRegSwData) {
@@ -1202,6 +1218,23 @@ void testHpoClockOrder() {
 		expect(tr.status == kTrainPhyFailed, "no PHYD32CLK: training reports a PHY failure");
 		teardownHpoToDio(hpoHw, makeDpOut(), 0u, 1u, /*resetDpcdTo8b10b=*/true);
 		expect(mock.stoppedClockAccesses == 0u, "no PHYD32CLK: the encoder registers are left alone");
+	}
+
+	// The transmitter firmware hands the link encoder over already enabled: every training still resets it,
+	// and every stop waits until it is idle before its clock goes off.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		const auto hpoHw = rdna4modeset::makeHpoHw(mock.makeHw());
+		const auto out = makeDpOut();
+		for (uint32_t n = 1u; n <= 3u; ++n) {
+			mock.dphyStatus = 1u;
+			expect(trainUhbrLink(hpoHw, out, dpcd, kDpLinkRateUhbr10, 4u, 0u, 1u).status == kTrainOk, "UHBR10 trains");
+			expect(mock.dphyResets == n, "training resets a link encoder that is already enabled");
+			expect(mock.dphyStatus == 1u, "the link encoder runs after training");
+			teardownHpoToDio(hpoHw, out, 0u, 1u, /*resetDpcdTo8b10b=*/false);
+			expect(mock.dphyClockCuts == 0u, "the link encoder is idle before its clock goes off");
+		}
 	}
 
 	// Display sleep and wake on a live 128b/132b link.
