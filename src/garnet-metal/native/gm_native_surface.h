@@ -11,7 +11,9 @@
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_SURFACE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_SURFACE_H
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -308,6 +310,65 @@ struct NativeSamplerDesc {
     uint32_t            border_color_index = 0u;
     bool                cube_seams         = false; /* filter inside one cube face only */
 };
+
+/* GFX12 SQ_IMG_RSRC_WORD3.BC_SWIZZLE[27:25] values (verified against Mesa ac_formats.c). */
+inline constexpr uint32_t kGfx12BcSwizzleXyzw = 0u;
+inline constexpr uint32_t kGfx12BcSwizzleXwyz = 1u;
+inline constexpr uint32_t kGfx12BcSwizzleWzyx = 2u;
+inline constexpr uint32_t kGfx12BcSwizzleWxyz = 3u;
+inline constexpr uint32_t kGfx12BcSwizzleZyxw = 4u;
+inline constexpr uint32_t kGfx12BcSwizzleYxwz = 5u;
+
+/* Apple GPU calculate_unclamped_lod returns -128.0 when quad derivatives are zero
+ * (lowered in the shader compiler; GFX12 SQ_IMG_SAMP MIN/MAX_LOD are unsigned [0..17]). */
+inline constexpr float kMetalZeroDerivUnclampedLod = -128.0f;
+
+/*
+ * Derive GFX12 SQ_IMG_RSRC_WORD3.BC_SWIZZLE from a format's base pipe_swizzle[4]
+ * (0=X, 1=Y, 2=Z, 3=W, 4=0, 5=1) so border colors (transparent/opaque black & white,
+ * custom table entries) land in the format's memory channel order before DST_SEL is
+ * applied — including ARGB ({Y,Z,W,X} -> WXYZ) so opaque black does not read as blue.
+ */
+inline constexpr uint32_t compute_gfx12_bc_swizzle(const uint8_t pipe_swizzle[4],
+                                                   bool is_stencil = false) {
+    if (is_stencil)
+        return kGfx12BcSwizzleXyzw;
+    if (pipe_swizzle[3] == 0u) /* PIPE_SWIZZLE_X in alpha slot (A8, ARGB, ABGR) */
+        return (pipe_swizzle[2] == 1u) ? kGfx12BcSwizzleWzyx : kGfx12BcSwizzleWxyz;
+    if (pipe_swizzle[0] == 0u) /* PIPE_SWIZZLE_X in red slot (RGBA, R8, RG8, RABG) */
+        return (pipe_swizzle[1] == 1u) ? kGfx12BcSwizzleXyzw : kGfx12BcSwizzleXwyz;
+    if (pipe_swizzle[1] == 0u) /* PIPE_SWIZZLE_X in green slot (GRAB) */
+        return kGfx12BcSwizzleYxwz;
+    if (pipe_swizzle[2] == 0u) /* PIPE_SWIZZLE_X in blue slot (BGRA) */
+        return kGfx12BcSwizzleZyxw;
+    return kGfx12BcSwizzleXyzw;
+}
+
+struct Gfx12SamplerLodClamps {
+    float min_lod  = 0.0f;
+    float max_lod  = 0.0f;
+    float lod_bias = 0.0f;
+};
+
+/* Sanitize and clamp Metal sampler LOD parameters to valid GFX12 SQ_IMG_SAMP fixed-point
+ * ranges (MIN/MAX_LOD unsigned 5.8 in [0, 17], LOD_BIAS signed 6.8 in [-32, 31]), guarding
+ * against NaN / -128 / FLT_MAX / min > max so descriptor packing never sees UB or wraps. */
+inline Gfx12SamplerLodClamps sanitize_gfx12_sampler_lod(const NativeSamplerDesc &desc) {
+    Gfx12SamplerLodClamps out;
+    const bool no_mip = (desc.mip_filter == SamplerMipFilter::NotMipmapped) || !desc.normalized_coords;
+    if (no_mip) {
+        out.min_lod = 0.0f;
+        out.max_lod = 0.0f;
+    } else {
+        const float raw_min = std::isnan(desc.lod_min_clamp) ? 0.0f : desc.lod_min_clamp;
+        const float raw_max = std::isnan(desc.lod_max_clamp) ? 17.0f : desc.lod_max_clamp;
+        out.min_lod = std::clamp(raw_min, 0.0f, 17.0f);
+        out.max_lod = std::clamp(raw_max, out.min_lod, 17.0f);
+    }
+    const float raw_bias = std::isnan(desc.lod_bias) ? 0.0f : desc.lod_bias;
+    out.lod_bias = std::clamp(raw_bias, -32.0f, 31.0f);
+    return out;
+}
 
 /*
  * Direct Mesa ac_addrlib + ac_compute_surface + ac_descriptors context for GFX12.

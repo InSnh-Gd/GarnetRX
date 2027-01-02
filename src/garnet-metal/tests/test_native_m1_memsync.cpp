@@ -43,6 +43,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -851,13 +852,17 @@ static int test_surface_descriptors_and_tier2_heap() {
         CHECK(ctx.build_image_descriptor(lay, aligned_va, vd, d, err));
         CHECK(G_00A004_FORMAT_GFX12(d[1]) != 0u);
 
-        /* Verify BGRA8 swaps R/B channels (Z,Y,X,W) in SQ_IMG_RSRC DST_SEL. */
+        /* Verify BGRA8 swaps R/B channels (Z,Y,X,W) in SQ_IMG_RSRC DST_SEL and sets BC_SWIZZLE_ZYXW. */
         if (fi.mtl_format == PixelFormat::BGRA8Unorm ||
             fi.mtl_format == PixelFormat::BGRA8Unorm_sRGB) {
             CHECK(G_00A00C_DST_SEL_X_GFX10(d[3]) == V_008F0C_SQ_SEL_Z);
             CHECK(G_00A00C_DST_SEL_Y_GFX10(d[3]) == V_008F0C_SQ_SEL_Y);
             CHECK(G_00A00C_DST_SEL_Z_GFX10(d[3]) == V_008F0C_SQ_SEL_X);
             CHECK(G_00A00C_DST_SEL_W_GFX10(d[3]) == V_008F0C_SQ_SEL_W);
+            CHECK(G_00A00C_BC_SWIZZLE(d[3]) == kGfx12BcSwizzleZyxw);
+        }
+        if (fi.mtl_format == PixelFormat::A8Unorm) {
+            CHECK(G_00A00C_BC_SWIZZLE(d[3]) == kGfx12BcSwizzleWxyz);
         }
     }
 
@@ -897,6 +902,17 @@ static int test_surface_descriptors_and_tier2_heap() {
     CHECK(G_008F30_DISABLE_CUBE_WRAP(samp[0]));
     sd.border_color_index = 4096u;
     CHECK(!ctx.build_sampler_descriptor(sd, samp, err));
+
+    /* Extreme/NaN LOD clamps (-128 / FLT_MAX / NaN) must sanitize cleanly without corrupting SQ_IMG_SAMP. */
+    sd.border_color = SamplerBorderColor::OpaqueBlack;
+    sd.border_color_index = 0u;
+    sd.lod_min_clamp = kMetalZeroDerivUnclampedLod;
+    sd.lod_max_clamp = std::numeric_limits<float>::quiet_NaN();
+    sd.lod_bias = std::numeric_limits<float>::quiet_NaN();
+    CHECK(ctx.build_sampler_descriptor(sd, samp, err));
+    CHECK(G_008F34_MIN_LOD_GFX12(samp[1]) == 0u);
+    CHECK(G_008F34_MAX_LOD_GFX12(samp[1]) == (17u << 8));
+    CHECK(G_008F38_LOD_BIAS(samp[2]) == 0u);
 
     /* 2e. Tier-2 Global Descriptor Heap with mandatory valid zero-page sentinel at heap_count - 1. */
     const uint64_t zero_page_va = 0x0000000100004000ull;

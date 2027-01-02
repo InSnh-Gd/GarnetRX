@@ -8,6 +8,7 @@
  */
 #include "native/gm_native_memory_caps_pure.h"
 #include "native/gm_native_mtl_gfx_state.h"
+#include "native/gm_native_surface.h"
 #include "native/gm_native_tex_usage_pure.h"
 
 #include <cmath>
@@ -1131,6 +1132,72 @@ static int test_unknown_texture_usage_expansion() {
     return 0;
 }
 
+int test_gfx12_bc_swizzle_and_sampler_lod_sanitization() {
+    ++g_tests_run;
+    using namespace gm::native;
+
+    /* Verify all 6 GFX12 SQ_IMG_RSRC_WORD3.BC_SWIZZLE encodings (Mesa ac_formats.c / af6c5c7d2b). */
+    const uint8_t sw_rgba[4] = {0u, 1u, 2u, 3u}; /* X,Y,Z,W */
+    const uint8_t sw_rabg[4] = {0u, 3u, 1u, 2u}; /* X,W,Y,Z */
+    const uint8_t sw_abgr[4] = {3u, 2u, 1u, 0u}; /* W,Z,Y,X */
+    const uint8_t sw_argb[4] = {1u, 2u, 3u, 0u}; /* Y,Z,W,X (ARGB8Unorm opaque black border) */
+    const uint8_t sw_a8[4]   = {4u, 4u, 4u, 0u}; /* 0,0,0,X (A8Unorm) */
+    const uint8_t sw_bgra[4] = {2u, 1u, 0u, 3u}; /* Z,Y,X,W (BGRA8Unorm / BGR10A2Unorm) */
+    const uint8_t sw_grab[4] = {1u, 0u, 3u, 2u}; /* Y,X,W,Z */
+    const uint8_t sw_r8[4]   = {0u, 4u, 4u, 5u}; /* X,0,0,1 */
+
+    CHECK(compute_gfx12_bc_swizzle(sw_rgba) == kGfx12BcSwizzleXyzw);
+    CHECK(compute_gfx12_bc_swizzle(sw_rabg) == kGfx12BcSwizzleXwyz);
+    CHECK(compute_gfx12_bc_swizzle(sw_abgr) == kGfx12BcSwizzleWzyx);
+    CHECK(compute_gfx12_bc_swizzle(sw_argb) == kGfx12BcSwizzleWxyz);
+    CHECK(compute_gfx12_bc_swizzle(sw_a8)   == kGfx12BcSwizzleWxyz);
+    CHECK(compute_gfx12_bc_swizzle(sw_bgra) == kGfx12BcSwizzleZyxw);
+    CHECK(compute_gfx12_bc_swizzle(sw_grab) == kGfx12BcSwizzleYxwz);
+    CHECK(compute_gfx12_bc_swizzle(sw_r8)   == kGfx12BcSwizzleXwyz);
+    CHECK(compute_gfx12_bc_swizzle(sw_a8, true) == kGfx12BcSwizzleXyzw); /* S8 stencil stays XYZW */
+
+    /* Verify sampler LOD sanitization clamps extremes, handles NaN/Inf/-128, and preserves valid values. */
+    NativeSamplerDesc sd{};
+    sd.mip_filter = SamplerMipFilter::Linear;
+    sd.normalized_coords = true;
+    sd.lod_min_clamp = 1.5f;
+    sd.lod_max_clamp = 12.25f;
+    sd.lod_bias = -2.5f;
+    Gfx12SamplerLodClamps cl = sanitize_gfx12_sampler_lod(sd);
+    CHECK(cl.min_lod == 1.5f && cl.max_lod == 12.25f && cl.lod_bias == -2.5f);
+
+    /* Negative/unclamped -128 and FLT_MAX clamp cleanly to GFX12 [0..17] and [-32..31]. */
+    sd.lod_min_clamp = kMetalZeroDerivUnclampedLod;
+    sd.lod_max_clamp = std::numeric_limits<float>::max();
+    sd.lod_bias = kMetalZeroDerivUnclampedLod;
+    cl = sanitize_gfx12_sampler_lod(sd);
+    CHECK(cl.min_lod == 0.0f && cl.max_lod == 17.0f && cl.lod_bias == -32.0f);
+
+    /* NaN inputs sanitize cleanly without propagating NaN into Mesa fixed-point packing. */
+    sd.lod_min_clamp = std::numeric_limits<float>::quiet_NaN();
+    sd.lod_max_clamp = std::numeric_limits<float>::quiet_NaN();
+    sd.lod_bias = std::numeric_limits<float>::quiet_NaN();
+    cl = sanitize_gfx12_sampler_lod(sd);
+    CHECK(cl.min_lod == 0.0f && cl.max_lod == 17.0f && cl.lod_bias == 0.0f);
+
+    /* min > max enforces max >= min; NotMipmapped / unnormalized forces min=max=0. */
+    sd.lod_min_clamp = 9.0f;
+    sd.lod_max_clamp = 3.0f;
+    sd.lod_bias = 100.0f;
+    cl = sanitize_gfx12_sampler_lod(sd);
+    CHECK(cl.min_lod == 9.0f && cl.max_lod == 9.0f && cl.lod_bias == 31.0f);
+
+    sd.mip_filter = SamplerMipFilter::NotMipmapped;
+    cl = sanitize_gfx12_sampler_lod(sd);
+    CHECK(cl.min_lod == 0.0f && cl.max_lod == 0.0f && cl.lod_bias == 31.0f);
+
+    sd.mip_filter = SamplerMipFilter::Linear;
+    sd.normalized_coords = false;
+    cl = sanitize_gfx12_sampler_lod(sd);
+    CHECK(cl.min_lod == 0.0f && cl.max_lod == 0.0f);
+    return 0;
+}
+
 int main() {
     int rc = 0;
     rc |= test_unknown_texture_usage_expansion();
@@ -1154,6 +1221,7 @@ int main() {
     rc |= test_occlusion_query_validation_and_resolve_planner();
     rc |= test_vertex_amplification_gate_and_validation();
     rc |= test_orphan_vertex_layout_acceptance();
+    rc |= test_gfx12_bc_swizzle_and_sampler_lod_sanitization();
     if (rc == 0) {
         std::printf("test_native_m5_gfx_state: PASS (%d tests)\n", g_tests_run);
     }
