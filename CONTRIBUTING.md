@@ -22,10 +22,10 @@ Garnet (`InSnh-Gd/GarnetRX`) maintains three long-lived branches:
 | Branch | Channel | Purpose | Accepted PRs |
 | --- | --- | --- | --- |
 | `stable` | `stable` / `beta` (`0.2.x`) | Maintenance and stability fixes for the `v0.2.x` series | Targeted `hotfix/*` fixes backported after hardware verification |
-| `main` | `beta` / `stable` (`0.3.0+`) | Active release line (`0.3.0b1` on `libgarnet_m2vrt.dylib` ABI v2 + RADV) | Hardware-verified `0.3.0` release fixes, docs, and release promotions |
-| `cutting-edge` | `cutting-edge` (`0.4.0-alpha`) | Direct native `AIR -> NIR -> ACO -> PM4` track ([MarklarLabs/NativeMetal-AMD](https://github.com/MarklarLabs/NativeMetal-AMD)) | Active `feat/*`, `perf/*`, `refactor/*`, and compiler/runtime PRs |
+| `main` | `beta` / `stable` (`0.3.x`) | Active release line (`0.3.2` / `0.3.5b1` on `libgarnet_m2vrt.dylib` ABI v2 + RADV) | Hardware-verified `0.3.x` release fixes, docs, and release promotions |
+| `cutting-edge` | `beta` (`0.4.0b1`) | Direct native `AIR -> NIR -> ACO -> PM4` track ([MarklarLabs/NativeMetal-AMD](https://github.com/MarklarLabs/NativeMetal-AMD)) | Active `feat/*`, `perf/*`, `refactor/*`, and compiler/runtime PRs |
 
-- Open direct native Metal/compiler work against **`cutting-edge`**, and `0.3.0` stabilization/documentation PRs against **`main`**.
+- Open direct native Metal/compiler work against **`cutting-edge`**, and `0.3.x` stabilization/documentation PRs against **`main`**.
 - Critical `0.2.x` fixes branch from `stable` as `hotfix/v0.2.x`, merge into `stable` after hardware verification, and are forward-ported to `main` (and `cutting-edge` when shared).
 - Never force-push `stable`, `main`, or `cutting-edge`.
 

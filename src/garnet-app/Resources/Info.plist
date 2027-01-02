@@ -21,7 +21,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>40000</string>
+	<string>40001</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -29,9 +29,9 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.4.0-alpha</string>
+	<string>0.4.0b1</string>
 	<key>GarnetChannel</key>
-	<string>cutting-edge</string>
+	<string>beta</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
