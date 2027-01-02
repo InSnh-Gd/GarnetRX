@@ -963,7 +963,9 @@ inline gm_native_render_coalesce_pass_info_t render_coalesce_pass_info(
     gm_native_render_coalesce_pass_info_t info = {};
     const auto &meta = capability.meta;
     info.is_render_pass = true;
-    info.eligible = meta.can_coalesce();
+    /* Passes with MRT self-read snapshots are split around compute copy batches
+     * and report meta.can_coalesce() == false unconditionally. */
+    info.eligible = meta.can_coalesce() && !meta.hasSelfReadSnapshots;
     info.has_mid_pass_fences = meta.hasMidPassFences;
     info.has_fence_boundary = meta.hasFenceBoundary || barrierAtEnd;
     info.cross_wrapper_alias_hazard = false;

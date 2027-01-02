@@ -138,7 +138,9 @@ void populate_stage_table(uint8_t *cpu,
                                  size_t texCount,
                                  const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
                                  size_t sampCount,
-                                 uint32_t * _Nullable texDirty) {
+                                 uint32_t * _Nullable texDirty,
+                                 const std::pair<uint32_t, GarnetNativeTexture *> * _Nullable texOverrides,
+                                 size_t texOverrideCount) {
     /* Most of the table is unused. After its first use only clear what a stage may have written:
      * the texture blocks a previous table filled and the small regions below. The buffer slots are
      * rewritten in full. */
@@ -177,6 +179,18 @@ void populate_stage_table(uint8_t *cpu,
     if (textures) {
         for (size_t idx = 0u; idx < texCount; ++idx) {
             const auto &kv = textures[idx];
+            if (kv.first < gm::native::mtl::kGfx12MaxTexBindings && kv.second) {
+                uint32_t desc[8] = {};
+                if ([kv.second gmBuildSqImgRsrc:desc error:nil]) {
+                    std::memcpy(cpu + kStTexBase + static_cast<size_t>(kv.first) * 32u, desc, sizeof(desc));
+                    written |= 1u << (kv.first * 32u / kTexBlock);
+                }
+            }
+        }
+    }
+    if (texOverrides) {
+        for (size_t idx = 0u; idx < texOverrideCount; ++idx) {
+            const auto &kv = texOverrides[idx];
             if (kv.first < gm::native::mtl::kGfx12MaxTexBindings && kv.second) {
                 uint32_t desc[8] = {};
                 if ([kv.second gmBuildSqImgRsrc:desc error:nil]) {
@@ -395,13 +409,64 @@ const gm::native::NativeCompiledKernel * _Nullable get_occlusion_resolve_kernel(
     return &cached;
 }
 
+static gm::native::MrtWritableTexMask writable_tex_mask_from_entry(
+    const nm::air::AirEntryPointMeta &entry) {
+    gm::native::MrtWritableTexMask mask{};
+    for (const auto &arg : entry.inputs) {
+        if (arg.unused || arg.kind != nm::air::AirArgKind::Texture) continue;
+        /* AIR access: 1=read, 2=write, 3=read_write. */
+        if (arg.access != 2u && arg.access != 3u) continue;
+        if (arg.has_location_index &&
+            arg.location_index_global_val_id == UINT32_MAX &&
+            arg.array_length_global_val_id == UINT32_MAX) {
+            mask.mark_range_writable(arg.location_index,
+                                     arg.array_length ? arg.array_length : 1u);
+        } else {
+            mask.mark_all_writable();
+        }
+    }
+    return mask;
+}
+
+static gm::native::MrtWritableTexMask extract_writable_tex_mask_for_fn(
+    GarnetNativeFunction * _Nullable fn) {
+    gm::native::MrtWritableTexMask mask{};
+    if (!fn) return mask;
+    NSData *bc = [fn gmBitcodeData];
+    NSString *entryName = [fn gmEntryName];
+    if (!bc || bc.length == 0 || !entryName || entryName.length == 0) return mask;
+    const uint8_t *rawBc = nullptr;
+    size_t rawSize = 0u;
+    std::string airErr;
+    if (!nm::air::unwrap_bitcode(static_cast<const uint8_t *>(bc.bytes),
+                                 static_cast<size_t>(bc.length),
+                                 rawBc, rawSize, airErr)) {
+        return mask;
+    }
+    nm::air::AirModule mod;
+    if (!nm::air::parse_air_bitcode(rawBc, rawSize, mod, airErr) ||
+        !nm::air::parse_air_metadata(mod, airErr)) {
+        return mask;
+    }
+    const std::string want(entryName.UTF8String);
+    const std::string wantBase = nm::air::extract_itanium_base_name(want);
+    for (const auto &ep : mod.entries) {
+        if (ep.func_name == want ||
+            (!wantBase.empty() && nm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
+            return writable_tex_mask_from_entry(ep);
+        }
+    }
+    return mask;
+}
+
 nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
                                              const struct nir_shader_compiler_options *nir_opts,
                                              const StageLinks &links,
                                              nm::air::NmAirLoweringOptions lowOpts,
                                              uint32_t default_wave_size,
                                              nm::air::NmAirNirOutput &out,
-                                             std::string &out_error) {
+                                             std::string &out_error,
+                                             gm::native::MrtWritableTexMask * _Nullable out_writable_tex_mask) {
     NSData *bc = [fn gmBitcodeData];
     NSString *entryName = [fn gmEntryName];
     if (!bc || bc.length == 0 || !entryName || entryName.length == 0) {
@@ -436,6 +501,9 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
     if (!entry) {
         out_error = "AIR entry point not found: " + want;
         return nullptr;
+    }
+    if (out_writable_tex_mask) {
+        *out_writable_tex_mask = writable_tex_mask_from_entry(*entry);
     }
 
     nm::air::NmAirCompilerOptions compOpts =
@@ -781,6 +849,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     BOOL _fsUsesDiscard;
     BOOL _fsWritesDepth;
     BOOL _fsWritesStencil;
+    gm::native::MrtWritableTexMask _vsWritableTexMask;
+    gm::native::MrtWritableTexMask _fsWritableTexMask;
     std::vector<std::string> _vsLinkedNames;
     std::vector<std::string> _fsLinkedNames;
 }
@@ -1087,8 +1157,10 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _fsLinkedNames = fsLinks.names;
 
     nm::air::NmAirNirOutput vsNirOut, fsNirOut;
+    gm::native::MrtWritableTexMask vsWritableTexMask{}, fsWritableTexMask{};
     nir_shader *vsNir = gm::native::render_detail::lower_air_func_to_nir(
-        static_cast<GarnetNativeFunction *>(vsObj), &nirOpts, vsLinks, {}, 64u, vsNirOut, err);
+        static_cast<GarnetNativeFunction *>(vsObj), &nirOpts, vsLinks, {}, 64u, vsNirOut, err,
+        &vsWritableTexMask);
     if (!vsNir) {
         if (error) {
             *error = gm::native::mtl::make_native_objc_error(
@@ -1102,7 +1174,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
         nm::air::NmAirLoweringOptions fsLowering;
         fsLowering.raster_sample_count = in.sample_count; /* [[color(n)]] reads the sample of its own */
         fsNir = gm::native::render_detail::lower_air_func_to_nir(
-        static_cast<GarnetNativeFunction *>(fsObj), &nirOpts, fsLinks, fsLowering, 64u, fsNirOut, err);
+        static_cast<GarnetNativeFunction *>(fsObj), &nirOpts, fsLinks, fsLowering, 64u, fsNirOut, err,
+        &fsWritableTexMask);
         if (!fsNir) {
             ralloc_free(vsNir);
             if (error) {
@@ -1425,6 +1498,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _fsUsesDiscard = compiled.io_link.fs_uses_discard ? YES : NO;
     _fsWritesDepth = compiled.io_link.fs_writes_depth ? YES : NO;
     _fsWritesStencil = compiled.io_link.fs_writes_stencil ? YES : NO;
+    _vsWritableTexMask = vsWritableTexMask;
+    _fsWritableTexMask = fsWritableTexMask;
 
     if (outPayload || (haveRenderCacheKey && core)) {
         gm::native::ba::ArchiveRenderPayload p{};
@@ -1740,6 +1815,18 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
     _fsUsesDiscard = (payload.io_flags & (1u << 4)) != 0u ? YES : NO;
     _fsWritesDepth = (payload.io_flags & (1u << 5)) != 0u ? YES : NO;
     _fsWritesStencil = (payload.io_flags & (1u << 6)) != 0u ? YES : NO;
+    id archVsObj = rpd.vertexFunction;
+    id archFsObj = _rasterizationEnabled ? rpd.fragmentFunction : nil;
+    _vsWritableTexMask =
+        (archVsObj && [archVsObj isKindOfClass:[GarnetNativeFunction class]])
+            ? gm::native::render_detail::extract_writable_tex_mask_for_fn(
+                  static_cast<GarnetNativeFunction *>(archVsObj))
+            : gm::native::MrtWritableTexMask{};
+    _fsWritableTexMask =
+        (archFsObj && [archFsObj isKindOfClass:[GarnetNativeFunction class]])
+            ? gm::native::render_detail::extract_writable_tex_mask_for_fn(
+                  static_cast<GarnetNativeFunction *>(archFsObj))
+            : gm::native::MrtWritableTexMask{};
 
     _core = std::move(core);
     _device = device;
@@ -1790,6 +1877,8 @@ static bool compile_inline_samplers(const gm::native::NativeSurfaceContext &ctx,
 - (BOOL)gmAlphaToOne { return _alphaToOne; }
 - (BOOL)gmFsUsesDiscard { return _fsUsesDiscard; }
 - (BOOL)gmFsWritesDepth { return _fsWritesDepth; }
+- (const gm::native::MrtWritableTexMask &)gmVsWritableTexMask { return _vsWritableTexMask; }
+- (const gm::native::MrtWritableTexMask &)gmFsWritableTexMask { return _fsWritableTexMask; }
 - (nullable id)functionHandleWithFunction:(id)function stage:(MTLRenderStages)stage {
     if (![function isKindOfClass:[GarnetNativeFunction class]]) {
         return nil;

@@ -1951,21 +1951,58 @@ threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
     _ended = YES;
     if (_parallelChild) return;
 
-    auto prepareBlock = [self gmRenderPassPrepareBlock];
-    bool hasSparseIcb = prepareBlock->meta.hasSparseIcb;
-    const bool hasPatchPrepasses = prepareBlock->meta.hasPatchPrepasses;
     std::shared_ptr<gm::native::mtl::OcclusionQueryScratch> occState;
     GarnetNativeBuffer *visibility = _visResultBuffer;
-    if (!prepareBlock->encoder->occQueries.empty() && visibility && _core) {
+    const bool hadOccQueries = !_occQueries.empty();
+    if (hadOccQueries && visibility && _core) {
         if (NSError *failure = gm::native::render_detail::begin_render_occlusion(
-                _cmdBuf, *_core, std::move(prepareBlock->encoder->occQueries), occState)) {
+                _cmdBuf, *_core, std::move(_occQueries), occState)) {
             [_cmdBuf gmRecordEncodeError:failure];
-        } else {
-            prepareBlock->occlusion = occState;
         }
     }
-    prepareBlock->encoder->occQueries.clear();
+    _occQueries.clear();
 
+    const bool hasPatchPrepasses = !_patchPrepasses.empty();
+    bool hasSparseIcb = false;
+    if (_pools) {
+        const bool cbWaits = [_cmdBuf gmHasEncodedWaits];
+        hasSparseIcb = std::any_of(
+            _pools->draws.begin(), _pools->draws.end(),
+            [cbWaits](const auto &rd) {
+                return rd.icb && [rd.icb->icb gmIsSparse] &&
+                       (cbWaits || [rd.icb->icb gmMayBeGpuWritten]);
+            });
+    }
+
+    BOOL splitHasSeparateResolves = NO;
+    uint32_t splitResolveLayers = 1u;
+    if ([self gmEncodeSelfReadSnapshotSplitPassWithOcclusion:occState
+                                           hasPatchPrepasses:(hasPatchPrepasses ? YES : NO)
+                                                hasSparseIcb:(hasSparseIcb ? YES : NO)
+                                      outHasSeparateResolves:&splitHasSeparateResolves
+                                            outResolveLayers:&splitResolveLayers]) {
+        if (occState && visibility && _core) {
+            resolve_occlusion_after_submit(_cmdBuf, *_core, *occState, visibility);
+        }
+        for (const auto &uf : _pendingUpdateFences) {
+            [_cmdBuf gmAppendSignalFence:uf.first generation:uf.second];
+        }
+        _pendingUpdateFences.clear();
+        [_cmdBuf gmEndActiveEncoder:self];
+        if (splitHasSeparateResolves && splitResolveLayers > 0u) {
+            [self gmEncodeSeparateResolves:std::max(1u, splitResolveLayers)];
+        }
+        return;
+    }
+
+    auto prepareBlock = [self gmRenderPassPrepareBlock];
+    if (occState) {
+        prepareBlock->occlusion = occState;
+        prepareBlock->meta.hasOcclusionQueries = true;
+    } else if (hadOccQueries) {
+        prepareBlock->meta.hasOcclusionQueries = true;
+    }
+    hasSparseIcb = prepareBlock->meta.hasSparseIcb;
     if (hasPatchPrepasses) {
         [self gmEncodePatchPrepasses];
         const bool cbWaits = [_cmdBuf gmHasEncodedWaits];

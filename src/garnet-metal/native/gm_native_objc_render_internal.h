@@ -12,6 +12,7 @@
 
 #include "nm_air_to_nir.h"
 #include "gm_mesa_gfx_bridge.h"
+#include "gm_native_mrt_selfread_pure.h"
 
 #include <array>
 #include <cstdint>
@@ -46,7 +47,9 @@ void populate_stage_table(
     size_t texCount,
     const std::pair<uint32_t, GarnetNativeSamplerState *> * _Nullable samplers,
     size_t sampCount,
-    uint32_t * _Nullable texDirty = nullptr); /* see RenderStageArena::alloc_table */
+    uint32_t * _Nullable texDirty = nullptr, /* see RenderStageArena::alloc_table */
+    const std::pair<uint32_t, GarnetNativeTexture *> * _Nullable texOverrides = nullptr,
+    size_t texOverrideCount = 0u);
 
 __attribute__((visibility("hidden")))
 uint32_t texture_total_slices(GarnetNativeTexture * _Nullable tex);
@@ -142,13 +145,16 @@ nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
                                              nm::air::NmAirLoweringOptions lowOpts,
                                              uint32_t default_wave_size,
                                              nm::air::NmAirNirOutput &out,
-                                             std::string &out_error);
+                                             std::string &out_error,
+                                             gm::native::MrtWritableTexMask * _Nullable out_writable_tex_mask = nullptr);
 
 } // namespace gm::native::render_detail
 
 @interface GarnetNativeRenderPipelineState (RenderInternal)
 - (void)gmWriteInlineSamplers:(void *)table fragment:(BOOL)fragment;
 - (BOOL)gmFsWritesStencil;
+- (const gm::native::MrtWritableTexMask &)gmVsWritableTexMask;
+- (const gm::native::MrtWritableTexMask &)gmFsWritableTexMask;
 @end
 
 NS_ASSUME_NONNULL_END

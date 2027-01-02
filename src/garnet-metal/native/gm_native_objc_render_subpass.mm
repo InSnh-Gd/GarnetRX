@@ -10,9 +10,12 @@
 #import "gm_native_objc_command_render_coalesce.h"
 #import "gm_native_objc_icb_render.h"
 #import "gm_native_objc_tess.h"
+#import <objc/runtime.h>
 
 #include "gm_mesa_gfx_bridge.h"
+#include "gm_native_hybrid_blit.h"
 #include "gm_native_mem.h"
+#include "gm_native_mrt_selfread_pure.h"
 #include "gm_native_ngg_cull.h"
 #include "gm_native_rt_accel_pure.h"
 #include "gm_native_rt_cm_pure.h"
@@ -27,9 +30,89 @@
 #include <utility>
 #include <vector>
 
+__attribute__((visibility("hidden")))
+@interface GarnetMrtSnapshotPoolBox : NSObject {
+@public
+    std::shared_ptr<gm::native::render_detail::MrtSnapshotPoolState> state;
+}
+@end
+
+@implementation GarnetMrtSnapshotPoolBox
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        state = std::make_shared<gm::native::render_detail::MrtSnapshotPoolState>();
+    }
+    return self;
+}
+- (void)dealloc {
+    if (state) {
+        std::vector<GarnetNativeTexture *> dropped;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->pool.drain(dropped);
+        }
+        /* `dropped` releases textures outside state->mutex. */
+    }
+}
+@end
+
 namespace gm::native::render_detail {
 
 namespace {
+
+std::shared_ptr<MrtSnapshotPoolState> device_mrt_snapshot_pool(GarnetDevice *device) {
+    if (!device) return nullptr;
+    static char kMrtSnapshotPoolKey;
+    @synchronized(device) {
+        GarnetMrtSnapshotPoolBox *box =
+            objc_getAssociatedObject(device, &kMrtSnapshotPoolKey);
+        if (!box) {
+            box = [[GarnetMrtSnapshotPoolBox alloc] init];
+            objc_setAssociatedObject(
+                device, &kMrtSnapshotPoolKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return box ? box->state : nullptr;
+    }
+}
+
+std::pair<size_t, size_t> encoder_draw_range(const RenderPassEncoderSnapshot &enc) {
+    if (!enc.pools) return {0u, 0u};
+    const size_t total = enc.pools->draws.size();
+    const size_t begin = std::min<size_t>(enc.drawBegin, total);
+    const size_t end = std::min<size_t>(enc.drawEnd, total);
+    return {begin, std::max(begin, end)};
+}
+
+GarnetNativeTexture * _Nullable find_snapshot_override(
+    const std::vector<DrawSnapshotOverride> &overrides,
+    uint32_t drawIndex,
+    gm::native::MrtStage stage,
+    uint32_t texSlot) {
+    for (const auto &ov : overrides) {
+        if (ov.drawIndex == drawIndex && ov.stage == stage && ov.texSlot == texSlot) {
+            return ov.snapshot;
+        }
+    }
+    return nil;
+}
+
+void collect_stage_snapshot_overrides(
+    const std::vector<DrawSnapshotOverride> &overrides,
+    uint32_t drawIndex,
+    gm::native::MrtStage stage,
+    std::vector<std::pair<uint32_t, GarnetNativeTexture *>> &out) {
+    out.clear();
+    for (const auto &ov : overrides) {
+        if (ov.drawIndex == drawIndex && ov.stage == stage && ov.snapshot) {
+            out.emplace_back(ov.texSlot, ov.snapshot);
+        }
+    }
+}
+
+bool mrt_swizzles_equal(MTLTextureSwizzleChannels a, MTLTextureSwizzleChannels b) {
+    return a.red == b.red && a.green == b.green && a.blue == b.blue && a.alpha == b.alpha;
+}
 
 struct RenderArenaAllocCtx {
     gm::native::mtl::GarnetDeviceCore *core = nullptr;
@@ -266,7 +349,9 @@ void sync_sampled_render_surfaces_with_skip(
     std::vector<gm::native::NativeTimelineSubmitWait> &extraWaits,
     SkipSeedFn &&skipSeed,
     FullOverwriteFn &&isFullOverwrite,
-    WriteBeginFn &&onWrite) {
+    WriteBeginFn &&onWrite,
+    size_t drawBegin = 0u,
+    size_t drawEnd = SIZE_MAX) {
     InlinePtrDedupSet<16u> syncedRoots;
     auto beginSkippedPageonRead = [&](GarnetNativeTexture *tex) {
         if (!tex || ![tex gmIsIoAccelVram]) return;
@@ -366,7 +451,11 @@ void sync_sampled_render_surfaces_with_skip(
             if ([stex gmIsRepitchedShadow]) [stex gmSyncFromParentBuffer];
         }
     };
-    for (const auto &rd : pools.draws) {
+    const size_t totalDraws = pools.draws.size();
+    const size_t beginIdx = std::min(drawBegin, totalDraws);
+    const size_t endIdx = std::min(drawEnd, totalDraws);
+    for (size_t di = beginIdx; di < endIdx; ++di) {
+        const auto &rd = pools.draws[di];
         syncSlice(rd.vsTextures);
         syncSlice(rd.fsTextures);
         syncSlice(rd.objTextures);
@@ -403,11 +492,16 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
     const auto &colors = enc->colors;
     auto &pools = *enc->pools;
     const auto &draws = pools.draws;
-    const bool renderedWork = std::any_of(
-        draws.begin(), draws.end(), [](const RecordedDraw &rd) {
-            return !is_pseudo_draw_kind(rd.call.kind) &&
-                   rd.call.kind != gm::native::NativeGfxDrawKind::Barrier;
-        });
+    const auto [drawBegin, drawEnd] = encoder_draw_range(*enc);
+    bool renderedWork = false;
+    for (size_t di = drawBegin; di < drawEnd; ++di) {
+        const RecordedDraw &rd = draws[di];
+        if (!is_pseudo_draw_kind(rd.call.kind) &&
+            rd.call.kind != gm::native::NativeGfxDrawKind::Barrier) {
+            renderedWork = true;
+            break;
+        }
+    }
     auto attachmentNeedsIoWrite = [&](GarnetNativeTexture *texture,
                                       uint32_t storeAction) {
         return gm_native_store_action_writes_back(storeAction) ||
@@ -504,9 +598,9 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
     block.allSamples.reserve(enc->startSamples.size() + enc->endSamples.size() + 4u);
     for (const auto &sample : enc->startSamples) block.allSamples.push_back(sample);
 
-    block.firstDrawIdx = static_cast<uint32_t>(draws.size());
+    block.firstDrawIdx = static_cast<uint32_t>(drawEnd);
     block.hasRealDraw = false;
-    for (size_t di = 0u; di < draws.size(); ++di) {
+    for (size_t di = drawBegin; di < drawEnd; ++di) {
         const RecordedDraw &rd = draws[di];
         if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
             if (rd.sampleBuffer) {
@@ -516,7 +610,7 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
         } else if (rd.call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
             block.hasRealDraw = true;
         } else if (!is_pseudo_draw_kind(rd.call.kind)) {
-            if (block.firstDrawIdx == draws.size() && !rd.icb) {
+            if (block.firstDrawIdx == drawEnd && !rd.icb) {
                 block.firstDrawIdx = static_cast<uint32_t>(di);
             }
             block.hasRealDraw = true;
@@ -567,7 +661,8 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
           enc->stencilTex.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8));
     block.anyAmpLayerOffset = (enc->rtArrayLen > 1u);
     block.maxAmpLayerOff = (enc->rtArrayLen > 1u) ? (enc->rtArrayLen - 1u) : 0u;
-    for (const auto &rd : draws) {
+    for (size_t di = drawBegin; di < drawEnd; ++di) {
+        const auto &rd = draws[di];
         if (rd.ampCount <= 1u) continue;
         for (uint32_t ai = 0u; ai < rd.ampCount; ++ai) {
             const uint32_t lo = rd.ampMappings[ai].render_target_array_index_offset;
@@ -684,11 +779,13 @@ NSError *render_coalesce_prepare_block(RenderPassCoalesceGroup &group,
                 begin_io_write(block, texture, false);
                 block.group->adopt_io_surface_writes(block);
             }
-        });
+        },
+        drawBegin, drawEnd);
 
     if (enc->core->managedDualCopyCount.load(std::memory_order_relaxed) > 0u) {
         if (NSError *managedErr = sync_render_managed_buffers(
-                pools, colors, enc->depthTex, enc->stencilTex, ioAccelNeedsGl2Inv)) {
+                pools, colors, enc->depthTex, enc->stencilTex, ioAccelNeedsGl2Inv,
+                static_cast<uint32_t>(drawBegin), static_cast<uint32_t>(drawEnd))) {
             return managedErr;
         }
     }
@@ -727,8 +824,8 @@ void recycle_group_pools(
     gm::native::NativeGfxRenderPassSpec *batchSpec = nullptr) {
     for (auto &block : group.blocks) {
         if (!block) continue;
-        if (block->pools && batchSpec &&
-            block->mainSubpassIndex < batchSpec->subpasses.size()) {
+        if (block->pools && block->encoder && block->encoder->ownsPoolsForRecycle &&
+            batchSpec && block->mainSubpassIndex < batchSpec->subpasses.size()) {
             block->pools->scratchMainDraws.swap(
                 batchSpec->subpasses[block->mainSubpassIndex].draws);
         }
@@ -769,6 +866,7 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
 
     auto &pools = *enc->pools;
     const auto &draws = pools.draws;
+    const auto [drawBegin, drawEnd] = encoder_draw_range(*enc);
     const auto &colors = enc->colors;
     std::string err;
     if (!ensure_gfx_runner(*enc->core, err)) {
@@ -869,7 +967,8 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
         batchSpec.start_timestamps.push_back({sample.dstGpuVA, false, false});
     }
     if (!block.hasRealDraw) {
-        for (const auto &rd : draws) {
+        for (size_t di = drawBegin; di < drawEnd; ++di) {
+            const auto &rd = draws[di];
             if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
                 batchSpec.end_timestamps.push_back(rd.call.timestamp);
             }
@@ -1029,9 +1128,9 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
     }
 
     if (block.hasRealDraw) {
-        const bool hasGfxDraw = (block.firstDrawIdx < draws.size());
+        const bool hasGfxDraw = (block.firstDrawIdx < drawEnd);
         const RecordedDraw &firstDraw =
-            hasGfxDraw ? draws[block.firstDrawIdx] : draws[0];
+            hasGfxDraw ? draws[block.firstDrawIdx] : draws[drawBegin];
         gm::native::NativeGfxSubpassSpec msp;
         const uint64_t heapVal = enc->core->resourceHeap.user_value(zeroPageVA);
         msp.screen_scissor = {0u, 0u, enc->targetW, enc->targetH};
@@ -1096,28 +1195,51 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
             }
         }
         msp.reads_undeclared = pools.usesUndeclaredTextures;
-        const bool fetchesColor = std::any_of(draws.begin(), draws.end(), [&](const RecordedDraw &rd) {
-            if (rd.icb && ![rd.icb->icb gmInheritPipelineState])
-                return gm::native::mtl::render_icb_color_fetch_mask(*enc->core) != 0u;
-            return (rd.pipeline && [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask != 0u) ||
-                   (rd.meshPipeline && [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask != 0u);
-        });
+        bool fetchesColor = false;
+        for (size_t di = drawBegin; di < drawEnd; ++di) {
+            const RecordedDraw &rd = draws[di];
+            if (rd.icb && ![rd.icb->icb gmInheritPipelineState]) {
+                if (gm::native::mtl::render_icb_color_fetch_mask(*enc->core) != 0u) {
+                    fetchesColor = true;
+                    break;
+                }
+            } else if ((rd.pipeline && [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask != 0u) ||
+                       (rd.meshPipeline && [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask != 0u)) {
+                fetchesColor = true;
+                break;
+            }
+        }
         if (fetchesColor) {
             /* The shader reads its own targets, so a clear or pass before it must be flushed. */
             for (const auto &rt : msp.color_targets)
                 if (rt.enabled) msp.hazard_read_keys.push_back(rt.gpu_va);
         }
-        for (const auto &rd : draws) {
-            for (const auto *rng :
-                 {&rd.vsTextures, &rd.fsTextures, &rd.objTextures}) {
+        for (size_t di = drawBegin; di < drawEnd; ++di) {
+            const auto &rd = draws[di];
+            const std::pair<gm::native::MrtStage, const gm::native::RenderSliceRange *> stageSlices[3] = {
+                {gm::native::MrtStage::Vertex, &rd.vsTextures},
+                {gm::native::MrtStage::Fragment, &rd.fsTextures},
+                {gm::native::MrtStage::Object, &rd.objTextures},
+            };
+            for (const auto &[st, rng] : stageSlices) {
                 const uint32_t tc = pools.texPool.slice_count(*rng);
                 const auto *tp = pools.texPool.slice_data(*rng);
                 for (uint32_t ti = 0u; ti < tc; ++ti) {
-                    pushHazardRead(msp.hazard_read_keys, tp[ti].second);
+                    GarnetNativeTexture *ov =
+                        enc->snapshotOverrides.empty()
+                            ? nil
+                            : find_snapshot_override(
+                                  enc->snapshotOverrides, static_cast<uint32_t>(di), st, tp[ti].first);
+                    if (gm::native::mrt_exclude_original_from_read_hazards(ov != nil)) {
+                        pushHazardRead(msp.hazard_read_keys, ov);
+                    } else {
+                        pushHazardRead(msp.hazard_read_keys, tp[ti].second);
+                    }
                 }
             }
         }
-        for (const auto &rd : draws) {
+        for (size_t di = drawBegin; di < drawEnd; ++di) {
+            const auto &rd = draws[di];
             if (is_pseudo_draw_kind(rd.call.kind) ||
                 rd.call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
                 continue;
@@ -1144,8 +1266,14 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
 
         NSMutableArray *icbBuffers = [NSMutableArray array];
         block.retainedObjects.push_back(icbBuffers);
-        if (std::any_of(draws.begin(), draws.end(),
-                        [](const auto &rd) { return rd.icb != nullptr; })) {
+        bool anyIcb = false;
+        for (size_t di = drawBegin; di < drawEnd; ++di) {
+            if (draws[di].icb != nullptr) {
+                anyIcb = true;
+                break;
+            }
+        }
+        if (anyIcb) {
             group.requiredScratchBytesPerWave = std::max(
                 group.requiredScratchBytesPerWave,
                 gm::native::mtl::render_icb_max_scratch(*enc->core));
@@ -1171,8 +1299,9 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
         gm::native::StageTableReuseCache fsStCache;
         uint32_t curBinding = gm::native::kColorMapIdentity;
         uint32_t writtenColorSlots = 0u;
+        std::vector<std::pair<uint32_t, GarnetNativeTexture *>> stageTexOverrides;
         pools.scratchMainDraws.clear();
-        for (size_t di = 0u; di < draws.size(); ++di) {
+        for (size_t di = drawBegin; di < drawEnd; ++di) {
             const auto &rd = draws[di];
             if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample ||
                 rd.call.kind == gm::native::NativeGfxDrawKind::Barrier) {
@@ -1494,7 +1623,15 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                     }
                     uint64_t objStVA = zeroPageVA;
                     if ([rd.meshPipeline gmObjectUsesStageTable]) {
-                        if (objStCache.can_reuse(pipeKey, rd.objBindVer, ampId)) {
+                        stageTexOverrides.clear();
+                        if (!enc->snapshotOverrides.empty()) {
+                            collect_stage_snapshot_overrides(
+                                enc->snapshotOverrides, static_cast<uint32_t>(di),
+                                gm::native::MrtStage::Object, stageTexOverrides);
+                        }
+                        const bool hasObjOv = !stageTexOverrides.empty();
+                        if (hasObjOv) objStCache.reset();
+                        if (!hasObjOv && objStCache.can_reuse(pipeKey, rd.objBindVer, ampId)) {
                             objStVA = objStCache.stage_table_va;
                         } else {
                             void *oStCpu = nullptr;
@@ -1508,9 +1645,13 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                                 pools.texPool.slice_data(rd.objTextures),
                                 pools.texPool.slice_count(rd.objTextures),
                                 pools.sampPool.slice_data(rd.objSamplers),
-                                pools.sampPool.slice_count(rd.objSamplers), tableDirty);
+                                pools.sampPool.slice_count(rd.objSamplers), tableDirty,
+                                hasObjOv ? stageTexOverrides.data() : nullptr,
+                                stageTexOverrides.size());
                             [rd.meshPipeline gmWriteObjectInlineSamplers:oStCpu];
-                            objStCache.record(pipeKey, rd.objBindVer, objStVA, ampId);
+                            if (!hasObjOv) {
+                                objStCache.record(pipeKey, rd.objBindVer, objStVA, ampId);
+                            }
                         }
                     }
                     uint64_t nwgVA = zeroPageVA;
@@ -1556,7 +1697,15 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                         enc->samplePositions.count != 0u);
                 }
                 if (usesGsSt || ampLoop > 1u) {
-                    if (vsStCache.can_reuse(
+                    stageTexOverrides.clear();
+                    if (!enc->snapshotOverrides.empty()) {
+                        collect_stage_snapshot_overrides(
+                            enc->snapshotOverrides, static_cast<uint32_t>(di),
+                            gm::native::MrtStage::Vertex, stageTexOverrides);
+                    }
+                    const bool hasVsOv = !stageTexOverrides.empty();
+                    if (hasVsOv) vsStCache.reset();
+                    if (!hasVsOv && vsStCache.can_reuse(
                             pipeKey, rd.vsBindVer, ampId,
                             gm::native::ngg_cull_reuse_key(cullState))) {
                         vsStVA = vsStCache.stage_table_va;
@@ -1572,7 +1721,9 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                             pools.texPool.slice_data(rd.vsTextures),
                             pools.texPool.slice_count(rd.vsTextures),
                             pools.sampPool.slice_data(rd.vsSamplers),
-                            pools.sampPool.slice_count(rd.vsSamplers), tableDirty);
+                            pools.sampPool.slice_count(rd.vsSamplers), tableDirty,
+                            hasVsOv ? stageTexOverrides.data() : nullptr,
+                            stageTexOverrides.size());
                         std::memcpy(static_cast<uint8_t *>(stCpu) +
                                         gm::native::render_detail::kStVtxStrideBase,
                                     rd.vsBufs->strides, sizeof(rd.vsBufs->strides));
@@ -1589,9 +1740,11 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                         } else if (rd.pipeline) {
                             [rd.pipeline gmWriteInlineSamplers:stCpu fragment:NO];
                         }
-                        vsStCache.record(
-                            pipeKey, rd.vsBindVer, vsStVA, ampId,
-                            gm::native::ngg_cull_reuse_key(cullState));
+                        if (!hasVsOv) {
+                            vsStCache.record(
+                                pipeKey, rd.vsBindVer, vsStVA, ampId,
+                                gm::native::ngg_cull_reuse_key(cullState));
+                        }
                     }
                 }
                 call.gs_user_start = 0u;
@@ -1731,7 +1884,15 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                             colorFetch,
                             colorFetch ? binding : gm::native::kColorMapIdentity,
                             colorFetch ? layerOff : 0u, 0u, 0u};
-                        if (fsStCache.can_reuse(pipeKey, rd.fsBindVer, fsAmpId,
+                        stageTexOverrides.clear();
+                        if (!enc->snapshotOverrides.empty()) {
+                            collect_stage_snapshot_overrides(
+                                enc->snapshotOverrides, static_cast<uint32_t>(di),
+                                gm::native::MrtStage::Fragment, stageTexOverrides);
+                        }
+                        const bool hasFsOv = !stageTexOverrides.empty();
+                        if (hasFsOv) fsStCache.reset();
+                        if (!hasFsOv && fsStCache.can_reuse(pipeKey, rd.fsBindVer, fsAmpId,
                                                 fsState)) {
                             fsStVA = fsStCache.stage_table_va;
                         } else {
@@ -1746,7 +1907,9 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                                 pools.texPool.slice_data(rd.fsTextures),
                                 pools.texPool.slice_count(rd.fsTextures),
                                 pools.sampPool.slice_data(rd.fsSamplers),
-                                pools.sampPool.slice_count(rd.fsSamplers), tableDirty);
+                                pools.sampPool.slice_count(rd.fsSamplers), tableDirty,
+                                hasFsOv ? stageTexOverrides.data() : nullptr,
+                                stageTexOverrides.size());
                             gm::native::render_detail::write_stage_sample_positions(
                                 static_cast<uint8_t *>(stCpu),
                                 enc->samplePositions, enc->targetSamples);
@@ -1768,8 +1931,10 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
                                 [rd.pipeline gmWriteInlineSamplers:stCpu
                                                             fragment:YES];
                             }
-                            fsStCache.record(pipeKey, rd.fsBindVer, fsStVA,
-                                             fsAmpId, fsState);
+                            if (!hasFsOv) {
+                                fsStCache.record(pipeKey, rd.fsBindVer, fsStVA,
+                                                 fsAmpId, fsState);
+                            }
                         }
                     }
                     call.ps_user_start = 0u;
@@ -1913,9 +2078,10 @@ bool RenderPassCoalesceMeta::has_io_surface_write(uint64_t aliasKey) const {
 }
 
 bool RenderPassCoalesceMeta::can_coalesce() const {
-    return !hasTaskDraws && !hasPatchPrepasses && !hasSeparateResolves &&
-           !hasMidPassFences && !hasFenceBoundary && !hasPerPassTimestamps &&
-           !hasOcclusionQueries && !hasSparseIcb && !hasShaderWrites;
+    const bool base = !hasTaskDraws && !hasPatchPrepasses && !hasSeparateResolves &&
+                      !hasMidPassFences && !hasFenceBoundary && !hasPerPassTimestamps &&
+                      !hasOcclusionQueries && !hasSparseIcb && !hasShaderWrites;
+    return gm::native::mrt_can_coalesce_render_pass(base, hasSelfReadSnapshots);
 }
 
 RenderPassCoalesceBlock &RenderPassCoalesceGroup::add_block(
@@ -1929,7 +2095,7 @@ RenderPassCoalesceBlock &RenderPassCoalesceGroup::add_block(
     if (block->encoder) {
         block->core = block->encoder->core;
         block->pools = block->encoder->pools;
-        if (block->pools &&
+        if (block->pools && block->encoder->ownsPoolsForRecycle &&
             std::find(pools.begin(), pools.end(), block->pools) == pools.end()) {
             pools.push_back(block->pools);
         }
@@ -2085,6 +2251,7 @@ void RenderPassCoalesceGroup::clear() {
     ioSurfaceWrites.clear();
     ioSurfaceFullOverwrites.clear();
     repitchedWrites.clear();
+    deferredSnapshotDrops.clear();
     syncedReadOnlyIoAccelRoots.clear();
     sharedCtx = {};
     submitOut = {};
@@ -2211,8 +2378,18 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                     }
                     retainUnique(enc.depthTex);
                     retainUnique(enc.stencilTex);
+                    for (const auto &ov : enc.snapshotOverrides) {
+                        retainUnique(ov.snapshot);
+                    }
+                    if (enc.snapshotLease) {
+                        for (const auto &leased : enc.snapshotLease->snapshots) {
+                            retainUnique(leased.texture);
+                        }
+                    }
                     if (!block->pools) continue;
-                    for (const auto &rd : block->pools->draws) {
+                    const auto [rBegin, rEnd] = encoder_draw_range(enc);
+                    for (size_t di = rBegin; di < rEnd; ++di) {
+                        const auto &rd = block->pools->draws[di];
                         retainUnique(rd.pipeline);
                         retainUnique(rd.meshPipeline);
                         retainUnique(rd.tilePipeline);
@@ -2251,6 +2428,10 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                     if (block->lease) {
                         group.retire->leases.push_back(std::move(block->lease));
                     }
+                    if (block->encoder && block->encoder->snapshotLease) {
+                        group.retire->mrtSnapshots.push_back(
+                            std::move(block->encoder->snapshotLease));
+                    }
                 }
                 auto retire = group.retire;
                 auto retireState = retire;
@@ -2271,6 +2452,14 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
                             [texture gmAbandonRepitchWrite];
                         }
                     }
+                    /* Return leased MRT snapshots outside gfxMutex so any evicted/unconfirmed
+                     * texture deallocates (which lock runnerMutex) never nest under gfxMutex. */
+                    for (auto &snapLease : retireState->mrtSnapshots) {
+                        if (snapLease) {
+                            snapLease->return_to_pool(confirmed != NO);
+                        }
+                    }
+                    retireState->mrtSnapshots.clear();
                     if (!retireState->core) return;
                     std::lock_guard<std::mutex> lock(retireState->core->gfxMutex);
                     for (auto &lease : retireState->leases) {
@@ -2330,6 +2519,11 @@ NSError *render_coalesce_submit_group(RenderPassCoalesceGroup &group,
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     group.publish_io_surface_writes(true);
     for (auto &block : group.blocks) {
+        if (block->encoder && block->encoder->snapshotLease) {
+            block->encoder->snapshotLease->return_to_pool(
+                true, &group.deferredSnapshotDrops);
+            block->encoder->snapshotLease.reset();
+        }
         if (block->lease && group.core) {
             group.core->renderArenaPool.release(
                 block->lease, true, [&](gm::native::NativeBo &bo) {
@@ -2394,6 +2588,12 @@ void render_coalesce_abandon_locked(RenderPassCoalesceGroup &group,
         }
         retire->ioSurfaceWrites.clear();
         retire->repitchedWrites.clear();
+        for (auto &snapLease : retire->mrtSnapshots) {
+            if (snapLease) {
+                snapLease->return_to_pool(false, &group.deferredSnapshotDrops);
+            }
+        }
+        retire->mrtSnapshots.clear();
         if (retire->core) {
             for (auto &lease : retire->leases) {
                 if (!lease) continue;
@@ -2415,6 +2615,11 @@ void render_coalesce_abandon_locked(RenderPassCoalesceGroup &group,
             block->repitchedWrites.clear();
         } else {
             abandon_block_io_writes(*block);
+        }
+        if (block->encoder && block->encoder->snapshotLease) {
+            block->encoder->snapshotLease->return_to_pool(
+                false, &group.deferredSnapshotDrops);
+            block->encoder->snapshotLease.reset();
         }
         if (block->lease && group.core) {
             group.core->renderArenaPool.release(
@@ -2473,6 +2678,160 @@ NSError *begin_render_occlusion(
     occ->queries = std::move(queries);
     out = std::move(occ);
     return nil;
+}
+
+static std::shared_ptr<RenderPassPrepareBlock> build_prepare_block_for_snapshot(
+    const std::shared_ptr<RenderPassEncoderSnapshot> &enc,
+    bool hasFenceBoundary,
+    bool hasPatchPrepasses,
+    bool forceSparseIcb,
+    std::shared_ptr<gm::native::mtl::OcclusionQueryScratch> occState) {
+    auto capability = std::make_shared<RenderPassPrepareBlock>();
+    capability->encoder = enc;
+    capability->occlusion = std::move(occState);
+    RenderPassCoalesceMeta &meta = capability->meta;
+    meta.hasSelfReadSnapshots = enc->hasSelfReadSnapshots;
+    meta.hasFenceBoundary = hasFenceBoundary;
+    meta.hasPatchPrepasses = hasPatchPrepasses;
+    meta.hasPerPassTimestamps = !enc->startSamples.empty() || !enc->endSamples.empty();
+    meta.hasOcclusionQueries = !enc->occQueries.empty() || (capability->occlusion != nullptr);
+    meta.hasSparseIcb = forceSparseIcb;
+    meta.writesIoAccelVram = pass_writes_ioaccel_vram(enc->colors, enc->pools.get());
+    bool hasRealDraw = false;
+    if (enc->pools) {
+        const auto &draws = enc->pools->draws;
+        const auto [mBegin, mEnd] = encoder_draw_range(*enc);
+        for (size_t di = mBegin; di < mEnd; ++di) {
+            const auto &rd = draws[di];
+            if (rd.call.has_task_shader) meta.hasTaskDraws = true;
+            if ((rd.pipeline &&
+                 gm_native_gfx_pipeline_writes_memory(&[rd.pipeline gmGfxPipelineState])) ||
+                (rd.meshPipeline &&
+                 gm_native_gfx_pipeline_writes_memory(&[rd.meshPipeline gmGfxPipelineState])) ||
+                (rd.icb && ![rd.icb->icb gmInheritPipelineState] &&
+                 gm::native::mtl::render_icb_writes_memory(*enc->core)) ||
+                rd.call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
+                meta.hasShaderWrites = true;
+            }
+            if (rd.call.kind == gm::native::NativeGfxDrawKind::Barrier) {
+                meta.hasMidPassFences = true;
+            }
+            if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
+                if (rd.sampleBuffer) meta.hasPerPassTimestamps = true;
+            } else if (rd.call.kind == gm::native::NativeGfxDrawKind::OcclusionBegin ||
+                       rd.call.kind == gm::native::NativeGfxDrawKind::OcclusionEnd) {
+                meta.hasOcclusionQueries = true;
+            } else if (rd.call.kind != gm::native::NativeGfxDrawKind::Barrier) {
+                ++meta.drawCount;
+                hasRealDraw = true;
+            }
+            if (rd.icb && [rd.icb->icb gmIsSparse] &&
+                ([enc->cmdBuf gmHasEncodedWaits] ||
+                 [rd.icb->icb gmMayBeGpuWritten])) {
+                meta.hasSparseIcb = true;
+            }
+            const std::pair<gm::native::MrtStage, const gm::native::RenderSliceRange *> stageSlices[3] = {
+                {gm::native::MrtStage::Vertex, &rd.vsTextures},
+                {gm::native::MrtStage::Fragment, &rd.fsTextures},
+                {gm::native::MrtStage::Object, &rd.objTextures},
+            };
+            for (const auto &[st, rng] : stageSlices) {
+                const uint32_t count = enc->pools->texPool.slice_count(*rng);
+                const auto *items = enc->pools->texPool.slice_data(*rng);
+                for (uint32_t i = 0u; i < count; ++i) {
+                    GarnetNativeTexture *tex = items[i].second;
+                    if (!tex) continue;
+                    GarnetNativeTexture *ov =
+                        enc->snapshotOverrides.empty()
+                            ? nil
+                            : find_snapshot_override(
+                                  enc->snapshotOverrides, static_cast<uint32_t>(di), st, items[i].first);
+                    if (gm::native::mrt_exclude_original_from_read_hazards(ov != nil)) {
+                        push_unique_texture(meta.readTextures, ov);
+                        push_unique_key(meta.readIoSurfaceKeys, [ov gmIoSurfaceAliasKey]);
+                    } else {
+                        push_unique_texture(meta.readTextures, tex);
+                        push_unique_key(meta.readIoSurfaceKeys, [tex gmIoSurfaceAliasKey]);
+                    }
+                }
+            }
+        }
+        meta.hasShaderWrites = meta.hasShaderWrites || enc->pools->usesResourceWrites;
+        for (const auto &used : enc->pools->usedIoSurfaceTextures) {
+            GarnetNativeTexture *tex = used.first;
+            if (!tex) continue;
+            if (used.second) {
+                push_unique_texture(meta.writtenTextures, tex);
+                push_unique_key(meta.writtenIoSurfaceKeys, [tex gmIoSurfaceAliasKey]);
+            } else {
+                push_unique_texture(meta.readTextures, tex);
+                push_unique_key(meta.readIoSurfaceKeys, [tex gmIoSurfaceAliasKey]);
+            }
+        }
+    }
+    bool hasColorClear = false;
+    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
+        const auto &ct = enc->colors[i];
+        if (!ct.enabled) continue;
+        if (ct.loadAction == MTLLoadActionClear) hasColorClear = true;
+        if (ct.texture) {
+            push_unique_texture(meta.writtenTextures, ct.texture);
+            push_unique_key(meta.writtenIoSurfaceKeys, [ct.texture gmIoSurfaceAliasKey]);
+            if (ct.needsResolve && ct.resolveTexture &&
+                color_uses_separate_resolve(ct, enc->colorResolveYInvert[i])) {
+                meta.hasSeparateResolves = true;
+            }
+        }
+        if (ct.needsResolve && ct.resolveTexture) {
+            push_unique_texture(meta.writtenTextures, ct.resolveTexture);
+            push_unique_key(meta.writtenIoSurfaceKeys, [ct.resolveTexture gmIoSurfaceAliasKey]);
+        }
+    }
+    if (enc->depthTex) {
+        push_unique_texture(meta.writtenTextures, enc->depthTex);
+        push_unique_key(meta.writtenIoSurfaceKeys, [enc->depthTex gmIoSurfaceAliasKey]);
+    }
+    if (enc->stencilTex) {
+        push_unique_texture(meta.writtenTextures, enc->stencilTex);
+        push_unique_key(meta.writtenIoSurfaceKeys, [enc->stencilTex gmIoSurfaceAliasKey]);
+    }
+    if (render_pass_resolve_is_active(enc->depthResolve, enc->depthStore) ||
+        render_pass_resolve_is_active(enc->stencilResolve, enc->stencilStore)) {
+        meta.hasSeparateResolves = true;
+    }
+    if (render_pass_resolve_is_active(enc->depthResolve, enc->depthStore) &&
+        enc->depthResolve.texture) {
+        push_unique_texture(meta.writtenTextures, enc->depthResolve.texture);
+        push_unique_key(meta.writtenIoSurfaceKeys, [enc->depthResolve.texture gmIoSurfaceAliasKey]);
+    }
+    if (render_pass_resolve_is_active(enc->stencilResolve, enc->stencilStore) &&
+        enc->stencilResolve.texture) {
+        push_unique_texture(meta.writtenTextures, enc->stencilResolve.texture);
+        push_unique_key(meta.writtenIoSurfaceKeys, [enc->stencilResolve.texture gmIoSurfaceAliasKey]);
+    }
+    auto hazardRefs = [](const std::vector<GarnetNativeTexture *> &textures,
+                         std::vector<gm::native::RenderPassHazardRef> &out) {
+        out.reserve(textures.size());
+        for (GarnetNativeTexture *root : textures) {
+            out.push_back({(__bridge const void *)root, [root gmIoSurfaceAliasKey],
+                           [root gmIsPlainPrivateColor] == YES});
+        }
+    };
+    hazardRefs(meta.writtenTextures, meta.writeRefs);
+    hazardRefs(meta.readTextures, meta.readRefs);
+    const bool mayDepthClear =
+        enc->depthTex != nil && enc->depthLoad == MTLLoadActionClear;
+    const bool mayStencilClear =
+        enc->stencilTex != nil && enc->stencilLoad == MTLLoadActionClear &&
+        (enc->stencilTex.pixelFormat == MTLPixelFormatStencil8 ||
+         enc->stencilTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
+         enc->stencilTex.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8);
+    meta.subpassCountEstimate =
+        ((hasColorClear || mayDepthClear) ? 1u : 0u) +
+        (mayStencilClear ? 1u : 0u) +
+        (hasRealDraw ? 1u : 0u) +
+        static_cast<uint32_t>(enc->resolveSources.size());
+    return capability;
 }
 
 } // namespace gm::native::render_detail
@@ -2563,146 +2922,552 @@ NSError *begin_render_occlusion(
     enc->resolveLayers = layers;
     build_resolve_sources(*enc, enc->resolveSources);
 
-    auto capability = std::make_shared<RenderPassPrepareBlock>();
-    capability->encoder = enc;
-    RenderPassCoalesceMeta &meta = capability->meta;
-    /* A mid-pass updateFence appends a SignalFence batch right after this pass;
-     * keep the fence boundary visible so the pass never joins a coalesced IB. */
-    meta.hasFenceBoundary = !_pendingUpdateFences.empty();
-    meta.hasPatchPrepasses = !_patchPrepasses.empty();
-    meta.hasPerPassTimestamps = !enc->startSamples.empty() ||
-                                !enc->endSamples.empty();
-    meta.hasOcclusionQueries = !enc->occQueries.empty();
-    meta.writesIoAccelVram =
-        pass_writes_ioaccel_vram(enc->colors, enc->pools.get());
-    bool hasRealDraw = false;
-    if (enc->pools) {
-        const auto &draws = enc->pools->draws;
-        for (const auto &rd : draws) {
-            if (rd.call.has_task_shader) meta.hasTaskDraws = true;
-            if ((rd.pipeline &&
-                 gm_native_gfx_pipeline_writes_memory(&[rd.pipeline gmGfxPipelineState])) ||
-                (rd.meshPipeline &&
-                 gm_native_gfx_pipeline_writes_memory(&[rd.meshPipeline gmGfxPipelineState])) ||
-                (rd.icb && ![rd.icb->icb gmInheritPipelineState] &&
-                 gm::native::mtl::render_icb_writes_memory(*enc->core)) ||
-                rd.call.kind == gm::native::NativeGfxDrawKind::TileDispatch) {
-                meta.hasShaderWrites = true;
-            }
-            if (rd.call.kind == gm::native::NativeGfxDrawKind::Barrier) {
-                meta.hasMidPassFences = true;
-            }
-            if (rd.call.kind == gm::native::NativeGfxDrawKind::TimestampSample) {
-                if (rd.sampleBuffer) meta.hasPerPassTimestamps = true;
-            } else if (rd.call.kind == gm::native::NativeGfxDrawKind::OcclusionBegin ||
-                       rd.call.kind == gm::native::NativeGfxDrawKind::OcclusionEnd) {
-                meta.hasOcclusionQueries = true;
-            } else if (rd.call.kind != gm::native::NativeGfxDrawKind::Barrier) {
-                ++meta.drawCount;
-                hasRealDraw = true;
-            }
-            if (rd.icb && [rd.icb->icb gmIsSparse] &&
-                ([enc->cmdBuf gmHasEncodedWaits] ||
-                 [rd.icb->icb gmMayBeGpuWritten])) {
-                meta.hasSparseIcb = true;
-            }
-            for (const auto *rng :
-                 {&rd.vsTextures, &rd.fsTextures, &rd.objTextures}) {
-                const uint32_t count = enc->pools->texPool.slice_count(*rng);
-                const auto *items = enc->pools->texPool.slice_data(*rng);
-                for (uint32_t i = 0u; i < count; ++i) {
-                    GarnetNativeTexture *tex = items[i].second;
-                    if (!tex) continue;
-                    push_unique_texture(meta.readTextures, tex);
-                    push_unique_key(meta.readIoSurfaceKeys,
-                                    [tex gmIoSurfaceAliasKey]);
-                }
-            }
-        }
-        meta.hasShaderWrites = meta.hasShaderWrites || enc->pools->usesResourceWrites;
-        for (const auto &used : enc->pools->usedIoSurfaceTextures) {
-            GarnetNativeTexture *tex = used.first;
-            if (!tex) continue;
-            if (used.second) {
-                push_unique_texture(meta.writtenTextures, tex);
-                push_unique_key(meta.writtenIoSurfaceKeys, [tex gmIoSurfaceAliasKey]);
-            } else {
-                push_unique_texture(meta.readTextures, tex);
-                push_unique_key(meta.readIoSurfaceKeys, [tex gmIoSurfaceAliasKey]);
-            }
-        }
-    }
-    bool hasColorClear = false;
-    for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
-        const auto &ct = enc->colors[i];
-        if (!ct.enabled) continue;
-        if (ct.loadAction == MTLLoadActionClear) hasColorClear = true;
-        if (ct.texture) {
-            push_unique_texture(meta.writtenTextures, ct.texture);
-            push_unique_key(meta.writtenIoSurfaceKeys,
-                            [ct.texture gmIoSurfaceAliasKey]);
-            if (ct.needsResolve && ct.resolveTexture &&
-                color_uses_separate_resolve(ct, enc->colorResolveYInvert[i])) {
-                meta.hasSeparateResolves = true;
-            }
-        }
-        if (ct.needsResolve && ct.resolveTexture) {
-            push_unique_texture(meta.writtenTextures, ct.resolveTexture);
-            push_unique_key(meta.writtenIoSurfaceKeys,
-                            [ct.resolveTexture gmIoSurfaceAliasKey]);
-        }
-    }
-    if (enc->depthTex) {
-        push_unique_texture(meta.writtenTextures, enc->depthTex);
-        push_unique_key(meta.writtenIoSurfaceKeys, [enc->depthTex gmIoSurfaceAliasKey]);
-    }
-    if (enc->stencilTex) {
-        push_unique_texture(meta.writtenTextures, enc->stencilTex);
-        push_unique_key(meta.writtenIoSurfaceKeys, [enc->stencilTex gmIoSurfaceAliasKey]);
-    }
-    if (render_pass_resolve_is_active(enc->depthResolve, enc->depthStore) ||
-        render_pass_resolve_is_active(enc->stencilResolve, enc->stencilStore)) {
-        meta.hasSeparateResolves = true;
-    }
-    if (render_pass_resolve_is_active(enc->depthResolve, enc->depthStore) &&
-        enc->depthResolve.texture) {
-        push_unique_texture(meta.writtenTextures, enc->depthResolve.texture);
-        push_unique_key(meta.writtenIoSurfaceKeys,
-                        [enc->depthResolve.texture gmIoSurfaceAliasKey]);
-    }
-    if (render_pass_resolve_is_active(enc->stencilResolve, enc->stencilStore) &&
-        enc->stencilResolve.texture) {
-        push_unique_texture(meta.writtenTextures, enc->stencilResolve.texture);
-        push_unique_key(meta.writtenIoSurfaceKeys,
-                        [enc->stencilResolve.texture gmIoSurfaceAliasKey]);
-    }
-    auto hazardRefs = [](const std::vector<GarnetNativeTexture *> &textures,
-                         std::vector<gm::native::RenderPassHazardRef> &out) {
-        out.reserve(textures.size());
-        for (GarnetNativeTexture *root : textures) {
-            out.push_back({(__bridge const void *)root, [root gmIoSurfaceAliasKey],
-                           [root gmIsPlainPrivateColor] == YES});
-        }
-    };
-    hazardRefs(meta.writtenTextures, meta.writeRefs);
-    hazardRefs(meta.readTextures, meta.readRefs);
-    const bool mayDepthClear =
-        enc->depthTex != nil && enc->depthLoad == MTLLoadActionClear;
-    const bool mayStencilClear =
-        enc->stencilTex != nil && enc->stencilLoad == MTLLoadActionClear &&
-        (enc->stencilTex.pixelFormat == MTLPixelFormatStencil8 ||
-         enc->stencilTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
-         enc->stencilTex.pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8);
-    meta.subpassCountEstimate =
-        ((hasColorClear || mayDepthClear) ? 1u : 0u) +
-        (mayStencilClear ? 1u : 0u) +
-        (hasRealDraw ? 1u : 0u) +
-        static_cast<uint32_t>(enc->resolveSources.size());
-
+    auto capability = build_prepare_block_for_snapshot(
+        enc, !_pendingUpdateFences.empty(), !_patchPrepasses.empty(), false, nullptr);
     if (enc->cmdBuf) {
         [enc->cmdBuf gmStageRenderPassPrepareBlock:capability];
     }
     return capability;
+}
+
+- (BOOL)gmEncodeSelfReadSnapshotSplitPassWithOcclusion:
+    (std::shared_ptr<gm::native::mtl::OcclusionQueryScratch>)occState
+                                     hasPatchPrepasses:(BOOL)hasPatchPrepasses
+                                          hasSparseIcb:(BOOL)hasSparseIcb
+                                 outHasSeparateResolves:(BOOL *)outHasSeparateResolves
+                                      outResolveLayers:(uint32_t *)outResolveLayers {
+    using namespace gm::native::render_detail;
+    if (outHasSeparateResolves) *outHasSeparateResolves = NO;
+    if (outResolveLayers) *outResolveLayers = 1u;
+    if (!_pools || _pools->draws.empty() || !_core || !_cmdBuf) {
+        return NO;
+    }
+
+    uint32_t colorEnableMask = 0u;
+    uint32_t clearedColorMask = 0u;
+    uint32_t rtLayers = std::max(1u, _rtArrayLen);
+    for (const auto &rd : _pools->draws) {
+        for (uint32_t ai = 0u; rd.ampCount > 1u && ai < rd.ampCount; ++ai) {
+            rtLayers = std::max(
+                rtLayers,
+                rd.ampMappings[ai].render_target_array_index_offset + 1u);
+        }
+    }
+
+    gm::native::MrtColorAttachmentInfo attInfo[gm::native::kMrtMaxColorTargets] = {};
+    for (uint32_t s = 0u; s < gm::native::mtl::kGfx12MaxColorTargets; ++s) {
+        const auto &ct = _colors[s];
+        if (!ct.enabled || !ct.texture) continue;
+        colorEnableMask |= (1u << s);
+        if (ct.loadAction == MTLLoadActionClear) clearedColorMask |= (1u << s);
+        GarnetNativeTexture *root = [ct.texture gmRootTexture] ?: ct.texture;
+        const auto &td = [root gmValidatedDesc];
+        const auto &sl = [root gmSurfaceLayout];
+        attInfo[s].enabled = true;
+        attInfo[s].cleared = (ct.loadAction == MTLLoadActionClear);
+        attInfo[s].root = (__bridge const void *)root;
+        attInfo[s].iosurface_alias_key = [root gmIoSurfaceAliasKey];
+        attInfo[s].root_level = static_cast<uint32_t>([ct.texture gmRootLevel] + ct.level);
+        attInfo[s].root_slice = static_cast<uint32_t>([ct.texture gmRootSlice] + ct.slice);
+        attInfo[s].rt_layers = rtLayers;
+        attInfo[s].is_3d = (root.textureType == MTLTextureType3D);
+        const bool typeSupported =
+            root.textureType != MTLTextureType1D &&
+            root.textureType != MTLTextureType1DArray &&
+            root.textureType != MTLTextureTypeTextureBuffer;
+        const bool bpeSupported =
+            gm::native::hybrid::raw_view_format_for_bpp(td.bpe) !=
+            static_cast<uint32_t>(gm::native::PixelFormat::Invalid);
+        const bool layoutReady = sl.valid || [root gmIsLinear];
+        attInfo[s].snapshot_supported =
+            typeSupported && bpeSupported && layoutReady && root.width > 0 && root.height > 0;
+    }
+    if (colorEnableMask == 0u) {
+        return NO;
+    }
+
+    const auto &draws = _pools->draws;
+    std::vector<gm::native::MrtDrawPlanInput> drawInputs(draws.size());
+    struct RecordedAliasHit {
+        uint32_t drawIndex = 0u;
+        gm::native::MrtStage stage = gm::native::MrtStage::Fragment;
+        uint32_t texSlot = 0u;
+        uint32_t attachmentSlot = 0u;
+        GarnetNativeTexture *boundTex = nil;
+        bool fitsSingleSlice = true;
+    };
+    std::vector<RecordedAliasHit> allHits;
+    std::vector<gm::native::MrtBoundTextureInfo> boundInfos;
+    std::vector<GarnetNativeTexture *> boundTexPtrs;
+    boundInfos.reserve(16u);
+    boundTexPtrs.reserve(16u);
+
+    for (size_t di = 0u; di < draws.size(); ++di) {
+        const auto &rd = draws[di];
+        auto &in = drawInputs[di];
+        if (rd.call.kind == gm::native::NativeGfxDrawKind::Barrier) {
+            in.is_barrier = true;
+            continue;
+        }
+        if (is_pseudo_draw_kind(rd.call.kind)) {
+            continue;
+        }
+        in.is_real_draw = true;
+        if (rd.call.kind == gm::native::NativeGfxDrawKind::TileDispatch || rd.icb) {
+            in.write_phys_mask = colorEnableMask;
+            continue;
+        }
+
+        uint32_t declaredColors = 0u;
+        if (rd.colorMap != gm::native::kColorMapIdentity) {
+            declaredColors = gm::native::render_detail::pipeline_color_map_declared(
+                rd.meshPipeline ? (id)rd.meshPipeline : (id)rd.pipeline);
+        }
+        uint32_t binding = gm::native::kColorMapIdentity;
+        uint32_t conflict = 0u;
+        if (!gm::native::color_map_binding(
+                rd.colorMap, declaredColors, colorEnableMask, binding, conflict)) {
+            binding = gm::native::kColorMapIdentity;
+        }
+        const uint32_t drawMask =
+            gm::native::color_binding_mask(binding, colorEnableMask);
+        uint32_t writePhysMask = 0u;
+        for (uint32_t l = 0u; l < gm::native::mtl::kGfx12MaxColorTargets; ++l) {
+            if ((drawMask & (1u << l)) == 0u) continue;
+            const gm_native_gfx_blend_state_t blend =
+                rd.meshPipeline ? [rd.meshPipeline gmBlendForAttachment:l]
+                                : rd.pipeline ? [rd.pipeline gmBlendForAttachment:l]
+                                              : gm_native_gfx_blend_state_t{false, 1, 0, 0, 1, 0, 0, 0xFu};
+            if (blend.write_mask != 0u) {
+                const uint32_t phys = gm::native::color_map_get(binding, l);
+                if (phys < gm::native::mtl::kGfx12MaxColorTargets) {
+                    writePhysMask |= (1u << phys);
+                }
+            }
+        }
+        in.write_phys_mask = writePhysMask;
+
+        const uint32_t colorFetch =
+            rd.meshPipeline ? [rd.meshPipeline gmGfxPipelineState].ps_color_fetch_mask
+                            : rd.pipeline ? [rd.pipeline gmGfxPipelineState].ps_color_fetch_mask
+                                          : 0u;
+        const uint32_t fbfPhysMask =
+            gm::native::render_detail::color_fetch_phys_mask(colorFetch, binding);
+
+        gm::native::MrtWritableTexMask vsWritable{};
+        gm::native::MrtWritableTexMask fsWritable{};
+        gm::native::MrtWritableTexMask objWritable{};
+        if (rd.pipeline) {
+            vsWritable = [rd.pipeline gmVsWritableTexMask];
+            fsWritable = [rd.pipeline gmFsWritableTexMask];
+        } else if (rd.meshPipeline) {
+            if (gm_native_gfx_pipeline_writes_memory(&[rd.meshPipeline gmGfxPipelineState])) {
+                vsWritable.mark_all_writable();
+                fsWritable.mark_all_writable();
+                objWritable.mark_all_writable();
+            }
+        }
+
+        boundInfos.clear();
+        boundTexPtrs.clear();
+        auto collectStage = [&](gm::native::MrtStage stage,
+                                const gm::native::RenderSliceRange &rng) {
+            const uint32_t tc = _pools->texPool.slice_count(rng);
+            const auto *tp = _pools->texPool.slice_data(rng);
+            for (uint32_t ti = 0u; ti < tc; ++ti) {
+                GarnetNativeTexture *tex = tp[ti].second;
+                if (!tex) continue;
+                GarnetNativeTexture *root = [tex gmRootTexture] ?: tex;
+                gm::native::MrtBoundTextureInfo bi{};
+                bi.stage = stage;
+                bi.slot = tp[ti].first;
+                bi.root = (__bridge const void *)root;
+                bi.iosurface_alias_key = [root gmIoSurfaceAliasKey];
+                bi.root_level = static_cast<uint32_t>([tex gmRootLevel]);
+                bi.level_count = static_cast<uint32_t>(std::max<NSUInteger>(1u, tex.mipmapLevelCount));
+                bi.root_slice = static_cast<uint32_t>([tex gmRootSlice]);
+                bi.slice_count = std::max<uint32_t>(1u, texture_total_slices(tex));
+                bi.is_3d = (root.textureType == MTLTextureType3D);
+                boundInfos.push_back(bi);
+                boundTexPtrs.push_back(tex);
+            }
+        };
+        collectStage(gm::native::MrtStage::Vertex, rd.vsTextures);
+        collectStage(gm::native::MrtStage::Fragment, rd.fsTextures);
+        collectStage(gm::native::MrtStage::Object, rd.objTextures);
+        if (boundInfos.empty()) continue;
+
+        const gm::native::MrtDrawAliasResult res = gm::native::mrt_detect_draw_aliases(
+            attInfo, boundInfos.data(), boundInfos.size(),
+            fbfPhysMask, vsWritable, fsWritable, objWritable);
+        in.aliased_slot_mask = res.aliased_slot_mask;
+        for (const auto &al : res.aliases) {
+            const auto &bi = boundInfos[al.bound_index];
+            allHits.push_back({
+                static_cast<uint32_t>(di),
+                al.stage,
+                al.tex_slot,
+                al.attachment_slot,
+                boundTexPtrs[al.bound_index],
+                gm::native::mrt_binding_fits_single_slice_snapshot(
+                    attInfo[al.attachment_slot], bi),
+            });
+        }
+    }
+
+    const gm::native::MrtEncoderPlan plan = gm::native::mrt_plan_encoder_splits(
+        colorEnableMask, clearedColorMask, drawInputs.data(), drawInputs.size());
+    if (!plan.has_snapshots || plan.segments.empty()) {
+        return NO;
+    }
+
+    /* Lease one pooled transient snapshot texture per aliased physical color slot. */
+    bool slotSingleSlice[gm::native::kMrtMaxColorTargets];
+    for (uint32_t s = 0u; s < gm::native::kMrtMaxColorTargets; ++s) {
+        slotSingleSlice[s] = true;
+    }
+    for (const auto &hit : allHits) {
+        if (!hit.fitsSingleSlice && hit.attachmentSlot < gm::native::kMrtMaxColorTargets) {
+            slotSingleSlice[hit.attachmentSlot] = false;
+        }
+    }
+
+    GarnetDevice *dev = self.device;
+    auto poolState = device_mrt_snapshot_pool(dev);
+    auto snapshotLease = std::make_shared<MrtSnapshotLease>();
+    snapshotLease->poolState = poolState;
+
+    GarnetNativeTexture *slotSnapshot[gm::native::kMrtMaxColorTargets] = {};
+    bool isInitialCopy[gm::native::kMrtMaxColorTargets] = {};
+    for (uint32_t s = 0u; s < gm::native::kMrtMaxColorTargets; ++s) {
+        if ((plan.all_snapshotted_slots & (1u << s)) == 0u) continue;
+        const auto &ct = _colors[s];
+        GarnetNativeTexture *root = [ct.texture gmRootTexture] ?: ct.texture;
+        const bool single = slotSingleSlice[s];
+        const uint32_t snapW = single
+            ? std::max<uint32_t>(1u, static_cast<uint32_t>(root.width >> attInfo[s].root_level))
+            : static_cast<uint32_t>(root.width);
+        const uint32_t snapH = single
+            ? std::max<uint32_t>(1u, static_cast<uint32_t>(root.height >> attInfo[s].root_level))
+            : static_cast<uint32_t>(root.height);
+        const uint32_t snapD = single ? 1u : static_cast<uint32_t>(root.depth);
+        const uint32_t snapMips = single ? 1u : static_cast<uint32_t>(root.mipmapLevelCount);
+        const uint32_t snapArr = single ? 1u : static_cast<uint32_t>(root.arrayLength);
+        const uint32_t snapSamples = static_cast<uint32_t>(std::max<NSUInteger>(1u, root.sampleCount));
+        const MTLTextureType snapType = single
+            ? (snapSamples > 1u ? MTLTextureType2DMultisample : MTLTextureType2D)
+            : root.textureType;
+
+        gm::native::MrtSnapshotPoolKey key{};
+        key.pixel_format = static_cast<uint32_t>(root.pixelFormat);
+        key.width = snapW;
+        key.height = snapH;
+        key.depth = snapD;
+        key.mipmap_levels = snapMips;
+        key.array_length = snapArr;
+        key.sample_count = snapSamples;
+        key.texture_type = static_cast<uint32_t>(snapType);
+        key.allow_dcc = false;
+
+        GarnetNativeTexture *snapTex = nil;
+        if (poolState) {
+            std::lock_guard<std::mutex> lock(poolState->mutex);
+            (void)poolState->pool.acquire(key, snapTex);
+        }
+        if (!snapTex) {
+            if (!dev) {
+                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                    2, @"MRT self-read snapshot device unavailable")];
+                return NO;
+            }
+            MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
+            td.textureType = snapType;
+            td.pixelFormat = root.pixelFormat;
+            td.width = snapW;
+            td.height = snapH;
+            td.depth = snapD;
+            td.mipmapLevelCount = snapMips;
+            td.arrayLength = snapArr;
+            td.sampleCount = snapSamples;
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                       MTLTextureUsagePixelFormatView;
+            NSError *allocErr = nil;
+            snapTex = [[GarnetNativeTexture alloc] initWithCore:_core
+                                                         device:dev
+                                                     descriptor:td
+                                                          error:&allocErr];
+            if (!snapTex) {
+                [_cmdBuf gmRecordEncodeError:allocErr ?: gm::native::mtl::make_native_objc_error(
+                    4, @"MRT self-read snapshot texture allocation failed")];
+                return NO;
+            }
+        }
+        slotSnapshot[s] = snapTex;
+        isInitialCopy[s] = true;
+        [_cmdBuf gmRetainInFlight:snapTex];
+        snapshotLease->snapshots.push_back({key, [snapTex gmAllocationSize], snapTex});
+    }
+
+    /* Build per-draw stage-table texture overrides (creating format/swizzle/subresource
+     * views on the pooled snapshot when boundTex differs from the snapshot root). */
+    std::vector<DrawSnapshotOverride> allOverrides;
+    allOverrides.reserve(allHits.size());
+    struct CachedSnapView {
+        uint32_t slot = 0u;
+        GarnetNativeTexture *bound = nil;
+        GarnetNativeTexture *view = nil;
+    };
+    std::vector<CachedSnapView> viewCache;
+    for (const auto &hit : allHits) {
+        GarnetNativeTexture *snap = slotSnapshot[hit.attachmentSlot];
+        if (!snap) continue;
+        GarnetNativeTexture *bound = hit.boundTex;
+        GarnetNativeTexture *effective = snap;
+        const bool single = slotSingleSlice[hit.attachmentSlot];
+        const bool needsView =
+            bound &&
+            (bound.pixelFormat != snap.pixelFormat ||
+             bound.textureType != snap.textureType ||
+             !mrt_swizzles_equal(bound.swizzle, snap.swizzle) ||
+             (!single &&
+              ([bound gmRootLevel] != 0u ||
+               bound.mipmapLevelCount != snap.mipmapLevelCount ||
+               [bound gmRootSlice] != 0u ||
+               texture_total_slices(bound) != texture_total_slices(snap))));
+        if (needsView) {
+            GarnetNativeTexture *cached = nil;
+            for (const auto &cv : viewCache) {
+                if (cv.slot == hit.attachmentSlot && cv.bound == bound) {
+                    cached = cv.view;
+                    break;
+                }
+            }
+            if (!cached) {
+                const NSRange levels = single
+                    ? NSMakeRange(0u, 1u)
+                    : NSMakeRange([bound gmRootLevel],
+                                  std::max<NSUInteger>(1u, bound.mipmapLevelCount));
+                const NSRange slices = single
+                    ? NSMakeRange(0u, 1u)
+                    : NSMakeRange([bound gmRootSlice],
+                                  std::max<NSUInteger>(1u, texture_total_slices(bound)));
+                id v = [snap newTextureViewWithPixelFormat:bound.pixelFormat
+                                               textureType:bound.textureType
+                                                    levels:levels
+                                                    slices:slices
+                                                   swizzle:bound.swizzle];
+                if (v && [v isKindOfClass:[GarnetNativeTexture class]]) {
+                    cached = static_cast<GarnetNativeTexture *>(v);
+                    [_cmdBuf gmRetainInFlight:cached];
+                    viewCache.push_back({hit.attachmentSlot, bound, cached});
+                }
+            }
+            if (cached) effective = cached;
+        }
+        allOverrides.push_back({hit.drawIndex, hit.stage, hit.texSlot, effective});
+    }
+
+    auto emitSnapshotCopies = [&](uint32_t slotMask) {
+        for (uint32_t s = 0u; s < gm::native::kMrtMaxColorTargets; ++s) {
+            if ((slotMask & (1u << s)) == 0u) continue;
+            GarnetNativeTexture *snap = slotSnapshot[s];
+            const auto &ct = _colors[s];
+            if (!snap || !ct.enabled || !ct.texture) continue;
+            GarnetNativeTexture *root = [ct.texture gmRootTexture] ?: ct.texture;
+            const auto &att = attInfo[s];
+            if (slotSingleSlice[s]) {
+                const uint32_t mipW = std::max<uint32_t>(
+                    1u, static_cast<uint32_t>(root.width >> att.root_level));
+                const uint32_t mipH = std::max<uint32_t>(
+                    1u, static_cast<uint32_t>(root.height >> att.root_level));
+                gm::native::mtl::record_blit_tex_to_tex(
+                    _cmdBuf,
+                    root, att.root_slice, att.root_level, MTLOriginMake(0, 0, 0),
+                    MTLSizeMake(mipW, mipH, 1),
+                    snap, 0, 0, MTLOriginMake(0, 0, 0));
+                isInitialCopy[s] = false;
+            } else if (isInitialCopy[s]) {
+                const uint32_t mips = static_cast<uint32_t>(std::max<NSUInteger>(1u, root.mipmapLevelCount));
+                const uint32_t slices = att.is_3d ? 1u : std::max<uint32_t>(1u, texture_total_slices(root));
+                for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+                    const uint32_t mipW = std::max<uint32_t>(1u, static_cast<uint32_t>(root.width >> lvl));
+                    const uint32_t mipH = std::max<uint32_t>(1u, static_cast<uint32_t>(root.height >> lvl));
+                    const uint32_t mipD = att.is_3d
+                        ? std::max<uint32_t>(1u, static_cast<uint32_t>(root.depth >> lvl))
+                        : 1u;
+                    for (uint32_t sl = 0u; sl < slices; ++sl) {
+                        gm::native::mtl::record_blit_tex_to_tex(
+                            _cmdBuf,
+                            root, sl, lvl, MTLOriginMake(0, 0, 0),
+                            MTLSizeMake(mipW, mipH, mipD),
+                            snap, sl, lvl, MTLOriginMake(0, 0, 0));
+                    }
+                }
+                isInitialCopy[s] = false;
+            } else {
+                const uint32_t lvl = att.root_level;
+                const uint32_t mipW = std::max<uint32_t>(1u, static_cast<uint32_t>(root.width >> lvl));
+                const uint32_t mipH = std::max<uint32_t>(1u, static_cast<uint32_t>(root.height >> lvl));
+                if (att.is_3d) {
+                    const uint32_t mipD = std::max<uint32_t>(1u, static_cast<uint32_t>(root.depth >> lvl));
+                    const uint32_t copyZ = std::min<uint32_t>(att.root_slice, mipD > 0u ? mipD - 1u : 0u);
+                    const uint32_t copyD = std::max<uint32_t>(1u, std::min<uint32_t>(att.rt_layers, mipD - copyZ));
+                    gm::native::mtl::record_blit_tex_to_tex(
+                        _cmdBuf,
+                        root, 0, lvl, MTLOriginMake(0, 0, copyZ),
+                        MTLSizeMake(mipW, mipH, copyD),
+                        snap, 0, lvl, MTLOriginMake(0, 0, copyZ));
+                } else {
+                    const uint32_t totalSlices = std::max<uint32_t>(1u, texture_total_slices(root));
+                    for (uint32_t layer = 0u; layer < att.rt_layers; ++layer) {
+                        const uint32_t sl = att.root_slice + layer;
+                        if (sl >= totalSlices) break;
+                        gm::native::mtl::record_blit_tex_to_tex(
+                            _cmdBuf,
+                            root, sl, lvl, MTLOriginMake(0, 0, 0),
+                            MTLSizeMake(mipW, mipH, 1),
+                            snap, sl, lvl, MTLOriginMake(0, 0, 0));
+                    }
+                }
+            }
+        }
+    };
+
+    /* Run pre-pass patch compute and sparse-ICB sync before the first snapshot/segment. */
+    if (hasPatchPrepasses) {
+        [self gmEncodePatchPrepasses];
+    }
+    if (hasSparseIcb) {
+        [_cmdBuf gmAppendExternalBatch:^NSError * _Nullable { return nil; }];
+    }
+
+    if (plan.pre_copy_mask != 0u) {
+        emitSnapshotCopies(plan.pre_copy_mask);
+    }
+
+    /* Share the encoder's flat pools across all split segments; only the final
+     * segment owns pool recycling and snapshot-lease retirement. */
+    std::shared_ptr<RenderEncoderPools> sharedPools = std::move(_pools);
+    _vsBuffers = _fsBuffers = _objBuffers = nullptr;
+    auto startSamples = std::move(_startSampleTimestamps);
+    auto endSamples = std::move(_endSampleTimestamps);
+
+    bool markedIoSurfaceWrite = false;
+    auto markIoWrites = [&](const RenderPassEncoderSnapshot &sEnc) {
+        if (markedIoSurfaceWrite) return;
+        for (const auto &ct : sEnc.colors) {
+            if (!ct.enabled) continue;
+            if ((ct.texture && [ct.texture gmHasIoSurface]) ||
+                (ct.needsResolve && ct.resolveTexture && [ct.resolveTexture gmHasIoSurface])) {
+                [_cmdBuf gmMarkIoSurfaceWrite];
+                markedIoSurfaceWrite = true;
+                return;
+            }
+        }
+        if ((sEnc.depthTex && [sEnc.depthTex gmHasIoSurface]) ||
+            (sEnc.stencilTex && [sEnc.stencilTex gmHasIoSurface])) {
+            [_cmdBuf gmMarkIoSurfaceWrite];
+            markedIoSurfaceWrite = true;
+        }
+    };
+
+    BOOL finalHasSeparateResolves = NO;
+    for (const auto &seg : plan.segments) {
+        auto segEnc = std::make_shared<RenderPassEncoderSnapshot>();
+        segEnc->cmdBuf = _cmdBuf;
+        segEnc->core = _core;
+        segEnc->pools = sharedPools;
+        segEnc->drawBegin = seg.draw_begin;
+        segEnc->drawEnd = seg.draw_end;
+        segEnc->ownsPoolsForRecycle = seg.is_last;
+        segEnc->hasSelfReadSnapshots = true;
+        segEnc->logVA = _cmdBuf->_logVA;
+        segEnc->targetW = _targetW;
+        segEnc->targetH = _targetH;
+        segEnc->targetSamples = _targetSamples;
+        segEnc->areaLimited = _areaLimited == YES;
+        segEnc->rtArrayLen = _rtArrayLen;
+        segEnc->resolveLayers = rtLayers;
+        segEnc->samplePositions = _samplePositions;
+        segEnc->colors = _colors;
+        segEnc->depthTex = _depthTex;
+        segEnc->depthSlice = _depthSlice;
+        segEnc->depthLevel = _depthLevel;
+        segEnc->depthStore = _depthStore;
+        segEnc->depthLoad = _depthLoad;
+        segEnc->clearDepth = _clearDepth;
+        segEnc->stencilTex = _stencilTex;
+        segEnc->stencilSlice = _stencilSlice;
+        segEnc->stencilLevel = _stencilLevel;
+        segEnc->stencilStore = _stencilStore;
+        segEnc->stencilLoad = _stencilLoad;
+        segEnc->clearStencil = _clearStencil;
+        segEnc->colorResolveYInvert.fill(false);
+        for (uint32_t i = 0u; i < gm::native::mtl::kGfx12MaxColorTargets; ++i) {
+            segEnc->colorResolveYInvert[i] = _colorResolveYInvert[i];
+        }
+        if (seg.is_first) {
+            segEnc->startSamples = std::move(startSamples);
+        } else {
+            /* Subsequent segments must preserve all attachments rendered by prior segments. */
+            for (auto &ct : segEnc->colors) {
+                if (ct.enabled) ct.loadAction = MTLLoadActionLoad;
+            }
+            if (segEnc->depthTex) segEnc->depthLoad = MTLLoadActionLoad;
+            if (segEnc->stencilTex) segEnc->stencilLoad = MTLLoadActionLoad;
+        }
+        if (seg.is_last) {
+            segEnc->endSamples = std::move(endSamples);
+            segEnc->depthResolve = _depthResolve;
+            segEnc->stencilResolve = _stencilResolve;
+            build_resolve_sources(*segEnc, segEnc->resolveSources);
+            segEnc->snapshotLease = snapshotLease;
+        } else {
+            /* Intermediate segments must store all attachments and defer resolves. */
+            for (auto &ct : segEnc->colors) {
+                if (!ct.enabled) continue;
+                ct.storeAction = MTLStoreActionStore;
+                ct.needsResolve = false;
+            }
+            if (segEnc->depthTex) segEnc->depthStore = MTLStoreActionStore;
+            if (segEnc->stencilTex) segEnc->stencilStore = MTLStoreActionStore;
+        }
+        for (const auto &ov : allOverrides) {
+            if (ov.drawIndex >= seg.draw_begin && ov.drawIndex < seg.draw_end) {
+                segEnc->snapshotOverrides.push_back(ov);
+            }
+        }
+        markIoWrites(*segEnc);
+
+        auto segCap = build_prepare_block_for_snapshot(
+            segEnc,
+            seg.is_last && !_pendingUpdateFences.empty(),
+            seg.is_first && (hasPatchPrepasses != NO),
+            hasSparseIcb != NO,
+            occState);
+        const RenderPassCoalesceMeta &meta = segCap->meta;
+        if (seg.is_last && meta.hasSeparateResolves) {
+            finalHasSeparateResolves = YES;
+        }
+
+        [_cmdBuf gmStageRenderPassPrepareBlock:segCap];
+        [_cmdBuf gmAppendRenderPassBatch:^NSError * _Nullable (
+                     const gm::native::mtl::RenderPassSubmitCtx &submitCtx,
+                     gm::native::mtl::RenderPassSubmitOut &submitOut) {
+            return gm::native::render_detail::render_coalesce_run_single(
+                segCap, submitCtx, submitOut);
+        } hasTaskDraws:(meta.hasTaskDraws ? YES : NO)
+           writesIoAccelVram:(meta.writesIoAccelVram ? YES : NO)];
+
+        if (seg.copy_after_mask != 0u) {
+            emitSnapshotCopies(seg.copy_after_mask);
+        }
+    }
+
+    if (outHasSeparateResolves) *outHasSeparateResolves = finalHasSeparateResolves;
+    if (outResolveLayers) *outResolveLayers = rtLayers;
+    return YES;
 }
 
 @end

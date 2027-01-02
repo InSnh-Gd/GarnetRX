@@ -16,6 +16,7 @@
 #import "gm_native_objc_sync.h"
 #import "gm_native_objc_tile.h"
 
+#include "gm_native_mrt_selfread_pure.h"
 #include "gm_native_mtl_heap_sync_state.h"
 #include "gm_native_render_arena.h"
 
@@ -24,6 +25,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <unordered_set>
 #include <vector>
 
@@ -272,6 +274,7 @@ struct RenderPassCoalesceMeta {
     bool hasOcclusionQueries = false;
     bool hasSparseIcb = false;
     bool hasShaderWrites = false;     /* memory writes no attachment hazard covers */
+    bool hasSelfReadSnapshots = false; /* MRT self-read compute copy splits this pass */
     bool writesIoAccelVram = false;
     uint32_t drawCount = 0u;
     uint32_t subpassCountEstimate = 1u;
@@ -289,11 +292,66 @@ struct RenderPassCoalesceMeta {
     }
 };
 
+/* Per-device bounded pool state for transient MRT self-read snapshot textures.
+ * Owned by GarnetDevice (via ObjC associated object) and referenced weakly by
+ * leases so pooled textures never create a reference cycle with GarnetDeviceCore. */
+struct MrtSnapshotPoolState {
+    std::mutex mutex;
+    gm::native::MrtSnapshotPool<GarnetNativeTexture *> pool;
+};
+
+struct LeasedMrtSnapshot {
+    gm::native::MrtSnapshotPoolKey key{};
+    uint64_t bytes = 0ull;
+    GarnetNativeTexture *texture = nil;
+};
+
+struct MrtSnapshotLease {
+    std::weak_ptr<MrtSnapshotPoolState> poolState;
+    std::vector<LeasedMrtSnapshot> snapshots;
+
+    void return_to_pool(bool confirmed,
+                        std::vector<GarnetNativeTexture *> *outDropped = nullptr) {
+        std::vector<GarnetNativeTexture *> localDropped;
+        std::vector<GarnetNativeTexture *> &dropped = outDropped ? *outDropped : localDropped;
+        if (auto ps = poolState.lock()) {
+            std::lock_guard<std::mutex> lock(ps->mutex);
+            for (auto &item : snapshots) {
+                if (!item.texture) continue;
+                ps->pool.release(item.key, item.bytes, item.texture, confirmed, dropped);
+                item.texture = nil;
+            }
+        } else {
+            for (auto &item : snapshots) {
+                if (!item.texture) continue;
+                dropped.push_back(item.texture);
+                item.texture = nil;
+            }
+        }
+        snapshots.clear();
+    }
+};
+
+/* Per-draw stage-table texture override redirecting an aliased read-only binding
+ * to a pooled MRT snapshot (without mutating RecordedDraw's texture slices). */
+struct DrawSnapshotOverride {
+    uint32_t drawIndex = 0u;
+    gm::native::MrtStage stage = gm::native::MrtStage::Fragment;
+    uint32_t texSlot = 0u;
+    GarnetNativeTexture *snapshot = nil;
+};
+
 /* Encoder state needed after the Objective-C encoder has ended. */
 struct RenderPassEncoderSnapshot {
     __unsafe_unretained GarnetNativeCommandBuffer *cmdBuf = nil;
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> core;
     std::shared_ptr<RenderEncoderPools> pools;
+    uint32_t drawBegin = 0u;
+    uint32_t drawEnd = UINT32_MAX; /* UINT32_MAX => pools->draws.size() */
+    bool ownsPoolsForRecycle = true;
+    bool hasSelfReadSnapshots = false;
+    std::vector<DrawSnapshotOverride> snapshotOverrides;
+    std::shared_ptr<MrtSnapshotLease> snapshotLease;
     uint64_t logVA = 0ull;
     uint32_t targetW = 0u;
     uint32_t targetH = 0u;
@@ -347,6 +405,7 @@ struct RenderPassRetireState {
     std::vector<std::shared_ptr<RenderPassArenaLease>> leases;
     std::vector<GarnetNativeTexture *> ioSurfaceWrites;
     std::vector<GarnetNativeTexture *> repitchedWrites;
+    std::vector<std::shared_ptr<MrtSnapshotLease>> mrtSnapshots;
 };
 
 struct RenderPassCoalesceBlock {
@@ -432,6 +491,7 @@ struct RenderPassCoalesceGroup {
     std::vector<GarnetNativeTexture *> ioSurfaceWrites;
     std::vector<GarnetNativeTexture *> ioSurfaceFullOverwrites;
     std::vector<GarnetNativeTexture *> repitchedWrites;
+    std::vector<GarnetNativeTexture *> deferredSnapshotDrops;
     InlinePtrDedupSet<16u> syncedReadOnlyIoAccelRoots;
     std::atomic<bool> ioAccelNeedsGl2Inv{false};
     bool hasTaskDraws = false;
@@ -636,6 +696,15 @@ using gm::native::render_detail::StageBindSlot;
 @interface GarnetNativeRenderCommandEncoder (Subpass)
 /* Captures the recorded pass as a deferred prepare/append capability. */
 - (std::shared_ptr<gm::native::render_detail::RenderPassPrepareBlock>)gmRenderPassPrepareBlock;
+/* Analyzes MRT self-read aliases and encodes split [GFX] -> [Compute copy] -> [GFX]
+ * batches onto _cmdBuf when needed. Returns YES if the encoder handled submission via
+ * self-read snapshot splitting, or NO to use the normal single-pass path. */
+- (BOOL)gmEncodeSelfReadSnapshotSplitPassWithOcclusion:
+    (std::shared_ptr<gm::native::mtl::OcclusionQueryScratch>)occState
+                                     hasPatchPrepasses:(BOOL)hasPatchPrepasses
+                                          hasSparseIcb:(BOOL)hasSparseIcb
+                                 outHasSeparateResolves:(BOOL *)outHasSeparateResolves
+                                      outResolveLayers:(uint32_t *)outResolveLayers;
 @end
 
 namespace gm::native::render_detail {
@@ -811,7 +880,9 @@ inline NSError * _Nullable for_each_render_managed_buffer(
     const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors,
     GarnetNativeTexture * _Nullable depthTex,
     GarnetNativeTexture * _Nullable stencilTex,
-    Fn &&syncBuf) {
+    Fn &&syncBuf,
+    uint32_t drawBegin = 0u,
+    uint32_t drawEnd = UINT32_MAX) {
     auto syncTexParent = [&](GarnetNativeTexture *tex, bool mayWrite) -> NSError * {
         if (!tex) return nil;
         GarnetNativeTexture *root = [tex gmRootTexture] ?: tex;
@@ -833,7 +904,11 @@ inline NSError * _Nullable for_each_render_managed_buffer(
     }
     if (NSError *e = syncTexParent(depthTex, true)) return e;
     if (NSError *e = syncTexParent(stencilTex, true)) return e;
-    for (const auto &rd : pools.draws) {
+    const size_t totalDraws = pools.draws.size();
+    const size_t beginIdx = std::min<size_t>(drawBegin, totalDraws);
+    const size_t endIdx = std::min<size_t>(drawEnd, totalDraws);
+    for (size_t di = beginIdx; di < endIdx; ++di) {
+        const auto &rd = pools.draws[di];
         const uint32_t bc = pools.bufPool.slice_count(rd.retainedBuffers);
         const auto *bp = pools.bufPool.slice_data(rd.retainedBuffers);
         const bool leadReadOnly = (rd.call.kind == gm::native::NativeGfxDrawKind::Indexed ||
@@ -867,11 +942,14 @@ inline NSError * _Nullable sync_render_managed_buffers(
     const std::array<RecordedColorTarget, gm::native::mtl::kGfx12MaxColorTargets> &colors,
     GarnetNativeTexture *depthTex,
     GarnetNativeTexture *stencilTex,
-    bool &ioAccelNeedsGl2Inv) {
+    bool &ioAccelNeedsGl2Inv,
+    uint32_t drawBegin = 0u,
+    uint32_t drawEnd = UINT32_MAX) {
     return for_each_render_managed_buffer(
         pools, colors, depthTex, stencilTex, [&](GarnetNativeBuffer *buf, bool mayWrite) {
             return gm::native::mtl::sync_managed_dual_copy_buf(buf, mayWrite, true, ioAccelNeedsGl2Inv);
-        });
+        },
+        drawBegin, drawEnd);
 }
 
 } /* namespace gm::native::render_detail */
