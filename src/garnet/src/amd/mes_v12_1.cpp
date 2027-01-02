@@ -172,9 +172,11 @@ bool gfx_index_mutex(const DeviceContext &dev, bool request) {
     constexpr uint32_t kDriver = 4u << 1u; // CLIENTID of the driver
     const uint32_t reg  = mes_reg(dev, MESRegs::CP_GFX_INDEX_MUTEX);
     const uint32_t want = kDriver | (request ? 1u : 0u);
+    const uint32_t held = kDriver | 1u;
     for (uint32_t i = 0u; i < 100000u; ++i) {
         WREG32(dev, reg, want);
-        if (!request || RREG32(dev, reg) == want) return true;
+        const uint32_t val = RREG32(dev, reg);
+        if (request ? (val == want) : (val != held)) return true;
         IODelay(1);
     }
     return false;
@@ -227,22 +229,57 @@ kern_return_t mes_reset_user_hqd(const DeviceContext &dev, uint32_t queueType, u
     if (!hqd.active || hqd.vmid == 0u) return kIOReturnNotFound;
 
     if (!rlc_safe_mode(dev, true)) return kIOReturnTimeout;
-    bool requested = !gfx;
-    if (gfx && gfx_index_mutex(dev, true)) {
-        const uint32_t indexReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GFX_INDEX,
-                                                        GFXRegs::GRBM_GFX_INDEX);
-        const uint32_t index = RREG32(dev, indexReg);
-        grbm_select(dev, 0u, hqd.pipe, hqd.queue, 0u);
-        WREG32(dev, indexReg, 1u << 31u); // every shader engine takes the write
-        WREG32(dev, mes_reg(dev, MESRegs::CP_VMID_RESET), (1u << hqd.vmid) | (1u << (16u + hqd.queue)));
-        WREG32(dev, indexReg, index);
-        (void)gfx_index_mutex(dev, false);
-        requested = true;
+    bool requested = false;
+    bool stillMapped = true;
+    uint32_t liveVmid = hqd.vmid;
+    if (gfx) {
+        if (gfx_index_mutex(dev, true)) {
+            const uint32_t indexReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GFX_INDEX,
+                                                            GFXRegs::GRBM_GFX_INDEX);
+            const uint32_t index = RREG32(dev, indexReg);
+            grbm_select(dev, 0u, hqd.pipe, hqd.queue, 0u);
+            const uint32_t curActive = RREG32(dev, mes_reg(dev, MESRegs::CP_GFX_HQD_ACTIVE));
+            const uint32_t curDb     = RREG32(dev, mes_reg(dev, MESRegs::CP_RB_DOORBELL_CONTROL));
+            liveVmid                 = RREG32(dev, mes_reg(dev, MESRegs::CP_GFX_HQD_VMID)) & 0xFu;
+            const bool match = curActive != 0xFFFFFFFFu && (curActive & 1u) != 0u &&
+                               (curDb & CP_HQD_PQ_DOORBELL_CONTROL__DOORBELL_EN_MASK) != 0u &&
+                               REG_GET_FIELD(curDb, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_OFFSET) == doorbell &&
+                               liveVmid != 0u;
+            if (match) {
+                WREG32(dev, indexReg, 1u << 31u); // every shader engine takes the write
+                WREG32(dev, mes_reg(dev, MESRegs::CP_VMID_RESET), (1u << liveVmid) | (1u << (16u + hqd.queue)));
+                WREG32(dev, indexReg, index);
+                requested = true;
+            } else {
+                stillMapped = false;
+            }
+            grbm_select(dev, 0u, 0u, 0u, 0u);
+            (void)gfx_index_mutex(dev, false);
+        }
+    } else {
+        grbm_select(dev, 1u, hqd.pipe, hqd.queue, 0u);
+        const uint32_t curActive = RREG32(dev, mes_reg(dev, MESRegs::CP_HQD_ACTIVE));
+        const uint32_t curDb     = RREG32(dev, mes_reg(dev, MESRegs::CP_HQD_PQ_DOORBELL_CONTROL));
+        liveVmid                 = RREG32(dev, mes_reg(dev, MESRegs::CP_HQD_VMID)) & 0xFu;
+        const bool match = curActive != 0xFFFFFFFFu && (curActive & 1u) != 0u &&
+                           (curDb & CP_HQD_PQ_DOORBELL_CONTROL__DOORBELL_EN_MASK) != 0u &&
+                           REG_GET_FIELD(curDb, CP_HQD_PQ_DOORBELL_CONTROL, DOORBELL_OFFSET) == doorbell &&
+                           liveVmid != 0u;
+        if (match) {
+            WREG32(dev, mes_reg(dev, MESRegs::CP_HQD_DEQUEUE_REQUEST), 2u); // reset the waves
+            WREG32(dev, mes_reg(dev, MESRegs::SPI_COMPUTE_QUEUE_RESET), 1u);
+            requested = true;
+        } else {
+            stillMapped = false;
+        }
     }
-    grbm_select(dev, gfx ? 0u : 1u, hqd.pipe, hqd.queue, 0u);
-    if (!gfx) {
-        WREG32(dev, mes_reg(dev, MESRegs::CP_HQD_DEQUEUE_REQUEST), 2u); // reset the waves
-        WREG32(dev, mes_reg(dev, MESRegs::SPI_COMPUTE_QUEUE_RESET), 1u);
+    if (!stillMapped) {
+        grbm_select(dev, 0u, 0u, 0u, 0u);
+        (void)rlc_safe_mode(dev, false);
+        return kIOReturnNotFound;
+    }
+    if (gfx && requested) {
+        grbm_select(dev, 0u, hqd.pipe, hqd.queue, 0u);
     }
     const uint32_t activeReg = mes_reg(dev, gfx ? MESRegs::CP_GFX_HQD_ACTIVE : MESRegs::CP_HQD_ACTIVE);
     bool gone = false;
@@ -253,7 +290,7 @@ kern_return_t mes_reset_user_hqd(const DeviceContext &dev, uint32_t queueType, u
     grbm_select(dev, 0u, 0u, 0u, 0u);
     (void)rlc_safe_mode(dev, false);
     MES_LOG("%s queue %u.%u (vmid=%u rptr=%#x) reset by registers: %s", gfx ? "graphics" : "compute",
-            hqd.pipe, hqd.queue, hqd.vmid, hqd.rptr, gone ? "gone" : requested ? "still active" : "no index mutex");
+            hqd.pipe, hqd.queue, liveVmid, hqd.rptr, gone ? "gone" : requested ? "still active" : "no index mutex");
     return gone ? kIOReturnSuccess : kIOReturnTimeout;
 }
 

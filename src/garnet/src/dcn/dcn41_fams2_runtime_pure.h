@@ -751,11 +751,7 @@ inline void disable_phantom_pixel_clock(const rdna4det::Hw &hw, uint32_t phantom
 	if (dtbCntl != UINT32_MAX && (dtbCntl & dtbEnBit) != 0u) {
 		(void)hw.wrSeg1(hw.cookie, kSeg1DtbclkPCntl, dtbCntl & ~dtbEnBit);
 	}
-	const uint32_t gateBit = 1u << phantomPipe;
-	const uint32_t gate5 = hw.rdSeg1(hw.cookie, kSeg1DccgGateDisable5);
-	if (gate5 != UINT32_MAX && (gate5 & gateBit) != 0u) {
-		(void)hw.wrSeg1(hw.cookie, kSeg1DccgGateDisable5, gate5 & ~gateBit);
-	}
+	// Leave DCCG_GATE_DISABLE_CNTL5 DTBCLK_P gate disables ungated (DCN 4.01 / Linux dccg401).
 	(void)hw.wrSeg1(hw.cookie, rdna4modeset::kSeg1DpDto0Phase + phantomPipe * 4u, 0u);
 	(void)hw.wrSeg1(hw.cookie, rdna4modeset::kSeg1DpDto0Modulo + phantomPipe * 4u, 0u);
 }

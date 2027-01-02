@@ -677,9 +677,8 @@ inline SecondaryFrlOff disable_secondary_frl_link_hw(const rdna4modeset::Hw &sou
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
 	(void)rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, DCN41_DTBCLK_P_EN_MASK(otg), 0u);
-	// DCCG_GATE_DISABLE_CNTL3 SYMCLK32_SE/LE bits belong exclusively to DP 128b/132b HPO;
-	// dcn41_hpo_hdmi_disable_clocks() already cleared HDMISTREAMCLK0_GATE_DISABLE above.
-	(void)rmw(1u, rdna4hdmiauto::kSeg1DccgGateDisable5, 1u << otg, 0u);
+	// Leave DCCG_GATE_DISABLE_CNTL3/5 gate disables ungated on DCN 4.01 (matching Linux dccg401);
+	// dcn41_hpo_hdmi_disable_clocks() already cleared HDMISTREAMCLK0_EN/DTO_EN above.
 	if (feClocked) (void)rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
 	if (beClocked) (void)rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
 	if (fault.lost) return SecondaryFrlOff::Lost;

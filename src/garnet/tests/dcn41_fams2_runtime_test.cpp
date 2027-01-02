@@ -1193,7 +1193,7 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 			       (hw.seg1Regs[rdna4modeset::kSeg1Otg0PixRateCntl + phPipe * 4u] &
 			        rdna4fams2rt::kOtgPixRateDpDtoBits) == 0u &&
 			       (hw.seg1Regs[rdna4fams2rt::kSeg1DtbclkPCntl] & (1u << (3u * phPipe + 2u))) == 0u &&
-			       (hw.seg1Regs[rdna4fams2rt::kSeg1DccgGateDisable5] & (1u << phPipe)) == 0u &&
+			       (hw.seg1Regs[rdna4fams2rt::kSeg1DccgGateDisable5] & (1u << phPipe)) != 0u &&
 			       (hw.regs[rdna4fams2rt::kSeg2DccgGateDisable3] &
 			        rdna4fams2rt::dccg_gate_disable3_mask(phPipe)) == 0u &&
 			       hw.seg1Regs[rdna4modeset::kSeg1DpDto0Phase + phPipe * 4u] == 0u &&

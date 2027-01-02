@@ -989,7 +989,6 @@ inline bool bringup_secondary_dp_link_ex(const rdna4modeset::Hw &source,
 	bool hpoLive = false;
 	bool touchedDigFe = false;
 	bool touchedDccg = false;
-	uint32_t addedGate5Bit = 0u;
 	bool touchedDto = false;
 	uint32_t origPixRateDiv = 0u;
 	bool touchedDsc = false;
@@ -1090,8 +1089,7 @@ inline bool bringup_secondary_dp_link_ex(const rdna4modeset::Hw &source,
 		}
 		if (touchedDccg) {
 			(void)rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, dtbEnBit, 0u);
-			if (addedGate5Bit != 0u) (void)rmw(1u, rdna4hdmiauto::kSeg1DccgGateDisable5, addedGate5Bit, 0u);
-			// Leave DCCG_GATE_DISABLE_CNTL3 SYMCLK32_SE/LE root-gate disables ungated (DCN 4.01).
+			// Leave DCCG_GATE_DISABLE_CNTL3/5 root-gate disables ungated (DCN 4.01 / Linux dccg401).
 		}
 		if (touchedDigFe) {
 			(void)rmw(2u, kSeg2Dig0FeEnCntl + db, 1u, 0u);
@@ -1140,7 +1138,6 @@ inline bool bringup_secondary_dp_link_ex(const rdna4modeset::Hw &source,
 			return false;
 		}
 		const uint32_t gate5Bit = 1u << otg;
-		addedGate5Bit = (~gate5Before) & gate5Bit;
 		const uint32_t nextDtb = (dtbBefore & ~(0x3u << dtbShift)) | dtbEnBit;
 
 		bool ok = true;
@@ -1626,9 +1623,8 @@ inline bool disable_secondary_dp_or_tmds_hw(const rdna4modeset::Hw &source,
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
 	rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, dtbEnBit, 0u);
-	// Leave DCCG_GATE_DISABLE_CNTL3 SYMCLK32_SE/LE root-gate disables ungated on DCN 4.01
-	// so idle HPO encoders remain safely on refclk (matching stopHpoStreamClocks / Linux dccg401).
-	rmw(1u, rdna4hdmiauto::kSeg1DccgGateDisable5, 1u << otg, 0u);
+	// Leave DCCG_GATE_DISABLE_CNTL3/5 SYMCLK32 and DTBCLK_P gate disables ungated on DCN 4.01
+	// (matching stopHpoStreamClocks / Linux dccg401, which stops clocks via DTBCLK_P_CNTL.EN=0).
 
 	if (isHpoDp) {
 		const uint32_t feSym = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + dig);
