@@ -330,13 +330,12 @@ inline bool startHpoSymbolClocks(const HpoHw &hw, uint32_t se, uint32_t le, uint
 }
 
 // DTBCLK_P{otg} stays on: the 8b/10b link that takes over runs its DP_DTO from it.
+// Keep DCCG_GATE_DISABLE_CNTL3/5 SYMCLK32 & DPSTREAMCLK root-gate disables ungated
+// (matching DCN 4.01 root_clock_optimization=0): clearing them cuts refclk to idle
+// HPO encoders so a later probe hangs the DCN fabric and drops the GPU off PCIe.
 inline bool stopHpoStreamClocks(const HpoHw &hw, uint32_t se, uint32_t le) {
 	if (se >= 4u || le >= 4u) return false;
-	bool ok = detail::updSeg(hw, 1u, kSeg1DpstreamclkCntl, 0x0fu << (se * 4u), 0u);
-	const uint32_t gate3Mask = (3u << (8u + 2u * se)) | (3u << (20u + 2u * le));
-	ok &= detail::updSeg(hw, 2u, kSeg2DccgGateDisCntl3, gate3Mask, 0u);
-	ok &= detail::updSeg(hw, 1u, kSeg1DccgGateDisCntl5, 3u << (6u + 2u * se), 0u);
-	return ok;
+	return detail::updSeg(hw, 1u, kSeg1DpstreamclkCntl, 0x0fu << (se * 4u), 0u);
 }
 
 inline bool mapHpoStreamToLink(const HpoHw &hw, uint32_t se, uint32_t le) {
@@ -868,7 +867,13 @@ inline bool blankHpoStream(const HpoHw &hw, uint32_t se) {
 inline bool disableHpoStream(const HpoHw &hw, uint32_t se) {
 	if (se >= 4u) return false;
 	const uint32_t off = se * kSeg2HpoStride;
-	bool ok = detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 1u, 0u);
+	const uint32_t clk = hw.rdSeg ? hw.rdSeg(hw.cookie, 2u, kSeg2DpStreamEnc0ClkCntl + off) : 0xffffffffu;
+	if (clk == 0xffffffffu) return false;
+	if ((clk & 1u) == 0u) return true;
+	bool ok = true;
+	if ((clk & 0x00110u) == 0u || (clk & 0x11000u) == 0x11000u) {
+		ok &= detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 1u, 0u);
+	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpStreamEnc0ClkCntl + off, 1u, 0u);
 	return ok;
 }

@@ -1656,15 +1656,21 @@ __attribute__((noinline)) void testLiveHpoFallbackAndRollback() {
 	       "HPD disconnect during live-HPO modeset fails closed with 0 stopped-clock accesses");
 }
 
-// 5. UEFI-booted HPO DP detection in detectOutputForOtg()
+// 5. UEFI-booted HPO DP detection in detectOutputForOtg() + unclocked HPO / HDMI FRL safety
 void testUefiHpoDetectOutputForOtg() {
 	MockUhbrDcn mock;
 	mock.initLiveDio4k60();
+	mock.phyD32On = 3;
 	// Configure OTG0 with OTG_OUT_MUX=2 -> HPO SE 2 -> HPO LE 1 -> PHY 3 (AUX3/HPD3)
 	mock.regs[kSeg2 + rdna4uhbr::kSeg2Otg0Control] = (rdna4uhbr::kOtgOutMuxHpoDp << 20) | 1u;
+	mock.regs[kSeg1 + rdna4uhbr::kSeg1DtbclkPCntl] = 4u; // DTBCLK_P0 enabled on DPREFCLK
+	mock.regs[kSeg1 + rdna4uhbr::kSeg1DpstreamclkCntl] = (0u << 8) | (1u << 11); // SE2 -> OTG0, EN=1
+	mock.regs[kSeg1 + rdna4uhbr::kSeg1Symclk32SeCntl] = (3u << 8) | (1u << 11);  // SE2 -> PHY3, EN=1
+	mock.regs[kSeg2 + rdna4uhbr::kSeg2DpStreamEnc0ClkCntl + 2u * rdna4uhbr::kSeg2HpoStride] = 0x11111u;
 	mock.regs[kSeg2 + rdna4uhbr::kSeg2DpStreamEnc0InputMux + 2u * rdna4uhbr::kSeg2HpoStride] = 0u; // OTG0
 	mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0Control + 2u * rdna4uhbr::kSeg2HpoStride] = 1u;
 	mock.regs[kSeg3 + rdna4uhbr::kSeg3DpStreamMapper0 + 2u] = 1u; // SE2 -> LE1
+	mock.regs[kSeg2 + rdna4uhbr::kSeg2DpLinkEnc0ClkCntl + 1u * rdna4uhbr::kSeg2HpoStride] = 0x11u;
 	mock.regs[kSeg2 + rdna4uhbr::kSeg2DpDphySym320Control + 1u * rdna4uhbr::kSeg2HpoStride] = 7u;
 	mock.regs[kSeg1 + rdna4uhbr::kSeg1Symclk32LeCntl] = (3u << 4) | (1u << 7); // LE1 -> PHY3, EN=1
 	mock.regs[kSeg2 + rdna4aux::kHpdStatus0 + 3u * rdna4aux::kHpdStride] = 0x12u;
@@ -1674,8 +1680,60 @@ void testUefiHpoDetectOutputForOtg() {
 	const auto det = rdna4aux::detectOutputForOtg(hw.auxIo, 0u);
 	expect(det.found && det.isDp && det.isHpo && det.outMux == 2u &&
 	       det.otg == 0u && det.hpoStreamEnc == 2u && det.hpoLinkEnc == 1u &&
-	       det.link == 3u && det.hpd == 3u && det.aux == 3u && det.auxValid,
+	       det.link == 3u && det.hpd == 3u && det.aux == 3u && det.auxValid &&
+	       mock.stoppedClockAccesses == 0u,
 	       "detectOutputForOtg detects UEFI-booted HPO DP (OTG0 -> SE2 -> LE1 -> PHY3/AUX3/HPD3)");
+
+	// Regression: HDMI 2.1 FRL on OTG0 shares OTG_OUT_MUX == 2. Even if an idle HPO SE2
+	// was previously used and torn down (CLOCK_EN=0 or CLOCK_ON_SYMCLK32=0), detectOutputForOtg
+	// must perform ZERO reads of DP_SYM32_ENC* or DP_DPHY_SYM32* registers.
+	struct StrictNoHpoRead {
+		std::unordered_map<uint64_t, uint32_t> regs;
+		uint32_t forbiddenHpoReads = 0u;
+		uint32_t rd(uint32_t seg, uint32_t off) {
+			if (seg == 2u) {
+				for (uint32_t i = 0u; i < 4u; ++i) {
+					const uint32_t h = i * rdna4aux::kHpoStride;
+					if (off == rdna4aux::kHpoSym32Enc0Control + h ||
+					    off == rdna4aux::kHpoSym32Enc0VidStreamCtl + h ||
+					    off == rdna4aux::kHpoStreamEnc0InputMux + h ||
+					    off == rdna4aux::kHpoDphySym320Control + h ||
+					    (off >= rdna4aux::kHpoDphySym320SatVc0 + h &&
+					     off < rdna4aux::kHpoDphySym320SatVc0 + h + 4u)) {
+						++forbiddenHpoReads;
+					}
+				}
+			}
+			const uint64_t k = (static_cast<uint64_t>(seg) << 32) | off;
+			return regs.count(k) ? regs[k] : 0u;
+		}
+	} frlGuard;
+	frlGuard.regs[(2ULL << 32) | rdna4aux::kOtgControl0] = (2u << 20) | 1u;
+	frlGuard.regs[(2ULL << 32) | rdna4aux::kSeg2HdmiStreamClkCntl] = 0x8u | 0u; // HDMISTREAMCLK0 EN=1 -> OTG0
+	frlGuard.regs[(2ULL << 32) | (rdna4aux::kDigFeEnCntl0 + 2u * rdna4aux::kDigStride)] = 1u;
+	frlGuard.regs[(2ULL << 32) | (rdna4aux::kDigFeCntl0 + 2u * rdna4aux::kDigStride)] = 0u; // OTG0
+	frlGuard.regs[(2ULL << 32) | (rdna4aux::kDigBeEnCntl0 + 2u * rdna4aux::kDigStride)] = 1u;
+	frlGuard.regs[(2ULL << 32) | (rdna4aux::kDigBeCntl0 + 2u * rdna4aux::kDigStride)] = 3u | (2u << 28);
+	rdna4aux::Io frlIo {};
+	frlIo.cookie = &frlGuard;
+	frlIo.read = [](void *c, uint32_t off) -> uint32_t { return static_cast<StrictNoHpoRead *>(c)->rd(2u, off); };
+	frlIo.readSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t { return static_cast<StrictNoHpoRead *>(c)->rd(seg, off); };
+	const auto frlDet = rdna4aux::detectOutputForOtg(frlIo, 0u);
+	expect(frlDet.found && !frlDet.isDp && !frlDet.isHpo && frlDet.dig == 2u &&
+	       frlGuard.forbiddenHpoReads == 0u,
+	       "detectOutputForOtg short-circuits HDMI 2.1 FRL (OTG_OUT_MUX=2) with zero DP_SYM32/DPHY reads");
+
+	// Even without HDMISTREAMCLK_CNTL set, unclocked SE0..3 (CLOCK_EN=0 or CLOCK_ON_SYMCLK32=0)
+	// must never be touched by detectOutputForOtg.
+	frlGuard.regs[(2ULL << 32) | rdna4aux::kSeg2HdmiStreamClkCntl] = 0u;
+	frlGuard.regs[(1ULL << 32) | rdna4aux::kHpoSeg1DpstreamclkCntl] = (1u << 7); // SE1 enabled in DCCG
+	frlGuard.regs[(1ULL << 32) | rdna4aux::kHpoSeg1Symclk32SeCntl] = (1u << 7);  // SE1 enabled in DCCG
+	frlGuard.regs[(2ULL << 32) | (rdna4aux::kHpoStreamEnc0ClkCntl + 1u * rdna4aux::kHpoStride)] = 0x00111u; // DISP+SOC ON, SYMCLK32 OFF!
+	frlGuard.forbiddenHpoReads = 0u;
+	const auto frlDetNoClk = rdna4aux::detectOutputForOtg(frlIo, 0u);
+	expect(frlDetNoClk.found && !frlDetNoClk.isDp && !frlDetNoClk.isHpo &&
+	       frlGuard.forbiddenHpoReads == 0u,
+	       "detectOutputForOtg skips HPO SE when CLOCK_EN=0 or CLOCK_ON_SYMCLK32=0 with zero DP_SYM32 reads");
 }
 
 // 6. HPO HDR10, DSC PPS, VRR, Audio, and DMUB UHBR transmitter control wire layout
@@ -1775,6 +1833,7 @@ void testHpoPacketsAudioVrrAndDmub() {
 	acfg.sampleRateHz = 48000u;
 	acfg.channels = 2u;
 	acfg.bitsPerSample = 24u;
+	mock.regs[kSeg2 + kSeg2DpStreamEnc0ClkCntl + hoff] = 0x11111u;
 	const auto ar = rdna4audio::configureDisplayAudio(mock.makeAudioHw(), hpoOut, acaps,
 	                                                  1408000000ULL, rdna4aux::kDpLinkRateUhbr13_5, &acfg);
 	expect(ar.ok && ar.azaliaProgrammed && ar.afmtProgrammed && ar.transportProgrammed,
@@ -1787,6 +1846,14 @@ void testHpoPacketsAudioVrrAndDmub() {
 	expect((mock.regs[kSeg2 + kSeg2Apg0Control2 + hoff] & 1u) == 0u &&
 	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpAudio0 + hoff] & 0x0fu) == 0u,
 	       "HPO disableDisplayAudio disables APG0 and SDP audio");
+	// Unclocked HPO SE (CLOCK_EN=0) must skip DP_SYM32_ENC_SDP_AUDIO0 and APG_CONTROL2 writes.
+	mock.regs[kSeg2 + kSeg2DpStreamEnc0ClkCntl + hoff] = 0u;
+	mock.regs[kSeg2 + kSeg2Apg0Control2 + hoff] = 1u;
+	mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpAudio0 + hoff] = 0x07u;
+	expect(rdna4audio::disableDisplayAudio(mock.makeAudioHw(), hpoOut, 1u) &&
+	       mock.regs[kSeg2 + kSeg2Apg0Control2 + hoff] == 1u &&
+	       mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpAudio0 + hoff] == 0x07u,
+	       "HPO disableDisplayAudio skips DP_SYM32/APG writes when DP_STREAM_ENC_CLOCK_EN=0");
 	expect(mock.deniedWrites == 0u, "All HPO HDR10/DSC/VRR/Audio writes stay strictly inside DCN41 allowlist");
 
 	// C DMUB UHBR builder wire-layout verification (UHBR20 = 20 Gbps / 10 -> 200000 x 10 kHz)

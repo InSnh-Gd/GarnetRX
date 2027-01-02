@@ -989,7 +989,6 @@ inline bool bringup_secondary_dp_link_ex(const rdna4modeset::Hw &source,
 	bool hpoLive = false;
 	bool touchedDigFe = false;
 	bool touchedDccg = false;
-	uint32_t addedGate3Mask = 0u;
 	uint32_t addedGate5Bit = 0u;
 	bool touchedDto = false;
 	uint32_t origPixRateDiv = 0u;
@@ -1092,7 +1091,7 @@ inline bool bringup_secondary_dp_link_ex(const rdna4modeset::Hw &source,
 		if (touchedDccg) {
 			(void)rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, dtbEnBit, 0u);
 			if (addedGate5Bit != 0u) (void)rmw(1u, rdna4hdmiauto::kSeg1DccgGateDisable5, addedGate5Bit, 0u);
-			if (addedGate3Mask != 0u) (void)rmw(2u, rdna4hdmiauto::kSeg2DccgGateDisable3, addedGate3Mask, 0u);
+			// Leave DCCG_GATE_DISABLE_CNTL3 SYMCLK32_SE/LE root-gate disables ungated (DCN 4.01).
 		}
 		if (touchedDigFe) {
 			(void)rmw(2u, kSeg2Dig0FeEnCntl + db, 1u, 0u);
@@ -1151,7 +1150,6 @@ inline bool bringup_secondary_dp_link_ex(const rdna4modeset::Hw &source,
 			const uint32_t gate3Before = hw.rdSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3);
 			if (gate3Before == 0xffffffffu) return false;
 			const uint32_t gate3Mask = rdna4hdmiauto::dccg_gate_disable3_hpo_mask(hpoSe, hpoLe);
-			addedGate3Mask = (~gate3Before) & gate3Mask;
 			ok &= hw.wrSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3, gate3Before | gate3Mask);
 		}
 		ok &= hw.wrSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, gate5Before | gate5Bit);
@@ -1628,10 +1626,8 @@ inline bool disable_secondary_dp_or_tmds_hw(const rdna4modeset::Hw &source,
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
 	rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, dtbEnBit, 0u);
-	if (isHpoDp) {
-		rmw(2u, rdna4hdmiauto::kSeg2DccgGateDisable3,
-		    rdna4hdmiauto::dccg_gate_disable3_hpo_mask(hpoSe, hpoLe), 0u);
-	}
+	// Leave DCCG_GATE_DISABLE_CNTL3 SYMCLK32_SE/LE root-gate disables ungated on DCN 4.01
+	// so idle HPO encoders remain safely on refclk (matching stopHpoStreamClocks / Linux dccg401).
 	rmw(1u, rdna4hdmiauto::kSeg1DccgGateDisable5, 1u << otg, 0u);
 
 	if (isHpoDp) {
