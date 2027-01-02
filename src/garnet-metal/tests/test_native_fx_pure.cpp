@@ -198,11 +198,79 @@ static void test_address_check() {
     rejects(in, "image 64");
 }
 
+static void test_m5_defaults() {
+    assert(kSupportedInputContentMaxScale == 3.0f);
+    assert(kDefaultDepthReversed);
+    assert(kDefaultTemporalReset);
+    assert(kDefaultPreExposure == 1.0f);
+
+    /* Non-dynamic input: min/max scale default to outputWidth / inputWidth. */
+    EffectDesc d = base(EffectKind::TemporalScaler);
+    assert(!d.dynamic_input);
+    apply_default_content_scales(d);
+    assert(d.min_scale == 2.0f && d.max_scale == 2.0f);
+
+    EffectDesc d3 = base(EffectKind::TemporalScaler);
+    d3.input_width = 1280; d3.input_height = 720;
+    d3.output_width = 3840; d3.output_height = 2160;
+    apply_default_content_scales(d3);
+    assert(d3.min_scale == 3.0f && d3.max_scale == 3.0f);
+
+    /* Dynamic input: preserve explicit descriptor min/max scale. */
+    EffectDesc dyn = base(EffectKind::TemporalScaler);
+    dyn.dynamic_input = true;
+    dyn.min_scale = 1.25f;
+    dyn.max_scale = 2.75f;
+    apply_default_content_scales(dyn);
+    assert(dyn.min_scale == 1.25f && dyn.max_scale == 2.75f);
+
+    /* Default motion vector scale is (-inputWidth, -inputHeight), reset = true, preExposure = 1.0f. */
+    float mv[2] = {};
+    default_motion_scale(d, mv);
+    assert(mv[0] == -960.0f && mv[1] == -540.0f);
+
+    const FrameParams fp = default_frame_params(d);
+    assert(fp.render.width == 960u && fp.render.height == 540u);
+    assert(fp.motion_scale[0] == -960.0f && fp.motion_scale[1] == -540.0f);
+    assert(fp.pre_exposure == 1.0f);
+    assert(fp.reset);
+    assert(!validate_frame(d, fp));
+}
+
+static void test_pre_exposure_math() {
+    /* Manual exposure with preExposure != 1.0f divides effective exposure by preExposure. */
+    assert(needs_pre_exposure_pass(false, 0.5f));
+    assert(needs_pre_exposure_pass(false, 2.0f));
+    /* e == 0.0f (or nil exposureTexture) -> 1.0f / preExposure. */
+    assert(effective_pre_exposed_value(false, 0.0f, 0.5f) == 2.0f);
+    assert(effective_pre_exposed_value(false, 0.0f, 4.0f) == 0.25f);
+    /* Non-zero e -> e / preExposure. */
+    assert(effective_pre_exposed_value(false, 2.0f, 0.5f) == 4.0f);
+    assert(effective_pre_exposed_value(false, 2.0f, 2.0f) == 1.0f);
+
+    /* Zero extra work when auto_exposure is enabled or preExposure == 1.0f. */
+    assert(!needs_pre_exposure_pass(true, 0.5f));
+    assert(effective_pre_exposed_value(true, 2.0f, 0.5f) == 2.0f);
+    assert(!needs_pre_exposure_pass(false, 1.0f));
+    assert(effective_pre_exposed_value(false, 2.0f, 1.0f) == 2.0f);
+    assert(effective_pre_exposed_value(false, 0.0f, 1.0f) == 0.0f);
+
+    /* Guard against zero, negative, NaN, and infinite preExposure. */
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (float bad : {0.0f, -0.5f, -1.0f, nan, inf, -inf}) {
+        assert(!needs_pre_exposure_pass(false, bad));
+        assert(effective_pre_exposed_value(false, 2.0f, bad) == 2.0f);
+    }
+}
+
 int main() {
     test_address_check();
     test_formats();
     test_effects();
     test_frames();
+    test_m5_defaults();
+    test_pre_exposure_math();
     test_clears();
     test_denoise_constants();
     test_kernel_keys();

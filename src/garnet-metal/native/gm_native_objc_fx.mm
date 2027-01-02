@@ -71,14 +71,19 @@ __attribute__((visibility("hidden")))
     }
     _device = device;
     _desc = desc;
+    _depthReversed = fx::kDefaultDepthReversed ? YES : NO;
+    _effectReversed = _depthReversed;
     _failed = std::make_shared<std::atomic<bool>>(false);
     _history = [[GarnetNativeFence alloc] initWithDevice:device];
-    _effect = fx::create_effect(device, desc, false, error);
+    _effect = fx::create_effect(device, desc, _depthReversed, error);
     if (!_effect || !_history) {
         NSLog(@"Garnet MetalFX: cannot create the effect: %s", error.c_str());
         return nil;
     }
-    _motionVectorScaleX = _motionVectorScaleY = 1.0f;
+    float mvScale[2];
+    fx::default_motion_scale(desc, mvScale);
+    _motionVectorScaleX = mvScale[0];
+    _motionVectorScaleY = mvScale[1];
     return self;
 }
 
@@ -245,9 +250,10 @@ __attribute__((visibility("hidden")))
 
 - (nullable instancetype)initWithDevice:(GarnetDevice *)device desc:(const fx::EffectDesc &)desc {
     if (!(self = [super initWithDevice:device desc:desc])) return nil;
+    fx::apply_default_content_scales(_desc);
     _inputContentWidth = desc.input_width;
     _inputContentHeight = desc.input_height;
-    _preExposure = 1.0f;
+    _preExposure = fx::kDefaultPreExposure;
     return self;
 }
 
@@ -311,8 +317,12 @@ API_AVAILABLE(macos(26.0))
     if (desc.dynamic_input) {
         desc.min_scale = source.inputContentMinScale;
         desc.max_scale = source.inputContentMaxScale;
+    } else {
+        fx::apply_default_content_scales(desc);
     }
-    return [super initWithDevice:device desc:desc];
+    if (!(self = [super initWithDevice:device desc:desc])) return nil;
+    _reset = fx::kDefaultTemporalReset ? YES : NO;
+    return self;
 }
 
 - (const char *)gmInputError { return "Invalid FSR temporal scaler inputs"; }
@@ -480,6 +490,8 @@ API_AVAILABLE(macos(26.0))
             desc.min_scale = [[source valueForKey:@"inputContentMinScale"] floatValue];
         if ([source respondsToSelector:@selector(inputContentMaxScale)])
             desc.max_scale = [[source valueForKey:@"inputContentMaxScale"] floatValue];
+    } else {
+        fx::apply_default_content_scales(desc);
     }
     if (!(self = [super initWithDevice:device desc:desc])) return nil;
     _viewToClipMatrix = _worldToViewMatrix = matrix_identity_float4x4;

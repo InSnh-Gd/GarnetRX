@@ -141,6 +141,25 @@ struct EffectDesc {
 /* Optical flow needs at least one 64-pixel search block. */
 inline constexpr uint32_t kMinInterpolationExtent = 64u;
 
+/* Apple M5 MetalFX temporal scaler defaults & capability limits. */
+inline constexpr float kSupportedInputContentMaxScale = 3.0f;
+inline constexpr bool kDefaultDepthReversed = true;
+inline constexpr bool kDefaultTemporalReset = true;
+inline constexpr float kDefaultPreExposure = 1.0f;
+
+inline void apply_default_content_scales(EffectDesc &d) {
+    if (!d.dynamic_input) {
+        const float scale = d.input_width ? (float(d.output_width) / float(d.input_width)) : 1.0f;
+        d.min_scale = scale;
+        d.max_scale = scale;
+    }
+}
+
+inline void default_motion_scale(const EffectDesc &d, float out[2]) {
+    out[0] = -float(d.input_width);
+    out[1] = -float(d.input_height);
+}
+
 /* Returns nullptr when the effect can be created, else the reason. */
 inline const char *validate_effect(const EffectDesc &d, uint32_t max_dimension) {
     if (!d.input_width || !d.input_height || d.input_width > d.output_width || d.input_height > d.output_height ||
@@ -180,17 +199,39 @@ inline const char *validate_effect(const EffectDesc &d, uint32_t max_dimension) 
 struct FrameParams {
     Size render;
     float jitter[2] = {};
-    float motion_scale[2] = {1.0f, 1.0f};
+    float motion_scale[2] = {-1.0f, -1.0f};
     float delta_ms = 16.667f;
     float near_plane = 0.1f;
     float far_plane = 1000.0f;
     float vertical_fov = 1.0f; /* radians */
-    float pre_exposure = 1.0f;
+    float pre_exposure = kDefaultPreExposure;
     float view_to_clip[16] = {};
     float world_to_view[16] = {};
-    bool reset = false;
+    bool reset = kDefaultTemporalReset;
     bool ui_composited = false;
 };
+
+inline FrameParams default_frame_params(const EffectDesc &d) {
+    FrameParams f;
+    f.render = d.input();
+    default_motion_scale(d, f.motion_scale);
+    f.pre_exposure = kDefaultPreExposure;
+    f.reset = kDefaultTemporalReset;
+    return f;
+}
+
+inline bool needs_pre_exposure_pass(bool auto_exposure, float pre_exposure) {
+    return !auto_exposure && std::isfinite(pre_exposure) && pre_exposure > 0.0f && pre_exposure != 1.0f;
+}
+
+/* Effective 1x1 exposure value fed to FSR 3.1 when manual exposure is combined with preExposure.
+ * A nil exposureTexture is treated as e = 0.0f (1.0f / preExposure). */
+inline float effective_pre_exposed_value(bool auto_exposure, float exposure, float pre_exposure) {
+    if (!needs_pre_exposure_pass(auto_exposure, pre_exposure))
+        return exposure;
+    const float base = (exposure == 0.0f) ? 1.0f : exposure;
+    return base / pre_exposure;
+}
 
 inline const char *validate_frame(const EffectDesc &d, const FrameParams &f) {
     if (!contains(d.input(), f.render) ||

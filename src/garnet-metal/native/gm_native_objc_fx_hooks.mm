@@ -8,6 +8,7 @@
 #import "gm_native_objc_fx.h"
 #import "gm_native_objc_mtl4.h"
 
+#include "gm_native_fx_pure.h"
 #include "../../garnet-fx/garnet_fx_config_pure.h"
 
 #import <objc/runtime.h>
@@ -19,6 +20,7 @@ namespace {
 constexpr MTLGPUFamily kFamilyMetal4 = static_cast<MTLGPUFamily>(5002);
 
 using SupportsFn = BOOL (*)(id, SEL, id);
+using MaxScaleFn = float (*)(id, SEL, id);
 /* The attribute is not accepted in an alias declaration. */
 typedef id (*FactoryFn)(id, SEL, id) NS_RETURNS_RETAINED;
 typedef id (*Metal4FactoryFn)(id, SEL, id, id) NS_RETURNS_RETAINED;
@@ -32,6 +34,7 @@ struct Originals {
     Metal4FactoryFn metal4_factory = nullptr;
 };
 Originals g_original[kKindCount];
+MaxScaleFn g_temporal_max_scale_original = nullptr;
 
 GarnetDevice *own_device(id device) {
     return [device isKindOfClass:GarnetDevice.class] ? device : nil;
@@ -48,6 +51,11 @@ template <Kind kind>
 BOOL supports_hook(id descriptor, SEL selector, id device) {
     GarnetDevice *own = own_device(device);
     return own ? available<kind>(own) : g_original[kind].supports(descriptor, selector, device);
+}
+
+float temporal_max_scale_hook(id descriptor, SEL selector, id device) {
+    if (own_device(device)) return gm::native::fx::kSupportedInputContentMaxScale;
+    return g_temporal_max_scale_original(descriptor, selector, device);
 }
 
 template <Kind kind>
@@ -128,6 +136,16 @@ void gm_native_fx_install_hooks(void) {
         if (scalers) {
             hook<kTemporal>("MTLFXTemporalScalerDescriptor", "newTemporalScalerWithDevice:",
                             "newTemporalScalerWithDevice:compiler:");
+            if (Class temporal = objc_lookUpClass("MTLFXTemporalScalerDescriptor")) {
+                if (Method max_scale = class_getClassMethod(
+                        temporal, sel_registerName("supportedInputContentMaxScaleForDevice:"))) {
+                    g_temporal_max_scale_original =
+                        reinterpret_cast<MaxScaleFn>(method_getImplementation(max_scale));
+                    class_replaceMethod(object_getClass(temporal), method_getName(max_scale),
+                                        reinterpret_cast<IMP>(temporal_max_scale_hook),
+                                        method_getTypeEncoding(max_scale));
+                }
+            }
             hook<kDenoised>("MTLFXTemporalDenoisedScalerDescriptor", "newTemporalDenoisedScalerWithDevice:",
                             "newTemporalDenoisedScalerWithDevice:compiler:");
         }

@@ -222,6 +222,21 @@ __attribute__((visibility("hidden")))
 
 /* Kernels and samplers of one device. The runner keeps uploaded code until the device goes
  * away, so kernels are shared by all effects instead of being compiled per effect. */
+static NSString *const kGmFxExposureSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "kernel void gm_fx_exposure_scale(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                                 texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                                 constant float &pre_exposure [[buffer(0)]]) {\n"
+     "    float e = src.read(uint2(0, 0)).x;\n"
+     "    float out_e = (e == 0.0f ? 1.0f : e) / pre_exposure;\n"
+     "    dst.write(float4(out_e, 0.0f, 0.0f, 0.0f), uint2(0, 0));\n"
+     "}\n"
+     "kernel void gm_fx_exposure_const(texture2d<float, access::write> dst [[texture(0)]],\n"
+     "                                 constant float &pre_exposure [[buffer(0)]]) {\n"
+     "    dst.write(float4(1.0f / pre_exposure, 0.0f, 0.0f, 0.0f), uint2(0, 0));\n"
+     "}\n";
+
 __attribute__((visibility("hidden")))
 @interface GarnetNativeFXLibrary : NSObject
 @property (nonatomic, readonly, strong) id pointSampler;
@@ -230,6 +245,7 @@ __attribute__((visibility("hidden")))
 - (const Gmnirb1Bundle &)gmBundle;
 - (nullable GarnetNativeFXKernel *)kernelForPlan:(const gm::native::NativeFsr3DispatchPlan &)plan
                                            error:(std::string &)error;
+- (nullable id<MTLComputePipelineState>)exposurePipelineWithSource:(BOOL)hasSource error:(std::string &)error;
 @end
 
 @implementation GarnetNativeFXLibrary {
@@ -237,6 +253,9 @@ __attribute__((visibility("hidden")))
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     std::shared_ptr<Gmnirb1Bundle> _bundle;
     NSMutableDictionary<NSString *, GarnetNativeFXKernel *> *_kernels;
+    id<MTLLibrary> _exposureLibrary;
+    id<MTLComputePipelineState> _exposureScalePipeline;
+    id<MTLComputePipelineState> _exposureConstPipeline;
 }
 
 + (nullable GarnetNativeFXLibrary *)libraryForDevice:(GarnetDevice *)device error:(std::string &)error {
@@ -308,6 +327,45 @@ __attribute__((visibility("hidden")))
         }
         _kernels[key] = kernel;
         return kernel;
+    }
+}
+
+- (nullable id<MTLComputePipelineState>)exposurePipelineWithSource:(BOOL)hasSource error:(std::string &)error {
+    @synchronized (self) {
+        id<MTLComputePipelineState> cached = hasSource ? _exposureScalePipeline : _exposureConstPipeline;
+        if (cached) return cached;
+        GarnetDevice *device = _device;
+        if (!device) {
+            error = "the device is gone";
+            return nil;
+        }
+        NSError *nsErr = nil;
+        if (!_exposureLibrary) {
+            _exposureLibrary = [(id<MTLDevice>)device newLibraryWithSource:kGmFxExposureSource
+                                                                   options:nil
+                                                                     error:&nsErr];
+            if (!_exposureLibrary) {
+                error = std::string("cannot compile MetalFX pre-exposure shader: ") +
+                        (nsErr ? nsErr.localizedDescription.UTF8String : "unknown error");
+                return nil;
+            }
+        }
+        NSString *fnName = hasSource ? @"gm_fx_exposure_scale" : @"gm_fx_exposure_const";
+        id<MTLFunction> fn = [_exposureLibrary newFunctionWithName:fnName];
+        if (!fn) {
+            error = "cannot find MetalFX pre-exposure kernel function";
+            return nil;
+        }
+        id<MTLComputePipelineState> pipeline = [(id<MTLDevice>)device newComputePipelineStateWithFunction:fn
+                                                                                                    error:&nsErr];
+        if (!pipeline) {
+            error = std::string("cannot build MetalFX pre-exposure pipeline: ") +
+                    (nsErr ? nsErr.localizedDescription.UTF8String : "unknown error");
+            return nil;
+        }
+        if (hasSource) _exposureScalePipeline = pipeline;
+        else _exposureConstPipeline = pipeline;
+        return pipeline;
     }
 }
 @end
@@ -490,6 +548,19 @@ public:
         clear_bindings();
         ++stats_.passes;
         stats_.last_entry = [kernel gmEntry];
+        return true;
+    }
+
+    bool dispatch_pipeline(id<MTLComputePipelineState> pipeline, const uint32_t groups[3],
+                           const uint32_t threads[3], const char *entry_name) {
+        GarnetNativeComputeCommandEncoder *encoder = compute();
+        if (!encoder) return false;
+        [encoder setComputePipelineState:pipeline];
+        [encoder dispatchThreadgroups:MTLSizeMake(groups[0], groups[1], groups[2])
+                threadsPerThreadgroup:MTLSizeMake(threads[0], threads[1], threads[2])];
+        clear_bindings();
+        ++stats_.passes;
+        if (entry_name) stats_.last_entry = entry_name;
         return true;
     }
 
@@ -1026,6 +1097,38 @@ public:
 
     bool encode(Recorder &recorder, const FrameTextures &textures, GarnetNativeTexture *color,
                 GarnetNativeTexture *output, const FrameParams &frame, std::string &error) {
+        GarnetNativeTexture *exposure = textures.exposure;
+        if (needs_pre_exposure_pass(auto_exposure_, frame.pre_exposure)) {
+            if (!scaled_exposure_) {
+                GarnetDevice *device = device_;
+                if (!device) {
+                    error = "the device is gone";
+                    return false;
+                }
+                scaled_exposure_ = new_texture(device, kR16Float, 1u, 1u, 1u, true, nullptr, 0u);
+                if (!scaled_exposure_) {
+                    error = "cannot allocate the MetalFX pre-exposure texture";
+                    return false;
+                }
+            }
+            const bool has_source = textures.exposure != nil;
+            id<MTLComputePipelineState> pipeline = [library_ exposurePipelineWithSource:has_source error:error];
+            if (!pipeline) return false;
+            if (has_source) {
+                recorder.bind_texture(textures.exposure, 0u);
+                recorder.bind_texture(scaled_exposure_, 1u);
+            } else {
+                recorder.bind_texture(scaled_exposure_, 0u);
+            }
+            recorder.bind_bytes(&frame.pre_exposure, sizeof(frame.pre_exposure), 0u);
+            const uint32_t one[3] = {1u, 1u, 1u};
+            if (!recorder.dispatch_pipeline(pipeline, one, one,
+                                            has_source ? "gm_fx_exposure_scale" : "gm_fx_exposure_const")) {
+                error = "cannot dispatch MetalFX pre-exposure pass";
+                return false;
+            }
+            exposure = scaled_exposure_;
+        }
         FfxFsr3UpscalerDispatchDescription dispatch{};
         dispatch.commandList = &recorder;
         dispatch.color = backend_.wrap(color, false);
@@ -1033,7 +1136,7 @@ public:
         dispatch.motionVectors = backend_.wrap(textures.motion, false);
         dispatch.output = backend_.wrap(output, true);
         dispatch.reactive = backend_.wrap(textures.reactive, false);
-        dispatch.exposure = backend_.wrap(textures.exposure, false);
+        dispatch.exposure = backend_.wrap(exposure, false);
         dispatch.dilatedDepth = depth_;
         dispatch.dilatedMotionVectors = motion_;
         dispatch.reconstructedPrevNearestDepth = reconstructed_;
@@ -1055,10 +1158,12 @@ public:
     }
 
 private:
-    Upscaler(GarnetDevice *device, GarnetNativeFXLibrary *library) : backend_(device, library, 0u) {}
+    Upscaler(GarnetDevice *device, GarnetNativeFXLibrary *library)
+        : device_(device), library_(library), backend_(device, library, 0u) {}
 
     bool init(const EffectDesc &config, bool reversed) {
         display_ = config.display();
+        auto_exposure_ = config.auto_exposure;
         FfxFsr3UpscalerContextDescription desc{};
         desc.backendInterface = backend_.interface();
         desc.maxRenderSize = {config.input().width, config.input().height};
@@ -1076,10 +1181,14 @@ private:
                backend_.create_shared(shared.reconstructedPrevNearestDepth, reconstructed_);
     }
 
+    GarnetDevice *__weak device_;
+    GarnetNativeFXLibrary *library_;
     Backend backend_;
     alignas(std::max_align_t) FfxFsr3UpscalerContext sdk_{};
     FfxApiResource depth_{}, motion_{}, reconstructed_{};
+    GarnetNativeTexture *scaled_exposure_ = nil;
     Size display_;
+    bool auto_exposure_ = false;
     bool created_ = false;
 };
 
