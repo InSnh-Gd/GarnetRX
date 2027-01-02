@@ -163,6 +163,8 @@ __attribute__((visibility("hidden")))
 - (uint64_t)gmIoSurfaceAliasKey;
 - (BOOL)gmIsReadOnly;
 - (BOOL)gmIsIoAccelVram;
+- (nullable id)gmIoAccelAnchor;
+- (unsigned int)gmIoAccelResourceID;
 - (BOOL)gmIsIoSurfaceHostImport;
 - (BOOL)gmConsumeIoAccelNeedsGl2Inv;
 - (BOOL)gmSyncIoAccelSeedWithSkipPageon:(BOOL)skipPageon

@@ -1853,6 +1853,20 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 - (BOOL)gmIsLinear { return _desc.prefer_linear ? YES : NO; }
 - (BOOL)gmHasIoSurface { return _hasIoSurface; }
+- (nullable id)gmIoAccelAnchor {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (!root->_isIoAccelVram || !root->_ioAccelBacking || !root->_ioAccelBacking->anchor_handle) {
+        return nil;
+    }
+    return (__bridge id)root->_ioAccelBacking->anchor_handle;
+}
+- (unsigned int)gmIoAccelResourceID {
+    GarnetNativeTexture *root = [self gmRootTexture];
+    if (!root->_isIoAccelVram || !root->_ioAccelBacking) {
+        return 0u;
+    }
+    return root->_ioAccelBacking->ioaccel_resource_id;
+}
 - (uint64_t)gmIoSurfaceAliasKey {
     GarnetNativeTexture *root = [self gmRootTexture];
     if (!root->_hasIoSurface || !root->_iosurface) return 0ull;

@@ -82,6 +82,20 @@ static void fx_expect_flat(id<MTLDevice> device, id<MTLCommandQueue> queue, id<M
     assert(worst < 0.03f);
 }
 
+static void fx_pump_appkit(CFTimeInterval seconds) {
+    NSDate *until = (seconds > 0.0) ? [NSDate dateWithTimeIntervalSinceNow:seconds] : [NSDate distantPast];
+    for (;;) {
+        NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                         untilDate:until
+                                            inMode:NSDefaultRunLoopMode
+                                           dequeue:YES];
+        if (!ev) break;
+        [NSApp sendEvent:ev];
+        until = [NSDate distantPast];
+    }
+    [NSApp updateWindows];
+}
+
 static void verify_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0)) {
     enum { input = 128, output = 256 };
     [NSApplication sharedApplication];
@@ -100,6 +114,7 @@ static void verify_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0))
     window.contentView.wantsLayer = YES;
     [window center];
     [window makeKeyAndOrderFront:nil];
+    fx_pump_appkit(0.05);
     const NSInteger refresh = window.screen.maximumFramesPerSecond;
     assert(refresh > 0);
     const uint64_t period = NSEC_PER_SEC / (uint64_t)refresh;
@@ -132,38 +147,56 @@ static void verify_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0))
     [interpolator encodeToCommandBuffer:command];
     fx_finish(command);
 
-    id<CAMetalDrawable> drawables[] = {[layer nextDrawable], [layer nextDrawable], [layer nextDrawable]};
     command = [queue commandBuffer];
     interpolator.shouldResetHistory = NO;
     [interpolator encodeToCommandBuffer:command];
-    id<MTLBlitCommandEncoder> copy = [command blitCommandEncoder];
-    const id<MTLTexture> images[] = {previous, midpoint, current};
-    assert(copy);
-    for (NSUInteger index = 0; index < 3; ++index) {
-        id<MTLTexture> destination = drawables[index].texture;
-        assert(destination && destination.device == device);
-        [copy copyFromTexture:images[index] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-            sourceSize:MTLSizeMake(output, output, 1) toTexture:destination destinationSlice:0 destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
-    }
-    [copy endEncoding];
     fx_finish(command);
 
+    const id<MTLTexture> images[] = {previous, midpoint, current};
     const uint64_t ready = (uint64_t)(CACurrentMediaTime() * NSEC_PER_SEC);
     garnet_fx_presents presents;
     assert(garnet_fx_schedule(ready + 4 * period, ready, period, true, &presents));
     assert(presents.interpolated);
     const uint64_t targets[] = {presents.interpolated - period, presents.interpolated, presents.real};
-    for (NSUInteger index = 0; index < 3; ++index)
-        [drawables[index] presentAtTime:(CFTimeInterval)targets[index] / NSEC_PER_SEC];
+    CFTimeInterval presentedTimes[3] = {0, 0, 0};
+    NSUInteger drawableIDs[3] = {0, 0, 0};
+    CFTimeInterval *presentedPtr = presentedTimes;
+    NSUInteger *idsPtr = drawableIDs;
+    dispatch_group_t presentedGroup = dispatch_group_create();
+    for (NSUInteger index = 0; index < 3; ++index) {
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            assert(drawable);
+            id<MTLTexture> destination = drawable.texture;
+            assert(destination && destination.device == device);
+            id<MTLCommandBuffer> presentCmd = [queue commandBuffer];
+            assert(presentCmd);
+            id<MTLBlitCommandEncoder> copy = [presentCmd blitCommandEncoder];
+            assert(copy);
+            [copy copyFromTexture:images[index] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake(output, output, 1) toTexture:destination destinationSlice:0 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [copy endEncoding];
+            dispatch_group_enter(presentedGroup);
+            [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+                presentedPtr[index] = presented.presentedTime;
+                idsPtr[index] = presented.drawableID;
+                dispatch_group_leave(presentedGroup);
+            }];
+            [presentCmd presentDrawable:drawable atTime:(CFTimeInterval)targets[index] / NSEC_PER_SEC];
+            [presentCmd commit];
+        }
+        fx_pump_appkit(0.0);
+    }
     const CFTimeInterval timeout = CACurrentMediaTime() + 5;
-    while (!drawables[2].presentedTime && CACurrentMediaTime() < timeout)
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+    while (dispatch_group_wait(presentedGroup, DISPATCH_TIME_NOW) != 0 && CACurrentMediaTime() < timeout)
+        fx_pump_appkit(0.005);
+    assert(dispatch_group_wait(presentedGroup, DISPATCH_TIME_NOW) == 0);
     CFTimeInterval previousTime = 0;
     for (NSUInteger index = 0; index < 3; ++index) {
-        const CFTimeInterval actual = drawables[index].presentedTime;
+        const CFTimeInterval actual = presentedTimes[index];
         const CFTimeInterval target = (CFTimeInterval)targets[index] / NSEC_PER_SEC;
-        printf("MetalFX drawable %lu target %.6f presented %.6f\n", (unsigned long)drawables[index].drawableID, target, actual);
+        printf("MetalFX drawable %lu target %.6f presented %.6f\n", (unsigned long)drawableIDs[index], target, actual);
         assert(actual > previousTime && actual - target >= -0.001 && actual - target < 3.0 / refresh);
         previousTime = actual;
     }

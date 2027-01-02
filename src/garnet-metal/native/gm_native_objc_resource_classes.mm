@@ -7,6 +7,8 @@
  */
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <cstring>
@@ -85,16 +87,58 @@ uint32_t gm_swizzle_key(MTLTextureSwizzleChannels s) {
 
 - (NSUInteger)bytesPerPixel { return gm_texel_bytes(self.pixelFormat); }
 - (BOOL)isCompressed { return gm_is_bc_format(self.pixelFormat); }
-- (BOOL)isDrawable { return NO; }
+- (BOOL)isDrawable {
+    id anchor = [self gmIoAccelAnchor];
+    if (anchor) {
+        SEL sel = sel_registerName("isDrawable");
+        if ([anchor respondsToSelector:sel]) {
+            typedef BOOL (*Fn)(id, SEL);
+            return ((Fn)objc_msgSend)(anchor, sel);
+        }
+    }
+    return NO;
+}
 - (BOOL)isShareable { return self.iosurface != NULL; }
 - (BOOL)allowGPUOptimizedContents { return YES; }
 /* Would announce -generateMipmapLevel:slice:, which no backend has; callers use a blit encoder instead. */
 - (BOOL)canGenerateMipmapLevels { return NO; }
 - (NSUInteger)numFaces { return gm_face_count(self.textureType); }
 - (uint32_t)swizzleKey { return gm_swizzle_key(self.swizzle); }
-- (void *)resourceRef { return NULL; }
-- (unsigned int)resourceID { return 0u; }
-- (NSUInteger)resourceIndex { return 0u; }
+- (void *)resourceRef {
+    id anchor = [self gmIoAccelAnchor];
+    if (anchor) {
+        SEL sel = sel_registerName("resourceRef");
+        if ([anchor respondsToSelector:sel]) {
+            typedef void *(*Fn)(id, SEL);
+            return ((Fn)objc_msgSend)(anchor, sel);
+        }
+    }
+    return NULL;
+}
+- (unsigned int)resourceID {
+    const unsigned int rid = [self gmIoAccelResourceID];
+    if (rid != 0u) return rid;
+    id anchor = [self gmIoAccelAnchor];
+    if (anchor) {
+        SEL sel = sel_registerName("resourceID");
+        if ([anchor respondsToSelector:sel]) {
+            typedef unsigned int (*Fn)(id, SEL);
+            return ((Fn)objc_msgSend)(anchor, sel);
+        }
+    }
+    return 0u;
+}
+- (NSUInteger)resourceIndex {
+    id anchor = [self gmIoAccelAnchor];
+    if (anchor) {
+        SEL sel = sel_registerName("resourceIndex");
+        if ([anchor respondsToSelector:sel]) {
+            typedef NSUInteger (*Fn)(id, SEL);
+            return ((Fn)objc_msgSend)(anchor, sel);
+        }
+    }
+    return 0u;
+}
 - (uint64_t)gpuAddress { return [self gmBaseGpuVA]; }
 - (id)remoteStorageTexture { return nil; }
 - (id)newRemoteTextureViewForDevice:(id)device { (void)device; return nil; }
