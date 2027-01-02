@@ -74,7 +74,7 @@ sign_one() {
         --pem-file "$ca_dir/leaf.cert.pem" \
         --pem-file "$ca_dir/intermediate.cert.pem" \
         --pem-file "$ca_dir/root.cert.pem" \
-        "${extra_args[@]}" \
+        ${extra_args[@]+"${extra_args[@]}"} \
         "$item" "$signed"
     if [ -d "$item" ]; then
         [ -s "$signed/Contents/_CodeSignature/CodeResources" ] || fail "Missing bundle seal: $item"
