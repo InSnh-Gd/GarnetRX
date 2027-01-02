@@ -389,9 +389,13 @@ inline bool disableHpoLink(const HpoHw &hw, uint32_t le) {
 	const uint32_t clk = hw.rdSeg ? hw.rdSeg(hw.cookie, 2u, kSeg2DpLinkEnc0ClkCntl + off) : 0xffffffffu;
 	if (clk == 0xffffffffu) return false;
 	if ((clk & 1u) == 0u) return true; // never started
-	bool ok = detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 1u, 0u);
-	// The encoder stops at a symbol boundary. Without its clock it would stay enabled.
-	(void)detail::waitDphyStatus(hw, off, 1u, 0u);
+	bool ok = true;
+	// DP_LINK_ENC_CLOCK_ON_SYMCLK32 [4]: without it, touching DPHY_SYM32 hangs the display fabric.
+	if ((clk & 0x10u) != 0u) {
+		ok &= detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 1u, 0u);
+		// The encoder stops at a symbol boundary. Without its clock it would stay enabled.
+		(void)detail::waitDphyStatus(hw, off, 1u, 0u);
+	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpLinkEnc0ClkCntl + off, 1u, 0u);
 	return ok;
 }

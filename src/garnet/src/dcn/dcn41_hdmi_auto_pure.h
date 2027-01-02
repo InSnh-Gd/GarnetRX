@@ -67,8 +67,12 @@ constexpr uint32_t kSeg2Domain0PgStatus     = 0x0081u; // DOMAIN0_PG_STATUS (abs
 constexpr uint32_t kSeg2OppPipe0Control     = 0x188cu; // OPP_PIPE0_OPP_PIPE_CONTROL (abs 0x4d4c, stride 0x5a)
 constexpr uint32_t kSeg2OppPipeStride       = 0x005au;
 
+constexpr uint32_t dccg_gate_disable3_hpo_mask(uint32_t se, uint32_t le) {
+	return (0x3u << (8u + 2u * (se & 3u))) | (0x3u << (20u + 2u * (le & 3u)));
+}
+
 constexpr uint32_t dccg_gate_disable3_mask(uint32_t otg) {
-	return (0x3u << (8u + 2u * otg)) | (0x3u << (20u + 2u * otg));
+	return dccg_gate_disable3_hpo_mask(otg, otg);
 }
 
 // Resolve true DCN 4.01 DPREFCLK in Hz from live CLK0 PLL + CLK2 DFS divider, or from an active
@@ -1361,6 +1365,8 @@ struct SecondaryDpBringupDiag {
 	uint8_t  dpcdLane23Status { 0u };
 	uint8_t  dpcdLaneAlignStatus { 0u };
 	bool     dpcdStatusValid { false };
+	uint32_t hpoSe { 0xFFFFFFFFu };
+	uint32_t hpoLe { 0xFFFFFFFFu };
 };
 
 inline rdna4modeset::Hw guarded_dp_hw(rdna4cold::Guard<rdna4modeset::Hw> &guard) {
@@ -1423,7 +1429,9 @@ inline bool disable_secondary_link_hw(const rdna4modeset::Hw &source,
                                       uint8_t dpLanes = 4u,
                                       bool dscEnabled = false,
                                       uint32_t dscPriPipe = 0xFFFFFFFFu,
-                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu);
+                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu,
+                                      uint32_t hpoSe = 0xFFFFFFFFu,
+                                      uint32_t hpoLe = 0xFFFFFFFFu);
 
 inline SecondaryDpLinkCheck probe_secondary_dp_link_status(const rdna4aux::Io &auxIo,
                                                            uint32_t auxLine,
@@ -2507,9 +2515,12 @@ inline bool disable_secondary_link_hw(const rdna4modeset::Hw &source,
                                       uint8_t dpLanes,
                                       bool dscEnabled,
                                       uint32_t dscPriPipe,
-                                      uint32_t dscPartnerPipe) {
+                                      uint32_t dscPartnerPipe,
+                                      uint32_t hpoSe,
+                                      uint32_t hpoLe) {
 	return rdna4secdp::disable_secondary_dp_or_tmds_hw(
-	    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe);
+	    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe,
+	    hpoSe, hpoLe);
 }
 
 inline SecondaryDpLinkCheck probe_secondary_dp_link_status(const rdna4aux::Io &auxIo,

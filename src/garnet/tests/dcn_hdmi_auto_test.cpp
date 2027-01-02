@@ -1556,11 +1556,10 @@ void test_secondary_dp_cold_start_and_rollback() {
 		       "OTG_CURRENT_MASTER_EN_STATE == 1 verified before DIG FIFO reset");
 		expect(((mock.rd(2u, kSeg2Domain0PgStatus + tc.otg * 2u) >> 30) & 3u) == 0u,
 		       "secondary pipe power domain ungated cleanly");
-		expect((mock.rd(2u, kSeg2DccgGateDisable3) & dccg_gate_disable3_mask(tc.otg)) ==
-		           dccg_gate_disable3_mask(tc.otg) &&
+		expect(mock.rd(2u, kSeg2DccgGateDisable3) == dccg_gate_disable3_mask(0u) &&
 		       (mock.rd(1u, kSeg1DccgGateDisable5) & (1u << tc.otg)) != 0u &&
 		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << (3u * tc.otg + 2u))) != 0u,
-		       "DCCG_GATE_DISABLE_CNTL3/5 and DTBCLK_P_CNTL enabled for secondary OTG");
+		       "8b/10b DIO bringup enables DCCG_GATE_DISABLE_CNTL5 and DTBCLK_P_CNTL without touching HPO SYMCLK32 bits in CNTL3");
 		expect(mock.rd(2u, rdna4modeset::kSeg2OptcMemCfg + tc.otg * rdna4modeset::kSeg2OdmStride) == 0u &&
 		       mock.rd(2u, rdna4modeset::kSeg2Otg0HTimingCntl + tc.otg * rdna4modeset::kSeg2OtgStride) == 0u &&
 		       (mock.rd(2u, kSeg2OppPipe0Control + tc.otg * kSeg2OppPipeStride) & 1u) == 1u,
@@ -2182,12 +2181,37 @@ void test_multidisplay_fallback_and_agdc_metadata() {
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + rdna4modeset::kSeg2DigStride) == 0u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl + rdna4modeset::kSeg2DigStride) == 0u &&
 		       (hwState.rd(2u, rdna4modeset::kSeg2Otg0Control + rdna4modeset::kSeg2OtgStride) & 0x10001u) == 0u &&
-		       hwState.rd(2u, kSeg2DccgGateDisable3) == dccg_gate_disable3_mask(0u) &&
+		       hwState.rd(2u, kSeg2DccgGateDisable3) ==
+		           (dccg_gate_disable3_mask(0u) | dccg_gate_disable3_mask(1u)) &&
 		       hwState.rd(1u, kSeg1DccgGateDisable5) == 1u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Otg0Control) == 0x10001u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl) == 1u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl) == 1u,
-		       "disable_secondary_link_hw disables secondary PHY/DIG/clocks/OTG without disturbing primary OTG0");
+		       "8b/10b disable_secondary_link_hw disables secondary PHY/DIG/OTG without touching HPO CNTL3 bits");
+
+		// UHBR teardown with resolved non-identity (hpoSe=2, hpoLe=1) on otg=2/link=2 must
+		// clear only (se=2, le=1) in CNTL3 and preserve primary UHBR's (se=0, le=2) bits.
+		{
+			RollbackHw uhbrHw;
+			const uint32_t priMask = dccg_gate_disable3_hpo_mask(/*se=*/0u, /*le=*/2u);
+			const uint32_t secMask = dccg_gate_disable3_hpo_mask(/*se=*/2u, /*le=*/1u);
+			uhbrHw.regs[RollbackHw::key(2u, kSeg2DccgGateDisable3)] = priMask | secMask;
+			uhbrHw.regs[RollbackHw::key(1u, kSeg1DccgGateDisable5)] = (1u << 0) | (1u << 2);
+			rdna4modeset::Hw uhw {};
+			uhw.cookie = &uhbrHw;
+			uhw.rdSeg = [](void *c, uint32_t s, uint32_t o) -> uint32_t { return static_cast<RollbackHw *>(c)->rd(s, o); };
+			uhw.wrSeg = [](void *c, uint32_t s, uint32_t o, uint32_t v) -> bool { return static_cast<RollbackHw *>(c)->wr(s, o, v); };
+			uhw.delayUs = [](void *, uint32_t) {};
+			uhw.phyControl = [](void *, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t) -> bool { return true; };
+			SecondaryRoute uhbrRt {};
+			uhbrRt.otg = 2u; uhbrRt.dig = 2u; uhbrRt.link = 2u; uhbrRt.pll = 2u; uhbrRt.hpd = 2u; uhbrRt.isDp = true;
+			expect(disable_secondary_link_hw(uhw, uhbrRt, /*primaryOtg=*/0u, /*dpRateCode=*/0x01u,
+			                                 /*dpLanes=*/4u, false, 0xFFFFFFFFu, 0xFFFFFFFFu,
+			                                 /*hpoSe=*/2u, /*hpoLe=*/1u) &&
+			       uhbrHw.rd(2u, kSeg2DccgGateDisable3) == priMask &&
+			       uhbrHw.rd(1u, kSeg1DccgGateDisable5) == 1u,
+			       "UHBR disable_secondary_link_hw clears resolved (hpoSe,hpoLe) without disturbing primary SYMCLK32_LE2");
+		}
 	}
 }
 

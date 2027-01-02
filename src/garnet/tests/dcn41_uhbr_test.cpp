@@ -1863,6 +1863,42 @@ void testHpoMmioLinkLossEarlyExit() {
 			       "writeHpoVpgSlotWords exits immediately on 0xFFFFFFFF lock status poll");
 		}
 	}
+
+	// disableHpoLink must NEVER touch DP_DPHY_SYM32 registers when CLOCK_EN=1 but
+	// DP_LINK_ENC_CLOCK_ON_SYMCLK32 (bit 4) is 0 (e.g. PHY clock dropped on hot-unplug).
+	for (uint32_t le = 0u; le < 4u; ++le) {
+		struct Sym32GuardCtx {
+			uint32_t off;
+			uint32_t clkVal;
+			bool touchedDphy;
+			bool clearedClkEn;
+		} ctx { le * kSeg2HpoStride, 1u, false, false };
+		HpoHw hw {};
+		hw.cookie = &ctx;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *st = static_cast<Sym32GuardCtx *>(c);
+			if (seg == 2u && off == kSeg2DpLinkEnc0ClkCntl + st->off) return st->clkVal;
+			if (seg == 2u && (off == kSeg2DpDphySym320Control + st->off ||
+			                  off == kSeg2DpDphySym320Status + st->off)) {
+				st->touchedDphy = true;
+			}
+			return 0u;
+		};
+		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
+			auto *st = static_cast<Sym32GuardCtx *>(c);
+			if (seg == 2u && off == kSeg2DpLinkEnc0ClkCntl + st->off) {
+				st->clkVal = val;
+				if ((val & 1u) == 0u) st->clearedClkEn = true;
+				return true;
+			}
+			if (seg == 2u && off == kSeg2DpDphySym320Control + st->off) {
+				st->touchedDphy = true;
+			}
+			return true;
+		};
+		expect(disableHpoLink(hw, le) && !ctx.touchedDphy && ctx.clearedClkEn,
+		       "disableHpoLink skips DPHY_SYM32 access when bit-4 CLOCK_ON_SYMCLK32 is 0");
+	}
 }
 
 }  // namespace
