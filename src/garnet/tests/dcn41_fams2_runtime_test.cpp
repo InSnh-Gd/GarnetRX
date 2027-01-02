@@ -967,15 +967,14 @@ void test_short_vblank_dsc_subvp_and_underflow_circuit_breaker() {
 
 			expect((hw.seg1Regs[rdna4fams2rt::kSeg1DccgGateDisable5] & (1u << phPipe)) != 0u &&
 			       (hw.regs[rdna4fams2rt::kSeg2DccgGateDisable3] &
-			        rdna4fams2rt::dccg_gate_disable3_mask(phPipe)) ==
-			           rdna4fams2rt::dccg_gate_disable3_mask(phPipe) &&
+			        rdna4fams2rt::dccg_gate_disable3_mask(phPipe)) == 0u &&
 			       ((hw.seg1Regs[rdna4fams2rt::kSeg1DtbclkPCntl] >> dtbShift) & 0x7u) == 0x4u &&
 			       hw.seg1Regs[rdna4modeset::kSeg1DpDto0Phase + phPipe * 4u] == wantDtoPhase &&
 			       hw.seg1Regs[rdna4modeset::kSeg1DpDto0Modulo + phPipe * 4u] == wantDtoMod &&
 			       ((hw.seg1Regs[rdna4modeset::kSeg1OtgPixRateDiv] >> divShift) & 0xfu) == wantDtoInt &&
 			       (hw.seg1Regs[rdna4modeset::kSeg1Otg0PixRateCntl + phPipe * 4u] &
 			        rdna4fams2rt::kOtgPixRateDpDtoBits) == rdna4fams2rt::kOtgPixRateDpDtoBits,
-			       "phantom virtual DP DTO, DCCG_GATE_DISABLE_CNTL3/5, and DTBCLK_P pixel clock registers are programmed");
+			       "phantom virtual DP DTO, DCCG_GATE_DISABLE_CNTL5, and DTBCLK_P pixel clock registers are programmed without touching DP-HPO DCCG3");
 			// Verify exact upstream DCN 4.01 cold-phantom bringup sequence:
 			//   HUBP_BLANK_EN=1 -> NO_OUTSTANDING_REQ poll -> HUBP_CLK_CNTL -> surface/DML2.1 DLG ->
 			//   MALL_CONFIG -> DPG blank -> VTG_ENABLE=1 -> OTG_MASTER_EN=1 -> DPG_PENDING==0 ->
@@ -2402,6 +2401,56 @@ void test_multistream_fams2_v21_dual_4k_and_invariants() {
 		        arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed) &&
 		       arm.streamCount == 2u && st.fams2Armed && !hw.allowlistViolation && !hw.crbBudgetOverflow,
 		       "dual 4K60 DP + HDMI arms multi-stream FAMS2 v2.1 cleanly");
+	}
+
+	// 5. Phase-2 live HUBP surface-mode mismatch guard: never latch tiled/DCC RQ/DLG/TTU or
+	//    shrink live DET onto a SW_LINEAR HUBP (or overwrite live tiled+DCC HUBP with SW_LINEAR).
+	{
+		auto m0 = mode_standard_non_dsc();
+		m0.swizzleMode = 3u;
+		m0.dccEnable = true;
+		auto req = make_req(amdgpu::AsicId::Navi44, 8u, m0);
+		rdna4fams2rt::SolvePlan plan {};
+		expect(rdna4fams2rt::prepare_and_solve(req, &rdna4dml::solve, plan) && plan.valid,
+		       "SW_64KB_2D + DCC single-head solves cleanly");
+		MockRuntime hw(0u);
+		auto liveLinear = mode_standard_non_dsc();
+		liveLinear.swizzleMode = 0u;
+		liveLinear.dccEnable = false;
+		hw.activate_live_pipe(0u, liveLinear);
+		hw.writeLog.clear();
+		auto ctx = make_ctx(m0, 0u, 501u);
+		rdna4fams2rt::RuntimeState st {};
+		const auto arm = rdna4fams2rt::arm_hardware(st, hw.ops(), ctx, plan);
+		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       !st.a3Applied && !st.fams2Armed && hw.writeLog.empty(),
+		       "arm_hardware fails closed with zero DET/HUBP writes when Phase-1 plan is tiled+DCC but live HUBP is SW_LINEAR");
+
+		// Reverse direction: Phase-1 solved SW_LINEAR, but live HUBP already flipped to SW_64KB_2D + DCC.
+		auto reqLin = make_req(amdgpu::AsicId::Navi44, 8u, liveLinear);
+		rdna4fams2rt::SolvePlan planLin {};
+		expect(rdna4fams2rt::prepare_and_solve(reqLin, &rdna4dml::solve, planLin) && planLin.valid,
+		       "SW_LINEAR single-head solves cleanly");
+		MockRuntime hwDcc(0u);
+		hwDcc.activate_live_pipe(0u, m0);
+		hwDcc.writeLog.clear();
+		auto ctxLin = make_ctx(liveLinear, 0u, 502u);
+		rdna4fams2rt::RuntimeState stLin {};
+		const auto armLin = rdna4fams2rt::arm_hardware(stLin, hwDcc.ops(), ctxLin, planLin);
+		expect(armLin.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       !stLin.a3Applied && !stLin.fams2Armed && hwDcc.writeLog.empty(),
+		       "arm_hardware fails closed with zero COMPBUF/HUBP writes when Phase-1 plan is SW_LINEAR but live HUBP is tiled+DCC");
+
+		// Phantom bringup/teardown preserves pre-existing sibling DP-HPO SYMCLK32_SE/LE bits in DCCG3.
+		MockRuntime hwPh(0u);
+		const uint32_t siblingDccg3 = rdna4fams2rt::dccg_gate_disable3_mask(1u);
+		hwPh.regs[rdna4fams2rt::kSeg2DccgGateDisable3] = siblingDccg3;
+		expect(rdna4fams2rt::enable_phantom_dtbclk_p(hwPh.ops().hw, 1u) &&
+		       hwPh.regs[rdna4fams2rt::kSeg2DccgGateDisable3] == siblingDccg3,
+		       "enable_phantom_dtbclk_p preserves sibling DP-HPO DCCG3 bits");
+		rdna4fams2rt::disable_phantom_pixel_clock(hwPh.ops().hw, 1u);
+		expect(hwPh.regs[rdna4fams2rt::kSeg2DccgGateDisable3] == siblingDccg3,
+		       "disable_phantom_pixel_clock never clears sibling DP-HPO SYMCLK32 bits in DCCG3");
 	}
 }
 

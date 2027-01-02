@@ -304,9 +304,7 @@ struct FakeHdmiHw {
 			return (it != regs.end()) ? it->second : 0u;
 		};
 		const bool pgOn = ((regVal(seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + otgIdx * 2u) >> 30) & 3u) == 0u;
-		const uint32_t g3Mask = rdna4hdmiauto::dccg_gate_disable3_mask(otgIdx);
-		const bool dccgOn = ((regVal(seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3) & g3Mask) == g3Mask) &&
-		                    ((regVal(seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5) & (1u << otgIdx)) != 0u);
+		const bool dccgOn = ((regVal(seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5) & (1u << otgIdx)) != 0u);
 		const bool optcClkOn = (regVal(seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB) & 4u) != 0u;
 		const bool otgClkOn = (regVal(seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob) & (1u << 8)) != 0u;
 		const bool digBeClkOn = (regVal(seg2 + rdna4modeset::kSeg2Dig0BeClkCntl + be) & 0x10u) != 0u;
@@ -1691,12 +1689,12 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 		expect(!hw.sawUnclockedAccess,
 		       "cold-start HDMI performs ZERO reads/writes on clock-gated OTG/VTG/OPTC/FMT/DIG/HDMI before clock un-gating");
 		// Verify exact MMIO ordering: clock un-gating strictly precedes first OTG/VTG/OPTC/FMT/DIG_FE/HDMI access.
-		size_t idxDccg3Wr = SIZE_MAX, idxOptcClkWr = SIZE_MAX, idxOtgClkWr = SIZE_MAX, idxDigFeClkWr = SIZE_MAX;
+		size_t idxDccg5Wr = SIZE_MAX, idxOptcClkWr = SIZE_MAX, idxOtgClkWr = SIZE_MAX, idxDigFeClkWr = SIZE_MAX;
 		size_t idxFirstPipeOrFe = SIZE_MAX;
 		for (size_t i = 0u; i < hw.mmioTrace.size(); ++i) {
 			const auto &m = hw.mmioTrace[i];
-			if (m.isWrite && m.segIdx == 2u && m.off == rdna4hdmiauto::kSeg2DccgGateDisable3 && idxDccg3Wr == SIZE_MAX) {
-				idxDccg3Wr = i;
+			if (m.isWrite && m.segIdx == 1u && m.off == rdna4hdmiauto::kSeg1DccgGateDisable5 && idxDccg5Wr == SIZE_MAX) {
+				idxDccg5Wr = i;
 			}
 			if (m.isWrite && m.segIdx == 2u && m.off == rdna4modeset::kSeg2OptcInClkCtrl + odmB && idxOptcClkWr == SIZE_MAX) {
 				idxOptcClkWr = i;
@@ -1719,10 +1717,10 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 				if (idxFirstPipeOrFe == SIZE_MAX) idxFirstPipeOrFe = i;
 			}
 		}
-		expect(idxDccg3Wr < idxOptcClkWr && idxOptcClkWr < idxOtgClkWr &&
+		expect(idxDccg5Wr < idxOptcClkWr && idxOptcClkWr < idxOtgClkWr &&
 		       idxOtgClkWr < idxDigFeClkWr && idxDigFeClkWr < idxFirstPipeOrFe &&
 		       idxFirstPipeOrFe != SIZE_MAX,
-		       "cold-start MMIO order: DCCG3 -> OPTC_CLK -> OTG_CLK -> DIG_FE_CLK strictly before OTG/VTG/FMT/DIG_FE/HDMI");
+		       "cold-start MMIO order: DCCG5 -> OPTC_CLK -> OTG_CLK -> DIG_FE_CLK strictly before OTG/VTG/FMT/DIG_FE/HDMI");
 		expect(hw.raiseClockCalls == 1u && hw.raiseClocksBeforeAnyWrite &&
 		       hw.lastDispClkKhz >= 623700u && hw.lastDppClkKhz >= 611820u,
 		       "cold-start HDMI raises DISPCLK/DPPCLK before any MMIO write");
@@ -1740,14 +1738,13 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 		       (hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + secRoute.link] & 1u) == 1u,
 		       "cold-start enables DIG BE clocks/enable/mode/HPD/FE-route and SYMCLK link");
 		expect((hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] &
-		        rdna4hdmiauto::dccg_gate_disable3_mask(secRoute.otg)) ==
-		           rdna4hdmiauto::dccg_gate_disable3_mask(secRoute.otg) &&
+		        rdna4hdmiauto::dccg_gate_disable3_mask(secRoute.otg)) == 0u &&
 		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] & (1u << secRoute.otg)) != 0u &&
 		       (hw.regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB] & 7u) == 7u &&
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob] & 0x103u) == 0x103u &&
 		       hw.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] == (0xFFF00000u | (secRoute.otg << 16)) &&
 		       (hw.regs[seg2 + oppReg] & 1u) == 1u,
-		       "cold-start enables DCCG3/5, OPTC/OTG clocks, OPTC_DATA_SOURCE_SELECT, and OPP pipe");
+		       "cold-start enables DCCG5, OPTC/OTG clocks, OPTC_DATA_SOURCE_SELECT, and OPP pipe without touching DP-HPO DCCG3");
 		expect(hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control] == 0x00010201u &&
 		       (hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] &
 		        rdna4hdmiauto::dccg_gate_disable3_mask(0u)) == rdna4hdmiauto::dccg_gate_disable3_mask(0u) &&
@@ -4825,7 +4822,9 @@ void test_secondary_frl_dsc_odm_teardown_order_and_pg_guard() {
 		h.reg(2u, rdna4modeset::kSeg2DscTop0Ctrl + 2u * rdna4modeset::kSeg2DscStride) = 1u;
 		h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) = (1u << 1) | (1u << 2);
 		h.reg(2u, rdna4hdmiauto::kSeg2OppPipe0Control + 2u * rdna4hdmiauto::kSeg2OppPipeStride) = 1u;
-		h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) = rdna4hdmiauto::dccg_gate_disable3_mask(1u);
+		// Seed sibling DP-HPO SYMCLK32 bits in DCCG3 and confirm HDMI FRL teardown never clears them.
+		const uint32_t siblingHpoBits = rdna4hdmiauto::dccg_gate_disable3_mask(1u);
+		h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) = siblingHpoBits;
 		h.reg(1u, rdna4hdmiauto::kSeg1DccgGateDisable5) = (1u << 1);
 		h.reg(3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL0) = 0x33330000u;
 
@@ -4854,10 +4853,10 @@ void test_secondary_frl_dsc_odm_teardown_order_and_pg_guard() {
 		       h.reg(2u, rdna4modeset::kSeg2Otg0HTimingCntl + otg1Off) == 0u &&
 		       (h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) & ((1u << 1) | (1u << 2))) == 0u &&
 		       (h.reg(2u, rdna4hdmiauto::kSeg2OppPipe0Control + 2u * rdna4hdmiauto::kSeg2OppPipeStride) & 1u) == 0u &&
-		       (h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) & rdna4hdmiauto::dccg_gate_disable3_mask(1u)) == 0u &&
+		       (h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) & siblingHpoBits) == siblingHpoBits &&
 		       (h.reg(1u, rdna4hdmiauto::kSeg1DccgGateDisable5) & (1u << 1)) == 0u &&
 		       h.primaryUntouched(),
-		       "FRL+DSC+ODM unplug clears DSC, ODM partner, and per-OTG DCCG gates without touching primary");
+		       "FRL+DSC+ODM unplug clears DSC, ODM partner, and DCCG5 without clobbering DP-HPO DCCG3 or primary");
 	}
 
 	// 2. Power-gated DSC domain (DOMAIN16..19_PG_STATUS[31:30] == 2): configureSingleDscEngine(..., false)

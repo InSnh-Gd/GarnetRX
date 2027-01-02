@@ -3248,18 +3248,29 @@ void test_secondary_dp_ext_link_rate_hbr3() {
 	expect(!hbr2_4k120.ok && hbr2_4k120.reason == Reason::NoSafeMode,
 	       "HBR2-only sink rejects 4K@120Hz SDR that requires HBR3");
 
-	// Single-head SW_LINEAR -> non-DCC SW_64KB_2D skips shrinking live DET (e.g. 20 -> 4)
-	// while HUBP is still scanning SW_LINEAR; multi-head, DCC, and DET growth still rebalance.
+	// SW_LINEAR -> non-DCC SW_64KB_2D skips shrinking live DET (single- or multi-head)
+	// while HUBP is still scanning SW_LINEAR; DCC and DET growth still rebalance.
 	expect(should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, false, 20u, 4u),
 	       "single-head SW_LINEAR -> non-DCC SW_64KB_2D keeps larger live DET instead of shrinking");
 	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, true, 20u, 4u),
 	       "Inline DCC still rebalances CRB/COMPBUF before tiled DCC flip");
-	expect(!should_skip_linear_to_tiled_det_shrink(2u, true, 0u, 3u, false, 12u, 4u),
-	       "multi-head surface transitions still rebalance shared CRB/DET");
+	expect(should_skip_linear_to_tiled_det_shrink(2u, true, 0u, 3u, false, 12u, 4u),
+	       "multi-head SW_LINEAR -> non-DCC SW_64KB_2D also skips shrinking live SW_LINEAR DET");
 	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, false, 3u, 4u),
 	       "single-head still grows DET when live DET is smaller than solved DET");
 	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 3u, 3u, false, 20u, 4u),
 	       "already-tiled HUBP is not treated as SW_LINEAR -> SW_64KB_2D");
+
+	// Peer live DET floor preserves live SW_LINEAR and 8-BPP peer DET segments during
+	// another head's DML rebalance while allowing tiled 4-BPP peers to shrink cleanly.
+	expect(peer_live_det_floor_for_crb(true, 4u, 0u, 14u, 4u) == 14u,
+	       "peer_live_det_floor_for_crb preserves live SW_LINEAR peer DET (14 vs solved 4)");
+	expect(peer_live_det_floor_for_crb(true, 8u, 3u, 10u, 4u) == 10u,
+	       "peer_live_det_floor_for_crb preserves live 8-BPP FP16 peer DET (10 vs solved 4)");
+	expect(peer_live_det_floor_for_crb(true, 4u, 3u, 10u, 4u) == 4u,
+	       "peer_live_det_floor_for_crb allows already-tiled 4-BPP peer to shrink to solved DET");
+	expect(peer_live_det_floor_for_crb(true, 4u, 0u, 4u, 8u) == 8u,
+	       "peer_live_det_floor_for_crb still grows live SW_LINEAR peer when solved DET is larger");
 }
 
 } // namespace

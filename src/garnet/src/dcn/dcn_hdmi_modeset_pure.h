@@ -2029,7 +2029,6 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	bool touchedScdc = false;
 	bool touchedDmubPhy = false;
 	bool touchedDccg = false;
-	uint32_t addedGate3Mask = 0u;
 	uint32_t addedGate5Bit = 0u;
 	bool touchedOptcClk = false;
 	bool touchedOptcSrc = false;
@@ -2182,9 +2181,6 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			if (touchedDccg) {
 				if (addedGate5Bit != 0u) {
 					(void)safe_rmw(hw, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, addedGate5Bit, 0u);
-				}
-				if (addedGate3Mask != 0u) {
-					(void)safe_rmw(hw, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3, addedGate3Mask, 0u);
 				}
 			}
 			if (touchedDto) {
@@ -2761,23 +2757,20 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			rollback();
 			return res;
 		}
-		const uint32_t gate3Before = hw.rdSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3);
+		// DCCG_GATE_DISABLE_CNTL3 SYMCLK32_SE/LE bits belong exclusively to DP 128b/132b HPO;
+		// HDMI uses DTBCLK_P in CNTL5 (and HDMISTREAMCLK0 in dcn41_hpo_hdmi_enable_stream_clocks).
 		const uint32_t gate5Before = hw.rdSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5);
-		if (gate3Before == 0xFFFFFFFFu || gate5Before == 0xFFFFFFFFu) {
+		if (gate5Before == 0xFFFFFFFFu) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = HdmiFailSubstage::DccgRead;
-			res.diagReg = (gate3Before == 0xFFFFFFFFu) ? gate3Before : gate5Before;
+			res.diagReg = gate5Before;
 			rollback();
 			return res;
 		}
-		const uint32_t gate3Mask = rdna4hdmiauto::dccg_gate_disable3_mask(route.otg);
 		const uint32_t gate5Bit = 1u << route.otg;
-		addedGate3Mask = (~gate3Before) & gate3Mask;
 		addedGate5Bit = (~gate5Before) & gate5Bit;
 
-		bool clkOk = true;
-		clkOk &= safe_wr(hw, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3, gate3Before | gate3Mask);
-		clkOk &= safe_wr(hw, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, gate5Before | gate5Bit);
+		const bool clkOk = safe_wr(hw, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, gate5Before | gate5Bit);
 		touchedDccg = true;
 		if (!clkOk) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
