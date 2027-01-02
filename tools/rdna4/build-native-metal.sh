@@ -722,7 +722,7 @@ compile_unit() {
             return
             ;;
     esac
-    clang++ -std=c++20 -fvisibility-inlines-hidden "${COMMON_CFLAGS[@]}" "${extra[@]+"${extra[@]}"}" "$@" -c "${src}" -o "${obj}"
+    clang++ -std=c++20 -fvisibility-inlines-hidden -fno-c++-static-destructors "${COMMON_CFLAGS[@]}" "${extra[@]+"${extra[@]}"}" "$@" -c "${src}" -o "${obj}"
 }
 
 echo "=== Compiling NativeMetal-AMD C++20 compiler (${#NM_SRCS[@]} units, jobs=${JOBS}) ==="

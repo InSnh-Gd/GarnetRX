@@ -322,6 +322,7 @@ build_arch() {
                 # shellcheck disable=SC2086
                 exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
                     -O2 ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                    -fno-c++-static-destructors \
                     -Wno-unknown-pragmas -include "${GM_FSR_PIN}/host-compat.h" \
                     -isystem "${GM_FSR_HOST}" -isystem "${GM_FSR_HOST}/include" -isystem "${GM_FSR_HOST}/src/shared" \
                     -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
@@ -337,6 +338,7 @@ build_arch() {
             # shellcheck disable=SC2086
             exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
                 -O2 ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                -fno-c++-static-destructors \
                 -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
                 -c "${GM_REPO_ROOT}/src/garnet-fx/${ml_src}.cpp" \
                 -o "${GM_OBJDIR}/${ml_src}.o"
