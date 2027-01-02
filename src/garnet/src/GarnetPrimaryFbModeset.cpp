@@ -49,6 +49,12 @@ bool uhbr_boot_arg_allowed() {
     return rdna4uhbr::boot_arg_enabled(present, arg);
 }
 
+bool dp_dsc_boot_arg_allowed() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-dp-dsc", &arg, sizeof(arg));
+    return rdna4uhbr::dp_dsc_boot_arg_enabled(present, arg);
+}
+
 rdna4dml::Link dp_rate_to_dml_link(uint8_t rateCode) {
     switch (rateCode) {
     case 0x06u: return rdna4dml::Link::DpRbr;
@@ -84,7 +90,9 @@ bool odm_apply_modeset_hook(void *cookie,
 bool hw_reg_needs_rmw_lease(uint32_t segIdx, uint32_t off) {
     return segIdx == 1u ||
            (segIdx == 2u && (off == rdna4hdmiauto::kSeg2DccgGateDisable3 ||
-                             off == rdna4modeset::kSeg2DcIpReqCntl));
+                             off == rdna4modeset::kSeg2DcIpReqCntl)) ||
+           (segIdx == 3u && (off == rdna4uhbr::kSeg3HpoTopClkCntl ||
+                             off == rdna4uhbr::kSeg3HpoTopHwCntl));
 }
 
 uint32_t hw_rd_seg(void *cookie, uint32_t segIdx, uint32_t off) {
@@ -688,7 +696,9 @@ bool AMDGarnetPrimaryFramebuffer::applyAudioRateLocked(
     return ok;
 }
 
-IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
+IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth,
+                                                                bool *outHdrChanged,
+                                                                bool *outHdrActive) {
     rdna4fbprimary::PlaneFormatSpec pf {};
     if (!rdna4fbprimary::planeFormatForDepth(depth, &pf)) return kIOReturnBadArgument;
 
@@ -708,7 +718,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
         syncHdr10SignalingLocked(&chg, &act);
         fCurrentDepth = prevDepth;
         if (chg) {
-            garnet_ddc_set_hdr_active(0u, act);
+            if (outHdrChanged) *outHdrChanged = true;
+            if (outHdrActive) *outHdrActive = act;
         }
     }
 
@@ -720,9 +731,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
         }
         const uint32_t otg = activeOtg();
         rdna4dcn::ScopedDisplayTransition transGuard;
-        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-        if (txn.ok) {
-            rdna4disp_on_primary_modeset(true);
+        PrimaryLeaseHolder lease(getRegistryEntryID());
+        if (lease.ensure()) {
             const uint64_t clearBytes64 =
                 (fConsoleRow != 0u && fConsoleH != 0u)
                     ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
@@ -730,15 +740,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
                                             ? 0xFFFFFFFFu
                                             : static_cast<uint32_t>(clearBytes64);
-            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
-            const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
-            // Zero console BEFORE switching ARGB8888 <-> ARGB2101010 so 0xFFxxxxxx boot logo /
-            // progress bar pixels are never scanned out as red-shifted 10-bit RGB; skip repeated
-            // 33 MB WC clears once already clean while DisplayPipe owns scanout.
+            // Zero dirty console VRAM before rdna4disp_on_primary_modeset(true) points live HUBP0
+            // back to fConsoleVram; under HDR10 PQ MPCC_OGAM is unblanked 10,000-nit bypass.
             if (rdna4fbprimary::should_clear_console_vram(/*geomChanged=*/false, isConsoleCleanLocked(),
                                                           rdna4disp_is_armed())) {
                 clearConsoleVram(clearBytes);
             }
+            rdna4disp_on_primary_modeset(true);
+            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
+            const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             const uint8_t fmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
             const bool fmtIsDvi = activeOutputIsDviLocked();
             const bool fmtIsRgb = activeOutputIsRgbLocked();
@@ -751,6 +761,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
                 RDNA4LOG("primary-fb: programPlaneFormat(otg=%u depth=%d) FAILED", otg, static_cast<int>(depth));
             }
         } else {
+            RDNA4LOG("primary-fb: applyPlaneDepthOnlyLocked(otg=%u depth=%d) lease busy",
+                     otg, static_cast<int>(depth));
             rc = kIOReturnBusy;
         }
     }
@@ -1341,6 +1353,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const uint32_t targetPitchPixels = targetPx.bytesPerRow / 4u;
     const bool allowOdm = rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
     const bool allowUhbr = uhbr_boot_arg_allowed();
+    const bool allowDpDsc = dp_dsc_boot_arg_allowed();
     rdna4modeset::DegradedLinkCap *degradedCap =
         (lockedAux < 4u) ? &sDegradedLinkCaps[lockedAux] : nullptr;
     rdna4modeset::ModePlan prePlan {};
@@ -1360,7 +1373,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const uint8_t sinkMaxBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
         prePlan = rdna4modeset::planMode(
             timing, fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
-            /*allowRetrain=*/true, /*allowDsc=*/true, sinkMaxBpc, effectiveLinkBpcCap,
+            /*allowRetrain=*/true, /*allowDsc=*/allowDpDsc, sinkMaxBpc, effectiveLinkBpcCap,
             allowOdm, allowUhbr, degradedCap);
         if (prePlan.tier == rdna4modeset::LinkTier::Unsupported) {
             RDNA4LOG("primary-fb: DP modeset refused before teardown: unsupported %ux%u@%u.%03uHz pclk=%lluHz",
@@ -1594,9 +1607,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnBusy;
     }
 
-    rdna4disp_on_primary_modeset(true);
-    teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
-
     const bool needConsoleClear = (depth != fHwCommittedDepth) ||
                                   (targetPx.activeWidth != fConsoleW ||
                                    targetPx.activeHeight != fConsoleH ||
@@ -1606,15 +1616,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
                                     ? 0xFFFFFFFFu
                                     : static_cast<uint32_t>(clearBytes64);
+    if (rdna4fbprimary::should_clear_console_vram(needConsoleClear || geomChanged,
+                                                  isConsoleCleanLocked(),
+                                                  rdna4disp_is_armed())) {
+        // Clear console VRAM before rdna4disp_on_primary_modeset(true) switches live HUBP0
+        // back to fConsoleVram; under HDR10 PQ MPCC_OGAM is unblanked so dirty bytes flash white.
+        clearConsoleVram(clearBytes);
+    }
+
+    rdna4disp_on_primary_modeset(true);
+    teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
 
     const uint32_t otg = activeOtg();
     const uint32_t modesetPriorPartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
     rdna4dcn::vblInvalidateOtg(otg);
-    if (needConsoleClear &&
-        rdna4fbprimary::should_clear_console_vram(geomChanged, isConsoleCleanLocked(), rdna4disp_is_armed())) {
-        // Clear console BEFORE switching plane depth or geometry so stale-format pixels never flash.
-        clearConsoleVram(clearBytes);
-    }
     const uint32_t refreshMilliHz = timing.refreshMilliHz();
     IOReturn rc = kIOReturnUnsupported;
 
@@ -1643,7 +1658,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const int32_t planeDepth = static_cast<int32_t>(depth);
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
             hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
-            /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
+            /*allowRetrain=*/true, /*allowDsc=*/allowDpDsc, forceRetrain,
             fSinkMaxBpc, effectiveLinkBpcCap, planeDepth, needResizePath ? &geom : nullptr,
             allowUhbr, degradedCap, dpWantHdr ? &fHdrMeta : nullptr, dpHdrStateChanged);
 
@@ -1658,6 +1673,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
         if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
 
+        if (ar.uhbrTrain.phyStep != 0u) {
+            RDNA4LOG("primary-fb: DP 128b/132b training otg=%u status=%u step=%u eqLoops=%u ffe=%u sink=%02x %02x %02x %02x -> uhbr=%u",
+                     otg, static_cast<unsigned>(ar.uhbrTrain.status), static_cast<unsigned>(ar.uhbrTrain.phyStep),
+                     ar.uhbrTrain.eqLoops, static_cast<unsigned>(ar.uhbrTrain.finalFfePreset),
+                     ar.uhbrTrain.sinkStatus[0], ar.uhbrTrain.sinkStatus[1],
+                     ar.uhbrTrain.sinkStatus[2], ar.uhbrTrain.sinkStatus[3],
+                     ar.uhbrActive ? 1u : 0u);
+        }
         if (ar.status == rdna4modeset::kOk) {
             fLinkBpc         = ar.bpcUsed ? ar.bpcUsed : 8u;
             fTrainedLinkRate = ar.trainedLinkRate ? ar.trainedLinkRate : fDpcdCaps.curLinkBwSet;
@@ -1721,10 +1744,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                      ar.hdr10Applied ? 1u : 0u, ar.hdr10UsedVsc ? 1u : 0u,
                      ar.fallbackSteps, dmlSolved ? 1u : 0u);
         } else {
-            RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u stage=%s crb=%u dml=%u det=%u/%u compbuf=%u",
+            RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u stage=%s crb=%u dml=%u det=%u/%u compbuf=%u optc=%#x",
                      otg, timing.width, timing.height, ar.status, ar.rolledBack ? 1u : 0u,
                      ar.failedStage ? ar.failedStage : "none", static_cast<unsigned>(ar.crbStatus),
-                     dmlSolved ? 1u : 0u, geom.detSegsPrimary, geom.detSegsPartner, geom.compbufSegs);
+                     dmlSolved ? 1u : 0u, geom.detSegsPrimary, geom.detSegsPartner, geom.compbufSegs,
+                     ar.diagOptcG);
             rc = (ar.status == rdna4modeset::kUnsupported) ? kIOReturnUnsupported : kIOReturnIOError;
         }
     } else {

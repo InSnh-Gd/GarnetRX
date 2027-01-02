@@ -31,6 +31,7 @@ WATCHDOG_DWELL_SEC=${GARNET_WATCHDOG_DWELL_SEC:-15}
 WATCHDOG_DWELL_GRACE_POLLS=${GARNET_WATCHDOG_DWELL_GRACE_POLLS:-5}
 WATCHDOG_WS_U_RETRIES=${GARNET_WATCHDOG_WS_U_RETRIES:-3}
 WATCHDOG_AUTO_REBOOT=${GARNET_WATCHDOG_AUTO_REBOOT:-1}
+DRIVER_LOG_WAIT_SEC=${GARNET_DRIVER_LOG_WAIT_SEC:-5}
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 if [ -f "$SCRIPT_DIR/deploy-common.sh" ]; then
@@ -71,9 +72,17 @@ nvram_value() {
     }'
 }
 
+# launchd creates a missing log directory with mode 0744, which hides every log from the
+# diagnostics export of a normal user.
+open_logs_dir() {
+    [ -d "$LOGS_DIR" ] && [ ! -L "$LOGS_DIR" ] || return 0
+    chmod 755 "$LOGS_DIR" 2>/dev/null || true
+}
+
 prepare_logs() {
     [ ! -L "$LOGS_DIR" ] || return 1
     mkdir -p "$LOGS_DIR"
+    open_logs_dir
     LOG_FILE="$LOGS_DIR/recovery.log"
     COMPLETE_FILE="$LOGS_DIR/recovery-complete.txt"
     [ ! -L "$LOG_FILE" ] && [ ! -L "$COMPLETE_FILE" ] || return 1
@@ -891,10 +900,42 @@ log_watchdog_diagnostics() {
     log_line "Watchdog snapshot: $snap"
 }
 
+driver_hung() {
+    local ioreg_out
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    grep -Eq '"Garnet,Hung" *= *Yes' <<< "$ioreg_out"
+}
+
+# The driver keeps its log in memory, so a reboot loses the reason for a failed boot.
+DRIVER_LOG_SAVED=0
+save_driver_log() {
+    local reason=$1 out="$LOGS_DIR/driver-failed-boot.log" waited=0
+    [ "$DRIVER_LOG_SAVED" -eq 0 ] || return 0
+    DRIVER_LOG_SAVED=1
+    [ -x "$GARNETTEST_BIN" ] && [ ! -L "$GARNETTEST_BIN" ] || return 0
+    rm -f "$out.new" || return 0
+    printf 'saved %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" > "$out.new" || return 0
+    # Administrators can read it; it can hold kernel addresses.
+    chgrp admin "$out.new" 2>/dev/null || true
+    chmod 640 "$out.new"
+    "$GARNETTEST_BIN" log >> "$out.new" 2>&1 &
+    while [ -n "$(jobs -r)" ]; do
+        if [ "$waited" -ge "$DRIVER_LOG_WAIT_SEC" ]; then
+            log_line "WARN: the driver did not return its log within ${DRIVER_LOG_WAIT_SEC}s"
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    mv -f "$out.new" "$out" || return 0
+    log_line "Saved the driver log to $out ($reason)"
+}
+
 park_and_recover_reboot() {
     local cur_wd=$1
     local reason=$2
     log_watchdog_diagnostics
+    save_driver_log "$reason"
     if [ "$WATCHDOG_AUTO_REBOOT" != "1" ]; then
         log_line "Watchdog preserved (auto-reboot disabled): $reason"
         return 0
@@ -977,6 +1018,10 @@ run_watchdog_phase() {
             log_line "Watchdog preserved (already parked at $watchdog): the driver kept GPU acceleration off; run sudo garnetctl watchdog reset and reboot"
             exit 0
         fi
+        if [ "$DRIVER_LOG_SAVED" -eq 0 ] && driver_hung; then
+            [ -n "$LOG_FILE" ] || prepare_logs || exit 1
+            save_driver_log "the driver stopped the GPU"
+        fi
         if [ $((SECONDS - started)) -ge "$WATCHDOG_WAIT_SEC" ]; then
             if [ "$standby" -eq 1 ]; then
                 prepare_logs || exit 1
@@ -1045,6 +1090,7 @@ run_watchdog_phase() {
     exit 0
 }
 
+open_logs_dir
 run_denylist_sync_phase || true
 action=$(nvram_value "$ACTION_KEY")
 if [ "$action" = "uninstall" ]; then

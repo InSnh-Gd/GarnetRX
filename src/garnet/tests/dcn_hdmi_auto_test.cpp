@@ -1556,11 +1556,10 @@ void test_secondary_dp_cold_start_and_rollback() {
 		       "OTG_CURRENT_MASTER_EN_STATE == 1 verified before DIG FIFO reset");
 		expect(((mock.rd(2u, kSeg2Domain0PgStatus + tc.otg * 2u) >> 30) & 3u) == 0u,
 		       "secondary pipe power domain ungated cleanly");
-		expect((mock.rd(2u, kSeg2DccgGateDisable3) & dccg_gate_disable3_mask(tc.otg)) ==
-		           dccg_gate_disable3_mask(tc.otg) &&
+		expect(mock.rd(2u, kSeg2DccgGateDisable3) == dccg_gate_disable3_mask(0u) &&
 		       (mock.rd(1u, kSeg1DccgGateDisable5) & (1u << tc.otg)) != 0u &&
 		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << (3u * tc.otg + 2u))) != 0u,
-		       "DCCG_GATE_DISABLE_CNTL3/5 and DTBCLK_P_CNTL enabled for secondary OTG");
+		       "8b/10b DIO bringup enables DCCG_GATE_DISABLE_CNTL5 and DTBCLK_P_CNTL without touching HPO SYMCLK32 bits in CNTL3");
 		expect(mock.rd(2u, rdna4modeset::kSeg2OptcMemCfg + tc.otg * rdna4modeset::kSeg2OdmStride) == 0u &&
 		       mock.rd(2u, rdna4modeset::kSeg2Otg0HTimingCntl + tc.otg * rdna4modeset::kSeg2OtgStride) == 0u &&
 		       (mock.rd(2u, kSeg2OppPipe0Control + tc.otg * kSeg2OppPipeStride) & 1u) == 1u,
@@ -1683,7 +1682,10 @@ void test_secondary_dp_cold_start_and_rollback() {
 		       (mock.rd(1u, rdna4modeset::kSeg1Otg0PixRateCntl + 1u * 4u) & 0x1090u) == 0u &&
 		       mock.rd(1u, rdna4modeset::kSeg1DpDto0Modulo + 1u * 4u) == 0u &&
 		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << 5)) == 0u &&
-		       (mock.rd(1u, kSeg1DccgGateDisable5) & (1u << 1)) == 0u &&
+		       ((mock.rd(1u, kSeg1DccgGateDisable5) & (1u << 1)) != 0u) ==
+		           (wantStage != SecondaryDpFailStage::RaiseClocks &&
+		            wantStage != SecondaryDpFailStage::PowerDomainUngate &&
+		            wantStage != SecondaryDpFailStage::DmubEncoderSetup) &&
 		       (mock.rd(2u, kSeg2DccgGateDisable3) & dccg_gate_disable3_mask(1u)) == 0u &&
 		       (mock.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl + db) & 1u) == 0u &&
 		       (mock.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be) & 1u) == 0u &&
@@ -1696,7 +1698,7 @@ void test_secondary_dp_cold_start_and_rollback() {
 		       mock.rd(2u, rdna4modeset::kSeg2Otg0ClkCtrl) == 0x00000103u &&
 		       mock.rd(2u, rdna4modeset::kSeg2OptcInClkCtrl) == 0x00000007u &&
 		       mock.rd(2u, kSeg2DccgGateDisable3) == dccg_gate_disable3_mask(0u) &&
-		       mock.rd(1u, kSeg1DccgGateDisable5) == 1u &&
+		       (mock.rd(1u, kSeg1DccgGateDisable5) & 1u) == 1u &&
 		       mock.rd(1u, kSeg1DtbclkPCntl) == (1u << 2) &&
 		       ((mock.rd(1u, rdna4modeset::kSeg1OtgPixRateDiv) >> 1) & 0xfu) == 2u &&
 		       (mock.rd(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 1u) == 1u &&
@@ -2182,12 +2184,44 @@ void test_multidisplay_fallback_and_agdc_metadata() {
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + rdna4modeset::kSeg2DigStride) == 0u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl + rdna4modeset::kSeg2DigStride) == 0u &&
 		       (hwState.rd(2u, rdna4modeset::kSeg2Otg0Control + rdna4modeset::kSeg2OtgStride) & 0x10001u) == 0u &&
-		       hwState.rd(2u, kSeg2DccgGateDisable3) == dccg_gate_disable3_mask(0u) &&
-		       hwState.rd(1u, kSeg1DccgGateDisable5) == 1u &&
+		       hwState.rd(2u, kSeg2DccgGateDisable3) ==
+		           (dccg_gate_disable3_mask(0u) | dccg_gate_disable3_mask(1u)) &&
+		       hwState.rd(1u, kSeg1DccgGateDisable5) == ((1u << 0) | (1u << 1)) &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Otg0Control) == 0x10001u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl) == 1u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl) == 1u,
-		       "disable_secondary_link_hw disables secondary PHY/DIG/clocks/OTG without disturbing primary OTG0");
+		       "8b/10b disable_secondary_link_hw disables secondary PHY/DIG/OTG without touching HPO CNTL3 bits");
+
+		// UHBR teardown with resolved non-identity (hpoSe=2, hpoLe=1) on otg=2/link=2 must
+		// clear DTBCLK_P2 + DPSTREAMCLK2 + SYMCLK32_SE2/LE1 while leaving DCCG_GATE_DISABLE_CNTL3
+		// SYMCLK32 root-gate disables ungated (DCN 4.01 root_clock_optimization=0).
+		{
+			RollbackHw uhbrHw;
+			const uint32_t priMask = dccg_gate_disable3_hpo_mask(/*se=*/0u, /*le=*/2u);
+			const uint32_t secMask = dccg_gate_disable3_hpo_mask(/*se=*/2u, /*le=*/1u);
+			uhbrHw.regs[RollbackHw::key(2u, kSeg2DccgGateDisable3)] = priMask | secMask;
+			uhbrHw.regs[RollbackHw::key(1u, kSeg1DccgGateDisable5)] = (1u << 0) | (1u << 2) | (3u << 10);
+			uhbrHw.regs[RollbackHw::key(1u, rdna4uhbr::kSeg1DpstreamclkCntl)] = (2u | 8u) << 8;
+			uhbrHw.regs[RollbackHw::key(1u, rdna4uhbr::kSeg1Symclk32SeCntl)] = (1u | 8u) << 8;
+			uhbrHw.regs[RollbackHw::key(1u, rdna4uhbr::kSeg1Symclk32LeCntl)] = (1u | 8u) << 4;
+			rdna4modeset::Hw uhw {};
+			uhw.cookie = &uhbrHw;
+			uhw.rdSeg = [](void *c, uint32_t s, uint32_t o) -> uint32_t { return static_cast<RollbackHw *>(c)->rd(s, o); };
+			uhw.wrSeg = [](void *c, uint32_t s, uint32_t o, uint32_t v) -> bool { return static_cast<RollbackHw *>(c)->wr(s, o, v); };
+			uhw.delayUs = [](void *, uint32_t) {};
+			uhw.phyControl = [](void *, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t) -> bool { return true; };
+			SecondaryRoute uhbrRt {};
+			uhbrRt.otg = 2u; uhbrRt.dig = 2u; uhbrRt.link = 2u; uhbrRt.pll = 2u; uhbrRt.hpd = 2u; uhbrRt.isDp = true;
+			expect(disable_secondary_link_hw(uhw, uhbrRt, /*primaryOtg=*/0u, /*dpRateCode=*/0x01u,
+			                                 /*dpLanes=*/4u, false, 0xFFFFFFFFu, 0xFFFFFFFFu,
+			                                 /*hpoSe=*/2u, /*hpoLe=*/1u) &&
+			       uhbrHw.rd(2u, kSeg2DccgGateDisable3) == (priMask | secMask) &&
+			       uhbrHw.rd(1u, kSeg1DccgGateDisable5) == ((1u << 0) | (1u << 2) | (3u << 10)) &&
+			       uhbrHw.rd(1u, rdna4uhbr::kSeg1DpstreamclkCntl) == 0u &&
+			       uhbrHw.rd(1u, rdna4uhbr::kSeg1Symclk32SeCntl) == 0u &&
+			       uhbrHw.rd(1u, rdna4uhbr::kSeg1Symclk32LeCntl) == 0u,
+			       "UHBR disable_secondary_link_hw stops HPO stream/symbol clocks without root-gating CNTL3/5");
+		}
 	}
 }
 
@@ -3224,18 +3258,29 @@ void test_secondary_dp_ext_link_rate_hbr3() {
 	expect(!hbr2_4k120.ok && hbr2_4k120.reason == Reason::NoSafeMode,
 	       "HBR2-only sink rejects 4K@120Hz SDR that requires HBR3");
 
-	// Single-head SW_LINEAR -> non-DCC SW_64KB_2D skips shrinking live DET (e.g. 20 -> 4)
-	// while HUBP is still scanning SW_LINEAR; multi-head, DCC, and DET growth still rebalance.
+	// SW_LINEAR -> non-DCC SW_64KB_2D skips shrinking live DET (single- or multi-head)
+	// while HUBP is still scanning SW_LINEAR; DCC and DET growth still rebalance.
 	expect(should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, false, 20u, 4u),
 	       "single-head SW_LINEAR -> non-DCC SW_64KB_2D keeps larger live DET instead of shrinking");
 	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, true, 20u, 4u),
 	       "Inline DCC still rebalances CRB/COMPBUF before tiled DCC flip");
-	expect(!should_skip_linear_to_tiled_det_shrink(2u, true, 0u, 3u, false, 12u, 4u),
-	       "multi-head surface transitions still rebalance shared CRB/DET");
+	expect(should_skip_linear_to_tiled_det_shrink(2u, true, 0u, 3u, false, 12u, 4u),
+	       "multi-head SW_LINEAR -> non-DCC SW_64KB_2D also skips shrinking live SW_LINEAR DET");
 	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 0u, 3u, false, 3u, 4u),
 	       "single-head still grows DET when live DET is smaller than solved DET");
 	expect(!should_skip_linear_to_tiled_det_shrink(1u, true, 3u, 3u, false, 20u, 4u),
 	       "already-tiled HUBP is not treated as SW_LINEAR -> SW_64KB_2D");
+
+	// Peer live DET floor preserves live SW_LINEAR and 8-BPP peer DET segments during
+	// another head's DML rebalance while allowing tiled 4-BPP peers to shrink cleanly.
+	expect(peer_live_det_floor_for_crb(true, 4u, 0u, 14u, 4u) == 14u,
+	       "peer_live_det_floor_for_crb preserves live SW_LINEAR peer DET (14 vs solved 4)");
+	expect(peer_live_det_floor_for_crb(true, 8u, 3u, 10u, 4u) == 10u,
+	       "peer_live_det_floor_for_crb preserves live 8-BPP FP16 peer DET (10 vs solved 4)");
+	expect(peer_live_det_floor_for_crb(true, 4u, 3u, 10u, 4u) == 4u,
+	       "peer_live_det_floor_for_crb allows already-tiled 4-BPP peer to shrink to solved DET");
+	expect(peer_live_det_floor_for_crb(true, 4u, 0u, 4u, 8u) == 8u,
+	       "peer_live_det_floor_for_crb still grows live SW_LINEAR peer when solved DET is larger");
 }
 
 } // namespace

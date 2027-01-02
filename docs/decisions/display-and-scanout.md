@@ -397,8 +397,8 @@ External HDR10 monitors frequently lock OSD and DDC/CI luminance (`VCP 0x10` NAK
 ## 15. DPMS Wake Without the Display Lease and the DP 2.x MST Enable (`0.3.1`)
 
 - **Decision**: A DPMS wake that cannot get the display lease falls back to the full modeset. If that fails, the display stays recorded blanked and the wake is retried once after 500 ms. Cold-wake failures for other reasons keep the previous behaviour (recorded unblanked) so a replug is not left black.
-- **Decision**: 128b/132b links write the MST enable to `MSTM_CTRL` (0x0111). The earlier address, 0x0021, is the read-only `MSTM_CAP`. The bit is cleared before 8b/10b training.
-- **Open**: The enable is written after link training. Linux writes it earlier for MST. No UHBR display was available to test either order.
+- **Decision**: a single 128b/132b stream keeps `MSTM_CTRL` (0x0111) at 0 and uses VC 1 from time slot 0, as Linux does. The MST enable written until `0.3.2` left an SST-only monitor black although the link had trained. 0x0021 is the read-only `MSTM_CAP`.
+- **Open**: MST over 128b/132b (several streams on one connector) is not implemented and would need the enable before training.
 
 ## 16. Turning Off a Secondary HDMI 2.1 FRL Head (`0.3.1`)
 
@@ -411,7 +411,31 @@ External HDR10 monitors frequently lock OSD and DDC/CI luminance (`VCP 0x10` NAK
 
 ---
 
+## 17. Primary Framebuffer PM Domain Overrides, WSAA Watchdog, Additive Attributes, and Triage Helpers (`0.3.5`)
+
+- **Status**: Accepted and Implemented (`0.3.5`)
+- **Date**: 2026-12-29
+- **Repos**: `Garnet` (`src/garnet/src/dcn/primary_fb_pure.h`, `src/garnet/src/{GarnetPrimaryFramebuffer.hpp,GarnetPrimaryFbCore.cpp,GarnetPrimaryFbFams2Pm.cpp,GarnetPrimaryFbVblHpd.cpp}`, `src/garnet/tests/primary_fb_test.cpp`)
+
+### Context
+macOS display power management, hibernation handoff, and diagnostics rely on `IOFramebuffer` power-domain overrides, bounded WSAA Defer recovery, clean `'powr'`/`'pwrs'`/`'spwr'` transitions, and read-only triage snapshots. Secondary display handling remains split across `GarnetDisplayNub` and `GarnetFramebuffer` (`GarnetDisplayOps`), while `GarnetHDAU` owns PCI function 1 HDMI/DP audio independently.
+
+### Decision
+- **Override PM domain and surprise-removal hooks without adding virtual slots**: implement `maxCapabilityForDomainState`, `initialPowerStateForDomainState`, `powerStateForDomainState`, and `didTerminate` (`APPLE_KEXT_OVERRIDE`) on `AMDGarnetPrimaryFramebuffer`, backed by pure helpers in `primary_fb_pure.h`. Keep `IOFramebuffer::setAttribute('powr')` base forwarding (falling back only on `kIOReturnUnsupported`), align `'pwrs'` and `'spwr'` via `classify_system_power_attr`, and wire `IOHibernateState`, `IOHibernateEFIGfxStatus`, `IOHibernatePreviewActive`, `DarkWake`, `"startup-timing"`, and `"AAPL,gray-value"` via `refreshPmBootPropertiesUnlocked()`.
+- **Enforce WSAA Defer watchdog and power-transition clears**: run `enforceWsaaDeferWatchdogLocked()` under `fFbLock` against `kWsaaDeferMaxHoldNs` (`5 s`) on mode, `'wsrv'`/`'wsaa'`, and gamma paths, and auto-clear Defer on `'powr'`/`'pwrs'=0` and `'spwr'` sleep/shutdown/teardown while preserving `'vrsv'`, `"AAPL,boot-display"`, and non-native HDR10 mode flags.
+- **Keep new attributes strictly additive and fail-closed**: add `'dsdp'` (bounded `4..36 B` allowlisted SDP validator with privileged `"Garnet,SdpPacket"` ingestion; clear on `0`, fail closed on non-zero scalar), `'vrrs'`, `'fsrt'`, `'txni'`, `'hdcs'`, and `'tgst'`, while preserving `'vrr?'`, `'sHDC'`, `'hdcp'`, `Garnet,HdrMetaV1`, and fail-closed non-zero `'hdrm'` scalar rejection. Return `kIOReturnSuccess` as a no-op for direct-color `setCLUTWithEntries()` and DisplayPipe-armed HDR10 `setGammaTable()`.
+- **Preserve `hdr10_preconditions_met()` `depth 0/1` and `GarnetHDAU`**: keep WindowServer `depth == 0` HDR10 wire signaling intact alongside `depth == 1`, and keep `GarnetHDAU` as the standalone function 1 audio kext.
+- **Expose non-virtual triage helpers and enforce ABI 8 lifecycle locks**: add `garnet_primary_fb_get_triage_data()` (`PrimaryFbTriageData`, 88 B) and `garnet_primary_fb_vrr_stamp_info()` (`VrrStampInfo`, 56 B). Under `GarnetMetalOps` ABI 8, `systemWillSleep`/`systemDidWake` must never double-quiesce hardware or block on `acceleratorLock()`, and `displayModeWillChange`/`displayModeDidChange` (on `IOGraphicsWorkLoop`) must never acquire `fFbLock` or a display lease.
+- **Defer N-head framebuffer unification to `0.3.6`**: keep `AMDGarnetPrimaryFramebuffer` and `GarnetDisplayNub`/`GarnetFramebuffer` separate in `0.3.5` rather than combining them into a single multi-head framebuffer class during native alignment.
+
+### Alternatives Considered
+- **Unify primary and secondary framebuffers in `0.3.5`**: deferred to `0.3.6` to avoid destabilizing proven dual-display hotplug, BootKC late-bind, and `GarnetDisplayOps` boundaries.
+- **Tighten `hdr10_preconditions_met()` to require `depth == 1` only**: rejected; WindowServer can emit PQ HDR10 frames while leaving `IOFramebuffer` at `depth == 0`.
+
+---
+
 ## Change Log
+- `2026-12-29`: Added Decision 17 recording `0.3.5` primary framebuffer PM domain overrides, WSAA Defer watchdog enforcement, strictly additive attributes, non-virtual triage helpers, ABI 8 lifecycle lock constraints, preservation of `hdr10_preconditions_met()` `depth 0/1` and `GarnetHDAU`, and deferral of N-head framebuffer unification to `0.3.6`.
 - `2026-12-10`: Initial functional-domain consolidation (`c7ea4958`, `1a6784fb`, `27250660`, `b10f3daf`, `3ced94ac`, `feat/disp-vram-flip`, `feat/agdc-dpp-color`).
 - `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), removed unverified `CursorArray 0x8000` (`3ced94ac`) from `0.2.6` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.
 - `2026-12-11`: Fixed AGDC `0x711` `RDNA4_AGDC_SCALER_TYPE` pixel format mask (`0x01070007u`, `[minH, minW, maxH, maxW]`) with strict 1:1 `(h, w, h, w)` bounds (after live clean-reboot verified `> (h, w)` triggers `kPfGeom` black screen on HiDPI), added 4x4 ordered Bayer dithering in `garnet_hdr_pq.h` (`mode == 10` for HDR `BGRA8` fallback + float->10-bit quantization), and fixed HDR10 Double-PQ on `'l10r'` by routing `(hdr_active=1, 'l10r', GARNET_CS_SDR)` to `GARNET_SCAN_RAW_COPY`.

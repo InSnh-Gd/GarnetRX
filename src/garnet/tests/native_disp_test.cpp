@@ -1036,7 +1036,7 @@ struct MockEnv {
 void test_pure_helpers(Suite &s) {
     const OpsShape on = ops_shape(true);
     const OpsShape off = ops_shape(false);
-    s.check(on.abi == GARNET_METAL_ABI && on.size == GARNET_METAL_OPS_V7 && on.dispFlags == GARNET_DISP_F_ON,
+    s.check(on.abi == GARNET_METAL_ABI && on.size == GARNET_METAL_OPS_V8 && on.dispFlags == GARNET_DISP_F_ON,
             "ops_shape(true) enables GARNET_DISP_F_ON");
     s.check(off.abi == GARNET_METAL_ABI && off.dispFlags == 0u,
             "ops_shape(false) clears dispFlags");
@@ -1508,23 +1508,42 @@ void test_format_conversion_and_transition_guard(Suite &s) {
     s.check(l10r_to_bgra8(0xC00003FFu) == 0xFF0000FFu, "l10r_to_bgra8 pure blue");
     s.check(l10r_to_bgra8(0xFFFFFFFFu) == 0xFFFFFFFFu, "l10r_to_bgra8 pure white");
 
-    // 2. Format admission matrix (including pure-integer 'RGhA' fallback).
+    // 2. Format admission matrix (including pure-integer 'RGhA' and 'w30r' XR10 fallback).
     s.check(copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB8888) == kCopyRaw &&
             copy_op_for_formats(kFmtL10R, kPlaneFmtARGB2101010) == kCopyRaw &&
             copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB2101010) == kCopyBgraToL10r &&
             copy_op_for_formats(kFmtL10R, kPlaneFmtARGB8888) == kCopyL10rToBgra &&
+            copy_op_for_formats(kFmtW30R, kPlaneFmtARGB8888) == kCopyW30rToBgra &&
+            copy_op_for_formats(kFmtW30R, kPlaneFmtARGB2101010) == kCopyW30rToL10r &&
             copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB8888) == kCopyRghaToBgra &&
             copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB2101010) == kCopyRghaToL10r,
-            "copy_op_for_formats routes BGRA, l10r, and RGhA onto 8-bit and 10-bit planes");
+            "copy_op_for_formats routes BGRA, l10r, w30r (XR10), and RGhA onto 8-bit and 10-bit planes");
     s.check(copy_op_for_formats(kFmtBGRA, 0u) == kCopyReject &&
             copy_op_for_formats(kFmtBGRA, 14u) == kCopyReject &&
-            copy_op_for_formats(0x77333072u, kPlaneFmtARGB2101010) == kCopyReject,
+            copy_op_for_formats(0x34323076u /* '420v' */, kPlaneFmtARGB2101010) == kCopyReject,
             "copy_op_for_formats fails closed on unknown plane or surface formats");
     s.check(source_admitted(0ull, 1u, kFmtRGhA, 8u, kPlaneFmtARGB8888) &&
             source_admitted(0ull, 1u, kFmtRGhA, 8u, kPlaneFmtARGB2101010) &&
+            source_admitted(0ull, 1u, kFmtW30R, 4u, kPlaneFmtARGB8888) &&
+            source_admitted(0ull, 1u, kFmtW30R, 4u, kPlaneFmtARGB2101010) &&
+            !source_admitted(0ull, 1u, kFmtW30R, 8u, kPlaneFmtARGB2101010) &&
             !source_admitted(0ull, 1u, kFmtRGhA, 4u, kPlaneFmtARGB2101010) &&
             !source_admitted(0ull, 1u, kFmtBGRA, 8u, kPlaneFmtARGB8888),
-            "source_admitted enforces exact bpe=8 for RGhA and bpe=4 for BGRA/l10r");
+            "source_admitted enforces exact bpe=8 for RGhA and bpe=4 for BGRA/l10r/w30r");
+    // Pure integer XR10 ('w30r') decode: <384 clamps to 0, 384 -> 0, 894 -> peak, >894 clamps to peak.
+    {
+        const uint32_t w30rNeg   = (0u << 20) | (200u << 10) | 384u;     // (-0.75, -0.36, 0.0) -> black
+        const uint32_t w30rWhite = (894u << 20) | (894u << 10) | 894u;   // (1.0, 1.0, 1.0) -> SDR white
+        const uint32_t w30rEdr   = (1023u << 20) | (639u << 10) | 384u;  // (1.25, 0.5, 0.0) -> (max, mid, 0)
+        s.check(w30r_to_bgra8(w30rNeg) == 0xFF000000u &&
+                w30r_to_bgra8(w30rWhite) == 0xFFFFFFFFu &&
+                w30r_to_bgra8(w30rEdr) == 0xFFFF8000u,
+                "w30r_to_bgra8 decodes XR10 bias=384 scale=510 accurately in pure integer");
+        s.check(w30r_to_l10r(w30rNeg) == 0xC0000000u &&
+                w30r_to_l10r(w30rWhite) == 0xFFFFFFFFu &&
+                w30r_to_l10r(w30rEdr) == ((0x3u << 30) | (1023u << 20) | (512u << 10) | 0u),
+                "w30r_to_l10r decodes XR10 bias=384 scale=510 accurately in pure integer");
+    }
     // Pure integer FP16 decoder edge cases (0.0, 0.5, 1.0, >1.0, negative, NaN, +Inf).
     s.check(fp16_to_unorm16(0x0000u) == 0u &&
             fp16_to_unorm16(0x8000u) == 0u &&
@@ -1617,10 +1636,10 @@ void test_format_conversion_and_transition_guard(Suite &s) {
             env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
             "unknown live plane format fails closed with kPfFormat");
     env.primaryPlaneFmt = kPlaneFmtARGB2101010;
-    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x77333072u); // 'w30r'
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x34323076u); // '420v' planar YCbCr
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
             env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
-            "unsupported source format ('w30r') fails closed with kPfFormat");
+            "unsupported source format ('420v') fails closed with kPfFormat");
     // 'RGhA' with wrong bpe=4 fails closed with kPfFormat.
     env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
@@ -2010,8 +2029,8 @@ void test_vram_flip_pure_validation(Suite &s) {
                 "BGRA resolves to CNVC=8 HUBP=8 without R/B swap");
         s.check(fL10r.cnvcFmt == kPlaneFmtARGB2101010 && !fL10r.swapRb && !fL10r.isPqEncoded,
                 "l10r resolves to CNVC=10 without R/B swap or PQ flag");
-        s.check(fW30r.cnvcFmt == kPlaneFmtARGB2101010 && !fW30r.swapRb && fW30r.isPqEncoded,
-                "w30r resolves to CNVC=10 with PQ flag and without R/B swap");
+        s.check(fW30r.cnvcFmt == 0u && fW30r.hubpFmt == 0u && fW30r.bpe == 0u && !fW30r.isPqEncoded,
+                "w30r (Apple XR10) fails closed from direct raw HUBP=10 zero-copy flip");
         s.check(fAb30.cnvcFmt == kPlaneFmtARGB2101010 && fAb30.swapRb && !fAb30.isFp16,
                 "AB30 resolves to CNVC=10 with HUBPRET R/B swap");
         s.check(fRgha.cnvcFmt == kPlaneFmtABGR16161616F && fRgha.hubpFmt == kPlaneFmtARGB16161616F &&
@@ -2022,7 +2041,7 @@ void test_vram_flip_pure_validation(Suite &s) {
     s.check(vram_flip_format_bpe(kFmtBGRA, 4u, kPlaneFmtARGB8888) == 4u &&
             vram_flip_format_bpe(kFmtBGRA, 4u, kPlaneFmtARGB2101010) == 4u &&
             vram_flip_format_bpe(kFmtL10R, 4u, kPlaneFmtARGB8888) == 4u &&
-            vram_flip_format_bpe(kFmtW30R, 4u, kPlaneFmtARGB2101010) == 4u &&
+            vram_flip_format_bpe(kFmtW30R, 4u, kPlaneFmtARGB2101010) == 0u &&
             vram_flip_format_bpe(kFmtAB30, 4u, kPlaneFmtARGB8888) == 4u &&
             vram_flip_format_bpe(kFmtRGhA, 8u, kPlaneFmtARGB8888) == 8u &&
             vram_flip_format_bpe(kFmtRGhA, 8u, kPlaneFmtABGR16161616F) == 8u &&
@@ -2654,7 +2673,7 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
 
     // 2. Display 0 HDR10 FP16 ('RGhA') -> 8-BPP DML upgrade -> CNVC=25 + swapRb + hdr10Fp16=false
     //    (CoreDisplay already writes BT.2020 ST.2084 PQ into 'RGhA' under AGDC FLAT_ONLY)
-    //    -> switch to 'w30r' (CNVC=10, hdr10Fp16=false) -> deferred 4-BPP DML reclaim only AFTER HUBP leaves FP16
+    //    -> switch to 'l10r' (CNVC=10, hdr10Fp16=false) -> deferred 4-BPP DML reclaim only AFTER HUBP leaves FP16
     //    -> fallback to SysMem copy uses console fallbackFmt=8 (never stale 25) and restores fallbackFmt=8.
     {
         MockEnv env;
@@ -2700,16 +2719,16 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
                 env.flipTable.s[0].fallbackFmt == kPlaneFmtARGB8888,
                 "RGhA on HDR10 pipe programs CNVC=25 + HUBPRET swapRb with hdr10Fp16=false (no double-PQ) and retains fallbackFmt=8");
 
-        // Switch to pre-encoded PQ 'w30r' (4-BPP): first submit keeps 8-BPP DML until HUBP flips off FP16!
+        // Switch to wire-format PQ 'l10r' (4-BPP): first submit keeps 8-BPP DML until HUBP flips off FP16!
         env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
-        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtW30R);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtL10R);
         env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, 256ull);
         env.mem.wr<uint64_t>(env.resAddr + kResBpr, 256ull);
         env.mem.wr<uint64_t>(env.smAddr + kSmLen, sizeof(env.consoleBuf));
-        constexpr uint64_t kBoW30r = 0xB602ull;
-        constexpr uint64_t kMcW30r = 0x0000020520000000ull;
+        constexpr uint64_t kBoL10r = 0xB602ull;
+        constexpr uint64_t kMcL10r = 0x0000020520000000ull;
         env.boByRes[env.resAddr] = ScanoutBoFlow{
-            kBoW30r, kMcW30r, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+            kBoL10r, kMcL10r, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
         };
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
                 env.dmlBppByDisp[0] == 8u,
@@ -2717,11 +2736,11 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
         env.hwFlipLatched[0] = true;
         env.hwEarliestMc[0] = kMcFp16;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
-                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[0] == kMcW30r &&
+                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[0] == kMcL10r &&
                 env.hwLastCnvcFmt[0] == kPlaneFmtARGB2101010 &&
                 !env.hwLastSwapRb[0] && !env.hwLastHdr10Fp16[0] &&
                 env.flipTable.s[0].fallbackFmt == kPlaneFmtARGB8888,
-                "w30r switches HUBP/CNVC to 10, clears swapRb/hdr10Fp16, and preserves original fallbackFmt=8");
+                "l10r switches HUBP/CNVC to 10, clears swapRb/hdr10Fp16, and preserves original fallbackFmt=8");
 
         // Second 4-BPP submit now sees primaryPlaneFmt == 10 != 25 -> reclaims 4-BPP DML safely!
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
@@ -3833,6 +3852,75 @@ void test_transition_busy_race_and_submit_skip(Suite &s) {
     }
 }
 
+void test_validate_transaction_slot276(Suite &s) {
+    // Pure verdict checks.
+    TxnValidateIn good {};
+    good.txnPtrOk = true;
+    good.classOk = true;
+    good.fieldsKnown = true;
+    good.hasPlane0 = true;
+    good.resPtrValid = true;
+    good.surfPtrValid = true;
+    good.surfPresent = true;
+    good.surfKnown = true;
+    good.surfW = 3840u;
+    good.surfH = 2160u;
+    good.surfBpr = 3840ull * 4ull;
+    good.surfBpe = 4u;
+    s.check(validate_txn_verdict(good) == kIoReturnOk, "validate_txn_verdict accepts valid 4K BGRA8 plane0");
+
+    TxnValidateIn badNull = good;
+    badNull.txnPtrOk = false;
+    s.check(validate_txn_verdict(badNull) == kIoReturnBadArg, "validate_txn_verdict rejects null txn");
+
+    TxnValidateIn badHung = good;
+    badHung.hung = true;
+    s.check(validate_txn_verdict(badHung) == kIoReturnAbort, "validate_txn_verdict rejects hung GPU");
+
+    TxnValidateIn badDim = good;
+    badDim.surfW = kMaxTxnDimPx + 1u;
+    s.check(validate_txn_verdict(badDim) == kIoReturnBadArg, "validate_txn_verdict rejects >16K width");
+
+    TxnValidateIn badBpr = good;
+    badBpr.surfBpr = 100ull;
+    s.check(validate_txn_verdict(badBpr) == kIoReturnBadArg, "validate_txn_verdict rejects undersized bpr");
+
+    TxnValidateIn badOvf = good;
+    badOvf.surfW = 16384u;
+    badOvf.surfH = 16384u;
+    badOvf.surfBpr = 131072ull;
+    badOvf.surfBpe = 8u;
+    // 131072 * 16384 = 2 GiB (fits in UINT32_MAX); test overflow at 16384*400000 > UINT32_MAX via bpr > kMaxTxnRowBytes
+    badOvf.surfBpr = kMaxTxnRowBytes + 4ull;
+    s.check(validate_txn_verdict(badOvf) == kIoReturnBadArg, "validate_txn_verdict rejects >max rowBytes");
+
+    // End-to-end slot 276 hook_dispatch checks via MockEnv.
+    MockEnv env;
+    env.setupDefaultObjects();
+    uint64_t ret = 999ull;
+    uint64_t argGood[1] = { env.txnAddr };
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 276u, env.pipeAddr, argGood, 1u, &ret) == 1 &&
+            ret == kIoReturnOk,
+            "slot 276 accepts valid plane0 transaction");
+
+    uint64_t argNull[1] = { 0ull };
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 276u, env.pipeAddr, argNull, 1u, &ret) == 1 &&
+            ret == kIoReturnBadArg,
+            "slot 276 rejects null transaction pointer");
+
+    env.isHung = true;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 276u, env.pipeAddr, argGood, 1u, &ret) == 1 &&
+            ret == kIoReturnAbort,
+            "slot 276 rejects transaction when GPU is hung");
+    env.isHung = false;
+
+    // Corrupt plane0 IOSurface width to 0 -> rejected honestly.
+    env.mem.wr<uint64_t>(env.surfAddr + kSurfW, 0ull);
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 276u, env.pipeAddr, argGood, 1u, &ret) == 1 &&
+            ret == kIoReturnBadArg,
+            "slot 276 rejects zero-width plane0 surface");
+}
+
 }  // namespace
 
 int main() {
@@ -3859,6 +3947,7 @@ int main() {
     test_odm_dual_hubp_flip_latch_retire_and_teardown(s);
     test_tiled_4bpp_to_8bpp_fp16_and_back_dml_slots(s);
     test_transition_busy_race_and_submit_skip(s);
+    test_validate_transaction_slot276(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

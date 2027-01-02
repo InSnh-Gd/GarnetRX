@@ -82,7 +82,7 @@ public:
     // Toggle fixed HDR10 linear-FP16 pipeline (CM_HDR_MULT refWhite scale +
     // CM_POST_CSC Rec.2020 gamut + MPCC_OGAM ST.2084 PQ OETF) across one or more pipes
     // (including 2:1 ODM partner pipes). Requires HDR10 active on the primary pipe;
-    // disabling restores CM_HDR_MULT=1.0 and PQ scale/BYPASS (for PQ-encoded w30r) or SDR state.
+    // disabling restores CM_HDR_MULT=1.0 and PQ scale/BYPASS (for wire-format PQ 'l10r') or SDR state.
     dcn41_gamma_status_t setHdr10Fp16Mode(const uint32_t *pipes,
                                           uint32_t pipeCount,
                                           bool enable,

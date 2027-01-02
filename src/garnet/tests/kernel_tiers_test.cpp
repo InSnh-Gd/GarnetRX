@@ -84,9 +84,13 @@ kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAdd
 }
 
 kern_return_t mes_submit_pkt(const DeviceContext &, MESContext &, MESPipe,
-                             const uint32_t *, uint32_t, uint64_t, bool, bool) {
+                             const uint32_t *, uint32_t, uint64_t, bool, bool, const MesStuckQueue *) {
     return kIOReturnUnsupported;
 }
+
+static UserHqdState gMappedHqd {};
+UserHqdState mes_mapped_gfx_hqd(const DeviceContext &) { return gMappedHqd; }
+kern_return_t mes_reset_user_hqd(const DeviceContext &, uint32_t, uint32_t) { return kIOReturnUnsupported; }
 
 kern_return_t mes_remove_hw_queue_flags(const DeviceContext &, MESContext &,
                                         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool) {
@@ -1063,6 +1067,8 @@ struct FakeUmqHw {
             if (self->failRemoveAfter == 0u) return kIOReturnTimeout;
             self->failRemoveAfter--;
         }
+        // No user queue is a legacy queue or on the firmware's hung list, so it refuses every flag.
+        if (flags != 0u) return kIOReturnError;
         return self->nextRemoveRc;
     }
     static kern_return_t gfxOffCtrl(void *ctx, bool allow) {
@@ -1167,6 +1173,9 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               "sub-block remainder (< 8 dwords) without wptr motion does not permanently wedge busy");
         check(garnet_umq_ring_busy(16376u, 16384ull, 65536u, 16384ull, &moved) && !moved,
               "full unconsumed writeback block (>= 8 dwords) across wrap boundary keeps UMQ busy");
+        check(garnet_umq_ring_pending(2u, 24ull, 65536u) && !garnet_umq_ring_pending(24u, 24ull, 65536u) &&
+              !garnet_umq_ring_pending(0u, 16384ull, 65536u) && garnet_umq_ring_pending(16376u, 16384ull, 65536u),
+              "UMQ is pending only while the GPU has not consumed the ring");
     }
 
     // 2. Full MesUmqManager multi-queue lifecycle with mock MES ops, VMID-0 GART hooks, and VRAMAllocator.
@@ -1305,6 +1314,7 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           hw.adds[0].process_va_end == GARNET_UMQ_PROCESS_VA_END_PFN &&
           hw.adds[0].process_quantum == GARNET_UMQ_PROCESS_QUANTUM_US &&
           hw.adds[0].gang_quantum == GARNET_UMQ_GANG_QUANTUM_US &&
+          hw.adds[0].gang_quantum <= 1000ull && // an idle queue must not hold its slot for long
           hw.adds[0].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL &&
           gart.mapped.size() == 2u &&
           gart.mapped[FakeUmqGart::kBaseMc] == ctrl0a.wptrPhysPage &&
@@ -1742,6 +1752,9 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               mgr.createQueue(dev, gmc, mes, 2u, 0x9098ull, 1098u, 0x888800000ull, in0a, ctrl0a, &tombOut) == kUmqKrAborted &&
               gart.mapped.size() == gartBeforeTombstoneRetry,
               "tombstoned slots 1 and 2 permanently refuse reuse (preserving leaked GART PTEs and BAR2 pages)");
+        check(mgr.sessionSlotTombstoned(1u) && mgr.sessionSlotTombstoned(2u) &&
+              !mgr.sessionSlotTombstoned(3u) && !mgr.sessionSlotTombstoned(GARNET_UMQ_MAX_SESSIONS),
+              "the session allocator can see which slots lost their user queue");
     }
 
     // Per-session 16-bit PASID helper + PASID lookup + async fault-isolation preserveLeakRecord semantics.
@@ -1789,21 +1802,17 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               !mgr.findSessionByPasid(0u, &foundSlot, &foundTok, &evicted),
               "findSessionByPasid resolves active UMQ owner and rejects PASID 0");
 
-        check(mes_remove_umq_after_reset_flags(true, kMES_RemoveAfterResetMinVersion) == kRemoveQueueFlag_remove_after_reset &&
-              mes_remove_umq_after_reset_flags(true, kMES_RemoveAfterResetMinVersion - 1u) == 0u &&
-              mes_remove_umq_after_reset_flags(false, kMES_RemoveAfterResetMinVersion) == 0u,
-              "mes_remove_umq_after_reset_flags gates remove_after_reset on firmware version without unmap_legacy_queue");
-
         // Clean async fault eviction with resetBeforeRemove=true: calls MES_RESET_QUEUE first,
-        // then MES_REMOVE_QUEUE with kRemoveQueueFlag_remove_after_reset on supported firmware.
+        // then an ordinary MES_REMOVE_QUEUE on any firmware. remove_after_reset is only for a queue on the
+        // firmware's own hung list; for any other the firmware refuses it and then faults at address 0.
         mes.sched_version = kMES_RemoveAfterResetMinVersion;
         const uint32_t resetsBefore = hw.resetCalls;
         check(mgr.releaseSession(dev, gmc, mes, 0x9005ull, /*forceLeak=*/false,
                                  /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true) == true &&
               !mgr.sessionHasLeakedQueue(0x9005ull) &&
               hw.resetCalls == resetsBefore + 1u &&
-              !hw.removes.empty() && hw.removes.back().flags == kRemoveQueueFlag_remove_after_reset,
-              "clean async fault eviction resets UMQ before remove_after_reset and leaves no leak record");
+              !hw.removes.empty() && hw.removes.back().flags == 0u,
+              "clean async fault eviction resets UMQ before an ordinary remove and leaves no leak record");
         mes.sched_version = 0u;
         check(mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
               foundSlot == 5u && evicted,
@@ -1870,7 +1879,7 @@ static void test_mes_umq_exclusive_doorbell_pages() {
         hw.nextResetRc = kIOReturnSuccess;
 
         // Drain-timeout fallback on normal releaseSession (resetBeforeRemove=false):
-        // stuck ring (rptr=0, wptr=64) triggers MES_RESET_QUEUE + MES_REMOVE_QUEUE(remove_after_reset)
+        // stuck ring (rptr=0, wptr=64) triggers MES_RESET_QUEUE + MES_REMOVE_QUEUE
         // and recovers cleanly without leaking the slot.
         uint32_t stuckRptr = 0u;
         uint64_t stuckWptr = 64ull;
@@ -1885,9 +1894,42 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               mgr.releaseSession(dev, gmc, mes, 0x9008ull, /*forceLeak=*/false,
                                  /*preserveLeakRecord=*/false, /*resetBeforeRemove=*/false) == true &&
               hw.resetCalls == resetsBeforeStuck + 1u &&
-              !hw.removes.empty() && hw.removes.back().flags == kRemoveQueueFlag_remove_after_reset &&
+              !hw.removes.empty() && hw.removes.back().flags == 0u &&
               !mgr.sessionHasLeakedQueue(0x9008ull),
-              "undrained UMQ falls back to MES_RESET_QUEUE + remove_after_reset and recovers cleanly");
+              "undrained UMQ falls back to MES_RESET_QUEUE + MES_REMOVE_QUEUE and recovers cleanly");
+
+        // One ordinary remove follows a reset, also a refused one: the firmware refuses to reset a queue
+        // that is not hung. A queue refused there too stays leaked, as does one after a timeout.
+        struct { kern_return_t reset; kern_return_t remove; bool clean; uint32_t removes; }
+        const refusals[] = {
+            { kIOReturnError,   kIOReturnSuccess, true,  1u },
+            { kIOReturnSuccess, kIOReturnSuccess, true,  1u },
+            { kIOReturnSuccess, kIOReturnError,   false, 1u },
+            { kIOReturnError,   kIOReturnTimeout, false, 1u },
+            { kIOReturnSuccess, kIOReturnTimeout, false, 1u },
+            { kIOReturnTimeout, kIOReturnSuccess, false, 0u },
+        };
+        for (const bool faulted : { false, true }) {
+            uint32_t slot = faulted ? 30u : 20u;
+            for (const auto &r : refusals) {
+                const uint64_t tok = 0xA000ull + slot;
+                check(mgr.createQueue(dev, gmc, mes, slot, tok, garnet_umq_session_pasid(slot, 1u),
+                                      0x1000000000ull + slot * 0x10000000ull, in0a, stuckCtrl, &stuckOut) ==
+                          kIOReturnSuccess, "queue for refused-teardown case creates cleanly");
+                hw.nextResetRc  = r.reset;
+                hw.nextRemoveRc = r.remove;
+                const uint32_t removesBefore = hw.removeCalls;
+                const bool clean = mgr.releaseSession(dev, gmc, mes, tok, /*forceLeak=*/false,
+                                                      /*preserveLeakRecord=*/true, faulted);
+                check(clean == r.clean && mgr.sessionHasLeakedQueue(tok) == !r.clean &&
+                          hw.removeCalls == removesBefore + r.removes &&
+                          (!r.clean || hw.removes.back().flags == 0u),
+                      "one ordinary remove follows a reset or its refusal, none follows a timeout");
+                hw.nextResetRc = hw.nextRemoveRc = kIOReturnSuccess;
+                if (!r.clean) (void)mgr.releaseSession(dev, gmc, mes, tok);
+                ++slot;
+            }
+        }
         mes.sched_version = 0u;
         check(mgr.releaseSession(dev, gmc, mes, 0x9007ull) == false &&
               !mgr.sessionHasLeakedQueue(0x9007ull),
@@ -2665,8 +2707,78 @@ static void test_mes_umq_unconfirmed_add_retains_backing() {
     mgr.shutdown(dev, gmc, mes);
 }
 
+void test_mes_umq_names_stuck_session() {
+    DeviceContext dev{};
+    dev.bar2Size = 2ull * 1024ull * 1024ull;
+    GMCContext gmc{};
+    gmc.vram_start = 0x8000000000ull;
+    gmc.vram_alloc.init(gmc.vram_start, 64ull * 1024ull * 1024ull);
+    MESContext mes{};
+
+    FakeUmqHw hw;
+    FakeUmqGart gart;
+    MesUmqHwOps ops{};
+    ops.ctx         = &hw;
+    ops.addQueue    = &FakeUmqHw::addQueue;
+    ops.resetQueue  = &FakeUmqHw::resetQueue;
+    ops.removeQueue = &FakeUmqHw::removeQueue;
+    ops.gfxOffCtrl  = &FakeUmqHw::gfxOffCtrl;
+    MesUmqGartHooks gartHooks{};
+    gartHooks.ctx       = &gart;
+    gartHooks.mapPage   = &FakeUmqGart::mapPage;
+    gartHooks.unmapPage = &FakeUmqGart::unmapPage;
+    gartHooks.baseMc    = FakeUmqGart::kBaseMc;
+    MesUmqManager mgr;
+    mgr.setHwOps(ops);
+    mgr.setGartHooks(gartHooks);
+    check(mgr.init(dev, mes) == kIOReturnSuccess, "hung queue manager initializes");
+
+    volatile uint32_t rptr = 0u;
+    volatile uint64_t wptr = 0ull;
+    const auto create = [&](uint32_t slot, uint64_t token, uint32_t type) {
+        UmqControlBacking c{};
+        c.rptrPhysPage = c.wptrPhysPage = 0x42000000ull;
+        c.wptrPageOff  = 64u;
+        c.rptrCpu      = &rptr;
+        c.wptrCpu      = &wptr;
+        rdna4n_umq_create_in in{};
+        in.abi             = GARNET_NATIVE_ABI_VERSION;
+        in.queue_type      = type;
+        in.ring_size_bytes = 65536u;
+        in.ring_gpu_va     = 0x20000000ull;
+        in.rptr_gpu_va     = 0x20020000ull;
+        in.wptr_gpu_va     = 0x20020040ull;
+        in.eop_gpu_va      = 0x20040000ull;
+        rdna4n_umq_create_out out{};
+        return mgr.createQueue(dev, gmc, mes, slot, token, 100u + slot, 0x100000000ull, in, c, &out);
+    };
+    check(create(0u, 0xC001ull, RDNA4N_UMQ_TYPE_GFX) == kIOReturnSuccess &&
+          create(0u, 0xC001ull, RDNA4N_UMQ_TYPE_COMPUTE) == kIOReturnSuccess &&
+          create(1u, 0xC002ull, RDNA4N_UMQ_TYPE_GFX) == kIOReturnSuccess, "two sessions own three queues");
+    const auto doorbell = [&](uint64_t token, uint32_t type) {
+        for (const auto &e : mgr.tableState().slots) {
+            if (e.active && e.session_token == token && e.queue_type == type) return e.doorbell_dword_offset;
+        }
+        return 0u;
+    };
+    const auto engineOn = [](uint32_t db) { gMappedHqd = { true, 0u, 3u, db, 4u, 0x30u }; };
+    check(mgr.findStuckGfxSession(dev, 0u) == 0ull, "the kernel's own queue on the engine names nobody");
+    engineOn(doorbell(0xC002ull, RDNA4N_UMQ_TYPE_GFX));
+    check(mgr.findStuckGfxSession(dev, 0u) == 0xC002ull, "the owner of the queue on the engine is named");
+    engineOn(doorbell(0xC001ull, RDNA4N_UMQ_TYPE_COMPUTE));
+    check(mgr.findStuckGfxSession(dev, 0u) == 0ull, "a doorbell of another queue type is not matched");
+    engineOn(doorbell(0xC001ull, RDNA4N_UMQ_TYPE_GFX));
+    check(mgr.findStuckGfxSession(dev, 0u) == 0xC001ull &&
+          mgr.releaseSession(dev, gmc, mes, 0xC001ull, false, true, true) &&
+          mgr.activeCount() == 1u && mgr.findStuckGfxSession(dev, 0u) == 0ull,
+          "an evicted session is not named again and the other one keeps its queue");
+    gMappedHqd = {};
+    mgr.shutdown(dev, gmc, mes);
+}
+
 int main() {
     test_mes_umq_unconfirmed_add_retains_backing();
+    test_mes_umq_names_stuck_session();
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();

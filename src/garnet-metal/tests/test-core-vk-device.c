@@ -900,6 +900,187 @@ static void test_host_visible_vram_bytes_helper(void) {
     assert(gm_vk_host_visible_vram_bytes(&d) == (16ull << 30));
 }
 
+static void test_bounded_non_sticky_device_lost_recovery_gate(void) {
+    gm_vk_device_t d;
+    memset(&d, 0, sizeof(d));
+    atomic_init(&d.submit_fault, (int)VK_SUCCESS);
+    atomic_init(&d.recovery_lock, 0u);
+
+    const uint64_t w = GM_VK_RECOVERY_WINDOW_NS;
+    const uint64_t t0 = UINT64_C(1000000000);
+
+    /* Null/unquarantined/non-DEVICE_LOST states fail closed. */
+    assert(gm_vk_recovery_budget_used(NULL, t0) == GM_VK_RECOVERY_MAX_ATTEMPTS);
+    assert(!gm_vk_recovery_allowed(NULL, true, true, t0));
+    assert(!gm_vk_try_clear_quarantine(NULL, true, true, t0));
+    assert(!gm_vk_recovery_allowed(&d, true, true, t0));
+    assert(!gm_vk_try_clear_quarantine(&d, true, true, t0));
+
+    gm_vk_quarantine(&d, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(gm_vk_is_quarantined(&d));
+    assert(!gm_vk_recovery_allowed(&d, true, true, t0));
+    assert(!gm_vk_try_clear_quarantine(&d, true, true, t0));
+    assert(gm_vk_is_quarantined(&d));
+
+    /* Reset to VK_ERROR_DEVICE_LOST quarantine and verify health/probe gates fail closed. */
+    atomic_store(&d.submit_fault, (int)VK_ERROR_DEVICE_LOST);
+    assert(!gm_vk_recovery_allowed(&d, false, true, t0));
+    assert(!gm_vk_recovery_allowed(&d, true, false, t0));
+    assert(!gm_vk_try_clear_quarantine(&d, false, true, t0));
+    assert(!gm_vk_try_clear_quarantine(&d, true, false, t0));
+    assert(gm_vk_is_quarantined(&d) && gm_vk_recovery_budget_used(&d, t0) == 0u);
+
+    /* Sliding-window recovery: 3 recoveries at t0, t0+0.6W, t0+0.9W succeed and exhaust budget. */
+    const uint64_t t1 = t0;
+    const uint64_t t2 = t0 + (w * 6ull) / 10ull;
+    const uint64_t t3 = t0 + (w * 9ull) / 10ull;
+
+    assert(gm_vk_recovery_allowed(&d, true, true, t1));
+    assert(gm_vk_try_clear_quarantine(&d, true, true, t1));
+    assert(!gm_vk_is_quarantined(&d) && gm_vk_fault_code(&d) == VK_SUCCESS);
+    assert(gm_vk_recovery_budget_used(&d, t1) == 1u);
+
+    /* Clock regression behind recorded stamp fails closed even with budget remaining. */
+    gm_vk_quarantine(&d, VK_ERROR_DEVICE_LOST);
+    assert(!gm_vk_recovery_allowed(&d, true, true, t1 - 1ull));
+    assert(!gm_vk_try_clear_quarantine(&d, true, true, t1 - 1ull));
+    assert(gm_vk_is_quarantined(&d));
+
+    assert(gm_vk_recovery_allowed(&d, true, true, t2));
+    assert(gm_vk_try_clear_quarantine(&d, true, true, t2));
+    assert(!gm_vk_is_quarantined(&d) && gm_vk_recovery_budget_used(&d, t2) == 2u);
+
+    gm_vk_quarantine(&d, VK_ERROR_DEVICE_LOST);
+    assert(gm_vk_recovery_allowed(&d, true, true, t3));
+    assert(gm_vk_try_clear_quarantine(&d, true, true, t3));
+    assert(!gm_vk_is_quarantined(&d) && gm_vk_recovery_budget_used(&d, t3) == 3u);
+
+    /* 4th DEVICE_LOST within window stays fail-closed quarantined until oldest stamp expires at t1+W. */
+    gm_vk_quarantine(&d, VK_ERROR_DEVICE_LOST);
+    assert(!gm_vk_recovery_allowed(&d, true, true, t1 + w - 1ull));
+    assert(!gm_vk_try_clear_quarantine(&d, true, true, t1 + w - 1ull));
+    assert(gm_vk_is_quarantined(&d));
+
+    /* At t1+W, stamp 1 expires independently even though t3 was only 0.1W ago. */
+    assert(gm_vk_recovery_budget_used(&d, t1 + w) == 2u);
+    assert(gm_vk_recovery_allowed(&d, true, true, t1 + w));
+    assert(gm_vk_try_clear_quarantine(&d, true, true, t1 + w));
+    assert(!gm_vk_is_quarantined(&d) && gm_vk_recovery_budget_used(&d, t1 + w) == 3u);
+
+    /* After t1+2W, all stamps expire back to 0 used. */
+    assert(gm_vk_recovery_budget_used(&d, t1 + 2ull * w) == 0u);
+}
+
+static struct {
+    uint32_t created, destroyed, submits, waits;
+    uint32_t fail_submit; /* Number of the submission that runs out of memory; 0 for none. */
+    VkResult submit_result, wait_result;
+    gm_vk_device_t *fault_during_wait;
+} g_probe;
+
+static VKAPI_ATTR VkResult VKAPI_CALL probe_create_fence(VkDevice d, const VkFenceCreateInfo *ci,
+                                                         const VkAllocationCallbacks *ac, VkFence *out) {
+    (void)d; (void)ci; (void)ac;
+    *out = (VkFence)(uintptr_t)(0x1000u + ++g_probe.created);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL probe_destroy_fence(VkDevice d, VkFence f, const VkAllocationCallbacks *ac) {
+    (void)d; (void)f; (void)ac;
+    g_probe.destroyed++;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL probe_reset_fences(VkDevice d, uint32_t n, const VkFence *f) {
+    (void)d; (void)n; (void)f;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL probe_submit(VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFence f) {
+    (void)q; (void)si;
+    assert(n == 0u && f != VK_NULL_HANDLE);
+    if (++g_probe.submits == g_probe.fail_submit) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return g_probe.submit_result;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL probe_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t ns) {
+    (void)d; (void)n; (void)f; (void)all; (void)ns;
+    g_probe.waits++;
+    if (g_probe.fault_during_wait) {
+        gm_vk_quarantine(g_probe.fault_during_wait, VK_ERROR_DEVICE_LOST);
+        g_probe.fault_during_wait = NULL;
+    }
+    return g_probe.wait_result;
+}
+
+/* A quarantine set because a wait timed out ends once every queue has drained; a lost VkDevice and
+ * an unhealthy kernel keep it. */
+static void test_recovery_probe_requires_drained_queues(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    gm_vk_device_t d;
+    assert(gm_vk_device_open(&d, &vk, &plat, false) == VK_SUCCESS);
+    d.vk.create_fence = probe_create_fence;
+    d.vk.destroy_fence = probe_destroy_fence;
+    d.vk.reset_fences = probe_reset_fences;
+    d.vk.queue_submit = probe_submit;
+    d.vk.wait_for_fences = probe_wait;
+    d.gfx_q = (VkQueue)(uintptr_t)0x11u;
+    d.compute_q = (VkQueue)(uintptr_t)0x12u;
+    d.transfer_q = d.gfx_q; /* An alias needs no fence of its own. */
+
+    const uint64_t step = GM_VK_RECOVERY_PROBE_INTERVAL_NS;
+    uint64_t t = UINT64_C(1000000000);
+    assert(!gm_vk_try_recover(&d, true, t, 1u) && g_probe.submits == 0u);
+
+    gm_vk_quarantine(&d, VK_ERROR_DEVICE_LOST);
+    assert(!gm_vk_try_recover(&d, false, t, 1u) && g_probe.submits == 0u);
+
+    /* The GPU still runs: the fences stay pending and are polled again, not submitted again. */
+    g_probe.wait_result = VK_TIMEOUT;
+    assert(!gm_vk_try_recover(&d, true, t, 1u));
+    assert(gm_vk_is_quarantined(&d) && g_probe.submits == 2u);
+    assert(!gm_vk_try_recover(&d, true, t + step - 1u, 1u) && g_probe.waits == 1u);
+    assert(!gm_vk_try_recover(&d, true, t += step, 1u) && g_probe.submits == 2u);
+    assert(gm_vk_recovery_budget_used(&d, t) == 0u);
+
+    /* It finishes: the same fences prove it. */
+    g_probe.wait_result = VK_SUCCESS;
+    assert(gm_vk_try_recover(&d, true, t += step, 1u));
+    assert(!gm_vk_is_quarantined(&d) && g_probe.submits == 2u && g_probe.created == 2u);
+    assert(gm_vk_recovery_budget_used(&d, t) == 1u);
+
+    /* A fault that arrives during the probe is not covered by its fences. */
+    gm_vk_quarantine(&d, VK_ERROR_DEVICE_LOST);
+    g_probe.fault_during_wait = &d;
+    assert(!gm_vk_try_recover(&d, true, t += step, 1u) && gm_vk_is_quarantined(&d));
+
+    /* The second queue does not take its submission: the fence of the first one proves nothing
+     * about it, so the next probe submits to both again. */
+    const uint32_t before = g_probe.submits;
+    g_probe.fail_submit = before + 2u;
+    assert(!gm_vk_try_recover(&d, true, t += step, 1u) && g_probe.submits == before + 2u);
+    g_probe.fail_submit = 0u;
+    g_probe.wait_result = VK_TIMEOUT;
+    assert(!gm_vk_try_recover(&d, true, t += step, 1u) && g_probe.submits == before + 2u);
+    assert(gm_vk_is_quarantined(&d));
+
+    /* A clock that runs backwards does not lift the probe interval. */
+    const uint32_t waits = g_probe.waits;
+    assert(!gm_vk_try_recover(&d, true, t - 1u, 1u) && g_probe.waits == waits);
+
+    g_probe.wait_result = VK_SUCCESS;
+    assert(gm_vk_try_recover(&d, true, t += step, 1u) && g_probe.submits == before + 4u);
+    gm_vk_quarantine(&d, VK_ERROR_DEVICE_LOST);
+
+    /* A lost VkDevice rejects the submission and stays quarantined. */
+    g_probe.submit_result = VK_ERROR_DEVICE_LOST;
+    assert(!gm_vk_try_recover(&d, true, t += step, 1u) && gm_vk_is_quarantined(&d));
+
+    gm_vk_device_close(&d);
+    assert(g_probe.destroyed == g_probe.created);
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
@@ -912,6 +1093,8 @@ int main(void) {
     test_mesa_shader_cache_env_restore();
     test_video_queue_gating_and_wine_optout();
     test_host_visible_vram_bytes_helper();
+    test_bounded_non_sticky_device_lost_recovery_gate();
+    test_recovery_probe_requires_drained_queues();
     puts("PASS test-core-vk-device");
     return 0;
 }

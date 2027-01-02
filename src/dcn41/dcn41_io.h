@@ -92,11 +92,15 @@ static inline int dcn41_wait(struct dcn41_dev *d, uint32_t reg,
                 d->udelay(d->cookie, wait_us);
             }
         }
-        uint32_t sampled = 0u;
-        int rc = dcn41_get(d, reg, field_mask, field_shift, &sampled);
+        uint32_t raw_word = 0u;
+        int rc = dcn41_read(d, reg, &raw_word);
         if (rc != DCN41_OK) {
             return rc;
         }
+        if (raw_word == 0xFFFFFFFFu) {
+            return DCN41_E_HW;
+        }
+        uint32_t sampled = (raw_word & field_mask) >> field_shift;
         if (sampled == target) {
             return DCN41_OK;
         }

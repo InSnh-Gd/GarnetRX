@@ -1239,7 +1239,9 @@ inline XferStatus dc_i2c_run_burst_locked(const DcI2cHw &hw, uint32_t line, uint
     const uint32_t memPwr = hw.rd(hw.cookie, 2u, RDNA4DR_DIO_MEM_PWR_CTRL);
     if (memPwr != 0xFFFFFFFFu && (memPwr & 1u) != 0u) {
         if (!hw.wr2(hw.cookie, RDNA4DR_DIO_MEM_PWR_CTRL, memPwr & ~1u)) return XferStatus::kWriteRefused;
-        for (int i = 0; i < 10 && (hw.rd(hw.cookie, 2u, RDNA4DR_DIO_MEM_PWR_STATUS) & 1u) != 0u; ++i) {
+        for (int i = 0; i < 10; ++i) {
+            const uint32_t pwrSt = hw.rd(hw.cookie, 2u, RDNA4DR_DIO_MEM_PWR_STATUS);
+            if (pwrSt == 0xFFFFFFFFu || (pwrSt & 1u) == 0u) break;
             hw.delayUs(hw.cookie, 1u);
         }
     }

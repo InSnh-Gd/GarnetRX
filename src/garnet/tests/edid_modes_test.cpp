@@ -1015,6 +1015,26 @@ int main() {
 		uint8_t cta[128] = {0x02u, 0x03u, 0x04u};
 		expect(!rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(cta) &&
 		           !rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(nullptr), "other blocks are left alone");
+
+		// Type VII rev 2+ bit 7 is YCbCr 4:2:0 only (must be cleared on Type I where bit 7 means Preferred);
+		// Type VII rev 1 bit 7 IS Preferred (must be preserved).
+		uint8_t rev2y420[128];
+		memcpy(rev2y420, v2, sizeof(rev2y420));
+		rev2y420[6] = 0x02u;
+		rev2y420[11] = 0x84u;
+		seal(rev2y420);
+		expect(rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(rev2y420) &&
+		           rev2y420[5] == 0x03u && rev2y420[11] == 0x04u,
+		       "type VII rev 2+ clears bit 7 (YCbCr 4:2:0) when rewritten to type I");
+
+		uint8_t rev1pref[128];
+		memcpy(rev1pref, v2, sizeof(rev1pref));
+		rev1pref[6] = 0x01u;
+		rev1pref[11] = 0x84u;
+		seal(rev1pref);
+		expect(rdna4edidmodes::rewriteDisplayId2TimingsForCoreDisplay(rev1pref) &&
+		           rev1pref[5] == 0x03u && rev1pref[11] == 0x84u,
+		       "type VII rev 1 preserves bit 7 (Preferred) when rewritten to type I");
 	}
 
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);

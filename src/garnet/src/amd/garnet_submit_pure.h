@@ -104,8 +104,13 @@ constexpr uint64_t kGttHostImportReserve = 256ull << 20;
 constexpr uint64_t kPtCap             = 32ull << 20;
 constexpr uint64_t kPtGlobalCapMax    = 64ull << 20;
 constexpr uint32_t kMaxMaps           = 16384u;
-constexpr uint64_t kHangNs            = 2000000000ull;
-constexpr uint64_t kWaitCapNs         = RDNA4N_WAIT_CAP_NS;
+constexpr uint64_t kHangNs               = 2000000000ull;  // legacy/default 2 s wait-slice floor
+constexpr uint64_t kGfxHangNs            = 8000000000ull;  // 8 s zero-progress GFX hang threshold
+constexpr uint64_t kComputeHangDefaultMs = 30000ull;
+constexpr uint64_t kComputeHangMinMs     = 2000ull;
+constexpr uint64_t kComputeHangMaxMs     = 300000ull;
+constexpr uint64_t kComputeHangNs        = kComputeHangDefaultMs * 1000000ull;
+constexpr uint64_t kWaitCapNs            = RDNA4N_WAIT_CAP_NS;
 constexpr uint32_t kRingSlackDwords   = 16u;
 constexpr uint32_t kWbOffsetNativeSeq  = 0x0C0u;
 constexpr uint32_t kWbOffsetComputeSeq = 0x0C8u;
@@ -1552,12 +1557,38 @@ inline void hang_note(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowN
     }
 }
 
-constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
-    if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
-    return nowNs >= h.tProgress && (nowNs - h.tProgress) >= kHangNs;
+constexpr uint64_t compute_hang_ns(bool present, uint32_t msArg) {
+    if (!present) return kComputeHangNs;
+    uint64_t ms = static_cast<uint64_t>(msArg);
+    if (ms < kComputeHangMinMs) ms = kComputeHangMinMs;
+    if (ms > kComputeHangMaxMs) ms = kComputeHangMaxMs;
+    return ms * 1000000ull;
 }
 
-inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
+// KGQ and any KCQ backlog involving WindowServer keep the 2 s hang threshold so
+// desktop compositing is never blocked; non-WS KCQ single-op compute uses the
+// longer compute threshold (default 30 s, tunable via garnet-compute-hang-ms).
+constexpr uint64_t ring_hang_threshold_ns(bool isCompute, bool wsPending,
+                                          uint64_t computeHangNs = kComputeHangNs) {
+    if (!isCompute || wsPending) return kHangNs;
+    return computeHangNs >= kHangNs ? computeHangNs : kHangNs;
+}
+
+// A ring that completes nothing while other queues still have compute work outstanding is waiting for
+// shader slots, not hung: one long dispatch can hold every slot. Give it the compute threshold.
+constexpr uint64_t shared_hang_threshold_ns(uint64_t ownNs, bool otherComputePending,
+                                            uint64_t computeHangNs = kComputeHangNs) {
+    return (otherComputePending && computeHangNs > ownNs) ? computeHangNs : ownNs;
+}
+
+constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted,
+                            uint64_t nowNs, uint64_t threshNs = kHangNs) {
+    if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
+    return nowNs >= h.tProgress && (nowNs - h.tProgress) >= threshNs;
+}
+
+inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted,
+                        uint64_t nowNs, uint64_t threshNs = kHangNs) {
     if (h.hung) return false;
     if (retired >= emitted) {
         h.lastRetired = retired;
@@ -1569,7 +1600,7 @@ inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted, uint64_t no
         h.tProgress   = nowNs;
         return false;
     }
-    if (nowNs >= h.tProgress && (nowNs - h.tProgress) >= kHangNs) {
+    if (nowNs >= h.tProgress && (nowNs - h.tProgress) >= threshNs) {
         h.hung = true;
         return true;
     }
@@ -1582,12 +1613,13 @@ inline bool hang_latch_wait(Hang &h) {
     return true;
 }
 
-// A wait that reached its cap: true only when the ring completed nothing for kHangNs.
+// A wait that reached its cap: true only when the ring completed nothing for thresholdNs.
 // A ring that is still finishing jobs is busy, not hung, and must not be reset.
-inline bool wait_cap_stalled(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
+inline bool wait_cap_stalled(Hang &h, uint64_t retired, uint64_t emitted,
+                             uint64_t nowNs, uint64_t thresholdNs = kHangNs) {
     if (h.tProgress == 0ull) h.tProgress = nowNs;
     hang_note(h, retired, emitted, nowNs);
-    return retired < emitted && (h.hung || hang_expired(h, retired, emitted, nowNs));
+    return retired < emitted && (h.hung || hang_expired(h, retired, emitted, nowNs, thresholdNs));
 }
 
 // Longest time a free, unmap, close or suspend keeps waiting for a ring that makes progress.

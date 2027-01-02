@@ -197,10 +197,9 @@ inline bool build_phy_control_cmd(DmubCmd *cmd, const rdna4aux::ActiveOutput &ou
 
 	if (out.isDp) {
 		const bool isUhbr = rdna4aux::isUhbrRateCode(rateCode) || (out.isHpo && action == 2u);
-		// 128b/132b UHBR uses 32-bit symbols (rate/32 -> symclk_10khz = rate_kbps/320:
-		// 31250 / 42187 / 62500); 8b/10b uses 10-bit symbols (rate/10 -> rate_kbps/100).
-		const uint32_t rawRateKbps = rdna4aux::linkCodeToRateKbps(rateCode);
-		const uint32_t symClkKhz = isUhbr ? (rawRateKbps / 32u) : (rawRateKbps / 10u);
+		// The transmitter firmware takes a tenth of the lane bit rate for both codings (81000 for HBR3,
+		// 100000 / 135000 / 200000 for UHBR in 10 kHz units), not the 32-bit symbol clock of 128b/132b.
+		const uint32_t symClkKhz = rdna4aux::linkCodeToRateKbps(rateCode) / 10u;
 		uint8_t atomAction = kAtomXmitEnable;
 		uint8_t modeLaneSet = isUhbr ? static_cast<uint8_t>(kDigModeDpMst) : 0u;
 		uint8_t laneCount = lanes;
@@ -262,6 +261,8 @@ struct DpSavedState {
 	uint8_t laneCount { 0u };
 	bool fecEnabled { false };
 	bool isHpo { false };
+	rdna4uhbr::PayloadPlan hpoPayload {};
+	uint16_t hpoHblankMinSym { 0u };
 };
 
 struct HdmiSavedState {
@@ -344,8 +345,21 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 	// 1. Blank DP video stream (HPO DP_SYM32_ENC or DIO DP_VID_STREAM_CNTL).
 	if (out.isHpo && out.hpoStreamEnc < 4u) {
 		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+		if (saved && saved->valid) {
+			const uint32_t hb = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0HblankCntl +
+			                                                out.hpoStreamEnc * rdna4uhbr::kSeg2HpoStride);
+			saved->hpoPayload = rdna4uhbr::readUhbrPayload(hpoHw, out.hpoStreamEnc, out.hpoLinkEnc);
+			saved->hpoHblankMinSym = static_cast<uint16_t>(hb & 0xffffu);
+		}
 		res.streamBlanked = rdna4uhbr::blankHpoStream(hpoHw, out.hpoStreamEnc);
 		if (res.streamBlanked) hw.delayUs(hw.cookie, kBlankSettleUs);
+		// The same order as a mode switch: free the time slots in the sink and the encoder while the link runs.
+		if (out.hpoLinkEnc < 4u && out.auxValid && rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd)) {
+			(void)hw.wrSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpDphySym320VcRate0 +
+			                                  out.hpoLinkEnc * rdna4uhbr::kSeg2HpoStride + out.hpoStreamEnc, 0u);
+			(void)rdna4uhbr::updateUhbrTimeSlots(hpoHw, out, out.hpoStreamEnc, out.hpoLinkEnc, 0u);
+		}
+		(void)rdna4uhbr::disableHpoStream(hpoHw, out.hpoStreamEnc);
 	} else {
 		uint32_t v = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
 		if (v != 0xffffffffu) {
@@ -353,7 +367,8 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 			if (hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, v)) {
 				for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 					const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
-					if (r != 0xffffffffu && (r & (1u << 16)) == 0u) {
+					if (r == 0xffffffffu) break;
+					if ((r & (1u << 16)) == 0u) {
 						res.streamBlanked = true;
 						break;
 					}
@@ -377,7 +392,13 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 		                                        kDpcdSetPowerState, &d3, 1u);
 	}
 
-	// 3. Disable PHY transmitter via DMUB DIG1_TRANSMITTER_CONTROL (action=2 -> DISABLE).
+	// 3. Disable PHY transmitter via DMUB DIG1_TRANSMITTER_CONTROL (action=2 -> DISABLE). The HPO encoders
+	//    leave its symbol clock first: they hang the bus when the clock stops under them.
+	if (out.isHpo && out.hpoLinkEnc < 4u) {
+		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+		(void)rdna4uhbr::disableHpoLink(hpoHw, out.hpoLinkEnc);
+		(void)rdna4uhbr::stopHpoSymbolClocks(hpoHw, out.hpoStreamEnc, out.hpoLinkEnc);
+	}
 	if (hw.phyControl) {
 		res.phyDisabled = hw.phyControl(hw.cookie, 2u, 0u, 0u, 0u,
 		                                out.isHpo ? static_cast<uint8_t>(out.hpoLinkEnc & 3u) : 0u);
@@ -387,10 +408,7 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 			res.phyDisabled = hw.dmubSubmit(hw.cookie, cmd.dw);
 		}
 	}
-	if (out.isHpo && out.hpoLinkEnc < 4u) {
-		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
-		(void)rdna4uhbr::disableHpoLink(hpoHw, out.hpoLinkEnc);
-	} else {
+	if (!out.isHpo || out.hpoLinkEnc >= 4u) {
 		(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0TrainPatSel + be, 0u);
 		const uint32_t lc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0LinkCntl + be);
 		if (lc != 0xffffffffu) {
@@ -481,6 +499,8 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 		if (tr.status != rdna4uhbr::kTrainOk) return res;
 		res.linkTrained = true;
 		res.streamUnblanked = rdna4uhbr::enableHpoStream(hpoHw, out.hpoStreamEnc, out.hpoLinkEnc) &&
+		                      rdna4uhbr::programUhbrPayload(hpoHw, out, out.hpoStreamEnc, out.hpoLinkEnc,
+		                                                    saved.hpoPayload, saved.hpoHblankMinSym) &&
 		                      rdna4uhbr::unblankHpoStream(hpoHw, out.hpoStreamEnc, out.otg);
 		if (!res.streamUnblanked) return res;
 		res.underflowFree = detail::verify_optc_no_underflow(hw, out.otg);
@@ -530,7 +550,8 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	bool fifoAck = false;
 	for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 		const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
-		if (r != 0xffffffffu && (r & (1u << 20)) != 0u) {
+		if (r == 0xffffffffu) return res;
+		if ((r & (1u << 20)) != 0u) {
 			fifoAck = true;
 			break;
 		}
@@ -540,7 +561,8 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	fifoAck = false;
 	for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 		const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
-		if (r != 0xffffffffu && (r & (1u << 20)) == 0u) {
+		if (r == 0xffffffffu) return res;
+		if ((r & (1u << 20)) == 0u) {
 			fifoAck = true;
 			break;
 		}
@@ -554,7 +576,8 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	    hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, vid | 1u)) {
 		for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
-			if (r != 0xffffffffu && (r & 0x10001u) == 0x10001u) {
+			if (r == 0xffffffffu) return res;
+			if ((r & 0x10001u) == 0x10001u) {
 				res.streamUnblanked = true;
 				break;
 			}
@@ -791,7 +814,8 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 		bool resetSeen = false;
 		for (uint32_t i = 0u; i < kHdmiFifoResetPolls; ++i) {
 			const uint32_t fc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
-			if (fc != 0xffffffffu && (fc & (1u << 20)) != 0u) { resetSeen = true; break; }
+			if (fc == 0xffffffffu) break;
+			if ((fc & (1u << 20)) != 0u) { resetSeen = true; break; }
 			hw.delayUs(hw.cookie, 10u);
 		}
 		unblankOk &= resetSeen;
@@ -803,7 +827,8 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 		bool clearSeen = false;
 		for (uint32_t i = 0u; i < kHdmiFifoResetPolls; ++i) {
 			const uint32_t fc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
-			if (fc != 0xffffffffu && (fc & (1u << 20)) == 0u) { clearSeen = true; break; }
+			if (fc == 0xffffffffu) break;
+			if ((fc & (1u << 20)) == 0u) { clearSeen = true; break; }
 			hw.delayUs(hw.cookie, 10u);
 		}
 		unblankOk &= clearSeen;

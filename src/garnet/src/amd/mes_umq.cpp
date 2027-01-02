@@ -257,6 +257,11 @@ bool MesUmqManager::isQuarantined() const {
     return table_.quarantined;
 }
 
+bool MesUmqManager::sessionSlotTombstoned(uint32_t sessionSlot) const {
+    return sessionSlot < GARNET_UMQ_MAX_SESSIONS &&
+           __atomic_load_n(&table_.session_tombstoned[sessionSlot], __ATOMIC_ACQUIRE);
+}
+
 uint32_t MesUmqManager::activeCount() const {
     return __atomic_load_n(&activeCountAtomic_, __ATOMIC_ACQUIRE);
 }
@@ -366,6 +371,24 @@ bool MesUmqManager::anyComputeQueueBusy(bool consumeProgress) {
     return busy;
 }
 
+bool MesUmqManager::anyComputeQueuePending() {
+    if (!inited_ || !lock_ || activeCount() == 0u) return false;
+    IOLockLock(lock_);
+    bool pending = false;
+    if (!table_.quarantined && !table_.s3_quiesced) {
+        sysmem_rmb();
+        for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES && !pending; ++i) {
+            const GarnetUmqEntry &e = table_.slots[i];
+            const UmqQueueBacking &b = queueBacking_[i];
+            if (!e.active || !e.hw_mapped || e.queue_type != RDNA4N_UMQ_TYPE_COMPUTE) continue;
+            if (!b.rptrCpu || !b.wptrCpu) continue;
+            pending = garnet_umq_ring_pending(*b.rptrCpu, *b.wptrCpu, e.ring_size_bytes);
+        }
+    }
+    IOLockUnlock(lock_);
+    return pending;
+}
+
 bool MesUmqManager::anyQueueBusyForGfxOff(bool consumeProgress) {
     if (!inited_ || !lock_ || activeCount() == 0u) return false;
     IOLockLock(lock_);
@@ -415,17 +438,49 @@ kern_return_t MesUmqManager::callResetQueue(const DeviceContext &dev, MESContext
         return hwOps_.resetQueue(hwOps_.ctx, queueType, doorbellOffset, gangContextAddr);
     }
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
+    // A hung queue also stalls MES, so one that sits on an engine is reset through registers.
+    const kern_return_t hqdKr = mes_reset_user_hqd(dev, queueType, doorbellOffset);
+    if (hqdKr != kIOReturnNotFound) return hqdKr;
     MES_ResetQueue pkt{};
     pkt.header.u32All     = mes_api_header(kMES_API_TYPE_SCHEDULER, MESSchOp::RESET,
                                            kMES_API_FRAME_DWORDS);
     pkt.flags             = kResetFlag_reset_queue_only;
-    pkt.gang_context_addr = gangContextAddr;
     pkt.doorbell_offset   = doorbellOffset;
     pkt.queue_type        = queueType;
     return mes_submit_pkt(dev, mes, MESPipe::Sched,
                           reinterpret_cast<const uint32_t *>(&pkt),
                           offsetof(MES_ResetQueue, api_status) / 4u,
                           2000000u, callerHoldsGfxOff);
+}
+
+uint64_t MesUmqManager::findStuckGfxSession(const DeviceContext &dev, uint32_t sampleMs) {
+    if (!inited_ || !lock_ || !opLock_ || activeCount() == 0u) return 0ull;
+    ScopedUmqLock opGuard(opLock_);
+    if (!inited_ || !lock_ || table_.s3_quiesced) return 0ull;
+    ScopedUmqGfxOff gfxGuard(hwOps_, dev);
+    if (!gfxGuard.ok()) return 0ull;
+
+    const UserHqdState before = mes_mapped_gfx_hqd(dev);
+    if (!before.active) return 0ull;
+#ifdef KERNEL
+    IOSleep(sampleMs);
+#else
+    (void)sampleMs;
+#endif
+    const UserHqdState now = mes_mapped_gfx_hqd(dev);
+    if (!now.active || now.queue != before.queue || now.doorbell != before.doorbell || now.rptr != before.rptr) {
+        return 0ull;
+    }
+    uint64_t token = 0ull;
+    IOLockLock(lock_);
+    for (const GarnetUmqEntry &e : table_.slots) {
+        if (e.active && e.hw_mapped && e.queue_type == RDNA4N_UMQ_TYPE_GFX && e.doorbell_dword_offset == now.doorbell) {
+            token = e.session_token;
+            break;
+        }
+    }
+    IOLockUnlock(lock_);
+    return token;
 }
 
 kern_return_t MesUmqManager::callRemoveQueue(const DeviceContext &dev, MESContext &mes,
@@ -445,10 +500,14 @@ kern_return_t MesUmqManager::callRemoveQueue(const DeviceContext &dev, MESContex
     pkt.pipe_id           = 0u;
     pkt.queue_id          = 0u;
     pkt.queue_type        = queueType;
+    // MES waits for the running job of the queue and answers nothing meanwhile. A job that never ends has
+    // to be stopped from outside; the owner of a queue that goes away does not need it any more.
+    const MesStuckQueue stuck { queueType, doorbellOffset };
     return mes_submit_pkt(dev, mes, MESPipe::Sched,
                           reinterpret_cast<const uint32_t *>(&pkt),
                           offsetof(MES_RemoveQueue, api_status) / 4u,
-                          1000000u, callerHoldsGfxOff);
+                          1000000u, callerHoldsGfxOff,
+                          /*teardownOwnsGfxOff=*/false, &stuck);
 }
 
 kern_return_t MesUmqManager::mapQueueGartPages(uint32_t globalSlot, uint64_t wptrPhys,
@@ -892,15 +951,19 @@ kern_return_t MesUmqManager::drainAndUnmapQueue(const DeviceContext &dev,
     if (!gfxGuard.ok()) return gfxGuard.status;
     const bool ownsGfxOff = gfxGuard.kernelOwnsGfxOff();
 
-    if (!resetBeforeRemove && drained) {
+    const bool removeFirst = !resetBeforeRemove && drained;
+    if (removeFirst) {
         if (callRemoveQueue(dev, mes, qType, dbOff, gangCtx, 0u, ownsGfxOff) == kIOReturnSuccess) {
             return kIOReturnSuccess;
         }
     }
     const kern_return_t resetKr = callResetQueue(dev, mes, qType, dbOff, gangCtx, ownsGfxOff);
-    if (resetKr != kIOReturnSuccess) return resetKr;
-    const uint32_t rmFlags = mes_remove_umq_after_reset_flags(true, mes.sched_version);
-    return callRemoveQueue(dev, mes, qType, dbOff, gangCtx, rmFlags, ownsGfxOff);
+    // kIOReturnError: the firmware answered and refused, as it does for a queue it does not hold to be hung.
+    // No retry after a timeout.
+    if (resetKr != kIOReturnSuccess && (resetKr != kIOReturnError || removeFirst)) return resetKr;
+    // Without remove_after_reset: that is for a queue on the firmware's own hung list. After a reset by
+    // doorbell the firmware refused it, then faulted at address 0 and refused every later remove.
+    return callRemoveQueue(dev, mes, qType, dbOff, gangCtx, 0u, ownsGfxOff);
 }
 
 kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,

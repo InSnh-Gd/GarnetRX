@@ -258,10 +258,88 @@ During S5 shutdown, macOS keeps the primary OTG/HUBP console scanout live until 
 
 ---
 
+## 12. Sliding-Window Recovery Budget, Tiered Hang Thresholds, Restart Callback, and Selective S3 Discard (`0.3.5`)
+
+- **Status**: Accepted and Implemented (`0.3.5`)
+- **Date**: 2026-12-29
+- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_multisession_pure.h,garnet_submit_pure.h,garnet_submit_internal.hpp,garnet_hang_recovery.cpp,garnet_ring_gfx.cpp,garnet_ring_compute.cpp,garnet_ioaccel_res_pure.h,garnet_ioaccel_res.hpp,garnet_ioaccel_res.cpp,garnet_vram_alloc.cpp}`)
+
+### Context
+Three separate failure-handling gaps were addressed for `0.3.5`:
+1. `RecoveryBudget` previously expired charges only relative to the single most recent reset timestamp, so a late reset pushed out earlier unrelated charges.
+2. A single 2 s zero-progress hang threshold applied identically to both graphics and compute queues, risking premature resets on longer-running compute dispatches while still lacking a lock-free notification path into `GarnetAccel`.
+3. Quiesced S3 suspend copied out all live `GarnetSharedVramBo` ranges indiscriminately, including `Volatile`/`Empty` caches, and lacked a unified per-PID and driver-private VRAM/GTT allocation accounting query.
+
+### Decision
+- **Evolve `RecoveryBudget` in place** into a 3-entry sliding-window timestamp ring (`stamps[kMaxAutoRecoveries]`, `count`) with independent per-stamp `kRecoveryRefillNs` (10 min) expiry, fail-closed clock-regression handling, and the existing `garnet-recovery-refill=0` kill-switch. Do **not** add a second competing kernel recovery budget.
+- **Keep split zero-progress hang thresholds** (`kHangNs = 2 s` on KGQ and WindowServer-pending KCQ; `kComputeHangNs = 30 s` default on non-WS KCQ, tunable via `garnet-compute-hang-ms` in `[2 s, 300 s]`) in `wait_gfx_seq`, `kcq_wait`, `hang_poll`, and `process_utcl2_fault_async`, keeping `2 s` `RDNA4N_WAIT_CAP_NS` slices and progress-based waits unchanged. This supersedes the earlier flat `8 s` GFX / `20 s` KCQ constants from `0.3.5` so desktop compositing stays responsive while long non-WS compute dispatches get a tunable 30 s default.
+- **Lengthen the 2 s threshold while other compute work is outstanding** (`shared_hang_threshold_ns`). Graphics that waits behind a long dispatch completes nothing, which looks the same as a hang. The price: a real graphics hang during long compute work is noticed after the compute threshold instead of 2 s.
+- **Emit restart notifications strictly outside locks** via `n1c_set_gpu_restart_callback()` / `n1c_notify_gpu_restart()` (`kRestartRingGfx`, `kRestartRingKcq`, `kRestartRingLatch`), snapshotting the callback pointer under `gHangLock` and invoking it only after releasing ring, VMID, and hang locks.
+- **Discard purgeable shared VRAM during quiesced S3** inside `s3_collect_vram_ranges()` / `n1c_s3_evict_vram()` before queueing SDMA7 copy-out, skipping non-scanout-pinned `Volatile`/`Empty` BOs (marking `purged = true` so post-wake `NonVolatile` returns `kPurgeEmpty`) while preserving all `NonVolatile` live and orphaned `gLiveSharedBos` ranges with DCC deduplication.
+- **Aggregate allocations without double-counting** in `ioaccel_res_describe_allocations()` (`GarnetPidAllocEntry`, `GarnetDriverAllocSummary`), covering active session BOs, driver page-table/parked-root/deferred/recycle/zero-page pools, and non-purged `gLiveSharedBos` without double-counting aliased `sharedVramBo` handles or holding locks across allocations.
+- **Defer opt-in Mode-1 TDR to `0.3.6`** so `0.3.5` validates ring-reset recovery budgets, tiered thresholds, and restart notification first without changing system-wide reset blast radius.
+
+### Alternatives Considered
+- **Add a second parallel recovery budget for restart notifications**: rejected; a single evolved `RecoveryBudget` prevents budget drift between kernel hang recovery and `GarnetAccel` notifications.
+- **Enable full Mode-1 GPU TDR by default in `0.3.5`**: deferred to `0.3.6` as an opt-in path; ring-level recovery and fail-closed latching remain safer while `GarnetMetalOps` ABI 8 settles.
+
+---
+
+## 13. Short MES Gang Quantum for User Queues
+
+- **Status**: Accepted, measured on RX 9060 XT
+- **Date**: 2026-12-30
+- **Repos**: `Garnet` (`src/garnet/src/amd/mes_umq_pure.h`)
+
+### Context
+The MEC has two pipes with four queues each, and queue 0 of each pipe belongs to the kernel, so MES has six slots for compute user queues. With more queues in use it takes turns. One program ran 2.4 ms compute jobs back to back while others sent a tiny job every 16 ms. About one in six of the long jobs waited an extra 5 ms.
+
+### Decision
+Set the gang quantum to 1000 instead of 10000. The process quantum and the oversubscription timer keep their values.
+
+| Programs with tiny jobs | 10000: jobs/s, tiny job p90 | 1000: jobs/s, tiny job p90 |
+|---|---|---|
+| 0 | 419, 0.5 ms | 417, 0.5 ms |
+| 7 | 307, up to 3.0 ms | 404, 0.6 ms |
+| 9 | 294, 5.6 ms | 402, 0.7 ms |
+| 12 | 201, 5.9 ms | 395, 1.1 ms |
+
+Two, four and eight programs with only long jobs reach 436, 457 and 460 jobs/s in total, so switching more often costs no throughput.
+
+### Rejected
+- **Shorter oversubscription timer (5 instead of 50)**: 296 jobs/s next to 7 programs, so the timer is not what holds the slot. With the short quantum both values give the same result.
+- **Kernel ring for some programs**: avoids MES completely, but all programs then share one ring and a tiny job waits for the long job in front of it.
+
+---
+
+## 14. A Hung User Queue Costs Its Program, Not the GPU
+
+- **Status**: Accepted and Implemented
+- **Date**: 2026-12-31
+
+### Context
+With user queues a program writes to the hardware directly. A draw that never ends then holds the graphics engine, and the kernel queue of `WindowServer` waits behind it. The kernel saw only its own queue stand still, blamed `WindowServer`, and stopped all GPU work until reboot. The same draw on the kernel queue cost only the program that made it.
+
+MES cannot help here. It waits for the hung queue too: hang detection, a reset by doorbell and an ordinary remove all timed out.
+
+### Decision
+- When a kernel queue is due for recovery, look first at the queue the graphics engine works on (`CP_GFX_HPD_STATUS0`). If a user queue sits there and does not move, end the session that owns it and give the kernel queues a new period.
+- Reset a user queue that sits on a hardware slot through registers, as Linux does for GFX12, and only then ask MES to remove it. Any other queue is still reset by MES.
+- When MES does not answer the remove of a user queue within 300 ms, reset that queue through registers while the command waits. This covers a program that quits with an endless compute job, whose ring already looks drained.
+- Recover `WindowServer` like any other session, within the same budget, but do not refuse its later work. Stopping the GPU ended the desktop anyway.
+
+### Consequences
+Checked on an RX 9060 XT: an endless draw costs its program 2.3 to 2.7 s and an error, and the desktop goes on. An endless compute job does not disturb other programs and is removed when its program ends. Nothing stops such a job while its program goes on waiting for it.
+
+---
+
 ## Change Log
+- `2026-12-31`: Added Decision 14 on hung user queues.
+- `2026-12-29`: Added Decision 12 recording the `0.3.5` in-place sliding-window `RecoveryBudget`, tiered `8 s`/`20 s` hang thresholds, lock-free restart hook, selective quiesced S3 discard, driver allocation accounting, and deferral of opt-in Mode-1 TDR to `0.3.6`.
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
 - `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.
 - `2026-12-18`: Implemented Decision 4 dynamic `hw.memsize / 3` GTT scaling and deterministic BootKC `IOBSD` matching notification, and added Decision 6 documenting the per-session read-only shared timeline counter page (`0x80000004`).
 - `2026-12-23`: Added Decision 7 on preferred 2 MiB placement for large VRAM buffers and Decisions 8–10 for `0.3.1` queue/reset/watchdog/S3 behavior.
 - `2026-12-23`: Added Decision 11 documenting why S5 shutdown keeps MMHUB/GFXHUB hardware GART contexts and DMCUB resident before `pci_s5_quiesce_device()`, including the VFIO bus-reset trade-off.
+- `2026-12-30`: Added Decision 13 on the MES gang quantum of user queues.

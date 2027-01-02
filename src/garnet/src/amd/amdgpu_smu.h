@@ -340,6 +340,8 @@ kern_return_t smu_df_cstate_release(const DeviceContext &dev);
 kern_return_t smu_df_cstate_set_client(const DeviceContext *dev, rdna4dfcstate::Client client, bool hold);
 kern_return_t smu_df_cstate_reapply_after_s3_resume(const DeviceContext &dev);
 void          smu_df_cstate_on_hw_reset();
+bool          smu_df_cstate_allowed_now();
+bool          garnet_unplug_diag_enabled();
 
 class ScopedDfCstateGuard {
 public:

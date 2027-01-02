@@ -15,20 +15,20 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.2</string>
+	<string>0.3.5</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>30204</string>
+	<string>30501</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>NSPrincipalClass</key>
 	<string>GarnetDevice</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.2</string>
+	<string>0.3.5b1</string>
 	<key>GarnetChannel</key>
-	<string>stable</string>
+	<string>beta</string>
 </dict>
 </plist>

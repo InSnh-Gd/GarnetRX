@@ -12,6 +12,7 @@
 #include "amdgpu_ip.h"
 #include "amdgpu_regs.h"
 #include "amdgpu_vram.h"
+#include "garnet_power_policy_pure.h"
 
 namespace amdgpu {
 
@@ -62,6 +63,14 @@ struct RLCContext {
     uint64_t       csb_vram_byte_offset = 0;
     uint32_t       clear_state_dwords   = 0;
 };
+
+static inline bool rlc_safe_mode(const DeviceContext &dev, bool enter) {
+    const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_SAFE_MODE);
+    WREG32(dev, reg, enter ? rdna4pwr::kRlcSafeModeEnterVal : rdna4pwr::kRlcSafeModeExitVal);
+    if (!enter) return true;
+    uint32_t val = 0u;
+    return poll_reg_adaptive(dev, reg, rdna4pwr::kRlcSafeModeCmdMask, 0u, 100000u, &val);
+}
 
 kern_return_t rlc_alloc_csb(GMCContext &gmc, RLCContext &rlc);
 kern_return_t rlc_wait_for_autoload_complete(const DeviceContext &dev, RLCContext &rlc);

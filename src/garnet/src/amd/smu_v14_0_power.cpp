@@ -18,6 +18,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/thread.h>
+#include <pexpert/pexpert.h>
 #endif
 
 #include "amdgpu_log.h"
@@ -367,10 +368,10 @@ void gfxoff_destroy_timer() {}
 // ---- Activity-driven GFXCLK Idle-DPM governor state ----
 DeviceContext *gIdleDpmDev       = nullptr;
 SMUContext    *gIdleDpmSmu       = nullptr;
-IdleDpmBusyFn  gIdleDpmBusyFn    = nullptr;
-void          *gIdleDpmBusyCtx   = nullptr;
-IdleDpmBusyFn  gIdleDpmKcqBusyFn = nullptr;
-void          *gIdleDpmKcqBusyCtx = nullptr;
+[[maybe_unused]] IdleDpmBusyFn  gIdleDpmBusyFn    = nullptr;
+[[maybe_unused]] void          *gIdleDpmBusyCtx   = nullptr;
+[[maybe_unused]] IdleDpmBusyFn  gIdleDpmKcqBusyFn = nullptr;
+[[maybe_unused]] void          *gIdleDpmKcqBusyCtx = nullptr;
 
 volatile uint32_t gIdleDpmInLow         = 0u;
 volatile uint32_t gIdleDpmWantBoost     = 0u;
@@ -708,12 +709,42 @@ kern_return_t smu_set_workload_mask(const DeviceContext &dev, uint32_t mask) {
 
 namespace {
 rdna4dfcstate::State gDfCstate {};
+volatile uint32_t gDfCstateAllowedShadow = 1u;
+#ifdef KERNEL
+volatile uint32_t gUnplugDiagInit = 0u;
+volatile uint32_t gUnplugDiagOn = 0u;
+#endif
+constexpr uint32_t kDiagRccMemsizeDw = 0x0de3u;
 } // namespace
+
+bool smu_df_cstate_allowed_now() {
+    return __atomic_load_n(&gDfCstateAllowedShadow, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool garnet_unplug_diag_enabled() {
+#ifdef KERNEL
+    if (__atomic_load_n(&gUnplugDiagInit, __ATOMIC_ACQUIRE) == 0u) {
+        uint32_t arg = 0u;
+        const bool on = PE_parse_boot_argn("garnet-unplug-diag", &arg, sizeof(arg)) && arg != 0u;
+        __atomic_store_n(&gUnplugDiagOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUnplugDiagInit, 1u, __ATOMIC_RELEASE);
+    }
+    return __atomic_load_n(&gUnplugDiagOn, __ATOMIC_ACQUIRE) != 0u;
+#else
+    return false;
+#endif
+}
 
 kern_return_t smu_set_external_client_df_cstate_allow(const DeviceContext &dev, bool allow) {
     if (!dev.smuOnline) return kIOReturnNotReady;
-    return smu_send_msg_with_param(dev, PPSMC::SetExternalClientDfCstateAllow,
-                                   allow ? 1u : 0u, nullptr);
+    const kern_return_t kr = smu_send_msg_with_param(dev, PPSMC::SetExternalClientDfCstateAllow,
+                                                     allow ? 1u : 0u, nullptr);
+    if (garnet_unplug_diag_enabled()) {
+        const uint32_t alive = dev.rmmio ? RREG32(dev, kDiagRccMemsizeDw) : 0u;
+        AMDGPU_LOG("smu", "unplug-diag: df-cstate allow=%u kr=%#x 0de3=%#010x",
+                   allow ? 1u : 0u, kr, alive);
+    }
+    return kr;
 }
 
 kern_return_t smu_df_cstate_acquire(const DeviceContext &dev) {
@@ -728,6 +759,7 @@ kern_return_t smu_df_cstate_acquire(const DeviceContext &dev) {
             return kr;
         }
         gDfCstate.commit_disallow();
+        __atomic_store_n(&gDfCstateAllowedShadow, 0u, __ATOMIC_RELEASE);
     }
     return kIOReturnSuccess;
 }
@@ -739,11 +771,13 @@ kern_return_t smu_df_cstate_release(const DeviceContext &dev) {
     if (act == rdna4dfcstate::Action::Allow) {
         if (!dev.smuOnline) {
             gDfCstate.on_hw_reset();
+            __atomic_store_n(&gDfCstateAllowedShadow, 1u, __ATOMIC_RELEASE);
             return kIOReturnNotReady;
         }
         const kern_return_t kr = smu_set_external_client_df_cstate_allow(dev, true);
         if (kr == kIOReturnSuccess) {
             gDfCstate.commit_allow();
+            __atomic_store_n(&gDfCstateAllowedShadow, 1u, __ATOMIC_RELEASE);
         }
         return kr;
     }
@@ -759,17 +793,20 @@ kern_return_t smu_df_cstate_set_client(const DeviceContext *dev, rdna4dfcstate::
         const kern_return_t kr = smu_set_external_client_df_cstate_allow(*dev, false);
         if (kr == kIOReturnSuccess) {
             gDfCstate.commit_disallow();
+            __atomic_store_n(&gDfCstateAllowedShadow, 0u, __ATOMIC_RELEASE);
         }
         return kr;
     }
     if (act == rdna4dfcstate::Action::Allow) {
         if (!dev || !dev->smuOnline) {
             gDfCstate.on_hw_reset();
+            __atomic_store_n(&gDfCstateAllowedShadow, 1u, __ATOMIC_RELEASE);
             return kIOReturnNotReady;
         }
         const kern_return_t kr = smu_set_external_client_df_cstate_allow(*dev, true);
         if (kr == kIOReturnSuccess) {
             gDfCstate.commit_allow();
+            __atomic_store_n(&gDfCstateAllowedShadow, 1u, __ATOMIC_RELEASE);
         }
         return kr;
     }
@@ -785,6 +822,7 @@ kern_return_t smu_df_cstate_reapply_after_s3_resume(const DeviceContext &dev) {
         const kern_return_t kr = smu_set_external_client_df_cstate_allow(dev, false);
         if (kr == kIOReturnSuccess) {
             gDfCstate.commit_disallow();
+            __atomic_store_n(&gDfCstateAllowedShadow, 0u, __ATOMIC_RELEASE);
         }
         return kr;
     }
@@ -795,6 +833,7 @@ void smu_df_cstate_on_hw_reset() {
     SmuSeq seq;
     if (!seq.held) return;
     gDfCstate.on_hw_reset();
+    __atomic_store_n(&gDfCstateAllowedShadow, 1u, __ATOMIC_RELEASE);
 }
 
 ScopedDfCstateGuard::ScopedDfCstateGuard(const DeviceContext *dev, bool active)

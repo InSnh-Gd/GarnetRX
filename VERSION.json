@@ -3,14 +3,14 @@
   "semver": {
     "major": 0,
     "minor": 3,
-    "patch": 2
+    "patch": 5
   },
-  "channel": "stable",
-  "prerelease": "",
-  "bundle_build": 30204,
+  "channel": "beta",
+  "prerelease": "b1",
+  "bundle_build": 30501,
   "abi": {
     "native_grnt": "2.2",
-    "metal_ops": 7,
+    "metal_ops": 8,
     "display_ops": 3,
     "m2vrt_abi": 2,
     "fx_plugin": 1

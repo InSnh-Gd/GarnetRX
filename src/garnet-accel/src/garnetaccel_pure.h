@@ -176,6 +176,41 @@ inline bool telemetry_v3_enabled(const GarnetMetalOps *ops) {
            ops->get_telemetry_v3 != nullptr;
 }
 
+inline bool accel_v8_header_ok(const GarnetMetalOps *ops) {
+    return ops != nullptr &&
+           ops->abi >= 8u &&
+           ops->size >= GARNET_METAL_OPS_V8 &&
+           cap_has(ops, GARNET_CAP_ACCEL_LIFECYCLE);
+}
+
+inline bool restart_cb_enabled(const GarnetMetalOps *ops) {
+    return accel_v8_header_ok(ops) && ops->set_gpu_restart_callback != nullptr;
+}
+
+inline bool describe_allocs_enabled(const GarnetMetalOps *ops) {
+    return accel_v8_header_ok(ops) && ops->describe_allocations != nullptr;
+}
+
+inline bool purgeable_enabled(const GarnetMetalOps *ops) {
+    return accel_v8_header_ok(ops) && ops->set_resource_purgeable != nullptr;
+}
+
+inline bool display_triage_enabled(const GarnetMetalOps *ops) {
+    return accel_v8_header_ok(ops) && ops->get_display_triage != nullptr;
+}
+
+inline bool vrr_stamp_enabled(const GarnetMetalOps *ops) {
+    return accel_v8_header_ok(ops) && ops->get_vrr_stamp_info != nullptr;
+}
+
+inline bool lifecycle_enabled(const GarnetMetalOps *ops) {
+    return accel_v8_header_ok(ops) && ops->notify_lifecycle != nullptr;
+}
+
+inline bool swap_copy_enabled(const GarnetMetalOps *ops) {
+    return accel_v8_header_ok(ops) && ops->submit_swap_copy != nullptr;
+}
+
 inline bool submitter_enabled(const GarnetMetalOps *ops) {
     return ops != nullptr &&
            ops->abi >= 6u &&
@@ -962,6 +997,175 @@ inline void stats_emit_sample(const StatsChannelSample *sample, void *self,
             setFn(self, p.totalId, sample->totalTimeNs);
         }
     }
+}
+
+// ---- ABI 8 pure helpers: purgeable mapping, alloc info, triage, VRR, lifecycle ----
+
+// Apple IOAccelMemory::setPurgeable enum values:
+//   1 = KeepCurrent, 2 = NonVolatile, 3 = Volatile, 4 = Empty.
+constexpr uint32_t kApplePurgeKeepCurrent = 1u;
+constexpr uint32_t kApplePurgeNonVolatile = 2u;
+constexpr uint32_t kApplePurgeVolatile    = 3u;
+constexpr uint32_t kApplePurgeEmpty       = 4u;
+
+constexpr bool apple_to_garnet_purge_state(uint32_t appleState, uint32_t &outGarnetState) {
+    switch (appleState) {
+    case kApplePurgeKeepCurrent: outGarnetState = GARNET_PURGE_KEEP_CURRENT; return true;
+    case kApplePurgeNonVolatile: outGarnetState = GARNET_PURGE_NONVOLATILE;  return true;
+    case kApplePurgeVolatile:    outGarnetState = GARNET_PURGE_VOLATILE;     return true;
+    case kApplePurgeEmpty:       outGarnetState = GARNET_PURGE_EMPTY;        return true;
+    default:                     outGarnetState = GARNET_PURGE_NONVOLATILE;  return false;
+    }
+}
+
+constexpr uint32_t garnet_to_apple_purge_state(uint32_t garnetState) {
+    switch (garnetState) {
+    case GARNET_PURGE_NONVOLATILE:  return kApplePurgeNonVolatile;
+    case GARNET_PURGE_VOLATILE:     return kApplePurgeVolatile;
+    case GARNET_PURGE_EMPTY:        return kApplePurgeEmpty;
+    case GARNET_PURGE_KEEP_CURRENT: return kApplePurgeKeepCurrent;
+    default:                        return kApplePurgeNonVolatile;
+    }
+}
+
+// IOAccelVidMemory offset of owning IOAccelResource2* (verified against IOAccelVidMemory::init).
+constexpr uint32_t kVidMemResourceOffset = 0x38u;
+// IOAccelDisplayPipe offsets of VRR timestamp buffer (+0x2b8) and async client port (+0x2c0).
+constexpr uint32_t kDisplayPipeVrrBufOffset    = 0x2b8u;
+constexpr uint32_t kDisplayPipeVrrClientOffset = 0x2c0u;
+
+// 40-byte wire struct matching IOAccelDisplayPipe::reportVRRStampInfo (5 x uint64_t).
+struct VrrStampWire {
+    uint64_t lastVblNs;
+    uint64_t vblPeriodNs;
+    uint64_t minPeriodNs;
+    uint64_t maxPeriodNs;
+    uint64_t vblCount;
+};
+static_assert(sizeof(VrrStampWire) == 40u, "VrrStampWire must be 40 bytes");
+
+inline bool pack_vrr_stamp_wire(const GarnetVrrStampSnapshot *snap,
+                                uint64_t prevReportedNs,
+                                VrrStampWire *out) {
+    if (!snap || !out) return false;
+    if (snap->version != GARNET_VRR_STAMP_VERSION) return false;
+    if ((snap->flags & GARNET_VRR_FLAG_ACTIVE) == 0u) return false;
+    if (snap->last_vbl_ns == 0ull || snap->last_vbl_ns == prevReportedNs) return false;
+    out->lastVblNs   = snap->last_vbl_ns;
+    out->vblPeriodNs = static_cast<uint64_t>(snap->vbl_period_us) * 1000ull;
+    out->minPeriodNs = (snap->max_hz != 0u) ? (1000000000ull / static_cast<uint64_t>(snap->max_hz)) : 0ull;
+    out->maxPeriodNs = (snap->min_hz != 0u) ? (1000000000ull / static_cast<uint64_t>(snap->min_hz)) : 0ull;
+    out->vblCount    = snap->vbl_count;
+    return true;
+}
+
+using DeclareAllocMemoryFn = void (*)(void *allocInfo, uint64_t bytes, int32_t pid, const char *desc);
+
+inline uint32_t emit_driver_allocations(const GarnetAllocEntry *entries,
+                                        uint32_t count,
+                                        const GarnetAllocSummary *summary,
+                                        void *allocInfo,
+                                        DeclareAllocMemoryFn declareFn) {
+    if (!allocInfo || !declareFn) return 0u;
+    uint32_t emitted = 0u;
+    if (entries) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            const GarnetAllocEntry &e = entries[i];
+            if (e.pid <= 0) continue;
+            if (e.vram_bytes != 0ull) {
+                declareFn(allocInfo, e.vram_bytes, e.pid, "Garnet VRAM");
+                ++emitted;
+            }
+            if (e.gtt_bytes != 0ull) {
+                declareFn(allocInfo, e.gtt_bytes, e.pid, "Garnet GTT");
+                ++emitted;
+            }
+        }
+    }
+    if (summary) {
+        if (summary->driver_vram_bytes != 0ull) {
+            declareFn(allocInfo, summary->driver_vram_bytes, 0, "Garnet Driver VRAM");
+            ++emitted;
+        }
+        if (summary->driver_gtt_bytes != 0ull) {
+            declareFn(allocInfo, summary->driver_gtt_bytes, 0, "Garnet Driver GTT");
+            ++emitted;
+        }
+    }
+    return emitted;
+}
+
+// Append a null-terminated diagnostic line to IOAccelDisplayPipe::triage(char **buf, uint64_t *rem).
+inline bool triage_append_line(char **bufPtr, uint64_t *remPtr, const char *text) {
+    if (!bufPtr || !*bufPtr || !remPtr || *remPtr <= 1ull || !text || text[0] == '\0') {
+        return false;
+    }
+    char *dst = *bufPtr;
+    uint64_t rem = *remPtr;
+    auto push = [&](const char *s) -> bool {
+        while (*s != '\0') {
+            if (rem <= 1ull) {
+                *dst = '\0';
+                *bufPtr = dst;
+                *remPtr = rem;
+                return false;
+            }
+            *dst++ = *s++;
+            --rem;
+        }
+        return true;
+    };
+    const bool ok = push("\ngarnet: ") && push(text) && push("\n");
+    *dst = '\0';
+    *bufPtr = dst;
+    *remPtr = rem;
+    return ok;
+}
+
+inline const char *restart_ring_name(uint32_t ringKind) {
+    switch (ringKind) {
+    case GARNET_RESTART_RING_GFX:   return "GFX";
+    case GARNET_RESTART_RING_KCQ:   return "KCQ";
+    case GARNET_RESTART_RING_LATCH: return "LATCH";
+    default:                        return "UNKNOWN";
+    }
+}
+
+// Pure software-only accelerator sleep/wake state coordination (never blocks or touches HW).
+struct AccelLifecycleState {
+    volatile uint32_t suspended  { 0u };
+    volatile uint64_t sleepEpoch { 0ull };
+    volatile uint64_t wakeEpoch  { 0ull };
+};
+
+inline uint64_t accel_on_will_sleep(AccelLifecycleState *st) {
+    if (!st) return 0ull;
+    __atomic_store_n(&st->suspended, 1u, __ATOMIC_RELEASE);
+    return __atomic_add_fetch(&st->sleepEpoch, 1ull, __ATOMIC_ACQ_REL);
+}
+
+inline uint64_t accel_on_did_wake(AccelLifecycleState *st) {
+    if (!st) return 0ull;
+    __atomic_store_n(&st->suspended, 0u, __ATOMIC_RELEASE);
+    return __atomic_add_fetch(&st->wakeEpoch, 1ull, __ATOMIC_ACQ_REL);
+}
+
+// Pure software-only DisplayMachine mode-change epoch tracking (never takes fFbLock/leases).
+struct DisplayMachineLifecycleState {
+    volatile uint32_t inModeChange { 0u };
+    volatile uint64_t modeEpoch    { 0ull };
+};
+
+inline uint64_t dm_on_mode_will_change(DisplayMachineLifecycleState *st) {
+    if (!st) return 0ull;
+    __atomic_store_n(&st->inModeChange, 1u, __ATOMIC_RELEASE);
+    return __atomic_add_fetch(&st->modeEpoch, 1ull, __ATOMIC_ACQ_REL);
+}
+
+inline uint64_t dm_on_mode_did_change(DisplayMachineLifecycleState *st) {
+    if (!st) return 0ull;
+    __atomic_store_n(&st->inModeChange, 0u, __ATOMIC_RELEASE);
+    return __atomic_add_fetch(&st->modeEpoch, 1ull, __ATOMIC_ACQ_REL);
 }
 
 } // namespace garnetaccel

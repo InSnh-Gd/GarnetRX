@@ -18,6 +18,11 @@ inline bool boot_arg_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
 }
 
+// Boot-arg `garnet-dp-dsc` (default ON unless explicitly set to 0 for triage).
+constexpr bool dp_dsc_boot_arg_enabled(bool present, uint32_t value) {
+	return !present || value != 0u;
+}
+
 // ---- Verified DCN 4.01 (DMU segments 1, 2, 3) register offsets & fields ----
 // DMU Segment 1 (DCCG HPO clocks)
 constexpr uint32_t kSeg1DpstreamclkCntl       = 0x004au; // [i*4 +: 3]=SRC_SEL, [i*4+3]=EN
@@ -60,9 +65,9 @@ constexpr uint32_t kSeg2DpSym32Enc0HblankCntl = 0x366bu; // HBLANK_MINIMUM_SYMBO
 constexpr uint32_t kSeg2DpSym32Enc0SdpGsp0    = 0x366cu; // + slot (0..14)
 constexpr uint32_t kSeg2DpSym32Enc0SdpCntl    = 0x367bu; // SDP_STREAM_ENABLE[0]
 constexpr uint32_t kSeg2DpSym32Enc0SdpAudio0  = 0x367cu; // ASP[0], ATP[1], AIP[2], ACM[3]
+constexpr uint32_t kSeg2DpSym32Enc0VidCrc     = 0x3687u; // CRC_ENABLE[0], CONT_MODE[4]; results follow
 constexpr uint32_t kSeg2DpSym32Enc0VidVbid    = 0x3684u; // SOF_REF[0], LINE_NUMBER[31:16]
 constexpr uint32_t kSeg2DpSym32Enc0VidStream  = 0x3685u; // ENABLE[0], DIS_DEFER[5:4], STATUS[8]
-constexpr uint32_t kSeg2DpSym32Enc0VidCrc     = 0x3687u; // CRC_ENABLE[0], CONT[4]
 constexpr uint32_t kSeg2DpLinkEnc0ClkCntl     = 0x369fu; // DP_LINK_ENC_CLOCK_EN[0]
 constexpr uint32_t kSeg2DpDphySym320Control   = 0x36b4u; // EN[0], RST[1], PRECODER[2], MODE[5:4], LANES[9:8]
 constexpr uint32_t kSeg2DpDphySym320Status    = 0x36b5u; // STATUS[0], RATE_PEND[12], SAT_PEND[17:16]
@@ -73,6 +78,8 @@ constexpr uint32_t kSeg2DpDphySym320TpConfig  = 0x36d4u;
 
 // DMU Segment 3 (HPO TOP & Stream Mapper)
 constexpr uint32_t kSeg3HpoTopClkCntl         = 0x0e43u; // DISP[1:0], DPSTREAM[17:16], SE[19:18], LE[21:20]
+// DISPCLK [1:0], SOCCLK [5:4], DPSTREAMCLK [17:16], SYMCLK32_SE [19:18], SYMCLK32_LE [21:20].
+constexpr uint32_t kHpoTopClkUngateMask       = 0x003f0033u;
 constexpr uint32_t kSeg3HpoTopHwCntl          = 0x0e44u; // HPO_IO_EN[0]
 constexpr uint32_t kSeg3DpStreamMapper0       = 0x0e56u; // + se (0..5): DP_STREAM_LINK_TARGET[2:0]
 
@@ -91,6 +98,7 @@ constexpr uint32_t kDpcdMstmCtrl              = 0x0111u; // 0x0021 is the read-o
 constexpr uint32_t kDpcdLinkBwSet             = 0x0100u;
 constexpr uint32_t kDpcdLaneCountSet          = 0x0101u;
 constexpr uint32_t kDpcdTrainingPatternSet    = 0x0102u;
+constexpr uint32_t kDpcdSinkPower             = 0x0600u; // 1 = D0, 2 = D3
 constexpr uint32_t kDpcdTrainingLane0Set      = 0x0103u;
 constexpr uint32_t kDpcdDownspreadCtrl        = 0x0107u;
 constexpr uint32_t kDpcdMainLinkChannelCoding = 0x0108u;
@@ -106,7 +114,7 @@ constexpr uint8_t  kDpCoding128b132b          = 0x02u;
 constexpr uint8_t  kDpTp128b132bDisable       = 0x00u;
 constexpr uint8_t  kDpTp128b132bTps1          = 0x01u;
 constexpr uint8_t  kDpTp128b132bTps2          = 0x02u;
-constexpr uint8_t  kDpTp128b132bTps2Cds       = 0x07u;
+constexpr uint8_t  kDpTp128b132bTps2Cds       = 0x03u; // not 7, that is 8b/10b TPS4
 constexpr uint8_t  kLttprModeNonTransparent   = 0xAAu;
 constexpr uint8_t  kLttprModeTransparent      = 0x55u;
 
@@ -152,12 +160,14 @@ enum TrainStatus : uint32_t {
 };
 
 struct TrainResult {
+	uint8_t sinkStatus[6] {}; // last DPCD 0x0202..0x0207
 	TrainStatus status { kTrainInvalid };
 	uint8_t finalFfePreset { 0u };
 	uint32_t eqLoops { 0u };
 	bool eqDone { false };
 	bool cdsDone { false };
 	bool auxDead { false };
+	uint8_t phyStep { 0u }; // 1 stream clocks, 2 transmitter, 3 symbol clock + link encoder, 4 PHY up
 };
 
 namespace detail {
@@ -167,6 +177,17 @@ inline bool updSeg(const HpoHw &hw, uint32_t seg, uint32_t off, uint32_t mask, u
 	const uint32_t cur = hw.rdSeg(hw.cookie, seg, off);
 	if (cur == 0xffffffffu) return false;
 	return hw.wrSeg(hw.cookie, seg, off, (cur & ~mask) | (val & mask));
+}
+
+// DP_DPHY_SYM32_STATUS of the link encoder at `off`: up to 1 ms, reads only. The encoder clock must run.
+inline bool waitDphyStatus(const HpoHw &hw, uint32_t off, uint32_t mask, uint32_t want) {
+	for (uint32_t i = 0u; i < 100u; ++i) {
+		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpDphySym320Status + off);
+		if (v == 0xffffffffu) return false;
+		if ((v & mask) == want) return true;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+	return false;
 }
 
 inline bool hpdConnected(const HpoHw &hw, uint32_t hpd) {
@@ -242,65 +263,79 @@ inline PayloadPlan computeUhbrPayloadSlots(uint64_t requiredKbps, uint8_t rateCo
 	return p;
 }
 
-// HBLANK_MINIMUM_SYMBOL_WIDTH: 128-bit units of its own payload that the stream gets in one HBLANK.
-// The MTPs per HBLANK times the slots per MTP (set_hpo_dp_hblank_min_symbol_width) reduce to
-// hBlank * bpp / 128, so link rate and lanes cancel.
-inline uint16_t computeHblankMinSymbolWidth(const rdna4edidmodes::DetailedTiming &t, uint32_t bpc,
-                                            bool useDsc, uint32_t dscBppX16) {
-	const uint64_t bppX16 = useDsc ? dscBppX16 : bpc * 3u * 16u;
-	const uint64_t minSym = (static_cast<uint64_t>(t.hBlank) * bppX16) / (128ULL * 16ULL);
+// DP 2.1 2.6.4.1: 5300 ppm downspread plus 300 ppm reference clock tolerance.
+constexpr uint64_t kUhbrSpreadMarginPermille = 1006ULL;
+
+// Bandwidth a stream needs on a 128b/132b link: pixels plus end-of-chunk padding per DSC slice and
+// line, or an active line rounded up to whole 128-bit symbols (dc_bandwidth_in_kbps_from_timing).
+// The link itself runs up to 0.6 % below its nominal rate. Without both the throttled rate is too low and the pixel-to-symbol FIFO overflows.
+inline uint64_t uhbrStreamKbps(const rdna4edidmodes::DetailedTiming &t, uint32_t bpc,
+                               bool useDsc, uint32_t dscSlicesH, uint32_t dscBppX16) {
+	const uint64_t bppX16 = useDsc ? dscBppX16 : bpc * 3ULL * 16ULL;
+	uint64_t kbps = (t.pixelClockHz * bppX16 + 15999ULL) / 16000ULL;
+	if (kbps == 0ULL || t.hTotal() == 0u || t.width == 0u) return kbps;
+	if (useDsc) {
+		const uint64_t lineHz = static_cast<uint64_t>(t.hTotal()) * 1000ULL;
+		kbps += (dscSlicesH * 256ULL * t.pixelClockHz + lineHz - 1ULL) / lineHz;
+	} else {
+		const uint64_t lineBits = static_cast<uint64_t>(t.width) * bpc * 3ULL;
+		const uint64_t symBits = ((lineBits + 127ULL) / 128ULL) * 128ULL;
+		kbps = (kbps * symBits + lineBits - 1ULL) / lineBits;
+	}
+	return (kbps * kUhbrSpreadMarginPermille + 999ULL) / 1000ULL;
+}
+
+// Blanking symbols the stream's own share of the link carries (set_hpo_dp_hblank_min_symbol_width).
+inline uint16_t computeHblankMinSymbolWidth(const rdna4edidmodes::DetailedTiming &t, uint64_t streamKbps) {
+	if (t.pixelClockHz == 0ULL) return 0u;
+	const uint64_t minSym = (static_cast<uint64_t>(t.hBlank) * streamKbps * 1000ULL) / (t.pixelClockHz * 128ULL);
 	return static_cast<uint16_t>(minSym > 0xffffULL ? 0xffffULL : minSym);
 }
 
 // ---- DCCG HPO Clocks & HPO TOP Control ----
-inline bool enableHpoClocks(const HpoHw &hw, uint32_t otg, uint32_t se, uint32_t le, uint32_t phy) {
-	if (otg >= 4u || se >= 4u || le >= 4u || phy >= 4u) return false;
-	bool ok = true;
-	// 1. DCCG root/branch gate disables for DTBCLK_P, DPSTREAMCLK, SYMCLK32_SE/LE, PHYSYMCLK.
+// SYMCLK32_SE/LE with EN=0 run from the reference clock and their encoders always answer. With EN=1 they
+// need PHYD32CLK of a running PHY: one encoder access before that takes the GPU off the PCIe bus. So the
+// order is startHpoStreamClocks -> transmitter on -> startHpoSymbolClocks, and the reverse on the way down.
+inline bool stopHpoSymbolClocks(const HpoHw &hw, uint32_t se, uint32_t le) {
+	if (se >= 4u || le >= 4u) return false;
+	bool ok = detail::updSeg(hw, 1u, kSeg1Symclk32LeCntl, 0x0fu << (le * 4u), 0u);
+	ok &= detail::updSeg(hw, 1u, kSeg1Symclk32SeCntl, 0x0fu << (se * 4u), 0u);
+	return ok;
+}
+
+// Clocks that do not depend on the PHY. DTBCLK_P{otg} comes from DPREFCLK (0), the DP_DTO reference and the
+// source an 8b/10b link uses too; nothing starts DTBCLK0 (2). DPSTREAMCLK{se} selects a DTBCLK_P by OTG.
+inline bool startHpoStreamClocks(const HpoHw &hw, uint32_t otg, uint32_t se, uint32_t le) {
+	if (otg >= 4u || se >= 4u || le >= 4u) return false;
+	bool ok = stopHpoSymbolClocks(hw, se, le);
+	ok &= detail::updSeg(hw, 3u, kSeg3HpoTopClkCntl, kHpoTopClkUngateMask, kHpoTopClkUngateMask);
+	ok &= detail::updSeg(hw, 3u, kSeg3HpoTopHwCntl, 1u, 1u);
 	const uint32_t gate5Mask = (1u << otg) | (3u << (6u + 2u * se));
 	ok &= detail::updSeg(hw, 1u, kSeg1DccgGateDisCntl5, gate5Mask, gate5Mask);
 	const uint32_t gate3Mask = (3u << (8u + 2u * se)) | (3u << (20u + 2u * le));
 	ok &= detail::updSeg(hw, 2u, kSeg2DccgGateDisCntl3, gate3Mask, gate3Mask);
-	ok &= detail::updSeg(hw, 1u, kSeg1DccgGateDisCntl2, 1u << (24u + phy), 1u << (24u + phy));
-
-	// 2. DTBCLK_P{otg}: select DTBCLK0 (2) and enable.
 	const uint32_t dtbShift = otg * 3u;
-	ok &= detail::updSeg(hw, 1u, kSeg1DtbclkPCntl, 7u << dtbShift, (2u | 4u) << dtbShift);
-
-	// 3. DPSTREAMCLK{se}: select DTBCLK0 (2) and enable.
+	ok &= detail::updSeg(hw, 1u, kSeg1DtbclkPCntl, 7u << dtbShift, 4u << dtbShift);
 	const uint32_t seShift = se * 4u;
-	ok &= detail::updSeg(hw, 1u, kSeg1DpstreamclkCntl, 0x0fu << seShift, (2u | 8u) << seShift);
-
-	// 4. SYMCLK32_SE{se} & SYMCLK32_LE{le}: select PHY{phy} and enable.
-	const uint32_t leShift = le * 4u;
-	ok &= detail::updSeg(hw, 1u, kSeg1Symclk32SeCntl, 0x0fu << seShift, ((phy & 7u) | 8u) << seShift);
-	ok &= detail::updSeg(hw, 1u, kSeg1Symclk32LeCntl, 0x0fu << leShift, ((phy & 7u) | 8u) << leShift);
-
-	// 5. PHY{phy}SYMCLK: select PHYD32CLK (2) and enable.
-	ok &= detail::updSeg(hw, 2u, kSeg2PhyASymclkCntl + phy, 0x31u, (2u << 4) | 1u);
-
-	// 6. HPO TOP clock gate disable + HPO IO enable.
-	ok &= detail::updSeg(hw, 3u, kSeg3HpoTopClkCntl, 0x003f0003u, 0x003f0003u);
-	ok &= detail::updSeg(hw, 3u, kSeg3HpoTopHwCntl, 1u, 1u);
+	ok &= detail::updSeg(hw, 1u, kSeg1DpstreamclkCntl, 0x0fu << seShift, (otg | 8u) << seShift);
 	return ok;
 }
 
-inline bool disableHpoClocks(const HpoHw &hw, uint32_t otg, uint32_t se, uint32_t le, uint32_t phy) {
-	if (otg >= 4u || se >= 4u || le >= 4u || phy >= 4u) return false;
-	bool ok = true;
-	const uint32_t seShift = se * 4u;
-	const uint32_t leShift = le * 4u;
-	const uint32_t dtbShift = otg * 3u;
-	ok &= detail::updSeg(hw, 2u, kSeg2PhyASymclkCntl + phy, 0x31u, 0u);
-	ok &= detail::updSeg(hw, 1u, kSeg1Symclk32LeCntl, 0x0fu << leShift, 0u);
-	ok &= detail::updSeg(hw, 1u, kSeg1Symclk32SeCntl, 0x0fu << seShift, 0u);
-	ok &= detail::updSeg(hw, 1u, kSeg1DpstreamclkCntl, 0x0fu << seShift, 0u);
-	ok &= detail::updSeg(hw, 1u, kSeg1DtbclkPCntl, 7u << dtbShift, 0u);
-	const uint32_t gate3Mask = (3u << (8u + 2u * se)) | (3u << (20u + 2u * le));
-	ok &= detail::updSeg(hw, 2u, kSeg2DccgGateDisCntl3, gate3Mask, 0u);
-	const uint32_t gate5Mask = (1u << otg) | (3u << (6u + 2u * se));
-	ok &= detail::updSeg(hw, 1u, kSeg1DccgGateDisCntl5, gate5Mask, 0u);
+// Only after the transmitter runs at a 128b/132b rate. PHY{phy}SYMCLK belongs to the transmitter firmware.
+inline bool startHpoSymbolClocks(const HpoHw &hw, uint32_t se, uint32_t le, uint32_t phy) {
+	if (se >= 4u || le >= 4u || phy >= 4u) return false;
+	bool ok = detail::updSeg(hw, 1u, kSeg1Symclk32LeCntl, 0x0fu << (le * 4u), (phy | 8u) << (le * 4u));
+	ok &= detail::updSeg(hw, 1u, kSeg1Symclk32SeCntl, 0x0fu << (se * 4u), (phy | 8u) << (se * 4u));
 	return ok;
+}
+
+// DTBCLK_P{otg} stays on: the 8b/10b link that takes over runs its DP_DTO from it.
+// Keep DCCG_GATE_DISABLE_CNTL3/5 SYMCLK32 & DPSTREAMCLK root-gate disables ungated
+// (matching DCN 4.01 root_clock_optimization=0): clearing them cuts refclk to idle
+// HPO encoders so a later probe hangs the DCN fabric and drops the GPU off PCIe.
+inline bool stopHpoStreamClocks(const HpoHw &hw, uint32_t se, uint32_t le) {
+	if (se >= 4u || le >= 4u) return false;
+	return detail::updSeg(hw, 1u, kSeg1DpstreamclkCntl, 0x0fu << (se * 4u), 0u);
 }
 
 inline bool mapHpoStreamToLink(const HpoHw &hw, uint32_t se, uint32_t le) {
@@ -317,14 +352,25 @@ inline bool setOtgOutMux(const HpoHw &hw, uint32_t otg, uint32_t mux) {
 inline bool enableHpoLink(const HpoHw &hw, uint32_t le, uint8_t lanes) {
 	if (le >= 4u || (lanes != 1u && lanes != 2u && lanes != 4u)) return false;
 	const uint32_t off = le * kSeg2HpoStride;
-	const uint32_t sts = hw.rdSeg ? hw.rdSeg(hw.cookie, 2u, kSeg2DpDphySym320Status + off) : 0xffffffffu;
-	if (sts == 0xffffffffu) return false;
-	const bool alreadyOn = (sts & 1u) != 0u;
 	if (!detail::updSeg(hw, 2u, kSeg2DpLinkEnc0ClkCntl + off, 1u, 1u)) return false;
-	if (!alreadyOn) {
-		if (!detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 2u, 2u)) return false;
-		if (!detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 2u, 0u)) return false;
+	// DP_LINK_ENC_CLOCK_ON_SYMCLK32 [4]: without it, the DPHY_SYM32 registers must not be touched.
+	bool clockOn = false;
+	for (uint32_t i = 0u; i < 100u && !clockOn; ++i) {
+		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpLinkEnc0ClkCntl + off);
+		if (v == 0xffffffffu) return false;
+		clockOn = (v & 0x10u) != 0u;
+		if (!clockOn && hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
+	if (!clockOn) {
+		(void)detail::updSeg(hw, 2u, kSeg2DpLinkEnc0ClkCntl + off, 1u, 0u);
+		return false;
+	}
+	// Always reset: the transmitter firmware may hand the encoder over already enabled, and then it still
+	// holds the scheduler state of the previous link.
+	if (!detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 3u, 2u)) return false;
+	(void)detail::waitDphyStatus(hw, off, 2u, 2u);
+	if (!detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 2u, 0u)) return false;
+	(void)detail::waitDphyStatus(hw, off, 2u, 0u);
 	const uint32_t laneEnc = (lanes == 1u) ? 0u : (lanes == 2u ? 1u : 3u);
 	return detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 0x305u,
 	                      1u | (1u << 2) | (laneEnc << 8));
@@ -339,7 +385,16 @@ inline bool setHpoLinkMode(const HpoHw &hw, uint32_t le, uint32_t mode) {
 inline bool disableHpoLink(const HpoHw &hw, uint32_t le) {
 	if (le >= 4u) return false;
 	const uint32_t off = le * kSeg2HpoStride;
-	bool ok = detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 1u, 0u);
+	const uint32_t clk = hw.rdSeg ? hw.rdSeg(hw.cookie, 2u, kSeg2DpLinkEnc0ClkCntl + off) : 0xffffffffu;
+	if (clk == 0xffffffffu) return false;
+	if ((clk & 1u) == 0u) return true; // never started
+	bool ok = true;
+	// DP_LINK_ENC_CLOCK_ON_SYMCLK32 [4]: without it, touching DPHY_SYM32 hangs the display fabric.
+	if ((clk & 0x10u) != 0u) {
+		ok &= detail::updSeg(hw, 2u, kSeg2DpDphySym320Control + off, 1u, 0u);
+		// The encoder stops at a symbol boundary. Without its clock it would stay enabled.
+		(void)detail::waitDphyStatus(hw, off, 1u, 0u);
+	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpLinkEnc0ClkCntl + off, 1u, 0u);
 	return ok;
 }
@@ -411,15 +466,24 @@ __attribute__((noinline)) inline TrainResult trainUhbrLink(const HpoHw &hw, cons
 		}
 	}
 
-	// Enable HPO clocks + HPO link encoder + PHY via DMUB (SIGNAL_TYPE_DISPLAY_PORT_MST).
-	if (!enableHpoClocks(hw, out.otg, se, le, phy) || !enableHpoLink(hw, le, lanes)) {
-		return abortCleanup(kTrainPhyFailed);
-	}
+	// Stream clocks, then the PHY via DMUB (SIGNAL_TYPE_DISPLAY_PORT_MST), then its symbol clock and the encoder.
+	res.phyStep = 1u;
+	if (!startHpoStreamClocks(hw, out.otg, se, le)) return abortCleanup(kTrainPhyFailed);
+	res.phyStep = 2u;
 	if (!hw.phyControl(hw.cookie, 1u, rateCode, lanes, 0u, static_cast<uint8_t>(le))) {
 		return abortCleanup(kTrainPhyFailed);
 	}
+	res.phyStep = 3u;
+	if (!startHpoSymbolClocks(hw, se, le, phy) || !enableHpoLink(hw, le, lanes)) {
+		(void)stopHpoSymbolClocks(hw, se, le);
+		return abortCleanup(kTrainPhyFailed);
+	}
+	res.phyStep = 4u;
 
 	// Write DPCD link configuration: 0x0108=0x02 (128b/132b), 0x0100=rate, 0x0101=lanes|ENHANCED, 0x0107=downspread.
+	// One stream is not MST: MSTM_CTRL (0x0111) = 0, here and not next to the payload allocation.
+	const uint8_t mstmOff = 0x00u;
+	(void)auxWr(kDpcdMstmCtrl, &mstmOff, 1u);
 	const uint8_t coding = kDpCoding128b132b;
 	const uint8_t bwAndLanes[2] = { rateCode, static_cast<uint8_t>(lanes | 0x80u) };
 	const uint8_t downspread = (dpcd.maxDownspread & 1u) ? 0x10u : 0x00u;
@@ -442,7 +506,7 @@ __attribute__((noinline)) inline TrainResult trainUhbrLink(const HpoHw &hw, cons
 	(void)auxRd(kDpcdUhbrAuxRdInt, &rdIntRaw, 1u);
 	uint32_t auxRdUs = rdna4aux::dpcdAuxRdIntervalUs128b132b(rdIntRaw);
 
-	uint8_t laneSt[6] {};
+	uint8_t (&laneSt)[6] = res.sinkStatus;
 	if (!auxRd(kDpcdLane01Status, laneSt, 6u)) {
 		return abortCleanup(kTrainAuxDead);
 	}
@@ -517,7 +581,7 @@ __attribute__((noinline)) inline TrainResult trainUhbrLink(const HpoHw &hw, cons
 	}
 	res.eqDone = true;
 
-	// Phase 3: 128b/132b CDS (0x0102 = 0x07), poll SYMBOL_LOCKED + CDS_INTERLANE_ALIGN_DONE.
+	// Phase 3: 128b/132b CDS (0x0102 = 0x03), poll SYMBOL_LOCKED + CDS_INTERLANE_ALIGN_DONE.
 	const uint8_t tpCds = kDpTp128b132bTps2Cds;
 	if (!auxWr(kDpcdTrainingPatternSet, &tpCds, 1u)) {
 		return abortCleanup(kTrainAuxDead);
@@ -565,22 +629,32 @@ __attribute__((noinline)) inline TrainResult trainUhbrLink(const HpoHw &hw, cons
 	return res;
 }
 
-// ---- Mandatory DP 2.0 SST-over-MST Payload Table + SAT + ACT + VC_RATE Allocation ----
-__attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
-                               uint32_t se, uint32_t le, const PayloadPlan &plan,
-                               uint16_t hblankMinSym, uint64_t deadlineUs = 0ULL) {
-	if (!plan.valid || plan.slots == 0u || plan.slots > 63u || se >= 4u || le >= 4u || !out.auxValid) {
-		return false;
-	}
+// Read back the payload a live link runs with, so that display wake can allocate it again.
+inline PayloadPlan readUhbrPayload(const HpoHw &hw, uint32_t se, uint32_t le) {
+	PayloadPlan p {};
+	if (!hw.rdSeg || se >= 4u || le >= 4u) return p;
 	const uint32_t loff = le * kSeg2HpoStride;
-	const uint32_t soff = se * kSeg2HpoStride;
+	const uint32_t sat = hw.rdSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff);
+	const uint32_t rate = hw.rdSeg(hw.cookie, 2u, kSeg2DpDphySym320VcRate0 + loff + se);
+	if (sat == 0xffffffffu || rate == 0xffffffffu) return p;
+	p.slots = (sat >> 8) & 0x7fu;
+	p.x = rate >> 25;
+	p.y = rate & 0x01ffffffu;
+	p.valid = p.slots != 0u && p.slots <= 63u;
+	return p;
+}
 
-	// 1. Sink DPCD: MSTM_CTRL (0x0111) = 1 (SST MST-framed), clear 0x02C0, write 0x01C0..0x01C2.
-	const uint8_t mstmEn = 0x01u;
+// Give the single stream (VC 1) `slots` time slots in the sink and the link encoder; 0 frees them.
+__attribute__((noinline)) inline bool updateUhbrTimeSlots(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
+                               uint32_t se, uint32_t le, uint32_t slots, uint64_t deadlineUs = 0ULL) {
+	if (slots > 63u || se >= 4u || le >= 4u || !out.auxValid) return false;
+	const uint32_t loff = le * kSeg2HpoStride;
+
+	// 1. Sink DPCD: clear 0x02C0, write 0x01C0..0x01C2. Nothing else: a monitor may act on a write to
+	// MSTM_CTRL (0x0111), or on another 0x02C0 clear after the ACT, later and then drop the new table.
 	const uint8_t clrUpd = 0x01u;
-	const uint8_t alloc[3] = { 1u, 1u, static_cast<uint8_t>(plan.slots) }; // VCID=1, start=1, count=slots
-	if (!rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmEn, 1u) ||
-	    !rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrUpd, 1u) ||
+	const uint8_t alloc[3] = { 1u, 0u, static_cast<uint8_t>(slots) }; // VCID=1, start=0 (no MTP header slot), count=slots
+	if (!rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrUpd, 1u) ||
 	    !rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadAllocateSet, alloc, 3u)) {
 		return false;
 	}
@@ -598,7 +672,7 @@ __attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const 
 
 	// 2. Hardware SAT_VC0..3 + SAT_UPDATE=1 (with ACT trigger) + wait SAT_UPDATE_PENDING==0.
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff,
-	              (se & 7u) | ((plan.slots & 0x7fu) << 8)) ||
+	              (se & 7u) | ((slots & 0x7fu) << 8)) ||
 	    !hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff + 1u, 0u) ||
 	    !hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff + 2u, 0u) ||
 	    !hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320SatVc0 + loff + 3u, 0u)) {
@@ -616,7 +690,7 @@ __attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const 
 	}
 	if (!hwSatDone) return false;
 
-	// Poll sink ACT handled (0x02C0 bit 1), then clear latched status bits.
+	// Poll sink ACT handled (0x02C0 bit 1).
 	bool actHandled = false;
 	for (uint32_t p = 0u; p < 30u; ++p) {
 		uint8_t st = 0u;
@@ -625,9 +699,16 @@ __attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const 
 		if (detail::budgetExpired(hw, deadlineUs)) return false;
 		detail::sleepBounded(hw, 1000u, deadlineUs);
 	}
-	if (!actHandled) return false;
-	const uint8_t clrAct = 0x03u;
-	(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdPayloadTableUpdate, &clrAct, 1u);
+	return actHandled;
+}
+
+// ---- Mandatory DP 2.0 SST-over-MST Payload Table + SAT + ACT + VC_RATE Allocation ----
+__attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
+                               uint32_t se, uint32_t le, const PayloadPlan &plan,
+                               uint16_t hblankMinSym, uint64_t deadlineUs = 0ULL) {
+	if (!plan.valid || plan.slots == 0u || !updateUhbrTimeSlots(hw, out, se, le, plan.slots, deadlineUs)) return false;
+	const uint32_t loff = le * kSeg2HpoStride;
+	const uint32_t soff = se * kSeg2HpoStride;
 
 	// 3. Program throttled VC rate X.Y and poll RATE_UPDATE_PENDING (bit 12) == 0.
 	const uint32_t vcRate = ((plan.x & 0x7fu) << 25) | (plan.y & 0x01ffffffu);
@@ -652,13 +733,15 @@ inline bool enableHpoStream(const HpoHw &hw, uint32_t se, uint32_t le) {
 	if (!detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 0x10u, 0x10u)) return false;
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0Control + off);
-		if (v != 0xffffffffu && (v & 0x100u) != 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) != 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	if (!detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 0x10u, 0u)) return false;
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0Control + off);
-		if (v != 0xffffffffu && (v & 0x100u) == 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	return detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 1u, 1u);
@@ -730,13 +813,15 @@ inline bool unblankHpoStream(const HpoHw &hw, uint32_t se, uint32_t otg) {
 	ok &= detail::updSeg(hw, 2u, kSeg2DpSym32Enc0VidFifo + off, 0x10u, 0x10u);
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0VidFifo + off);
-		if (v != 0xffffffffu && (v & 0x100u) != 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) != 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpSym32Enc0VidFifo + off, 0x10u, 0u);
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0VidFifo + off);
-		if (v != 0xffffffffu && (v & 0x100u) == 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpSym32Enc0VidFifo + off, 1u, 1u);
@@ -745,15 +830,19 @@ inline bool unblankHpoStream(const HpoHw &hw, uint32_t se, uint32_t otg) {
 	ok &= detail::updSeg(hw, 2u, kSeg2DpStreamEnc0RampFifo0 + off, 0x10u, 0x10u);
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpStreamEnc0RampFifo0 + off);
-		if (v != 0xffffffffu && (v & 0x100000u) != 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100000u) != 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpStreamEnc0RampFifo0 + off, 0x10u, 0u);
 	for (uint32_t i = 0u; i < 10u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpStreamEnc0RampFifo0 + off);
-		if (v != 0xffffffffu && (v & 0x100000u) == 0u) break;
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100000u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 1u);
 	}
+	// Running CRC of the encoder output: tells a dead stream from a sink that does not take it.
+	(void)detail::updSeg(hw, 2u, kSeg2DpSym32Enc0VidCrc + off, 0x11u, 0x11u);
 	ok &= detail::updSeg(hw, 2u, kSeg2DpStreamEnc0RampFifo0 + off, 1u, 1u);
 	return ok;
 }
@@ -765,7 +854,8 @@ inline bool blankHpoStream(const HpoHw &hw, uint32_t se) {
 	bool idle = false;
 	for (uint32_t i = 0u; i < 5000u; ++i) {
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2DpSym32Enc0VidStream + off);
-		if (v != 0xffffffffu && (v & 0x100u) == 0u) { idle = true; break; }
+		if (v == 0xffffffffu) return false;
+		if ((v & 0x100u) == 0u) { idle = true; break; }
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
 	(void)detail::updSeg(hw, 2u, kSeg2DpSym32Enc0SdpCntl + off, 1u, 0u);
@@ -777,38 +867,67 @@ inline bool blankHpoStream(const HpoHw &hw, uint32_t se) {
 inline bool disableHpoStream(const HpoHw &hw, uint32_t se) {
 	if (se >= 4u) return false;
 	const uint32_t off = se * kSeg2HpoStride;
-	bool ok = detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 1u, 0u);
+	const uint32_t clk = hw.rdSeg ? hw.rdSeg(hw.cookie, 2u, kSeg2DpStreamEnc0ClkCntl + off) : 0xffffffffu;
+	if (clk == 0xffffffffu) return false;
+	if ((clk & 1u) == 0u) return true;
+	bool ok = true;
+	if ((clk & 0x00110u) == 0u || (clk & 0x11000u) == 0x11000u) {
+		ok &= detail::updSeg(hw, 2u, kSeg2DpSym32Enc0Control + off, 1u, 0u);
+	}
 	ok &= detail::updSeg(hw, 2u, kSeg2DpStreamEnc0ClkCntl + off, 1u, 0u);
 	return ok;
 }
 
 // Cleanly tear down HPO DP back to DIO (8b/10b) and optionally reset DPCD 0x0108 = 0x01.
 __attribute__((noinline)) inline void teardownHpoToDio(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
-                             uint32_t se, uint32_t le, uint32_t phy, bool resetDpcdTo8b10b) {
+                             uint32_t se, uint32_t le, bool resetDpcdTo8b10b) {
+	const bool sinkPresent = out.auxValid && detail::hpdConnected(hw, out.hpd);
 	if (se < 4u) {
-		(void)blankHpoStream(hw, se);
-		(void)disableHpoStream(hw, se);
+		const uint32_t clk = hw.rdSeg(hw.cookie, 2u, kSeg2DpStreamEnc0ClkCntl + se * kSeg2HpoStride);
+		if (clk != 0xffffffffu && (clk & 1u) != 0u) {
+			(void)blankHpoStream(hw, se);
+			// Tell the sink that its stream ends before the link does. A monitor that loses a running
+			// 128b/132b link may keep the old stream state.
+			if (le < 4u && sinkPresent) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DpDphySym320VcRate0 + le * kSeg2HpoStride + se, 0u);
+				(void)updateUhbrTimeSlots(hw, out, se, le, 0u);
+			}
+			(void)disableHpoStream(hw, se);
+		}
+	}
+	if (sinkPresent) {
+		if (resetDpcdTo8b10b) {
+			const uint8_t tpOff = kDpTp128b132bDisable;
+			const uint8_t mstmOff = 0x00u;
+			const uint8_t coding8b = kDpCoding8b10b;
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdTrainingPatternSet, &tpOff, 1u);
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmOff, 1u);
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMainLinkChannelCoding, &coding8b, 1u);
+		}
+		const uint8_t d3 = 0x02u;
+		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdSinkPower, &d3, 1u);
 	}
 	if (le < 4u) {
+		(void)disableHpoLink(hw, le);
+		(void)stopHpoSymbolClocks(hw, se, le);
 		if (hw.phyControl) {
 			(void)hw.phyControl(hw.cookie, 2u, 0u, 0u, 0u, static_cast<uint8_t>(le));
 		}
-		(void)disableHpoLink(hw, le);
 	}
 	if (out.otg < 4u) {
 		(void)setOtgOutMux(hw, out.otg, kOtgOutMuxDio);
 	}
-	if (out.otg < 4u && se < 4u && le < 4u && phy < 4u) {
-		(void)disableHpoClocks(hw, out.otg, se, le, phy);
+	(void)stopHpoStreamClocks(hw, se, le);
+}
+
+// Wake the sink. In D3 it may miss the first request, and may drop writes to any other register.
+inline bool wakeUhbrSink(const HpoHw &hw, const rdna4aux::ActiveOutput &out) {
+	const uint8_t d0 = 0x01u;
+	for (uint32_t i = 0u; i < 3u; ++i) {
+		if (rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdSinkPower, &d0, 1u)) return true;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 1000u);
 	}
-	if (resetDpcdTo8b10b && out.auxValid && detail::hpdConnected(hw, out.hpd)) {
-		const uint8_t tpOff = kDpTp128b132bDisable;
-		const uint8_t mstmOff = 0x00u;
-		const uint8_t coding8b = kDpCoding8b10b;
-		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdTrainingPatternSet, &tpOff, 1u);
-		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMstmCtrl, &mstmOff, 1u);
-		(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdMainLinkChannelCoding, &coding8b, 1u);
-	}
+	return false;
 }
 
 // ---- HPO VPG5..8 Generic Packet Upload & DSC PPS (GSP11..14) ----
@@ -820,7 +939,8 @@ inline bool wakeHpoVpgSram(const HpoHw &hw, uint32_t se) {
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg5MemPwr + off, (mp & ~0x30u) | 1u)) return false;
 	for (uint32_t i = 0u; i < 200u; ++i) {
 		const uint32_t cur = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg5MemPwr + off);
-		if (cur != 0xffffffffu && ((cur >> 8) & 3u) == 0u) return true;
+		if (cur == 0xffffffffu) return false;
+		if (((cur >> 8) & 3u) == 0u) return true;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
 	return false;
@@ -830,13 +950,16 @@ inline bool writeHpoVpgSlotWords(const HpoHw &hw, uint32_t se, uint32_t slot,
                                  const uint32_t words[9], bool immediate) {
 	if (se >= 4u || slot >= 15u || !words) return false;
 	const uint32_t off = se * kSeg2HpoStride;
-	const uint32_t statusMask = 1u << (slot + 16u);
+	// GENERIC_STATUS: LOCK_STATUS[0], CONFLICT_CLR[4]
 	for (uint32_t p = 0u; p < 100u; ++p) {
 		const uint32_t st = hw.rdSeg(hw.cookie, 2u, kSeg2Vpg5Status + off);
-		if (st != 0xffffffffu && (st & statusMask) == 0u) break;
+		if (st == 0xffffffffu) return false;
+		if ((st & 1u) == 0u) break;
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg5AccessCtrl + off, (slot & 0x0fu) << 8)) return false;
+	if (!detail::updSeg(hw, 2u, kSeg2Vpg5Status + off, 0x10u, 0x10u)) return false;
+	// GENERIC_DATA_INDEX[7:0] counts words: 9 per slot, same as VPG0..3.
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg5AccessCtrl + off, slot * 9u)) return false;
 	for (uint32_t w = 0u; w < 9u; ++w) {
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Vpg5Data + off, words[w])) return false;
 	}

@@ -913,7 +913,7 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 			if (bpc > topBpc || bpc < minBpc || !pconAllowsTiming(bpc)) continue;
 			const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
 			const bool fits = isUhbr
-			                      ? uhbrLinkFitsBandwidth(rateCode, lanes, rawRgbKbps, 1003ULL, 1000ULL)
+			                      ? uhbrLinkFitsBandwidth(rateCode, lanes, rawRgbKbps, rdna4uhbr::kUhbrSpreadMarginPermille, 1000ULL)
 			                      : linkFitsBandwidth(rateCode, lanes, rawRgbKbps, 1003ULL, 1000ULL, false);
 			if (!fits) continue;
 			ModePlan p = basePlan;
@@ -978,7 +978,7 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 				if (bpc > topBpc || bpc < minBpc || !pconAllowsTiming(bpc)) continue;
 				const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
 				uint8_t rate = 0u, lanes = 0u;
-				if (selectMinUhbrLink(dpcd, rawRgbKbps, 1003ULL, 1000ULL, maxLanes, &rate, &lanes, degradedCap)) {
+				if (selectMinUhbrLink(dpcd, rawRgbKbps, rdna4uhbr::kUhbrSpreadMarginPermille, 1000ULL, maxLanes, &rate, &lanes, degradedCap)) {
 					primary = basePlan;
 					primary.tier = uhbrTierForRate(rate);
 					primary.useUhbr = true;
@@ -1200,7 +1200,7 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 		                                                                  : rdna4aux::kDpLinkRateUhbr10);
 		const uint8_t uhbrLanes = rdna4aux::effectiveMaxLanes(dpcd);
 		const uint64_t uhbrKbps = rdna4aux::payloadKbps128b132b(bestUhbr, uhbrLanes);
-		const uint64_t uhbrRawHz = (uhbrKbps * 1000ULL * 1000ULL) / (24ULL * 1003ULL);
+		const uint64_t uhbrRawHz = (uhbrKbps * 1000ULL * 1000ULL) / (24ULL * rdna4uhbr::kUhbrSpreadMarginPermille);
 		if (uhbrRawHz > linkCapHz) linkCapHz = uhbrRawHz;
 		DscSinkStatic dscStat {};
 		if (dscAllowed && validateDscSinkStatic(dpcd, 8u, 8u * 16u, &dscStat, allowOdmCombine)) {
@@ -1833,7 +1833,7 @@ __attribute__((noinline)) inline bool trainDpLink(const Hw &hw, const rdna4aux::
 				(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0DphyCntl + be, dphyNow);
 				for (uint32_t i = 0u; i < 20u; ++i) {
 					const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0DphyCntl + be);
-					if (r != 0xffffffffu && (r & (1u << 6)) != 0u) break;
+					if (r == 0xffffffffu || (r & (1u << 6)) != 0u) break;
 					hw.delayUs(hw.cookie, 100u);
 				}
 			}
@@ -1938,7 +1938,7 @@ inline void setDscPowerGate(const Hw &hw, uint32_t dscInst, bool powerOn) {
 		const uint32_t wantState = powerOn ? 0u : 2u;
 		for (uint32_t i = 0u; i < 1000u; ++i) {
 			const uint32_t st = hw.rdSeg(hw.cookie, 2u, pgStatReg);
-			if (st != 0xffffffffu && ((st >> 30) & 3u) == wantState) break;
+			if (st == 0xffffffffu || ((st >> 30) & 3u) == wantState) break;
 			hw.delayUs(hw.cookie, 1u);
 		}
 	}
@@ -2048,6 +2048,57 @@ inline bool restoreDscEngine(const Hw &hw, uint32_t pipe, const DscEngineSnapsho
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dscc0Pps0 + base + i, s.pps[i]);
 	}
 	return ok && hw.wrSeg(hw.cookie, 2u, kSeg2Dscrm0Forward + pipe, s.forward);
+}
+
+inline void unpackDscPps128FromEngine(const DscEngineSnapshot &s, bool dualDsc, uint8_t pps[128]) {
+	memset(pps, 0, 128u);
+	auto put16 = [&](size_t off, uint32_t v) {
+		pps[off]      = static_cast<uint8_t>((v >> 8) & 0xffu);
+		pps[off + 1u] = static_cast<uint8_t>(v & 0xffu);
+	};
+	pps[0] = static_cast<uint8_t>(s.pps[0] & 0xffu);
+	pps[3] = static_cast<uint8_t>((((s.pps[0] >> 28) & 0x0fu) << 4) | ((s.pps[0] >> 24) & 0x0fu));
+	pps[4] = static_cast<uint8_t>(((s.pps[1] >> 8) & 0x03u) | (((s.pps[1] >> 12) & 0x03u) << 4));
+	pps[5] = static_cast<uint8_t>(s.pps[1] & 0xffu);
+	put16(6u, (s.pps[2] >> 16) & 0xffffu);
+	const uint32_t engWidth = s.pps[2] & 0xffffu;
+	put16(8u, dualDsc ? (engWidth * 2u) : engWidth);
+	put16(10u, (s.pps[3] >> 16) & 0xffffu);
+	put16(12u, s.pps[3] & 0xffffu);
+	put16(14u, (s.pps[1] >> 16) & 0xffffu);
+	put16(16u, s.pps[4] & 0x03ffu);
+	put16(18u, (s.pps[4] >> 16) & 0xffffu);
+	pps[21] = static_cast<uint8_t>(s.pps[5] & 0x3fu);
+	put16(22u, (s.pps[5] >> 16) & 0xffffu);
+	put16(24u, s.pps[6] & 0x0fffu);
+	pps[27] = static_cast<uint8_t>((s.pps[6] >> 16) & 0x1fu);
+	put16(28u, s.pps[7] & 0xffffu);
+	put16(30u, (s.pps[7] >> 16) & 0xffffu);
+	put16(32u, s.pps[9] & 0xffffu);
+	put16(34u, (s.pps[9] >> 16) & 0xffffu);
+	pps[36] = static_cast<uint8_t>(s.pps[10] & 0x1fu);
+	pps[37] = static_cast<uint8_t>((s.pps[10] >> 8) & 0x1fu);
+	put16(38u, (s.pps[10] >> 16) & 0xffffu);
+	pps[40] = static_cast<uint8_t>(s.pps[11] & 0x0fu);
+	pps[41] = static_cast<uint8_t>((s.pps[11] >> 8) & 0x1fu);
+	pps[42] = static_cast<uint8_t>((s.pps[11] >> 16) & 0x1fu);
+	pps[43] = static_cast<uint8_t>((((s.pps[11] >> 28) & 0x0fu) << 4) | ((s.pps[11] >> 24) & 0x0fu));
+	for (uint32_t w = 0u; w < 3u; ++w) {
+		for (uint32_t b = 0u; b < 4u; ++b) {
+			pps[44u + w * 4u + b] = static_cast<uint8_t>((s.pps[12u + w] >> (b * 8u)) & 0xffu);
+		}
+	}
+	pps[56] = static_cast<uint8_t>(s.pps[15] & 0xffu);
+	pps[57] = static_cast<uint8_t>((s.pps[15] >> 8) & 0xffu);
+	auto unpackRange = [&](size_t idx, uint32_t raw16) {
+		const uint32_t w = ((raw16 & 0x1fu) << 11) | (((raw16 >> 5) & 0x1fu) << 6) | ((raw16 >> 10) & 0x3fu);
+		put16(58u + idx * 2u, w);
+	};
+	unpackRange(0u, (s.pps[15] >> 16) & 0xffffu);
+	for (size_t r = 0u; r < 7u; ++r) {
+		unpackRange(1u + r * 2u, s.pps[16u + r] & 0xffffu);
+		unpackRange(2u + r * 2u, (s.pps[16u + r] >> 16) & 0xffffu);
+	}
 }
 
 inline bool captureDscPackets(const Hw &hw, uint32_t digBase, uint32_t (&slots)[kPpsSlotCount][9]) {
@@ -2819,6 +2870,7 @@ struct Snapshot {
 	uint32_t otg, dig, link;
 	uint8_t linkRate, lanes;
 	bool dscWasOn, fecWasOn;
+	uint32_t streamFmt; // pixel format register of the path in use (DP0 or HPO)
 	bool wasHpo;
 	uint32_t hpoStreamEnc, hpoLinkEnc, otgCtrl;
 	uint32_t dtoPhase, dtoModulo, pixRateDiv;
@@ -2828,7 +2880,9 @@ struct Snapshot {
 	uint32_t vStartup, vUpdate, vReady, pstateReg, vtgCtrl;
 	uint32_t optcDataSrc, optcMemCfg, optcDataFmt, optcBytesPerPx, optcWidthCtrl;
 	uint32_t msa1, msa2, msa3, msa4, pixelFmt, msaColorim, msaMisc, secCntl, vidTiming, vidN, vidM, msaVbidMisc;
-	uint32_t hpoMsa7, hpoSdpCntl, hpoGsp0, hpoGsp3;
+	rdna4uhbr::PayloadPlan hpoPayload;
+	uint32_t hpoMsa[9], hpoMsaDb, hpoPixFmtDb, hpoHblankCntl;
+	uint32_t hpoSdpCntl, hpoGsp0, hpoGsp3, hpoGsp11, hpoVbid;
 	uint32_t hubpBlank0, fmtBitDepth, fmtDynExp;
 	uint32_t partnerPipe, partnerFmtBitDepth, partnerFmtDynExp;
 	uint32_t hubpSurfCfg, cnvcPixFmt, cnvcFmtCntl, cnvcAlpha2BitLut;
@@ -2920,16 +2974,31 @@ __attribute__((noinline)) inline bool captureSnapshot(const Hw &hw, const rdna4a
 	s->vidN        = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidN + db);
 	s->vidM        = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidM + db);
 	s->msaVbidMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaVbidMisc + db);
-	s->hpoMsa7     = 0xffffffffu;
-	s->hpoSdpCntl  = 0xffffffffu;
-	s->hpoGsp0     = 0xffffffffu;
-	s->hpoGsp3     = 0xffffffffu;
+	for (uint32_t i = 0u; i < 9u; ++i) s->hpoMsa[i] = 0xffffffffu;
+	s->hpoMsaDb      = 0xffffffffu;
+	s->hpoPixFmtDb   = 0xffffffffu;
+	s->hpoHblankCntl = 0xffffffffu;
+	s->hpoSdpCntl    = 0xffffffffu;
+	s->hpoGsp0       = 0xffffffffu;
+	s->hpoGsp3       = 0xffffffffu;
+	s->hpoGsp11      = 0xffffffffu;
+	s->hpoVbid       = 0xffffffffu;
 	if (s->wasHpo && s->hpoStreamEnc < 4u) {
+		if (s->hpoLinkEnc < 4u) {
+			s->hpoPayload = rdna4uhbr::readUhbrPayload(makeHpoHw(hw), s->hpoStreamEnc, s->hpoLinkEnc);
+		}
 		const uint32_t seBase = s->hpoStreamEnc * rdna4uhbr::kSeg2HpoStride;
-		s->hpoMsa7    = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seBase + 7u);
-		s->hpoSdpCntl = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpCntl + seBase);
-		s->hpoGsp0    = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 0u);
-		s->hpoGsp3    = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 3u);
+		s->hpoMsaDb      = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0MsaDb + seBase);
+		s->hpoPixFmtDb   = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmtDb + seBase);
+		for (uint32_t i = 0u; i < 9u; ++i) {
+			s->hpoMsa[i] = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seBase + i);
+		}
+		s->hpoHblankCntl = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0HblankCntl + seBase);
+		s->hpoSdpCntl    = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpCntl + seBase);
+		s->hpoGsp0       = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 0u);
+		s->hpoGsp3       = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 3u);
+		s->hpoGsp11      = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 11u);
+		s->hpoVbid       = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0VidVbid + seBase);
 	}
 	s->hubpBlank0  = hw.rdSeg(hw.cookie, 2u, kSeg2HubpReq0Blank0 + hb);
 	s->fmtBitDepth = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb);
@@ -2955,7 +3024,13 @@ __attribute__((noinline)) inline bool captureSnapshot(const Hw &hw, const rdna4a
 	s->cnvcFmtCntl      = s->planeSnaps[0].cnvcFmtCntl;
 	s->cnvcAlpha2BitLut = s->planeSnaps[0].cnvcAlpha2BitLut;
 	const uint32_t dphy = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0DphyCntl + be);
-	s->dscWasOn = (s->pixelFmt != 0xffffffffu) && ((s->pixelFmt & 1u) != 0u);
+	// Each path has its own pixel format register; DP0's says nothing about a live UHBR stream.
+	const uint32_t streamFmt = (s->wasHpo && s->hpoStreamEnc < 4u)
+	                               ? hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmt +
+	                                                             s->hpoStreamEnc * rdna4uhbr::kSeg2HpoStride)
+	                               : s->pixelFmt;
+	s->streamFmt = streamFmt;
+	s->dscWasOn = (streamFmt != 0xffffffffu) && ((streamFmt & 1u) != 0u);
 	s->fecWasOn = (dphy != 0xffffffffu) && ((dphy & (1u << 4)) != 0u);
 	s->valid = (s->dtoModulo != 0u && s->dtoModulo != 0xffffffffu && s->hTotal != 0xffffffffu);
 	return s->valid;
@@ -2991,9 +3066,11 @@ struct ApplyResult {
 	const char *failedStage { nullptr };
 	rdna4det::Status crbStatus { rdna4det::kOk };
 	bool uhbrActive { false };
+	rdna4uhbr::TrainResult uhbrTrain {}; // last 128b/132b attempt; phyStep 0 means none was made
 	uint32_t fallbackSteps { 0u };
 	bool hdr10Applied { false };
 	bool hdr10UsedVsc { false };
+	uint32_t diagOptcG { 0u };
 };
 
 struct LinkLadderExecOut {
@@ -3001,6 +3078,7 @@ struct LinkLadderExecOut {
 	bool linkTrainingAttempted { false };
 	bool hpoTouched { false };
 	bool hpoCurrentlyActive { false };
+	bool dioPhyTouched { false };
 	uint8_t activeLinkRate { 0u };
 	uint8_t activeLanes { 0u };
 	uint8_t activeBpc { 8u };
@@ -3010,6 +3088,7 @@ struct LinkLadderExecOut {
 	LinkTier tierUsed { LinkTier::Unsupported };
 	uint32_t fallbackSteps { 0u };
 	const char *failedStage { nullptr };
+	rdna4uhbr::TrainResult uhbrTrain {};
 };
 
 inline void rebindDigStreamHw(const Hw &hw, const rdna4aux::ActiveOutput &out,
@@ -3041,7 +3120,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
     uint8_t sinkMaxBpc, uint8_t capBpc, bool allowOdm, bool allowUhbr,
     DegradedLinkCap *degradedCap,
     uint32_t activeSe, uint32_t activeLe, uint32_t link, uint32_t db, uint32_t be,
-    DscParams *dscParamsOut,
+    DscParams *dscParamsOut, bool sameTiming,
     uint64_t ladderDeadlineUs = 0ULL) {
 	LinkLadderExecOut eo {};
 	eo.hpoCurrentlyActive = snap.wasHpo;
@@ -3070,45 +3149,57 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 			}
 		}
 		const uint8_t candBpc = cand.bpc ? cand.bpc : 8u;
-		const uint64_t reqKbps = cand.useDsc
-		                             ? ((target.pixelClockHz * static_cast<uint64_t>(dscParamsOut->bppX16) + 15999ULL) / 16000ULL)
-		                             : rdna4aux::requiredRgbKbps(target.pixelClockHz, candBpc);
 
 		if (cand.useUhbr) {
+			const uint64_t streamKbps = rdna4uhbr::uhbrStreamKbps(
+			    target, candBpc, cand.useDsc, cand.useDsc ? cand.dscSlicesH : 0u,
+			    cand.useDsc ? dscParamsOut->bppX16 : 0u);
 			const rdna4uhbr::PayloadPlan pp =
-			    rdna4uhbr::computeUhbrPayloadSlots(reqKbps, cand.targetLinkRate, cand.targetLanes);
+			    rdna4uhbr::computeUhbrPayloadSlots(streamKbps, cand.targetLinkRate, cand.targetLanes);
 			if (!pp.valid) continue;
-			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(
-			    target, candBpc, cand.useDsc, cand.useDsc ? dscParamsOut->bppX16 : 0u);
+			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(target, streamKbps);
 
-			const bool reuseLiveUhbr = (rungIdx == 0u) && !forceRetrain && snap.wasHpo &&
-			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&
-			                           snap.dscWasOn == cand.useDsc;
-			if (reuseLiveUhbr) {
-				if (rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, ladderDeadlineUs)) {
-					eo.linkReady = true;
-				}
+			// Only an unchanged stream (an HDR switch) may keep the running link and its payload.
+			// A monitor does not pick up a DSC change on a running 128b/132b link, and expects its
+			// DSC state before the training.
+			const uint32_t depthCode = candBpc <= 6u ? 0u : candBpc < 10u ? 1u : candBpc == 10u ? 2u : 3u;
+			if (rungIdx == 0u && !forceRetrain && snap.wasHpo && sameTiming &&
+			    snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&
+			    snap.dscWasOn == cand.useDsc && snap.streamFmt != 0xffffffffu &&
+			    ((snap.streamFmt >> 8) & 3u) == depthCode) {
+				eo.linkReady = true;
 			} else {
+				const auto setSinkDsc = [&](bool on) -> bool {
+					(void)rdna4uhbr::wakeUhbrSink(hpoHw, out);
+					const uint8_t v = on ? 1u : 0u;
+					return rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &v, 1u);
+				};
 				eo.linkTrainingAttempted = true;
 				eo.hpoTouched = true;
-				if (!dioPhyDisabled && !eo.hpoCurrentlyActive && hw.phyControl) {
+				if (eo.hpoCurrentlyActive) {
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
+					eo.hpoCurrentlyActive = false;
+				} else if (!dioPhyDisabled && hw.phyControl) {
 					(void)hw.phyControl(hw.cookie, 2u, snap.linkRate, snap.lanes, 0u, 0u);
 					dioPhyDisabled = true;
 				}
+				(void)setSinkDsc(cand.useDsc);
 				const uint64_t now = hw.nowUs(hw.cookie);
 				uint64_t rungDeadline = now + rdna4uhbr::kDefaultTrainBudgetUs;
 				if (rungDeadline > ladderDeadlineUs) rungDeadline = ladderDeadlineUs;
 				const rdna4uhbr::TrainResult trRes = rdna4uhbr::trainUhbrLink(
 				    hpoHw, out, dpcd, cand.targetLinkRate, cand.targetLanes, activeSe, activeLe, rungDeadline);
+				eo.uhbrTrain = trRes;
 				if (trRes.status == rdna4uhbr::kTrainOk &&
 				    rdna4uhbr::enableHpoStream(hpoHw, activeSe, activeLe) &&
 				    rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, rungDeadline)) {
 					eo.hpoCurrentlyActive = true;
 					eo.linkReady = true;
 				} else {
-					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link,
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe,
 					                            /*resetDpcdTo8b10b=*/!trRes.auxDead);
 					eo.hpoCurrentlyActive = false;
+					if (!trRes.auxDead) (void)setSinkDsc(snap.dscWasOn);
 					if (degradedCap && !trRes.auxDead) {
 						degradedCap->recordFailure(true, cand.targetLinkRate);
 					}
@@ -3121,7 +3212,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 		} else {
 			if (eo.hpoCurrentlyActive) {
 				eo.hpoTouched = true;
-				rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link, /*resetDpcdTo8b10b=*/true);
+				rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
 				eo.hpoCurrentlyActive = false;
 			}
 			const bool reuseLive8b = (rungIdx == 0u) && !forceRetrain && !snap.wasHpo &&
@@ -3137,8 +3228,9 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 					break;
 				}
 				eo.linkTrainingAttempted = true;
+				eo.dioPhyTouched = true;
+				dioPhyDisabled = false;
 				if (trainDpLink(hw, out, dpcd, cand.targetLinkRate, cand.targetLanes, cand.useFec, ladderDeadlineUs)) {
-					dioPhyDisabled = false;
 					rebindDigStreamHw(hw, out, link, db, be);
 					eo.linkReady = true;
 				} else {
@@ -3511,19 +3603,20 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		bool idle = false;
 		for (uint32_t i = 0u; i < 5000u; ++i) {
 			v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-			if (v != 0xffffffffu && (v & (1u << 16)) == 0u) { idle = true; break; }
+			if (v == 0xffffffffu) return false;
+			if ((v & (1u << 16)) == 0u) { idle = true; break; }
 			hw.delayUs(hw.cookie, 10u);
 		}
 		if (!idle) {
 			// Fallback to immediate disable (DIS_DEFER=0) if frame-end defer timed out
 			// on a mismatched/wedged OTG pixel clock.
-			if (v == 0xffffffffu ||
-			    !hw.wrSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db, v & ~(1u | (3u << 8)))) {
+			if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db, v & ~(1u | (3u << 8)))) {
 				return false;
 			}
 			for (uint32_t i = 0u; i < 2000u; ++i) {
 				v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-				if (v != 0xffffffffu && (v & (1u << 16)) == 0u) { idle = true; break; }
+				if (v == 0xffffffffu) return false;
+				if ((v & (1u << 16)) == 0u) { idle = true; break; }
 				hw.delayUs(hw.cookie, 10u);
 			}
 		}
@@ -3560,7 +3653,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		uint32_t i = 0u;
 		for (; i < 500u; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-			if (r != 0xffffffffu && (r & (1u << 16)) == 0u) break;
+			if (r == 0xffffffffu) return false;
+			if ((r & (1u << 16)) == 0u) break;
 			hw.delayUs(hw.cookie, 100u);
 		}
 		if (i == 500u) return false;
@@ -3587,13 +3681,15 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df | 2u)) return false;
 		for (i = 0u; i < 2000u; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-			if (r != 0xffffffffu && (r & (1u << 20)) != 0u) break;
+			if (r == 0xffffffffu) return false;
+			if ((r & (1u << 20)) != 0u) break;
 			hw.delayUs(hw.cookie, 10u);
 		}
 		if (i == 2000u || !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df & ~2u)) return false;
 		for (i = 0u; i < 2000u; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-			if (r != 0xffffffffu && (r & (1u << 20)) == 0u) break;
+			if (r == 0xffffffffu) return false;
+			if ((r & (1u << 20)) == 0u) break;
 			hw.delayUs(hw.cookie, 10u);
 		}
 		if (i == 2000u || !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, (df & ~2u) | 1u)) return false;
@@ -3604,7 +3700,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db, v | 1u)) return false;
 		for (uint32_t i = 0u; i < 1000u; ++i) {
 			v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-			if (v != 0xffffffffu && (v & 0x10001u) == 0x10001u) return true;
+			if (v == 0xffffffffu) return false;
+			if ((v & 0x10001u) == 0x10001u) return true;
 			hw.delayUs(hw.cookie, 100u);
 		}
 		return false;
@@ -3634,6 +3731,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	bool activeUseUhbr = plan.useUhbr;
 	bool hpoTouched = false;
 	bool hpoCurrentlyActive = snap.wasHpo;
+	bool dioPhyTouched = false;
 	bool linkTrainingAttempted = false;
 	bool partnerTouched = false;
 	bool crbTouched = false;
@@ -3662,18 +3760,50 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		auto restore = [&](uint32_t seg, uint32_t reg, uint32_t val) {
 			restored &= val != UINT32_MAX && hw.wrSeg(hw.cookie, seg, reg, val);
 		};
-		if (hpoTouched && !snap.wasHpo) {
-			rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link, /*resetDpcdTo8b10b=*/true);
+		if (hpoTouched && !snap.wasHpo && hpoCurrentlyActive) {
+			rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
 			hpoCurrentlyActive = false;
 		}
 		if (linkTrainingAttempted) {
+			if (snap.wasHpo && hpoCurrentlyActive) {
+				rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, /*resetDpcdTo8b10b=*/true);
+				hpoCurrentlyActive = false;
+			}
 			if (!rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd) || hw.nowUs(hw.cookie) >= totalDeadlineUs) {
 				restored = false;
 			} else if (snap.wasHpo) {
+				if (dioPhyTouched) {
+					restore(2u, kSeg2Dig0BeClkCntl + be, snap.digBeClk);
+					restore(2u, kSeg2Dig0BeEnCntl + be, snap.digBeEn);
+					restore(1u, kSeg1SymClkAClkEn + out.dig, snap.symClkEn);
+					restore(2u, kSeg2Dig0BeCntl + be, snap.digBeCntl);
+					restore(2u, kSeg2Dig0FeClkCntl + db, snap.digFeClk);
+					restore(2u, kSeg2Dig0FeEnCntl + db, snap.digFeEn);
+					restore(2u, kSeg2Dig0StreamMap + out.dig, snap.digStreamMap);
+					restore(2u, kSeg2Dig0FeCntl + db, snap.digFeCntl);
+					if (hw.phyControl) {
+						(void)hw.phyControl(hw.cookie, 2u, activeLinkRate, activeLanes, 0u, 0u);
+					}
+				}
+				(void)rdna4uhbr::wakeUhbrSink(hpoHw, out);
+				const uint8_t priorSinkDsc = snap.dscWasOn ? 1u : 0u;
+				restored &= rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &priorSinkDsc, 1u);
+				const uint16_t hblankSym = (snap.hpoHblankCntl != UINT32_MAX)
+				                               ? static_cast<uint16_t>(snap.hpoHblankCntl & 0xffffu)
+				                               : 0u;
 				const auto rbTr = rdna4uhbr::trainUhbrLink(
 				    hpoHw, out, dpcd, snap.linkRate, snap.lanes, activeSe, activeLe, totalDeadlineUs);
-				restored &= (rbTr.status == rdna4uhbr::kTrainOk);
-				hpoCurrentlyActive = (rbTr.status == rdna4uhbr::kTrainOk);
+				if (rbTr.status == rdna4uhbr::kTrainOk &&
+				    rdna4uhbr::enableHpoStream(hpoHw, activeSe, activeLe) &&
+				    rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe,
+				                                  snap.hpoPayload, hblankSym, totalDeadlineUs)) {
+					hpoCurrentlyActive = true;
+				} else {
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe,
+					                            /*resetDpcdTo8b10b=*/!rbTr.auxDead);
+					hpoCurrentlyActive = false;
+					restored = false;
+				}
 			} else {
 				const bool linkRestored = trainDpLink(hw, out, dpcd, snap.linkRate, snap.lanes, snap.fecWasOn, totalDeadlineUs);
 				restored &= linkRestored;
@@ -3696,20 +3826,55 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				}
 				restored &= restoreDscEngine(hw, primaryPipe, priorDsc);
 				if (priorPartner < 4u) restored &= restoreDscEngine(hw, priorPartner, priorPartnerDsc);
-				if (savedPps) {
-					for (uint32_t p = 0u; p < kPpsSlotCount; ++p) {
-						restored &= writeVpgSlotWords(hw, db, kPpsFirstSlot + p, priorPps[p]);
+				if (snap.wasHpo) {
+					if (!activeUseUhbr && activeUseDsc) {
+						const uint32_t gsp = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0Gsp11Cntl + db);
+						if (gsp != UINT32_MAX) restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0Gsp11Cntl + db, gsp & ~(1u << 4));
+						const uint32_t sec2 = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl2 + db);
+						if (sec2 != UINT32_MAX) restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl2 + db, sec2 & ~(1u << 28));
+						restore(2u, kSeg2Dp0MsaVbidMisc + db, snap.msaVbidMisc);
 					}
+					if (hpoCurrentlyActive) {
+						uint8_t priorPps128[128] {};
+						unpackDscPps128FromEngine(priorDsc, priorPartner < 4u, priorPps128);
+						restored &= rdna4uhbr::configureHpoDscPps(hpoHw, activeSe, true, priorPps128, true);
+					} else {
+						restored = false;
+					}
+				} else {
+					if (savedPps) {
+						for (uint32_t p = 0u; p < kPpsSlotCount; ++p) {
+							restored &= writeVpgSlotWords(hw, db, kPpsFirstSlot + p, priorPps[p]);
+						}
+					}
+					restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl2 + db, priorSec2);
+					restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0Gsp11Cntl + db, priorGsp);
+					const uint8_t dscOn = 1u;
+					restored &= rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &dscOn, 1u);
 				}
-				restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl2 + db, priorSec2);
-				restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0Gsp11Cntl + db, priorGsp);
-				const uint8_t dscOn = 1u;
-				restored &= rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &dscOn, 1u);
 			} else {
-				rdna4aux::ActiveOutput rbOut = out;
-				rbOut.isHpo = activeUseUhbr;
-				rbOut.hpoStreamEnc = activeSe;
-				restored &= configureDscHardware(hw, rbOut, false, nullptr, targetPartner, primaryPipe);
+				if (activeUseUhbr) {
+					if (hpoCurrentlyActive) {
+						restored &= rdna4uhbr::configureHpoDscPps(hpoHw, activeSe, false, nullptr, true);
+					}
+				} else {
+					const uint32_t gsp = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0Gsp11Cntl + db);
+					if (gsp != UINT32_MAX) restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0Gsp11Cntl + db, gsp & ~(1u << 4));
+					const uint32_t sec2 = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl2 + db);
+					if (sec2 != UINT32_MAX) restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl2 + db, sec2 & ~(1u << 28));
+					const uint32_t vbid = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaVbidMisc + db);
+					if (vbid != UINT32_MAX) restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaVbidMisc + db, vbid & ~0xffff8000u);
+				}
+				restored &= configureSingleDscEngine(hw, primaryPipe, primaryPipe, false, nullptr, 0u);
+				if (targetPartner < 4u && targetPartner != primaryPipe) {
+					restored &= configureSingleDscEngine(hw, targetPartner, targetPartner, false, nullptr, 0u);
+				}
+				if (!(snap.wasHpo && linkTrainingAttempted && hpoCurrentlyActive) &&
+				    rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd)) {
+					const uint8_t dscOff = 0u;
+					restored &= rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, 0x0160u, &dscOff, 1u);
+				}
+				if (snap.dscWasOn) restored = false; // no copy of the prior DSC setup: do not claim it is back
 			}
 		}
 		restore(1u, kSeg1DpDto0Phase + out.otg * 4u, snap.dtoPhase);
@@ -3808,10 +3973,27 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0GlobalCtrl2 + ob, resizeSnap.otgGlobalCtrl2);
 		}
 		if (snap.wasHpo) {
-			if (activeSe < 4u) {
+			if (hpoCurrentlyActive && activeSe < 4u) {
 				const uint32_t seBase = activeSe * rdna4uhbr::kSeg2HpoStride;
-				if (snap.hpoMsa7 != UINT32_MAX) {
-					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seBase + 7u, snap.hpoMsa7);
+				if (snap.hpoMsaDb != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0MsaDb + seBase, snap.hpoMsaDb);
+				}
+				if (snap.hpoPixFmtDb != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmtDb + seBase, snap.hpoPixFmtDb);
+				}
+				if (snap.streamFmt != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmt + seBase, snap.streamFmt);
+				}
+				for (uint32_t i = 0u; i < 9u; ++i) {
+					if (snap.hpoMsa[i] != UINT32_MAX) {
+						restore(2u, rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seBase + i, snap.hpoMsa[i]);
+					}
+				}
+				if (snap.hpoHblankCntl != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0HblankCntl + seBase, snap.hpoHblankCntl);
+				}
+				if (snap.hpoVbid != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0VidVbid + seBase, snap.hpoVbid);
 				}
 				if (snap.hpoGsp0 != UINT32_MAX) {
 					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 0u, snap.hpoGsp0);
@@ -3819,11 +4001,16 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				if (snap.hpoGsp3 != UINT32_MAX) {
 					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 3u, snap.hpoGsp3);
 				}
+				if (snap.hpoGsp11 != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 11u, snap.hpoGsp11);
+				}
 				if (snap.hpoSdpCntl != UINT32_MAX) {
 					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0SdpCntl + seBase, snap.hpoSdpCntl);
 				}
+				res.rolledBack = restored && rdna4uhbr::unblankHpoStream(hpoHw, activeSe, out.otg);
+			} else {
+				res.rolledBack = false;
 			}
-			res.rolledBack = restored && rdna4uhbr::unblankHpoStream(hpoHw, activeSe, out.otg);
 		} else {
 			restore(2u, kSeg2Dp0MsaParam1 + db, snap.msa1);
 			restore(2u, kSeg2Dp0MsaParam2 + db, snap.msa2);
@@ -3866,11 +4053,16 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	    hw, hpoHw, out, dpcd, target, snap, plan,
 	    maxDispClkKhz, maxDppClkKhz, allowRetrain, allowDsc, forceRetrain,
 	    sinkMaxBpc, capBpc, allowOdm, allowUhbr, degradedCap,
-	    activeSe, activeLe, link, db, be, &dscParams, ladderDeadlineUs);
+	    activeSe, activeLe, link, db, be, &dscParams,
+	    snap.dtoPhase == tr.dtoPhase && snap.dtoModulo == tr.dtoModulo &&
+	        snap.hTotal == tr.hTotal && snap.vTotal == tr.vTotal,
+	    ladderDeadlineUs);
 	linkTrainingAttempted = eo.linkTrainingAttempted;
 	hpoTouched = eo.hpoTouched;
 	hpoCurrentlyActive = eo.hpoCurrentlyActive;
+	dioPhyTouched = eo.dioPhyTouched;
 	if (eo.failedStage) res.failedStage = eo.failedStage;
+	res.uhbrTrain = eo.uhbrTrain;
 	if (!eo.linkReady) {
 		res.status = kLinkTrainFailed;
 		if (!forceRetrain) rollback();
@@ -3901,6 +4093,16 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			           (priorPartner == kNoPartnerPipe || captureDscEngine(hw, priorPartner, priorPartnerDsc));
 			savedPps = activeUseDsc && savedDsc && captureDscPackets(hw, db, priorPps);
 			if (!savedDsc || (activeUseDsc && !savedPps)) {
+				res.status = kResyncFailed;
+				res.failedStage = "dsc-snapshot";
+				rollback();
+				return res;
+			}
+		} else if (snap.dscWasOn && snap.wasHpo) {
+			savedDsc = snap.hpoGsp11 != UINT32_MAX && snap.hpoVbid != UINT32_MAX &&
+			           captureDscEngine(hw, primaryPipe, priorDsc) &&
+			           (priorPartner == kNoPartnerPipe || captureDscEngine(hw, priorPartner, priorPartnerDsc));
+			if (!savedDsc) {
 				res.status = kResyncFailed;
 				res.failedStage = "dsc-snapshot";
 				rollback();
@@ -4228,23 +4430,42 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 	}
 
-	// 9. Clear any transition underflow latch, then verify live OTG frame progression & rate.
+	// 9. Wait one stabilized frame after unblanking so transition underflow latches settle,
+	//    clear the latch (never touching bit 0 soft reset), then verify live frame rate and
+	//    DCN 4.01 underflow bits (rdna4det::kOptcUnderflowMask = 0x2400; exclude non-underflow bit 11).
+	const uint32_t pollUs = frame_verify_poll_us(wantMilliHz);
+	{
+		const uint32_t fSettle0 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+		const uint64_t tSettle0 = hw.nowUs(hw.cookie);
+		if (fSettle0 != 0xffffffffu) {
+			for (;;) {
+				const uint32_t fNow = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+				if (fNow == 0xffffffffu || fNow != fSettle0) break;
+				const uint64_t tNow = hw.nowUs(hw.cookie);
+				if (tNow < tSettle0 || (tNow - tSettle0) >= 60000ULL) break;
+				hw.delayUs(hw.cookie, pollUs);
+			}
+		}
+	}
 	uint32_t optcG = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB);
-	if (optcG != 0xffffffffu && (optcG & 1u) == 0u) {
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB, (optcG & ~0x80003c00u) | 0x1000u);
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB, optcG & ~0x80003c00u);
+	if (optcG != 0xffffffffu && (optcG & rdna4det::kOptcSoftResetBit) == 0u) {
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB,
+		               (optcG & ~rdna4det::kOptcWriteClearMask) | rdna4det::kOptcUnderflowClear);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB,
+		               optcG & ~rdna4det::kOptcWriteClearMask);
 	}
 	const uint32_t budgetUs = frame_verify_budget_us(wantMilliHz);
-	const uint32_t pollUs = frame_verify_poll_us(wantMilliHz);
 	const uint64_t t0 = hw.nowUs(hw.cookie);
 	const uint32_t f0 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+	bool mmioLost = (f0 == 0xffffffffu);
 	FrameVerify fv { f0, 0u, 0ULL, 0u, false };
 	uint64_t t1 = t0;
 	uint32_t f1 = f0;
-	while (t1 >= t0 && (t1 - t0) < budgetUs) {
+	while (!mmioLost && t1 >= t0 && (t1 - t0) < budgetUs) {
 		hw.delayUs(hw.cookie, pollUs);
 		t1 = hw.nowUs(hw.cookie);
 		f1 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+		if (f1 == 0xffffffffu) { mmioLost = true; break; }
 		if (frame_verify_step(fv, f1, t1)) break;
 	}
 	uint32_t df = 0u;
@@ -4256,7 +4477,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		df = f1 - f0;
 		dtUs = (t1 > t0) ? (t1 - t0) : 0ULL;
 	}
-	if (df == 0u || dtUs == 0ULL) {
+	if (mmioLost || df == 0u || dtUs == 0ULL) {
 		res.status = kRateMismatch;
 		rollback();
 		return res;
@@ -4272,8 +4493,9 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	}
 
 	optcG = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB);
-	if (optcG != 0xffffffffu && (optcG & 0x2c00u) != 0u) {
+	if (optcG != 0xffffffffu && (optcG & rdna4det::kOptcUnderflowMask) != 0u) {
 		res.status = kUnderflow;
+		res.diagOptcG = optcG;
 		rollback();
 		return res;
 	}

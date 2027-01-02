@@ -123,7 +123,7 @@ struct OpsShape {
 };
 
 constexpr OpsShape ops_shape(bool dispOn) {
-    return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V7, dispOn ? GARNET_DISP_F_ON : 0u };
+    return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V8, dispOn ? GARNET_DISP_F_ON : 0u };
 }
 
 // IOAccelDisplayPipe::init calls createResource(NULL, 0x40) unconditionally, and
@@ -516,13 +516,66 @@ constexpr bool ws_close_can_rearm(uint32_t rearmCount, bool hung) {
     return !hung && rearmCount < kWsRearmBudget;
 }
 
-// ---- Display pipe submit / BAR0 recovery copy bounds -----------------------
+// ---- Display pipe submit / validate / BAR0 recovery copy bounds ------------
+constexpr uint32_t kIoReturnOk     = 0u;
+constexpr uint32_t kIoReturnBadArg = 0xe00002c2u;
+constexpr uint32_t kIoReturnAbort  = 0xe00002ebu;
+constexpr uint32_t kMaxTxnDimPx    = 16384u;
+constexpr uint64_t kMaxTxnRowBytes = 131072ull; // 16384 * 8 bytes/pixel ('RGhA')
+
+struct TxnValidateIn {
+    bool     txnPtrOk    { false };
+    bool     classOk     { false };
+    bool     hung        { false };
+    bool     fieldsKnown { false };
+    uint64_t dirtyMask   { 0ull };
+    bool     hasPlane0   { false };
+    bool     resPtrValid { true };
+    bool     surfPtrValid{ true };
+    bool     surfPresent { false };
+    bool     surfKnown   { false };
+    uint32_t surfW       { 0u };
+    uint32_t surfH       { 0u };
+    uint64_t surfBpr     { 0ull };
+    uint32_t surfBpe     { 0u };
+};
+
+// Pure validation contract for GarnetDisplayPipe::validateTransaction (slot 276).
+// Rejects null/non-canonical/wrong-class transactions, hung GPUs, non-canonical
+// plane0 resource/IOSurface pointers, and zero/oversized/overflowing surface geometry.
+constexpr uint32_t validate_txn_verdict(const TxnValidateIn &in) {
+    if (!in.txnPtrOk || !in.classOk || !in.fieldsKnown) return kIoReturnBadArg;
+    if (in.hung) return kIoReturnAbort;
+    if (in.hasPlane0) {
+        if (!in.resPtrValid || !in.surfPtrValid) return kIoReturnBadArg;
+        if (in.surfPresent) {
+            if (!in.surfKnown) return kIoReturnBadArg;
+            if (in.surfW == 0u || in.surfH == 0u ||
+                in.surfW > kMaxTxnDimPx || in.surfH > kMaxTxnDimPx) {
+                return kIoReturnBadArg;
+            }
+            const uint64_t minBpe = (in.surfBpe != 0u) ? static_cast<uint64_t>(in.surfBpe) : 4ull;
+            if (minBpe > 16ull) return kIoReturnBadArg;
+            const uint64_t minBpr = static_cast<uint64_t>(in.surfW) * minBpe;
+            if (in.surfBpr < minBpr || in.surfBpr > kMaxTxnRowBytes) {
+                return kIoReturnBadArg;
+            }
+            // Reject byte-size overflow (bpr * h > UINT32_MAX).
+            if (in.surfBpr > (0xFFFFFFFFull / static_cast<uint64_t>(in.surfH))) {
+                return kIoReturnBadArg;
+            }
+        }
+    }
+    return kIoReturnOk;
+}
+
 constexpr uint32_t submit_result(bool statusKnown, uint32_t txnStatus) {
     return (statusKnown && txnStatus != 0u) ? txnStatus : kWillPerform;
 }
 
 constexpr uint32_t kFmtBGRA = 0x42475241u; // 'BGRA' (kCVPixelFormatType_32BGRA)
 constexpr uint32_t kFmtL10R = 0x6C313072u; // 'l10r' (kCVPixelFormatType_ARGB2101010LEPacked)
+constexpr uint32_t kFmtW30R = 0x77333072u; // 'w30r' (kCVPixelFormatType_30RGBLEPackedWideGamut / BGR10_XR)
 constexpr uint32_t kFmtRGhA = 0x52476841u; // 'RGhA' (kCVPixelFormatType_64RGBAHalf)
 constexpr uint32_t kPlaneFmtARGB8888    = 8u;
 constexpr uint32_t kPlaneFmtARGB2101010 = 10u;
@@ -535,12 +588,15 @@ enum CopyOp : uint32_t {
     kCopyRghaToBgra   = 4u,
     kCopyRghaToL10r   = 5u,
     kCopyRghaToL10rPq = 6u,
+    kCopyW30rToBgra   = 7u,
+    kCopyW30rToL10r   = 8u,
 };
 
 constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt, bool hdr10Active = false) {
     if (planeFmt == kPlaneFmtARGB8888) {
         if (srcFmt == kFmtBGRA) return kCopyRaw;
         if (srcFmt == kFmtL10R) return kCopyL10rToBgra;
+        if (srcFmt == kFmtW30R) return kCopyW30rToBgra;
         if (srcFmt == kFmtRGhA) return kCopyRghaToBgra;
         return kCopyReject;
     }
@@ -548,6 +604,7 @@ constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt, bool hd
         (void)hdr10Active;
         if (srcFmt == kFmtL10R) return kCopyRaw;
         if (srcFmt == kFmtBGRA) return kCopyBgraToL10r;
+        if (srcFmt == kFmtW30R) return kCopyW30rToL10r;
         // CoreDisplay emits wire-format ST.2084 PQ [0..1] in 'RGhA' under AGDC FLAT_ONLY.
         if (srcFmt == kFmtRGhA) return kCopyRghaToL10r;
         return kCopyReject;
@@ -556,7 +613,7 @@ constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt, bool hd
 }
 
 constexpr uint32_t src_bpe_for_format(uint32_t srcFmt) {
-    if (srcFmt == kFmtBGRA || srcFmt == kFmtL10R) return 4u;
+    if (srcFmt == kFmtBGRA || srcFmt == kFmtL10R || srcFmt == kFmtW30R) return 4u;
     if (srcFmt == kFmtRGhA) return 8u;
     return 0u;
 }
@@ -730,6 +787,36 @@ constexpr uint32_t l10r_to_bgra8(uint32_t px) {
     return (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
 }
 
+// Apple XR10 ('w30r' LE: B[9:0] G[19:10] R[29:20], (u - 384) / 510) -> [0..255] / [0..1023].
+// Clamps extended values below 0.0 (< 384) to 0 and above 1.0 (> 894) to peak SDR.
+constexpr uint32_t xr10_to_unorm8(uint32_t u10) {
+    const uint32_t c = u10 & 0x3FFu;
+    if (c <= 384u) return 0u;
+    if (c >= 894u) return 255u;
+    return (c - 384u + 1u) >> 1;
+}
+
+constexpr uint32_t xr10_to_unorm10(uint32_t u10) {
+    const uint32_t c = u10 & 0x3FFu;
+    if (c <= 384u) return 0u;
+    if (c >= 894u) return 1023u;
+    return ((c - 384u) * 1023u + 255u) / 510u;
+}
+
+constexpr uint32_t w30r_to_bgra8(uint32_t px) {
+    const uint32_t b8 = xr10_to_unorm8(px);
+    const uint32_t g8 = xr10_to_unorm8(px >> 10);
+    const uint32_t r8 = xr10_to_unorm8(px >> 20);
+    return (0xFFu << 24) | (r8 << 16) | (g8 << 8) | b8;
+}
+
+constexpr uint32_t w30r_to_l10r(uint32_t px) {
+    const uint32_t b10 = xr10_to_unorm10(px);
+    const uint32_t g10 = xr10_to_unorm10(px >> 10);
+    const uint32_t r10 = xr10_to_unorm10(px >> 20);
+    return (0x3u << 30) | (r10 << 20) | (g10 << 10) | b10;
+}
+
 inline void convert_row_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp op) {
     if (op == kCopyBgraToL10r) {
         for (uint64_t i = 0ull; i < pixelCount; ++i) {
@@ -752,6 +839,19 @@ inline void convert_row_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp op) {
                                  (static_cast<uint32_t>(p[2]) << 16) |
                                  (static_cast<uint32_t>(p[3]) << 24);
             const uint32_t dst = l10r_to_bgra8(src);
+            p[0] = static_cast<uint8_t>(dst & 0xFFu);
+            p[1] = static_cast<uint8_t>((dst >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((dst >> 16) & 0xFFu);
+            p[3] = static_cast<uint8_t>((dst >> 24) & 0xFFu);
+        }
+    } else if (op == kCopyW30rToBgra || op == kCopyW30rToL10r) {
+        for (uint64_t i = 0ull; i < pixelCount; ++i) {
+            uint8_t *p = buf + i * 4ull;
+            const uint32_t src = static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8) |
+                                 (static_cast<uint32_t>(p[2]) << 16) |
+                                 (static_cast<uint32_t>(p[3]) << 24);
+            const uint32_t dst = (op == kCopyW30rToL10r) ? w30r_to_l10r(src) : w30r_to_bgra8(src);
             p[0] = static_cast<uint8_t>(dst & 0xFFu);
             p[1] = static_cast<uint8_t>((dst >> 8) & 0xFFu);
             p[2] = static_cast<uint8_t>((dst >> 16) & 0xFFu);
@@ -1203,7 +1303,6 @@ constexpr uint32_t kPlaneFmtABGR2101010   = 11u;
 constexpr uint32_t kPlaneFmtARGB16161616F = 24u;
 constexpr uint32_t kPlaneFmtABGR16161616F = 25u;
 constexpr uint32_t kFmtAB30               = 0x41423330u; // 'AB30' (ABGR2101010)
-constexpr uint32_t kFmtW30R               = 0x77333072u; // 'w30r' (HDR10 PQ ARGB2101010)
 constexpr uint32_t kVramFlipAlign         = 256u;
 constexpr uint32_t kVramFlipMaxPitchPx    = 16384u;
 constexpr uint32_t kVramFlipMaxDim        = 8192u;
@@ -1216,20 +1315,19 @@ struct VramFlipFmtSpec {
     uint32_t bpe;         // Bytes per element (4 or 8)
     bool     swapRb;      // True for ABGR memory order ('AB30', 'RGhA') via HUBPRET crossbar
     bool     isFp16;      // True for 8-BPP linear FP16 ('RGhA')
-    bool     isPqEncoded; // True for pre-encoded ST.2084 PQ 10-bit ('w30r')
+    bool     isPqEncoded; // Reserved; wire PQ uses 'l10r'/'RGhA', never XR10 'w30r'
 };
 
-// Map IOSurface FourCC + BPE to DCN 4.01 dynamic HUBP/CNVC linear scanout format.
+// Map IOSurface FourCC + BPE to DCN 4.01 dynamic HUBP/CNVC scanout format.
 // 'RGhA' ([R,G,B,A] FP16) ALWAYS maps to CNVC=25 (ABGR16161616F) + HUBPRET R/B swap, never 24.
+// 'w30r' (Apple BGR10_XR, (u - 384) / 510) fails closed here because DCN HUBP=10 expects
+// [0, 1] unsigned normalized / wire PQ; 'w30r' routes to perform_inner integer conversion.
 constexpr VramFlipFmtSpec vram_flip_resolve_surface_format(uint32_t surfFourcc, uint32_t surfBpe) {
     if (surfFourcc == kFmtBGRA && surfBpe == 4u) {
         return VramFlipFmtSpec{ kPlaneFmtARGB8888, kPlaneFmtARGB8888, 4u, false, false, false };
     }
     if (surfFourcc == kFmtL10R && surfBpe == 4u) {
         return VramFlipFmtSpec{ kPlaneFmtARGB2101010, kPlaneFmtARGB2101010, 4u, false, false, false };
-    }
-    if (surfFourcc == kFmtW30R && surfBpe == 4u) {
-        return VramFlipFmtSpec{ kPlaneFmtARGB2101010, kPlaneFmtARGB2101010, 4u, false, false, true };
     }
     if (surfFourcc == kFmtAB30 && surfBpe == 4u) {
         return VramFlipFmtSpec{ kPlaneFmtARGB2101010, kPlaneFmtARGB2101010, 4u, true, false, false };

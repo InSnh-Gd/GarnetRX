@@ -127,13 +127,11 @@ void test_owner_log_and_recovery(Suite &s) {
     s.check(collateral(10u, 13u) == 3u, "collateral counts submissions queued behind guilty");
 
     // Recovery decisions & budget cap (kMaxAutoRecoveries == 3)
-    s.check(stall_action_budgeted(true, true, 2u, true, false, false, false, 0u) == kStallRecover,
+    s.check(stall_action_budgeted(true, true, 2u, true, false, false, 0u) == kStallRecover,
             "guilty app within budget triggers auto-recovery");
-    s.check(stall_action_budgeted(true, true, 2u, true, true, false, false, 0u) == kStallLatch,
-            "WS guilty latches instead of auto-recovering");
-    s.check(stall_action_budgeted(true, true, 2u, true, false, false, false, kMaxAutoRecoveries) == kStallLatch,
+    s.check(stall_action_budgeted(true, true, 2u, true, false, false, kMaxAutoRecoveries) == kStallLatch,
             "exhausted recovery budget latches");
-    s.check(kcq_stall_action_budgeted(false, true, 2u, true, false, false, false, 0u) == kStallLatch,
+    s.check(kcq_stall_action_budgeted(false, true, 2u, true, false, false, 0u) == kStallLatch,
             "unmapped KCQ latches");
 
     // KCQ recovery pipeline order and failure short-circuits
@@ -182,22 +180,40 @@ void test_host_memory_budgets(Suite &s) {
     s.check(ctx_state2(false, true) == (RDNA4N_CTX_QUERY2_RESET | RDNA4N_CTX_QUERY2_GUILTY),
             "poisoned session sets RESET|GUILTY flags");
 
-    // n1c_bo_free bounded flush retry and leak-classification policy.
+    // True 3-entry sliding-window RecoveryBudget expiry, clock regression, and refill=0 kill-switch.
     {
         RecoveryBudget b {};
         const uint64_t r = kRecoveryRefillNs;
-        b = recovery_budget_charge(b, 10ull, r);
-        b = recovery_budget_charge(b, 20ull, r);
-        b = recovery_budget_charge(b, 30ull, r);
-        s.check(!recovery_budget_left(recovery_budget_used(b, 40ull, r)), "three resets in a row use up the budget");
-        s.check(!recovery_budget_left(recovery_budget_used(b, 30ull + r - 1ull, r)), "no refill before a full period");
-        s.check(recovery_budget_used(b, 30ull + r, r) == 2ull, "one reset comes back per period");
-        s.check(recovery_budget_used(b, 30ull + 100ull * r, r) == 0ull, "refill stops at a full budget");
-        s.check(recovery_budget_used(b, 0ull, r) == 3ull, "a clock behind the last reset refills nothing");
-        s.check(recovery_budget_used(b, 30ull + 100ull * r, 0ull) == 3ull, "refill disabled keeps every charge");
-        b = recovery_budget_charge(b, 30ull + r, r);
-        s.check(b.charged == 3ull && recovery_budget_used(b, 30ull + 2ull * r, r) == 2ull,
-                "a later reset is charged on top of what is left and restarts the period");
+        const uint64_t t1 = 10ull;
+        const uint64_t t2 = 10ull + (r * 6ull) / 10ull;
+        const uint64_t t3 = 10ull + (r * 9ull) / 10ull;
+        b = recovery_budget_charge(b, t1, r);
+        b = recovery_budget_charge(b, t2, r);
+        b = recovery_budget_charge(b, t3, r);
+        s.check(b.count == 3u && !recovery_budget_left(recovery_budget_used(b, t3, r)),
+                "three resets within one window exhaust budget");
+        s.check(!recovery_budget_left(recovery_budget_used(b, t1 + r - 1ull, r)),
+                "no expiry before oldest stamp reaches full refill period");
+        // First stamp expires at t1 + r even though t3 was only 0.1*r ago.
+        s.check(recovery_budget_used(b, t1 + r, r) == 2ull &&
+                recovery_budget_left(recovery_budget_used(b, t1 + r, r)),
+                "oldest stamp expires independently at t1+R despite recent t3");
+        s.check(recovery_budget_used(b, t2 + r, r) == 1ull,
+                "second stamp expires independently at t2+R");
+        s.check(recovery_budget_used(b, t3 + r, r) == 0ull,
+                "third stamp expires at t3+R leaving full budget");
+        s.check(recovery_budget_used(b, t3 + 100ull * r, r) == 0ull,
+                "refill stops at zero used");
+        s.check(recovery_budget_used(b, 0ull, r) == 3ull &&
+                recovery_budget_used(b, t1 + r / 2ull, r) == 3ull,
+                "clock regression behind recorded stamps fails closed");
+        s.check(recovery_budget_used(b, t3 + 100ull * r, 0ull) == 3ull,
+                "refill disabled keeps every charge until reboot");
+        b = recovery_budget_charge(b, t1 + r, r);
+        s.check(b.count == 3u &&
+                recovery_budget_used(b, t1 + r, r) == 3ull &&
+                recovery_budget_used(b, t2 + r, r) == 2ull,
+                "charging after oldest expiry compacts expired stamp and preserves t2/t3 expiry");
     }
     s.check(!bofree_needs_drain(0u, false), "unmapped idle bofree frees at once");
     s.check(bofree_needs_drain(1u, false), "mapped bofree drains first");

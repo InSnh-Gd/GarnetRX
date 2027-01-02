@@ -44,6 +44,12 @@ bool uhbr_boot_arg_allowed() {
     return rdna4uhbr::boot_arg_enabled(present, arg);
 }
 
+bool dp_dsc_boot_arg_allowed() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-dp-dsc", &arg, sizeof(arg));
+    return rdna4uhbr::dp_dsc_boot_arg_enabled(present, arg);
+}
+
 // Lightweight MMIO access supporting both GarnetDriver BAR5 and temporary early-start PCI BAR5 map.
 struct EdidMmioGuard {
     volatile uint32_t *rmmio { nullptr };
@@ -334,12 +340,14 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     if (out) *out = live;
     const uint8_t validatedUhbr = fDpcdCaps.valid ? rdna4aux::validatedUhbrRatesMask(fDpcdCaps) : 0u;
     RDNA4LOG("primary-fb: detected live output OTG%u DIG%u link=%u %s hpd=%u aux=%u(valid=%u) ddc=%u bpc=%u "
-             "dpcd(max=%#x ext=%#x uhbr=%#x dsc=%u) dscOn=%u uhbrActive=%u",
+             "dpcd(rev=%#x/%#x max=%#x ext=%#x uhbr=%#x/%#x cable=%#x dsc=%u) dscOn=%u uhbrActive=%u",
              live.otg, live.dig, live.link, live.isDp ? (live.isHpo ? "DP-HPO" : "DP") : "HDMI/TMDS",
              live.hpd, live.aux, live.auxValid ? 1u : 0u, fDdcLine, static_cast<unsigned>(fLinkBpc),
+             static_cast<unsigned>(fDpcdCaps.dpcdRev), static_cast<unsigned>(fDpcdCaps.extDpcdRev),
              static_cast<unsigned>(fDpcdCaps.maxLinkRate),
              static_cast<unsigned>(fDpcdCaps.extMaxLinkRate),
-             static_cast<unsigned>(validatedUhbr),
+             static_cast<unsigned>(validatedUhbr), static_cast<unsigned>(fDpcdCaps.uhbrRates),
+             static_cast<unsigned>(fDpcdCaps.cableAttributes),
              fDpcdCaps.dscSupported ? 1u : 0u,
              fDscOn ? 1u : 0u, live.isHpo ? 1u : 0u);
     return true;
@@ -663,9 +671,10 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane DP default
     bool hdmiDscCap = false;
     const bool allowUhbr = uhbr_boot_arg_allowed();
+    const bool allowDpDsc = dp_dsc_boot_arg_allowed();
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
-            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true, allowOdm, allowUhbr);
+            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, allowDpDsc, allowOdm, allowUhbr);
     } else if (!isDp) {
         const bool allowHdmiFrl = fActiveOutput.found && !fActiveOutput.isDp &&
                                   rdna4dcn::hdmiFrlAllowedFor(fActiveOutput.dig);
@@ -692,7 +701,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     const uint8_t gatedColorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
     const bool pconDscOk = !isDp || !fDpcdCaps.valid || rdna4aux::pconAllowsDsc(fDpcdCaps);
     const bool dpDscUsable =
-        isDp && canDpSwitch && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk &&
+        isDp && allowDpDsc && canDpSwitch && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk &&
         rdna4modeset::validateDscSinkStatic(fDpcdCaps, 8u, 8u * 16u, nullptr, allowOdm);
     if (dpDscUsable || hdmiDscCap) {
         maxBwBps = rdna4fbprimary::effectiveMaxBandwidthBps(
@@ -759,14 +768,15 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         static_assert(__builtin_offsetof(IODisplayTimingRangeV2, dscMaxSlicePerLine) == 0x10cu,
                       "IODisplayTimingRangeV2 dscMaxSlicePerLine offset drift");
 
-        const bool dpDscCap = isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk;
+        const bool dpDscCap = isDp && allowDpDsc && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk;
         const bool dscCap = dpDscCap || hdmiDscCap;
         const uint32_t dscSliceW = dpDscCap ? rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth)
                                             : (hdmiDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u);
         const bool dscBp = dpDscCap ? ((fDpcdCaps.dscBlockPred & 1u) != 0u) : hdmiDscCap;
         const bool vrrSupported = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
         const uint8_t dscMaxSl =
-            (hdmiDscCap && allowOdm && fHdmiCaps.dscMaxSlicesCode >= 4u) ? 8u : 4u;
+            ((dpDscCap && allowOdm && (fDpcdCaps.dscSliceCap1 & (1u << 4)) != 0u) ||
+             (hdmiDscCap && allowOdm && fHdmiCaps.dscMaxSlicesCode >= 4u)) ? 8u : 4u;
         const rdna4fbprimary::TimingRangeV2Spec s = rdna4fbprimary::buildTimingRangeV2Spec(
             caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap, dscSliceW, dscBp, vrrSupported,
             dscMaxSl);

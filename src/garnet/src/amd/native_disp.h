@@ -40,6 +40,9 @@ uint32_t rdna4disp_birth_arm(IOService *accel, uint64_t out[13],
 void     rdna4disp_on_ws_client_closed(bool closingIsWsSession);
 void     rdna4disp_on_hung_latched(void);
 void     rdna4disp_on_mode_change(void);
+void     rdna4disp_on_dm_mode_change(bool willChange, uint64_t epoch);
+void     rdna4disp_note_swap_copy(void *srcRes, void *dstRes);
+size_t   rdna4disp_format_triage(void *pipe, char *outText, size_t outCap);
 void     rdna4disp_on_primary_modeset(bool restoreHw = true);
 void     rdna4disp_on_secondary_dpms_off(uint32_t displayIndex);
 void     rdna4disp_on_secondary_teardown(uint32_t displayIndex, bool drainedOk);

@@ -5,11 +5,21 @@
 
 // ---- GarnetDisplayMachine ----
 
+static garnetaccel::DisplayMachineLifecycleState gDmLifecycle {};
+
 bool GarnetDisplayMachine::displayModeWillChange() {
+    const uint64_t epoch = garnetaccel::dm_on_mode_will_change(&gDmLifecycle);
+    if (!garnet_aux_killed() && gCtx && garnetaccel::lifecycle_enabled(gOps)) {
+        gOps->notify_lifecycle(gCtx, GARNET_LIFECYCLE_MODE_WILL_CHG, epoch, 0ull);
+    }
     return true;
 }
 
 bool GarnetDisplayMachine::displayModeDidChange() {
+    const uint64_t epoch = garnetaccel::dm_on_mode_did_change(&gDmLifecycle);
+    if (!garnet_aux_killed() && gCtx && garnetaccel::lifecycle_enabled(gOps)) {
+        gOps->notify_lifecycle(gCtx, GARNET_LIFECYCLE_MODE_DID_CHG, epoch, 0ull);
+    }
     return true;
 }
 

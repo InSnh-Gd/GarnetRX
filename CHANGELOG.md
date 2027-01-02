@@ -2,7 +2,33 @@
 
 All notable user-visible changes to Garnet are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.x` active release line), and `cutting-edge` (`0.4.0` direct native `NativeMetal-AMD` track).
+
+## [0.3.5b1] - 2027-01-02
+
+Beta pre-release for `main`, compared against `0.3.2` (build `30501`). Adds DisplayPort 2.1 UHBR13.5 and secondary DisplayPort UHBR/DSC, isolates hung MES user queues without dropping the desktop, hardens multi-display hotplug/unplug and Linux-aligned HQD/DCCG/DisplayID handling, adds purgeable VRAM accounting and Metal quarantine recovery, and runs live VideoToolbox checks directly from `garnetctl`. Verified on RX 9060 XT 16 GB under Full SIP (`0x00000000`) BootKC + AMFI enabled.
+
+### Added
+- **DisplayPort 2.1 UHBR13.5 and secondary DisplayPort UHBR/DSC**: DisplayPort 2.1 monitors can now use UHBR13.5 (54 Gbit/s), running 4K at 160 Hz with 10-bit color without DSC. Passive cables that report only UHBR10 may also use UHBR13.5 (active cables stay capped), the driver respects the connector's maximum link rate, falls back to UHBR10 if UHBR13.5 does not train, restores UHBR stream and payload allocation on rollback, frees UHBR time slots before display sleep, and extends UHBR, DSC 1.2a, and D3 link sleep to secondary DisplayPort outputs.
+- **Built-in live video check and failed-boot log capture**: `garnetctl verify --video` now runs live VideoToolbox H.264/HEVC encode and decode smoke checks directly from `garnetctl`. When the boot watchdog catches a failed desktop boot, `recover-uninstall.sh` saves the kernel driver log ring to `/Library/Logs/Garnet/driver-failed-boot.log` (world-readable for diagnostics), and kernel queue stalls log the GPU ring/HQD state at stall time.
+- **Kernel recovery and Metal quarantine gating**: evolved `RecoveryBudget` into a 3-entry sliding-window timestamp ring (`kRecoveryRefillNs = 10 min`, fail-closed on clock regression, `garnet-recovery-refill=0` kill-switch preserved), added lock-safe `n1c_set_gpu_restart_callback()` / `n1c_notify_gpu_restart()` notifications fired outside ring/VMID/hang locks, and added a 3-attempt, 5-minute sliding-window `VkDevice` quarantine recovery gate in `GarnetMetal` (`gm_vk_try_recover`) so an application can submit again once every queue has drained.
+- **Purgeable memory, selective S3 discard, and allocation accounting**: added singular UMQ-safe `ioaccel_res_set_purgeable()`, quiesced S3 selective discard of non-scanout-pinned `Volatile`/`Empty` shared VRAM BOs, and `ioaccel_res_describe_allocations()` for per-PID and driver-private VRAM/GTT totals without double-counting aliased `sharedVramBo` handles.
+- **Primary framebuffer PM overrides, additive attributes, and triage helpers**: added `AMDGarnetPrimaryFramebuffer` PM overrides (`maxCapabilityForDomainState`, `initialPowerStateForDomainState`, `powerStateForDomainState`, `didTerminate`), aligned `'pwrs'`/`'spwr'` and `IOHibernate*`/`DarkWake`/`"startup-timing"`/`"AAPL,gray-value"` handoff, added `'dsdp'`, `'vrrs'`, `'fsrt'`, `'txni'`, `'hdcs'`, `'tgst'` attributes, and exposed `getTriageData()` / `getVrrStampInfo()`.
+
+### Changed
+- **MES user-queue scheduling and hang thresholds**: shortened `GARNET_UMQ_GANG_QUANTUM_US` to `1000` us so active compute loops next to idle apps keep full throughput, split KGQ (`2 s`) and non-WindowServer KCQ (`30 s`) hang thresholds, and avoided treating a graphics ring waiting behind long compute work as hung.
+- **WSAA Defer watchdog and ABI 8**: enforced the 5 s WSAA Defer watchdog (`kWsaaDeferMaxHoldNs`) under `fFbLock` and defined `GarnetMetalOps` ABI 8 (`reportGPURestart`, `describeDriverAllocations`, singular `setPurgeable`, `validateTransaction`, `triage`, `reportVRRStampInfo`, `systemWillSleep`, `systemDidWake`, `displayModeWillChange`, `displayModeDidChange`, `submitSwapCopy`).
+
+### Fixed
+- **Display, UHBR, HDMI, and multi-display**
+  - Protected live HUBP surface, COMPBUF, peer DET, and DP-HPO `DCCG_GATE_DISABLE_CNTL3` across multi-display hotplug/unplug transitions, guarded unclocked HPO DP probes, kept DCN 4.01 `SYMCLK32` and `DTBCLK_P` root-gate disables ungated on teardown/rollback (matching Linux `dccg401`), continued secondary DET rollback on link-off failures, settled one frame and used `kOptcUnderflowMask` in DP primary modesets, and added opt-in unplug diagnostics.
+  - Retried depth-only display lease acquisition under WindowServer flip contention and unlocked `fFbLock` before DDC HDR updates; classified `w30r` as Apple XR10 instead of PQ ARGB2101010; cleared DisplayID 2.0 Type VII rev 2+ bit 7 (YCbCr 4:2:0) when rewritten to Type I so CoreDisplay does not misread it as Preferred.
+  - Exited remaining DCN, DMUB, and modeset polls immediately on `0xFFFFFFFF` PCIe link loss, cleared dirty console VRAM before returning scanout, and fixed the 5 s hold watchdog dropping modes prepared early by macOS.
+- **Kernel, MES UMQ, hang recovery, watchdog, and Navi 48**
+  - Isolated hung user queues by evicting only the offending program via hardware HQD reset (`mes_reset_user_hqd()`, re-verifying `ACTIVE`/doorbell/`VMID` inside `rlc_safe_mode` and polling `gfx_index_mutex` release per Linux) before kernel-queue recovery, and recovered stalled `WindowServer` jobs without parking `WindowServer` or stopping the GPU.
+  - Removed user queues with a plain `REMOVE_QUEUE` (without `remove_after_reset`) even after a reset or firmware error, and stopped handing out tombstoned session slots when healthy slots are available.
+  - Confirmed boot-watchdog NVRAM writes via read-back instead of failing solely on `IONVRAM-SYNCNOW-PROPERTY` returning `false`, and rounded `max_good_cu_per_sa` up to WGP granularity (2 CUs/WGP) in `gfx_get_cu_info()` for harvested 56-CU Navi 48 GPUs.
+  - Expanded shared surface table capacity, fixed reuse of `setPurgeable(Empty)` shared surfaces, and fixed a use-after-free when unloading the accelerator during a GPU restart notification.
 
 ## [0.3.2] - 2026-12-31
 

@@ -27,6 +27,7 @@
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
+#include "dcn/dcn_multihead.h"
 #include "dcn/dcn_display_pipe.h"
 #include "dcn/dcn_secondary_plane.h"
 #include "dcn/dcn_secondary_plane_pure.h"
@@ -392,6 +393,18 @@ bool rotate_boot_arg_enabled() {
 	uint32_t arg = 1u;
 	const bool present = PE_parse_boot_argn("garnet-rotate", &arg, sizeof(arg));
 	return rdna4fbprimary::rotate_boot_arg_enabled(present, arg);
+}
+
+bool uhbr_boot_arg_enabled() {
+	uint32_t arg = 1u;
+	const bool present = PE_parse_boot_argn("garnet-uhbr", &arg, sizeof(arg));
+	return rdna4uhbr::boot_arg_enabled(present, arg);
+}
+
+bool dp_dsc_boot_arg_enabled() {
+	uint32_t arg = 1u;
+	const bool present = PE_parse_boot_argn("garnet-dp-dsc", &arg, sizeof(arg));
+	return rdna4uhbr::dp_dsc_boot_arg_enabled(present, arg);
 }
 
 uint32_t sec_vrr_rd_seg(void *, uint32_t seg, uint32_t off) {
@@ -1371,16 +1384,32 @@ uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked(bool allowDualDsc,
 	if (outBwBps) *outBwBps = 0ULL;
 	if (outDscCap) *outDscCap = false;
 	if (fIsDp) {
+		const bool allowUhbr = uhbr_boot_arg_enabled();
+		const bool allowDpDsc = dp_dsc_boot_arg_enabled();
+		const bool allowOdm = allowDualDsc && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
 		const uint8_t effRate = rdna4modeset::effectiveMax8b10bRate(fDpcdCaps);
 		const uint8_t effLanes = rdna4modeset::effectiveMaxLanes(fDpcdCaps);
-		if (fDpcdCaps.valid && effRate >= 0x06u && effLanes > 0u) {
-			if (outBwBps) {
-				*outBwBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(effRate)) *
-				            800ULL * static_cast<uint64_t>(effLanes);
+		const uint8_t uhbrMask = (fDpcdCaps.valid && allowUhbr)
+		                             ? rdna4aux::validatedUhbrRatesMask(fDpcdCaps)
+		                             : 0u;
+		if (fDpcdCaps.valid && effLanes > 0u && (effRate >= 0x06u || uhbrMask != 0u)) {
+			uint64_t kbps = (effRate >= 0x06u) ? rdna4aux::payloadKbps8b10b(effRate, effLanes) : 0ULL;
+			if (uhbrMask != 0u) {
+				const uint8_t bestUhbr =
+				    (uhbrMask & rdna4aux::kUhbrRateBit20) ? rdna4aux::kDpLinkRateUhbr20
+				  : ((uhbrMask & rdna4aux::kUhbrRateBit13_5) ? rdna4aux::kDpLinkRateUhbr13_5
+				                                             : rdna4aux::kDpLinkRateUhbr10);
+				const uint64_t uhbrKbps = rdna4aux::payloadKbps128b132b(bestUhbr, effLanes);
+				if (uhbrKbps > kbps) kbps = uhbrKbps;
 			}
+			if (outBwBps) *outBwBps = kbps * 1000ULL;
+			const bool dpDscUsable =
+			    allowDpDsc && fDpcdCaps.dscSupported && rdna4aux::pconAllowsDsc(fDpcdCaps) &&
+			    rdna4modeset::validateDscSinkStatic(fDpcdCaps, 8u, 8u * 16u, nullptr, allowOdm);
+			if (outDscCap) *outDscCap = dpDscUsable;
 			uint64_t maxPclk = rdna4modeset::maxSupportedPixelClockHz(
 			    fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
-			    /*allowRetrain=*/true, /*allowDsc=*/false, /*allowOdm=*/false, /*allowUhbr=*/false);
+			    /*allowRetrain=*/true, dpDscUsable, allowOdm, allowUhbr);
 			if (maxPclk >= fSnap.pixHz) return maxPclk;
 		}
 		return fSnap.pixHz ? fSnap.pixHz : 600000000ULL;
@@ -2128,8 +2157,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			uint64_t bwBps = 0ULL;
 			bool secDscCap = false;
 			const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, &bwBps, &secDscCap);
+			const uint64_t rangeBwBps = secDscCap
+			    ? rdna4fbprimary::effectiveMaxBandwidthBps(bwBps, maxPclk, /*dscEffective=*/true, sinkBpc, colorCap)
+			    : bwBps;
 			const rdna4fbprimary::TimingRangeCaps trCaps =
-			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
+			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, rangeBwBps, allowHdr10);
 			const bool smallBar = (fOwner != nullptr) &&
 			                      !rdna4fbprimary::isFullBarDisplayAperture(fOwner->bar0Limit);
 			rdna4fbprimary::DetailedTimingValidationCaps vcaps {};
@@ -2244,8 +2276,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		uint64_t bwBps = 0ULL;
 		bool secDscCap = false;
 		const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, &bwBps, &secDscCap);
+		const uint64_t rangeBwBps = secDscCap
+		    ? rdna4fbprimary::effectiveMaxBandwidthBps(bwBps, maxPclk, /*dscEffective=*/true, sinkBpc, colorCap)
+		    : bwBps;
 		const rdna4fbprimary::TimingRangeCaps trCaps =
-		    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
+		    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, rangeBwBps, allowHdr10);
 		const bool smallBar = (fOwner != nullptr) &&
 		                      !rdna4fbprimary::isFullBarDisplayAperture(fOwner->bar0Limit);
 		rdna4fbprimary::DetailedTimingValidationCaps vcaps {};
@@ -2645,19 +2680,24 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			uint64_t bwBps = 0ULL;
 			bool secDscCap = false;
 			uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, &bwBps, &secDscCap);
-			if (!fIsDp && secDscCap) {
+			if (secDscCap) {
 				bwBps = rdna4fbprimary::effectiveMaxBandwidthBps(
 				    bwBps, maxPclk, /*dscEffective=*/true, sinkBpc, colorCap);
 			}
+			const uint32_t dscSliceW = !secDscCap ? 0u
+			    : (fIsDp ? rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth)
+			             : rdna4hdmifrl::kHdmiDscMaxSliceWidth);
+			const bool dscBp = secDscCap && (!fIsDp || (fDpcdCaps.dscBlockPred & 1u) != 0u);
 			const uint8_t dscMaxSl =
-			    (!fIsDp && secDscCap && allowDualDsc && fHdmiCaps.dscMaxSlicesCode >= 4u) ? 8u : 4u;
+			    (secDscCap && allowDualDsc &&
+			     (fIsDp ? ((fDpcdCaps.dscSliceCap1 & (1u << 4)) != 0u)
+			            : (fHdmiCaps.dscMaxSlicesCode >= 4u))) ? 8u : 4u;
 			const rdna4fbprimary::TimingRangeCaps caps =
 			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
 			const bool vrrSupported = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
 			const rdna4fbprimary::TimingRangeV2Spec spec = rdna4fbprimary::buildTimingRangeV2Spec(
 			    caps, fModes->list.limits, secDscCap, sinkBpc, colorCap,
-			    secDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u, secDscCap, vrrSupported,
-			    dscMaxSl);
+			    dscSliceW, dscBp, vrrSupported, dscMaxSl);
 			IODisplayTimingRangeV2 tr {};
 			sec_fill_timing_range_v2(spec, &tr);
 			memcpy(out->timingRange, &tr, sizeof(tr));
@@ -3447,7 +3487,12 @@ rdna4aux::ActiveOutput GarnetDisplayNub::buildActiveOutputLocked() const {
 	out.link = fLink;
 	out.hpd = fHpdInst;
 	if (fIsDp) {
-		out.digMode = rdna4dpms::kDigModeDp;
+		const bool isHpo = rdna4aux::isUhbrRateCode(fTrainedLinkRate);
+		out.isHpo = isHpo;
+		out.outMux = isHpo ? rdna4uhbr::kOtgOutMuxHpoDp : rdna4uhbr::kOtgOutMuxDio;
+		out.hpoStreamEnc = isHpo ? (fSnap.otg & 3u) : 0u;
+		out.hpoLinkEnc = isHpo ? (fLink & 3u) : 0u;
+		out.digMode = isHpo ? rdna4dpms::kDigModeDpMst : rdna4dpms::kDigModeDp;
 		out.aux = fAuxInst;
 		out.auxValid = (fAuxInst < 6u);
 	} else {
@@ -3703,6 +3748,7 @@ void GarnetDisplayNub::syncSecondaryHdcpBinding(bool connected) {
 	bool online = false;
 	bool headOnline = false;
 	IOService *fb = nullptr;
+	uint32_t phyLink = 0u;
 	IOLockLock(gNubLock);
 	if (nub_owned_locked(this, &headIdx) && headIdx > 0u &&
 	    headIdx < garnet::dcn::hdcp_hw::kMaxHeads) {
@@ -3710,6 +3756,7 @@ void GarnetDisplayNub::syncSecondaryHdcpBinding(bool connected) {
 		binding.otg        = fSnap.otg;
 		binding.dig        = fDig;
 		binding.link       = fLink;
+		phyLink            = fLink;
 		binding.hpd        = fHpdInst;
 		binding.aux_or_ddc = fIsDp ? fAuxInst : static_cast<uint8_t>(fSnap.ddcLine);
 		binding.display_id = headIdx + 1u;
@@ -3729,8 +3776,12 @@ void GarnetDisplayNub::syncSecondaryHdcpBinding(bool connected) {
 	bool isHpo = false, isFrl = false;
 	(void)rdna4dcn::secondary_link_encoder_flags(headIdx, &isHpo, &isFrl);
 	online = headOnline && connected;
-	binding.phy_id          = binding.link;
-	binding.dio_output_id   = binding.link;
+	if (isHpo && binding.transport == rdna4hdcp::LinkTransport::DisplayPortAux) {
+		binding.dig  = binding.otg & 3u;
+		binding.link = phyLink & 3u;
+	}
+	binding.phy_id          = phyLink;
+	binding.dio_output_id   = phyLink;
 	binding.dio_output_type = garnet::dcn::hdcp_hw::TaDtmDioOutputType::Direct;
 	binding.is_hpo          = isHpo;
 	binding.is_frl          = isFrl;

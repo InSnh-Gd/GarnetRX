@@ -1106,6 +1106,7 @@ static VkResult rdna4_mtl4_open_upload(BOOL compute, VkCommandPool *pool, VkComm
 - (void)rdna4Commit:(const id<MTL4CommandBuffer> _Nonnull[_Nonnull])buffers count:(NSUInteger)count
    feedbackDispatch:(nullable id<RDNA4MTL4FeedbackDispatch>)feedbackDispatch {
     if (!count) return;
+    rdna4_recover_if_quarantined();
     if (!buffers || count > (UINT32_MAX - 2u) / (RDNA4MTL4_MAX_SEGMENTS * 2u) ||
         count > SIZE_MAX / (RDNA4MTL4_MAX_SEGMENTS * 2u * sizeof(VkCommandBuffer)) ||
         count > SIZE_MAX / (RDNA4MTL4_MAX_SEGMENTS * sizeof(rdna4mtl4_segment)))

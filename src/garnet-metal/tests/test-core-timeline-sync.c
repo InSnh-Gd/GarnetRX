@@ -12,6 +12,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -795,6 +796,8 @@ static void test_timeline_ro_page_zero_syscall_and_fallback(void) {
             const uint64_t tag = rv >> 48;
             assert(tag == 1ull || tag == 2ull);
             ok_reads++;
+        } else {
+            sched_yield(); /* A writer preempted halfway through a flip fails every read until it runs. */
         }
     }
     atomic_store_explicit(&wctx.stop, true, memory_order_release);

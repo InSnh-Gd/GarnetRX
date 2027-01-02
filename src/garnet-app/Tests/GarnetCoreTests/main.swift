@@ -992,6 +992,7 @@ struct GarnetCoreTestsRunner {
                     stderr: ""
                 )
             }
+            if arguments == ["video-smoke"] { return CommandResult(exitCode: 0, stdout: "PASS encode 30 frames\nPASS decode 30 frames\n", stderr: "") }
             if executable.hasSuffix("garnettest") {
                 if failGarnetTest { return CommandResult(exitCode: 1, stdout: "", stderr: "mock fail") }
                 if arguments.contains("vramstat") { return CommandResult(exitCode: 0, stdout: "vram=16384MB used=512MB", stderr: "") }
@@ -2445,6 +2446,9 @@ struct GarnetCoreTestsRunner {
         for name in rootRunFiles.keys {
             verifiedFiles[name] = try Data(contentsOf: fix.payloadDir.appendingPathComponent(name))
         }
+        let logsDirURL = sysRoot.appendingPathComponent(String(GarnetPaths.logsDir.dropFirst()))
+        try fm.createDirectory(at: logsDirURL, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o744], ofItemAtPath: logsDirURL.path) // as launchd creates it
         var changedDuringInstall = false
         mock.onKmutilCreate = {
             for name in rootRunFiles.keys {
@@ -2465,6 +2469,8 @@ struct GarnetCoreTestsRunner {
         check("Installer removes its private payload copy", leftBehind.isEmpty)
         for (name, data) in verifiedFiles { try data.write(to: fix.payloadDir.appendingPathComponent(name)) }
         check("Installer executed", instRes.executed && !instRes.vulkanICDInstalled)
+        let logsDirMode = try fm.attributesOfItem(atPath: logsDirURL.path)[.posixPermissions] as? Int
+        check("Installer lets normal users reach the logs", logsDirMode == 0o755)
         check("Installer clears the disk watchdog strikes of the previous install",
               !fm.fileExists(atPath: strikeURL.path))
         check("Installer removes retired com.garnet.native.plist, activate-native.sh, and publish-metal on upgrade",
@@ -4876,6 +4882,11 @@ struct GarnetCoreTestsRunner {
         // 2. Failed-boot diagnostics capture: 24h log history (1 MiB cap + sanitization),
         //    kernel-logs-15m kernel predicate, recovery stdout/stderr (symlink-safe),
         //    Garnet NVRAM keys, and sanitized recent DiagnosticReports.
+        try "hang: gfx-poll-expired\n".write(
+            to: logsDir.appendingPathComponent("driver-failed-boot.log"),
+            atomically: true,
+            encoding: .utf8
+        )
         try "recovery stdout for /Users/alice/secret\n".write(
             to: logsDir.appendingPathComponent("recovery.stdout"),
             atomically: true,
@@ -4933,6 +4944,9 @@ struct GarnetCoreTestsRunner {
         let boot24hPred = boot24hCall?.args.last ?? ""
         let bootHistoryText = (try? String(contentsOf: extractDir.appendingPathComponent("boot-history-24h.txt"), encoding: .utf8)) ?? ""
         let recStdoutText = (try? String(contentsOf: extractDir.appendingPathComponent("recovery.stdout"), encoding: .utf8)) ?? ""
+        let driverLogText = (try? String(contentsOf: extractDir.appendingPathComponent("driver-failed-boot.log"), encoding: .utf8)) ?? ""
+        check("exportSanitizedDiagnostics includes the driver log of a failed boot",
+              driverLogText.contains("hang: gfx-poll-expired"))
         let recStderrAbsent = !fm.fileExists(atPath: extractDir.appendingPathComponent("recovery.stderr").path)
         let nvramText = (try? String(contentsOf: extractDir.appendingPathComponent("garnet-nvram.txt"), encoding: .utf8)) ?? ""
         let diagReportsText = (try? String(contentsOf: extractDir.appendingPathComponent("diagnostic-reports.txt"), encoding: .utf8)) ?? ""
@@ -6293,6 +6307,21 @@ struct GarnetCoreTestsRunner {
               && summaryText.contains("artifact.preflight.json=written(mode=bootkc)")
               && exportedPreflight.overallStatus == .sipSetupRequired
               && !exportedPreflight.canInstall)
+
+        if geteuid() != 0 {
+            let hiddenLog = rootEnv.url(forSystemPath: GarnetPaths.failedBootDriverLogPath)
+            try fm.createDirectory(at: hiddenLog.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("hang\n".utf8).write(to: hiddenLog)
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: hiddenLog.path)
+            let hiddenArchive = root.appendingPathComponent("hidden-diag.tar.gz")
+            _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: hiddenArchive, env: rootEnv, payloadURL: fix.payloadDir)
+            let hiddenExtract = root.appendingPathComponent("hidden-extract")
+            try fm.createDirectory(at: hiddenExtract, withIntermediateDirectories: true)
+            _ = runSystemTar(["-xzf", hiddenArchive.path, "-C", hiddenExtract.path])
+            let hiddenSummary = (try? String(contentsOf: hiddenExtract.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+            check("exportSanitizedDiagnostics tells a log it may not read from a missing one",
+                  hiddenSummary.contains("artifact.driver-failed-boot.log=permission_denied"))
+        }
 
         // Non-root export skips /sbin/dmesg and records skip line
         mock.calls.removeAll()

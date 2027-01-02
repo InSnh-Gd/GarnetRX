@@ -94,7 +94,11 @@ bool dm_latched_on() {
 uint32_t dcn_rreg(void *ctx, uint32_t regDword) {
     auto *st = static_cast<DcnState *>(ctx);
     dcn41_allow_note_read(&st->allow);
-    return amdgpu::RREG32(*st->dev, regDword);
+    const uint32_t val = amdgpu::RREG32(*st->dev, regDword);
+    if (__builtin_expect(val == 0xFFFFFFFFu, 0)) {
+        (void)amdgpu::pcie_check_mmio_val(*st->dev, regDword, val);
+    }
+    return val;
 }
 
 bool dcn_display_txn_ok(const char *reason) {

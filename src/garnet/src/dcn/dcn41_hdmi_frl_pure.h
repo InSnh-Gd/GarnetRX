@@ -677,8 +677,8 @@ inline SecondaryFrlOff disable_secondary_frl_link_hw(const rdna4modeset::Hw &sou
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
 	(void)rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, DCN41_DTBCLK_P_EN_MASK(otg), 0u);
-	(void)rmw(2u, rdna4hdmiauto::kSeg2DccgGateDisable3, rdna4hdmiauto::dccg_gate_disable3_mask(otg), 0u);
-	(void)rmw(1u, rdna4hdmiauto::kSeg1DccgGateDisable5, 1u << otg, 0u);
+	// Leave DCCG_GATE_DISABLE_CNTL3/5 gate disables ungated on DCN 4.01 (matching Linux dccg401);
+	// dcn41_hpo_hdmi_disable_clocks() already cleared HDMISTREAMCLK0_EN/DTO_EN above.
 	if (feClocked) (void)rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
 	if (beClocked) (void)rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
 	if (fault.lost) return SecondaryFrlOff::Lost;
@@ -695,10 +695,13 @@ inline bool disable_secondary_head_hw(const rdna4modeset::Hw &source,
                                       SecondaryFrlOff *frlOut = nullptr,
                                       bool dscEnabled = false,
                                       uint32_t dscPriPipe = 0xFFFFFFFFu,
-                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
+                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu,
+                                      uint32_t hpoSe = 0xFFFFFFFFu,
+                                      uint32_t hpoLe = 0xFFFFFFFFu) {
 	if (sec.isDp || !frl) {
 		return rdna4hdmiauto::disable_secondary_link_hw(
-		    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe);
+		    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe,
+		    hpoSe, hpoLe);
 	}
 	const SecondaryFrlOff off = disable_secondary_frl_link_hw(
 	    source, sec, primaryOtg, dscEnabled, dscPriPipe, dscPartnerPipe);
@@ -713,7 +716,8 @@ inline bool disable_secondary_head_hw(const rdna4modeset::Hw &source,
 	if (phy == UINT32_MAX) return false;
 	if ((fe & 0x10u) == 0u && (phy & 1u) == 0u) return true;
 	return rdna4hdmiauto::disable_secondary_link_hw(
-	    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe);
+	    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe,
+	    hpoSe, hpoLe);
 }
 
 } // namespace rdna4hdmifrl

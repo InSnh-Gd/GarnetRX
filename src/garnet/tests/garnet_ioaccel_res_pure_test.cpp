@@ -7,6 +7,7 @@
 // pageon/pageoff skip & fallback, lock-order verification, refcounted
 // GarnetSharedVramBo lifecycle, and GRNT ABI 2.2 wire contracts.
 
+#include <initializer_list>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -1810,6 +1811,301 @@ void test_live_shared_bo_list_and_s3_range_dedup() {
     assert(list.count == 0u && list.head == nullptr);
 }
 
+// setPurgeable(Empty) strips the BO of its VRAM but leaves it in the tables. Backing the resource
+// again must replace it everywhere, with the prepare counts, or every later import fails.
+void test_purged_bo_is_replaced_when_backed_again() {
+    struct Vram { uint64_t size { 0ull }; };
+    struct Bo { Vram vram {}; uint32_t refcnt { 1u }; uint32_t prepare_depth { 0u }; };
+    struct Entry { bool inUse { false }; uint32_t prepare_depth { 0u }; Bo *bo { nullptr }; };
+    const auto retain = [](Bo *b) { ++b->refcnt; };
+
+    Bo dead {}, next {}, other {};
+    next.vram.size = 4096ull;
+    other.vram.size = 4096ull;
+    dead.refcnt = 3u;
+    dead.prepare_depth = 3u;
+    assert(!shared_bo_backed<Bo>(nullptr) && !shared_bo_backed(&dead) && shared_bo_backed(&next));
+
+    // Storage, its client wrapper and an unrelated live entry; the last slot is stale.
+    Entry t[4] = { { true, 1u, &dead }, { true, 2u, &dead }, { true, 1u, &other }, { false, 5u, &dead } };
+    ReplacedBoRefs<Bo> replaced {};
+    bind_backing_bo(t, 4u, t[0], &next, replaced, retain);
+    assert(t[0].bo == &next && t[1].bo == &next);
+    assert(t[2].bo == &other && t[3].bo == &dead);
+    assert(next.refcnt == 3u && next.prepare_depth == 3u && dead.prepare_depth == 0u);
+    assert(replaced.bo[0] == &dead && replaced.refs[0] == 2u && replaced.bo[1] == nullptr);
+
+    // Entries with live backing keep it; an entry without a BO just takes the new one.
+    bind_backing_bo(t, 4u, t[2], &next, replaced, retain);
+    assert(t[2].bo == &other && next.refcnt == 3u);
+    Entry fresh { true, 4u, nullptr };
+    bind_backing_bo(&fresh, 1u, fresh, &next, replaced, retain);
+    assert(fresh.bo == &next && next.refcnt == 4u && next.prepare_depth == 7u);
+    assert(replaced.refs[0] == 2u);
+
+    // One allocation can meet four different purged BOs: the slot can hold a new one after the unlock.
+    Bo gone[4] {};
+    ReplacedBoRefs<Bo> four {};
+    for (Bo &b : gone) four.add(&b);
+    for (uint32_t i = 0u; i < 4u; ++i) assert(four.bo[i] == &gone[i] && four.refs[i] == 1u);
+}
+
+void test_umq_safe_purgeable_and_selective_s3() {
+    // 1. State validation & KeepCurrent query behavior.
+    assert(is_valid_purge_state(kPurgeNonVolatile));
+    assert(is_valid_purge_state(kPurgeVolatile));
+    assert(is_valid_purge_state(kPurgeEmpty));
+    assert(is_valid_purge_state(kPurgeKeepCurrent));
+    assert(!is_valid_purge_state(4u));
+    assert(!is_valid_purge_state(0xFFFFFFFFu));
+
+    PurgeableState st {};
+    assert(effective_purgeable_state(st) == kPurgeNonVolatile);
+    const PurgeTransitionResult bad = transition_purgeable_state(st, 99u, false, false, true);
+    assert(!bad.ok && bad.action == PurgeAction::kInvalidRequest);
+
+    const PurgeTransitionResult q0 = transition_purgeable_state(st, kPurgeKeepCurrent, true, false, true);
+    assert(q0.ok && q0.oldState == kPurgeNonVolatile && q0.newState == kPurgeNonVolatile &&
+           q0.action == PurgeAction::kNone);
+
+    // 2. Active UMQ-mapped BO refuses live discard for both Volatile and Empty (fail closed!).
+    const PurgeTransitionResult rMappedEmpty = transition_purgeable_state(
+        st, kPurgeEmpty, /*umqMapped=*/true, /*scanoutPinned=*/false, /*hasBackingVram=*/true);
+    assert(!rMappedEmpty.ok && rMappedEmpty.action == PurgeAction::kRefuseMapped &&
+           rMappedEmpty.oldState == kPurgeNonVolatile &&
+           rMappedEmpty.newState == kPurgeNonVolatile && !rMappedEmpty.newPurged);
+    assert(!can_discard_purgeable_live(PurgeableState{ kPurgeEmpty, false }, true, false, true));
+    assert(!can_discard_purgeable_live(PurgeableState{ kPurgeVolatile, false }, true, false, true));
+
+    // Marking an active UMQ-mapped BO Volatile records metadata only (no live discard).
+    const PurgeTransitionResult rVol = transition_purgeable_state(
+        st, kPurgeVolatile, /*umqMapped=*/true, /*scanoutPinned=*/false, /*hasBackingVram=*/true);
+    assert(rVol.ok && rVol.action == PurgeAction::kNone &&
+           rVol.oldState == kPurgeNonVolatile && rVol.newState == kPurgeVolatile && !rVol.newPurged);
+    st.state = static_cast<uint8_t>(rVol.newState);
+    st.purged = rVol.newPurged;
+
+    // Requesting Empty on a Volatile UMQ-mapped BO still fails closed without mutating state.
+    const PurgeTransitionResult rVolMappedEmpty = transition_purgeable_state(
+        st, kPurgeEmpty, /*umqMapped=*/true, /*scanoutPinned=*/false, /*hasBackingVram=*/true);
+    assert(!rVolMappedEmpty.ok && rVolMappedEmpty.action == PurgeAction::kRefuseMapped &&
+           rVolMappedEmpty.oldState == kPurgeVolatile && rVolMappedEmpty.newState == kPurgeVolatile &&
+           !rVolMappedEmpty.newPurged);
+
+    // Scanout-pinned BO also refuses live discard for both Volatile and Empty.
+    const PurgeTransitionResult rScanoutEmpty = transition_purgeable_state(
+        st, kPurgeEmpty, /*umqMapped=*/false, /*scanoutPinned=*/true, /*hasBackingVram=*/true);
+    assert(!rScanoutEmpty.ok && rScanoutEmpty.action == PurgeAction::kRefuseMapped &&
+           !rScanoutEmpty.newPurged);
+    assert(!can_discard_purgeable_live(st, false, true, true));
+
+    // 3. Unmapped, unpinned Volatile BO becomes eligible for live discard; Empty discards immediately.
+    assert(can_discard_purgeable_live(st, /*umqMapped=*/false, /*scanoutPinned=*/false, true));
+    const PurgeTransitionResult rDiscard = transition_purgeable_state(
+        st, kPurgeEmpty, /*umqMapped=*/false, /*scanoutPinned=*/false, /*hasBackingVram=*/true);
+    assert(rDiscard.ok && rDiscard.action == PurgeAction::kDiscardNow &&
+           rDiscard.oldState == kPurgeVolatile && rDiscard.newState == kPurgeEmpty &&
+           rDiscard.newPurged);
+    st.state = static_cast<uint8_t>(rDiscard.newState);
+    st.purged = rDiscard.newPurged;
+
+    // Once reclaimed (hasBackingVram=false), KeepCurrent and NonVolatile honestly report kPurgeEmpty.
+    const PurgeTransitionResult qReclaimed = transition_purgeable_state(
+        st, kPurgeKeepCurrent, false, false, /*hasBackingVram=*/false);
+    assert(qReclaimed.ok && qReclaimed.oldState == kPurgeEmpty && qReclaimed.newPurged);
+    const PurgeTransitionResult rReclaimedEmpty = transition_purgeable_state(
+        st, kPurgeEmpty, false, false, /*hasBackingVram=*/false);
+    assert(rReclaimedEmpty.ok && rReclaimedEmpty.action == PurgeAction::kNone &&
+           rReclaimedEmpty.oldState == kPurgeEmpty && rReclaimedEmpty.newPurged);
+    const PurgeTransitionResult rReclaimedNonVol = transition_purgeable_state(
+        st, kPurgeNonVolatile, false, false, /*hasBackingVram=*/false);
+    assert(rReclaimedNonVol.ok && rReclaimedNonVol.oldState == kPurgeEmpty &&
+           rReclaimedNonVol.newState == kPurgeNonVolatile && rReclaimedNonVol.newPurged);
+
+    // 4. Quiesced S3 selective discard: discards Volatile BOs (even if UMQ-mapped because MES
+    //    UMQs are stopped during S3) without queueing SDMA copy ranges, preserves NonVolatile
+    //    live & orphaned gLiveSharedBos ranges + DCC dedup, and preserves scanout-pinned BOs.
+    struct MockS3Bo {
+        uint64_t       gpu_mc        { 0ull };
+        uint64_t       size          { 0ull };
+        uint64_t       vram_size     { 0ull };
+        bool           vis           { true };
+        bool           dcc           { false };
+        uint8_t        dcc_max_block { kDccMaxBlock256B };
+        bool           scanoutPinned { false };
+        PurgeableState purge         {};
+        MockS3Bo      *live_prev     { nullptr };
+        MockS3Bo      *live_next     { nullptr };
+        bool           live_linked   { false };
+    };
+
+    LiveSharedBoList<MockS3Bo> live {};
+    MockS3Bo boNonVol { 0x10000000ull, 0x40000ull, 0x40000ull, true, true, kDccMaxBlock128B, false, { kPurgeNonVolatile, false } };
+    MockS3Bo boOrphan { 0x20000000ull, 0x80000ull, 0x80000ull, false, true, kDccMaxBlock64B, false, { kPurgeNonVolatile, false } };
+    MockS3Bo boAlias  { 0x20000000ull, 0x40000ull, 0x40000ull, false, false, kDccMaxBlock256B, false, { kPurgeNonVolatile, false } };
+    MockS3Bo boVolUmq { 0x30000000ull, 0x100000ull, 0x100000ull, true, true, kDccMaxBlock256B, false, { kPurgeVolatile, false } };
+    MockS3Bo boVolPin { 0x40000000ull, 0x20000ull, 0x20000ull, true, false, kDccMaxBlock256B, true, { kPurgeVolatile, false } };
+    MockS3Bo boEmpty  { 0ull, 0ull, 0ull, true, false, kDccMaxBlock256B, false, { kPurgeEmpty, true } };
+    live.link(&boNonVol);
+    live.link(&boOrphan);
+    live.link(&boAlias);
+    live.link(&boVolUmq);
+    live.link(&boVolPin);
+    live.link(&boEmpty);
+
+    // Unquiesced S3 refuses to discard Volatile BOs (fail closed).
+    assert(!s3_should_discard_purgeable(boVolUmq.purge, false, /*s3Quiesced=*/false));
+    const S3SharedBoSelectResult unq = classify_shared_bo_for_s3(
+        boVolUmq.purge, false, /*s3Quiesced=*/false, boVolUmq.size, boVolUmq.vram_size);
+    assert(unq.pushRange && !unq.markPurged);
+
+    // Quiesced S3 discards boVolUmq and preserves boNonVol, boOrphan(+dedup boAlias), and boVolPin.
+    S3VramRangeSnap snaps[8] {};
+    uint32_t snapCount = 0u;
+    uint32_t discardedCount = 0u;
+    uint64_t discardedBytes = 0ull;
+    for (MockS3Bo *b = live.head; b; b = b->live_next) {
+        const S3SharedBoSelectResult sel = classify_shared_bo_for_s3(
+            b->purge, b->scanoutPinned, /*s3Quiesced=*/true, b->size, b->vram_size);
+        if (sel.pushRange) {
+            assert(s3_vram_range_merge_or_append(
+                snaps, 8u, &snapCount, b->gpu_mc, b->size, !b->vis, b->dcc, b->dcc_max_block));
+        } else if (sel.markPurged) {
+            b->purge.purged = true;
+            ++discardedCount;
+            discardedBytes += b->size;
+        }
+    }
+    assert(discardedCount == 1u && discardedBytes == 0x100000ull);
+    assert(boVolUmq.purge.purged && !boNonVol.purge.purged && !boOrphan.purge.purged && !boVolPin.purge.purged);
+    assert(snapCount == 3u);
+
+    bool sawNonVol = false, sawOrphan = false, sawVolPin = false, sawVolUmq = false;
+    for (uint32_t i = 0u; i < snapCount; ++i) {
+        if (snaps[i].mc == 0x10000000ull) {
+            sawNonVol = true;
+            assert(snaps[i].size == 0x40000ull && !snaps[i].hi && snaps[i].dcc &&
+                   snaps[i].dccMaxBlock == kDccMaxBlock128B);
+        } else if (snaps[i].mc == 0x20000000ull) {
+            sawOrphan = true;
+            assert(snaps[i].size == 0x80000ull && snaps[i].hi && snaps[i].dcc &&
+                   snaps[i].dccMaxBlock == kDccMaxBlock64B);
+        } else if (snaps[i].mc == 0x40000000ull) {
+            sawVolPin = true;
+            assert(snaps[i].size == 0x20000ull && !snaps[i].hi && !snaps[i].dcc);
+        } else if (snaps[i].mc == 0x30000000ull) {
+            sawVolUmq = true;
+        }
+    }
+    assert(sawNonVol && sawOrphan && sawVolPin && !sawVolUmq);
+
+    // 5. Returning NonVolatile after S3 discard honestly reports kPurgeEmpty once, then
+    //    restores NonVolatile ownership on the still-allocated VRAM backing.
+    const PurgeTransitionResult wakeRestore = transition_purgeable_state(
+        boVolUmq.purge, kPurgeNonVolatile, /*umqMapped=*/true, /*scanoutPinned=*/false,
+        /*hasBackingVram=*/true);
+    assert(wakeRestore.ok && wakeRestore.action == PurgeAction::kNone &&
+           wakeRestore.oldState == kPurgeEmpty &&
+           wakeRestore.newState == kPurgeNonVolatile && !wakeRestore.newPurged);
+    boVolUmq.purge.state = static_cast<uint8_t>(wakeRestore.newState);
+    boVolUmq.purge.purged = wakeRestore.newPurged;
+
+    const PurgeTransitionResult postWakeQuery = transition_purgeable_state(
+        boVolUmq.purge, kPurgeNonVolatile, true, false, true);
+    assert(postWakeQuery.ok && postWakeQuery.oldState == kPurgeNonVolatile && !postWakeQuery.newPurged);
+}
+
+void test_driver_allocation_accounting() {
+    GarnetPidAllocEntry buf[4] {};
+    DriverAllocAccumulator acc {};
+    acc.init(buf, 4u);
+
+    // Session BOs for PID 100: 1 private VRAM (4 MiB), 1 GTT (2 MiB), and 1 sharedVramBo alias (8 MiB).
+    // The sharedVramBo alias MUST be skipped here so gLiveSharedBos counts it exactly once.
+    acc.add_session_bo(100, 4ull << 20, /*isVram=*/true, /*isGtt=*/false, /*hasSharedAlias=*/false);
+    acc.add_session_bo(100, 2ull << 20, /*isVram=*/false, /*isGtt=*/true, /*hasSharedAlias=*/false);
+    acc.add_session_bo(100, 8ull << 20, /*isVram=*/true, /*isGtt=*/false, /*hasSharedAlias=*/true);
+
+    // Second process (PID 200) also imports the same 8 MiB sharedVramBo -> also skipped in session pass.
+    acc.add_session_bo(200, 8ull << 20, /*isVram=*/true, /*isGtt=*/false, /*hasSharedAlias=*/true);
+    acc.add_session_bo(200, 1ull << 20, /*isVram=*/false, /*isGtt=*/true, /*hasSharedAlias=*/false);
+
+    // gLiveSharedBos pass:
+    // - 8 MiB live shared BO owned by PID 100 (counted ONCE, zero double-counting)
+    // - 16 MiB purged shared BO owned by PID 100 (MUST be excluded)
+    // - 3 MiB unattributed/kernel shared BO (pid 0 -> driverVramBytes)
+    acc.add_shared_bo(100, 8ull << 20, /*purged=*/false);
+    acc.add_shared_bo(100, 16ull << 20, /*purged=*/true);
+    acc.add_shared_bo(0, 3ull << 20, /*purged=*/false);
+
+    // Driver-private PT arena VRAM + driver GTT zero page.
+    acc.add_driver_vram(512ull << 10);
+    acc.add_driver_gtt(4096ull);
+    // Kernel session BO (pid <= 0) also routes into driver-private totals.
+    acc.add_session_bo(0, 64ull << 10, /*isVram=*/true, /*isGtt=*/false, /*hasSharedAlias=*/false);
+    acc.add_session_bo(-1, 8192ull, /*isVram=*/false, /*isGtt=*/true, /*hasSharedAlias=*/false);
+
+    assert(acc.summary.pidCount == 2u);
+    assert(acc.summary.overflowCount == 0u);
+    assert(buf[0].pid == 100 && buf[0].boCount == 3u &&
+           buf[0].vramBytes == (12ull << 20) && buf[0].gttBytes == (2ull << 20) &&
+           buf[0].sharedBytes == (8ull << 20));
+    assert(buf[1].pid == 200 && buf[1].boCount == 1u &&
+           buf[1].vramBytes == 0ull && buf[1].gttBytes == (1ull << 20) &&
+           buf[1].sharedBytes == 0ull);
+    assert(acc.summary.driverVramBytes == ((3ull << 20) + (512ull << 10) + (64ull << 10)));
+    assert(acc.summary.driverGttBytes == (4096ull + 8192ull));
+    assert(acc.summary.totalVramBytes == ((12ull << 20) + acc.summary.driverVramBytes));
+    assert(acc.summary.totalGttBytes == ((3ull << 20) + acc.summary.driverGttBytes));
+
+    // Bounded buffer overflow safety: canary slot past maxEntries must never be overwritten.
+    GarnetPidAllocEntry bounded[3] {};
+    bounded[2].pid = 0x7777;
+    bounded[2].vramBytes = 0xDEADBEEFull;
+    DriverAllocAccumulator bAcc {};
+    bAcc.init(bounded, 2u);
+    bAcc.add_session_bo(10, 1ull << 20, true, false, false);
+    bAcc.add_session_bo(20, 2ull << 20, true, false, false);
+    bAcc.add_session_bo(30, 3ull << 20, true, false, false); // overflows cap=2
+    bAcc.add_shared_bo(40, 4ull << 20, false);              // overflows cap=2
+    bAcc.add_session_bo(10, 1ull << 20, false, true, false); // existing PID still updates cleanly
+    assert(bAcc.summary.pidCount == 2u);
+    assert(bAcc.summary.overflowCount == 2u);
+    assert(bounded[0].pid == 10 && bounded[0].vramBytes == (1ull << 20) &&
+           bounded[0].gttBytes == (1ull << 20) && bounded[0].boCount == 2u);
+    assert(bounded[1].pid == 20 && bounded[1].vramBytes == (2ull << 20) && bounded[1].boCount == 1u);
+    assert(bAcc.summary.totalVramBytes == (10ull << 20));
+    assert(bAcc.summary.totalGttBytes == (1ull << 20));
+    assert(bounded[2].pid == 0x7777 && bounded[2].vramBytes == 0xDEADBEEFull);
+
+    // Null output buffer / zero cap safely counts totals and overflows with zero writes.
+    DriverAllocAccumulator nullAcc {};
+    nullAcc.init(nullptr, 8u);
+    nullAcc.add_session_bo(50, 2ull << 20, true, false, false);
+    nullAcc.add_driver_vram(1ull << 20);
+    assert(nullAcc.summary.pidCount == 0u && nullAcc.summary.overflowCount == 1u &&
+           nullAcc.summary.driverVramBytes == (1ull << 20) &&
+           nullAcc.summary.totalVramBytes == (3ull << 20));
+}
+
+static void test_slot_end() {
+    struct Entry { bool inUse; } table[8] {};
+    garnet_ioaccel::SlotEnd end;
+    end.trim(table);
+    assert(end.value == 0u);
+    for (uint32_t slot : { 0u, 5u, 2u }) {
+        table[slot].inUse = true;
+        end.used(slot);
+    }
+    assert(end.value == 6u);
+    table[2].inUse = false;
+    end.trim(table);
+    assert(end.value == 6u);
+    table[5].inUse = false;
+    end.trim(table);
+    assert(end.value == 1u);
+}
+
 int main() {
     struct Descriptor {
         unsigned depth = 1u;
@@ -1850,6 +2146,10 @@ int main() {
     test_dcc_zero_path_seed_publish_and_pageon_status();
     test_accel_lock_pair_verifier_and_token_match();
     test_live_shared_bo_list_and_s3_range_dedup();
+    test_purged_bo_is_replaced_when_backed_again();
+    test_umq_safe_purgeable_and_selective_s3();
+    test_driver_allocation_accounting();
+    test_slot_end();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

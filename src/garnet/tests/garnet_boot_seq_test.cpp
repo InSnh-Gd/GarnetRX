@@ -50,10 +50,10 @@ static void test_boot_default() {
 	const rdna4disp::OpsShape onShape = rdna4disp::ops_shape(true);
 	const rdna4disp::OpsShape offShape = rdna4disp::ops_shape(false);
 	expect_u("ops_shape(true) abi", onShape.abi, GARNET_METAL_ABI);
-	expect_u("ops_shape(true) size", onShape.size, GARNET_METAL_OPS_V7);
+	expect_u("ops_shape(true) size", onShape.size, GARNET_METAL_OPS_V8);
 	expect_u("ops_shape(true) dispFlags", onShape.dispFlags, GARNET_DISP_F_ON);
 	expect_u("ops_shape(false) abi", offShape.abi, GARNET_METAL_ABI);
-	expect_u("ops_shape(false) size", offShape.size, GARNET_METAL_OPS_V7);
+	expect_u("ops_shape(false) size", offShape.size, GARNET_METAL_OPS_V8);
 	expect_u("ops_shape(false) dispFlags", offShape.dispFlags, 0u);
 }
 

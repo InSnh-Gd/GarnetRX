@@ -174,6 +174,8 @@ Session *find_session_for_vmid_locked(uint32_t vmid) {
 
 uint32_t gRecoveryRefillLatch { rdna4latch::kLatchUnset };
 rdna4native::g2::RecoveryBudget gRecoveryBudget {}; // guarded by gHangLock
+GpuRestartNotifyFn gGpuRestartFn  { nullptr };      // guarded by gHangLock
+void              *gGpuRestartCtx { nullptr };      // guarded by gHangLock
 
 uint64_t recovery_refill_ns() {
     uint32_t v = __atomic_load_n(&gRecoveryRefillLatch, __ATOMIC_ACQUIRE);
@@ -197,6 +199,28 @@ void recovery_budget_charge_now() {
     const uint64_t refillNs = recovery_refill_ns();
     ScopedLock hl(gHangLock);
     gRecoveryBudget = rdna4native::g2::recovery_budget_charge(gRecoveryBudget, n1c_now_ns(), refillNs);
+}
+
+void n1c_set_gpu_restart_callback(GpuRestartNotifyFn fn, void *ctx) {
+    ScopedLock hl(gHangLock);
+    __atomic_store_n(&gGpuRestartCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuRestartFn, fn, __ATOMIC_RELEASE);
+}
+
+void n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const char *reason) {
+    GpuRestartNotifyFn fn = nullptr;
+    void *ctx = nullptr;
+    {
+        ScopedLock hl(gHangLock);
+        fn  = __atomic_load_n(&gGpuRestartFn, __ATOMIC_ACQUIRE);
+        ctx = __atomic_load_n(&gGpuRestartCtx, __ATOMIC_ACQUIRE);
+        // The accelerator can unregister and go away as soon as the lock is dropped.
+        if (fn != nullptr && ctx != nullptr) static_cast<OSObject *>(ctx)->retain();
+    }
+    if (fn != nullptr) {
+        fn(ctx, ringKind, guiltyPid, reason ? reason : "gpu-restart");
+        if (ctx != nullptr) static_cast<OSObject *>(ctx)->release();
+    }
 }
 
 bool n1c_hung() {
@@ -241,6 +265,41 @@ void hang_log(const char *tag, uint64_t emitted, uint64_t retired) {
                fLo, fHi, (unsigned long long)fAddr);
 }
 
+// Logs what the GPU is stuck on. Must run before a reset wipes it, with no lock held:
+// the GFXOFF guard can block, and registers of a powered-down engine read as garbage.
+void hang_log_gpu_state(const char *why) {
+    static volatile uint32_t reports = 0u;
+    constexpr uint32_t kMaxReports = 4u; // keeps the log of the boot in the ring
+    if (!gCtx || !gCtx->dev) return;
+    if (__atomic_load_n(&reports, __ATOMIC_RELAXED) >= kMaxReports ||
+        __atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) >= kMaxReports) return;
+
+    const DeviceContext &dev = *gCtx->dev;
+    ScopedGfxOffGuard guard(dev);
+    if (!guard.ok()) {
+        AMDGPU_LOG("hang", "state (%s): not readable, GFXOFF guard %#x", why ? why : "?", guard.status());
+        return;
+    }
+    auto read = [&dev](uint32_t reg, int baseIdx) {
+        return RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, baseIdx, reg));
+    };
+    constexpr uint32_t kCount = sizeof(GFXRegsRO::kStateRegs) / sizeof(GFXRegsRO::kStateRegs[0]);
+    static_assert(kCount % 4u == 0u, "the report prints four registers per line");
+    for (uint32_t i = 0u; i < kCount; i += 4u) {
+        const GFXRegsRO::StateReg *r = &GFXRegsRO::kStateRegs[i];
+        AMDGPU_LOG("hang", "state (%s): %s=0x%08x %s=0x%08x %s=0x%08x %s=0x%08x", why ? why : "?",
+                   r[0].name, read(r[0].reg, r[0].baseIdx), r[1].name, read(r[1].reg, r[1].baseIdx),
+                   r[2].name, read(r[2].reg, r[2].baseIdx), r[3].name, read(r[3].reg, r[3].baseIdx));
+    }
+    const uint32_t dumps[] = { GFXRegsRO::CP_ME_HEADER_DUMP, GFXRegsRO::CP_PFP_HEADER_DUMP };
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        uint32_t h[GFXRegsRO::kHeaderDumpReads];
+        for (uint32_t &v : h) v = read(dumps[d], 0);
+        AMDGPU_LOG("hang", "state (%s): last %s packets %08x %08x %08x %08x %08x %08x %08x %08x", why ? why : "?",
+                   d == 0u ? "ME" : "PFP", h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    }
+}
+
 void hang_announce(const char *why) {
     const uint32_t prev = __atomic_exchange_n(&gHungLatch, 1u, __ATOMIC_ACQ_REL);
     if (prev == 0u) {
@@ -261,7 +320,53 @@ void hang_announce(const char *why) {
         rdna4disp_on_hung_latched();
         n1c_irq_notify();
         schedule_utcl2_async_recovery(kUtcl2RecBitHungFb, kMaxSessions, 0u);
+        n1c_notify_gpu_restart(kRestartRingLatch, 0u, why ? why : "HUNG-LATCHED");
     }
+}
+
+// A hung user queue holds the engine, so the kernel queues behind it complete nothing and look hung
+// themselves. Ends only the program that owns it and gives the kernel queues a new period.
+// True when the caller should wait on instead of recovering a kernel queue.
+bool evict_hung_user_queue(const char *why, uint32_t sampleMs) {
+    static volatile uint32_t running = 0u;
+    if (!gCtx || !gCtx->dev || !gMesUmq.isReady() || gMesUmq.activeCount() == 0u) return false;
+    if (__atomic_exchange_n(&running, 1u, __ATOMIC_ACQ_REL) != 0u) return true;
+
+    bool evicted = false;
+    if (const uint64_t token = gMesUmq.findStuckGfxSession(*gCtx->dev, sampleMs)) {
+        hang_log_gpu_state(why);
+        const uint32_t slot = static_cast<uint32_t>(token >> 32);
+        const uint32_t id   = static_cast<uint32_t>(token);
+        Session *s = slot < kMaxSessions ? __atomic_load_n(&gSlot[slot], __ATOMIC_ACQUIRE) : nullptr;
+        const bool open = s != nullptr && s->open && __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) == id;
+        const uint32_t pid = (open && s->ownerPid > 0) ? static_cast<uint32_t>(s->ownerPid) : 0u;
+        if (open) {
+            __atomic_store_n(&s->poisoned, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&s->guilty, true, __ATOMIC_RELEASE);
+            if (s->isApp && s->appKey != 0ull) n1c_video_strike(s->appKey);
+        }
+        evicted = gMesUmq.releaseSession(*gCtx->dev, gCtx->gmc, gCtx->mes, token, /*forceLeak=*/false,
+                                         /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true);
+        AMDGPU_LOG("hang", "%s the hung user queue of slot=%u id=%u pid=%u (%s)",
+                   evicted ? "evicted" : "could not remove", slot, id, pid, why);
+        if (evicted) {
+            (void)flush_mes_vmids();
+            n1c_notify_gpu_restart(kRestartRingGfx, pid, why);
+        } else {
+            hang_announce("umq-hang-evict-failed");
+        }
+    }
+    if (evicted) {
+        const uint64_t nowNs = n1c_now_ns();
+        ScopedLock hl(gHangLock);
+        gHang.hung = gKcqHang.hung = false;
+        gHang.lastRetired    = gfx_seq_read();
+        gKcqHang.lastRetired = kcq_seq_read();
+        gHang.tProgress = gKcqHang.tProgress = nowNs;
+    }
+    __atomic_store_n(&running, 0u, __ATOMIC_RELEASE);
+    n1c_irq_notify();
+    return evicted && !n1c_hung();
 }
 
 IOReturn hang_poll() {
@@ -269,23 +374,27 @@ IOReturn hang_poll() {
     const uint64_t nowNs = n1c_now_ns();
     const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     const uint64_t gfxR = gfx_seq_read();
+    const uint64_t gfxThreshNs = gfx_hang_threshold_ns(gfxR);
     bool gfxTimedOut = false;
     {
         ScopedLock hl(gHangLock);
-        gfxTimedOut = hang_detect(gHang, gfxR, gfxE, nowNs);
+        gfxTimedOut = hang_detect(gHang, gfxR, gfxE, nowNs, gfxThreshNs);
     }
     if (gfxTimedOut) {
+        if (evict_hung_user_queue("gfx-poll-expired", 100u)) return kIOReturnSuccess;
         return hang_from_wait(0u, kMaxSessions, 0u, "gfx-poll-expired");
     }
 
     const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
     const uint64_t kcqR = kcq_seq_read();
+    const uint64_t kcqThreshNs = kcq_hang_threshold_ns(kcqR);
     bool kcqTimedOut = false;
     {
         ScopedLock hl(gHangLock);
-        kcqTimedOut = hang_detect(gKcqHang, kcqR, kcqE, nowNs);
+        kcqTimedOut = hang_detect(gKcqHang, kcqR, kcqE, nowNs, kcqThreshNs);
     }
     if (kcqTimedOut) {
+        if (evict_hung_user_queue("kcq-poll-expired", 1000u)) return kIOReturnSuccess;
         return hang_from_wait(1u, kMaxSessions, 0u, "kcq-poll-expired");
     }
     return kIOReturnSuccess;
@@ -338,10 +447,14 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     const bool isUser = (gs != nullptr && gs->open &&
                          __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId);
     const bool isWs = isUser && gs->ws;
+    const uint32_t guiltyPid = (isUser && gs->ownerPid > 0)
+                                   ? static_cast<uint32_t>(gs->ownerPid)
+                                   : 0u;
 
+    hang_log_gpu_state(why);
     if (!isDiag) {
         const uint32_t act = rdna4native::g2::stall_action_budgeted(
-            multi_on(), guiltyKnown, guiltySlot, isUser, isWs,
+            multi_on(), guiltyKnown, guiltySlot, isUser,
             mes_timeout_seen(), /*g1Holds=*/false, priorAttempts);
         if (act != rdna4native::g2::kStallRecover) {
             AMDGPU_LOG("hang", "g2_recover: latching HUNG (why=%s slot=%u id=%u ws=%u attempts=%llu)",
@@ -360,6 +473,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     const char *failTag = nullptr;
     uint64_t lostFrom = 0ull;
     uint32_t sessionsHit = 0u;
+    if (isWs) resetVmid = kNativeVmid;
     {
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) {
@@ -371,15 +485,15 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         }
 
         // Poison guilty session and park its VMID under gVmidLock BEFORE taking gRingLock.
-        if (isUser) {
+        // WindowServer only loses the jobs in the ring; refusing its later work would end the desktop.
+        if (isUser && !isWs) {
             __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
             ScopedLock vl(gVmidLock);
             const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
             if (bv != 0u) resetVmid = bv;
             const bool stillOwns = (bv != 0u) &&
-                (gs->ws ? (bv == kNativeVmid)
-                        : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
+                gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs);
             if (stillOwns && gParkRootPa != 0ull) {
                 (void)program_root_locked(bv, gParkRootPa);
             }
@@ -475,6 +589,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     }
     gTimelineMgr.completeOnRingReset(/*ringKind=*/0u, emitted);
     n1c_irq_notify();
+    n1c_notify_gpu_restart(kRestartRingGfx, guiltyPid, why ? why : "gfx-reset");
     AMDGPU_LOG("hang", "g2_recover OK why=%s guiltySlot=%u id=%u vmid=%u dropped jobs=%llu sessions=%u",
                why ? why : "?", guiltySlot, guiltyId, resetVmid,
                static_cast<unsigned long long>(emitted > lostFrom ? emitted - lostFrom : 0ull), sessionsHit);
@@ -548,8 +663,9 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
             const uint64_t gfxR = gfx_seq_read();
             const rdna4native::g2::Guilty gGfx = rdna4native::g2::guilty_of(gOwners, gfxR, gfxE);
             if (gGfx.known && gGfx.vmid == pkt.vmid) {
+                const uint64_t gfxThreshNs = gfx_hang_threshold_ns(gfxR);
                 ScopedLock hl(gHangLock);
-                gfxStalled = hang_detect(gHang, gfxR, gfxE, nowNs);
+                gfxStalled = hang_detect(gHang, gfxR, gfxE, nowNs, gfxThreshNs);
             }
         }
         {
@@ -558,8 +674,9 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
             const uint64_t kcqR = kcq_seq_read();
             const rdna4native::g2::Guilty gKcq = rdna4native::g2::guilty_of(gKcqOwners, kcqR, kcqE);
             if (gKcq.known && gKcq.vmid == pkt.vmid) {
+                const uint64_t kcqThreshNs = kcq_hang_threshold_ns(kcqR);
                 ScopedLock hl(gHangLock);
-                kcqStalled = hang_detect(gKcqHang, kcqR, kcqE, nowNs);
+                kcqStalled = hang_detect(gKcqHang, kcqR, kcqE, nowNs, kcqThreshNs);
             }
         }
 

@@ -35,14 +35,19 @@ constexpr uint32_t kHpdStatus0         = 0x175au; // stride 0x8
 constexpr uint32_t kHpdStride          = 0x0008u;
 
 // DCN 4.1 HPO DP (128b/132b) detection registers (verified against DCN 4.1.0 register map).
-constexpr uint32_t kSeg1Symclk32LeCntl       = 0x0066u; // DMU seg 1
-constexpr uint32_t kSeg3DpStreamMapper0      = 0x0e56u; // DMU seg 3 (+ se 0..5)
-constexpr uint32_t kHpoStride                = 0x00d4u; // DMU seg 2 HPO inst 0..3
-constexpr uint32_t kHpoStreamEnc0InputMux    = 0x3624u; // seg 2 + inst * 0xd4
-constexpr uint32_t kHpoSym32Enc0Control      = 0x365du; // seg 2 + inst * 0xd4
-constexpr uint32_t kHpoSym32Enc0VidStreamCtl = 0x3685u; // seg 2 + inst * 0xd4
-constexpr uint32_t kHpoDphySym320Control     = 0x36b4u; // seg 2 + inst * 0xd4
-constexpr uint32_t kHpoDphySym320SatVc0      = 0x36bfu; // seg 2 + inst * 0xd4 (+ vc 0..3)
+constexpr uint32_t kHpoSeg1DpstreamclkCntl    = 0x004au; // DMU seg 1: [i*4 +: 3]=SRC_SEL, [i*4+3]=EN
+constexpr uint32_t kHpoSeg1Symclk32SeCntl     = 0x0065u; // DMU seg 1: [i*4 +: 3]=SRC_SEL, [i*4+3]=EN
+constexpr uint32_t kSeg1Symclk32LeCntl        = 0x0066u; // DMU seg 1: [i*4 +: 3]=SRC_SEL, [i*4+3]=EN
+constexpr uint32_t kSeg2HdmiStreamClkCntl     = 0x0059u; // DMU seg 2: SRC_SEL[2:0], EN[3]
+constexpr uint32_t kSeg3DpStreamMapper0       = 0x0e56u; // DMU seg 3 (+ se 0..5)
+constexpr uint32_t kHpoStride                 = 0x00d4u; // DMU seg 2 HPO inst 0..3
+constexpr uint32_t kHpoStreamEnc0ClkCntl      = 0x3623u; // seg 2 + inst * 0xd4: EN[0], ON_DISP[4], ON_SOC[8], ON_DPSTREAM[12], ON_SYMCLK32[16]
+constexpr uint32_t kHpoStreamEnc0InputMux     = 0x3624u; // seg 2 + inst * 0xd4
+constexpr uint32_t kHpoSym32Enc0Control       = 0x365du; // seg 2 + inst * 0xd4
+constexpr uint32_t kHpoSym32Enc0VidStreamCtl  = 0x3685u; // seg 2 + inst * 0xd4
+constexpr uint32_t kHpoLinkEnc0ClkCntl        = 0x369fu; // seg 2 + inst * 0xd4: EN[0], ON_SYMCLK32[4]
+constexpr uint32_t kHpoDphySym320Control      = 0x36b4u; // seg 2 + inst * 0xd4
+constexpr uint32_t kHpoDphySym320SatVc0       = 0x36bfu; // seg 2 + inst * 0xd4 (+ vc 0..3)
 constexpr uint32_t kRdpcstx0ClockCntl        = 0x2931u; // seg 2 + phy * 0xd8
 constexpr uint32_t kRdpcstxStride            = 0x00d8u;
 
@@ -142,6 +147,8 @@ struct DpcdCaps {
 	uint8_t extDpcdRev;         // 0x2200
 	uint8_t extMaxLaneCountRaw; // 0x2202 raw (for stuck-high 0xFF validation)
 	uint8_t uhbrAuxRdInt;       // 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL)
+	uint8_t cableAttributes;    // 0x2217: [1:0] 1=UHBR10 2=UHBR20, [2]=UHBR13.5, [5:3] type, 0=unknown
+	uint32_t boardMaxMbps;      // AtomBIOS rate limit of the connector per lane, 0=unknown
 	uint8_t sinkStatus;         // 0x0205 (bit 3 = INTRA_HOP_AUX_REPLY_INDICATION)
 	uint8_t mstmCtrl;           // 0x0021 (MSTM_CAP, read-only)
 	bool lttprPresent;          // 0xF0000..0xF0007 valid with repeaterCount 1..8
@@ -311,12 +318,43 @@ inline uint8_t parseLttprRepeaterCount(uint8_t raw) {
 	}
 }
 
+// UHBR rates the attached cable carries. Without a usable report every rate stays allowed. Passive
+// cables certified for UHBR10 (DP40, type 0 or 1) may also try UHBR13.5, active ones (type 2 up) not.
+constexpr uint8_t cableUhbrRatesMask(uint8_t cableAttributes) {
+	if (cableAttributes == 0xffu) return 0x07u;
+	const bool active = ((cableAttributes >> 3) & 0x07u) >= 2u;
+	const bool rated13_5 = (cableAttributes & 0x04u) != 0u;
+	if ((cableAttributes & 0x02u) != 0u) {
+		return (active && !rated13_5) ? static_cast<uint8_t>(kUhbrRateBit10 | kUhbrRateBit20) : 0x07u;
+	}
+	if (rated13_5) return kUhbrRateBit10 | kUhbrRateBit13_5;
+	if ((cableAttributes & 0x01u) != 0u) {
+		return active ? kUhbrRateBit10 : static_cast<uint8_t>(kUhbrRateBit10 | kUhbrRateBit13_5);
+	}
+	return 0x07u;
+}
+
+// UHBR rates the connector of this board is built for. Boards without the record are not limited.
+constexpr uint8_t boardUhbrRatesMask(uint32_t maxMbps) {
+	if (maxMbps == 0u) return 0x07u;
+	return static_cast<uint8_t>((maxMbps >= 10000u ? kUhbrRateBit10 : 0u) |
+	                            (maxMbps >= 13500u ? kUhbrRateBit13_5 : 0u) |
+	                            (maxMbps >= 20000u ? kUhbrRateBit20 : 0u));
+}
+
+// Rate limit per AUX line, filled once from AtomBIOS before the first display probe.
+inline uint32_t gBoardDpMaxMbps[6] {};
+inline void setBoardDpMaxMbps(uint32_t auxInst, uint32_t maxMbps) {
+	if (auxInst < 6u) __atomic_store_n(&gBoardDpMaxMbps[auxInst], maxMbps, __ATOMIC_RELEASE);
+}
+
 // Strict fail-closed DP 2.0/2.1 UHBR capability gate.
 // Returns validated 0x2215 rate bitmask [2:0] (bit0=UHBR10, bit1=UHBR20, bit2=UHBR13.5)
 // ONLY when every sink DPCD + LTTPR invariant holds; otherwise returns 0 (fail closed to 8b/10b).
 inline uint8_t validatedUhbrRatesMask(const DpcdCaps &dpcd) {
 	if (!dpcd.valid) return 0u;
-	if (dpcd.dpcdRev < 0x14u || dpcd.dpcdRev == 0xffu) return 0u;
+	// Monitors may keep 1.2 here for old sources. The extended revision below is the real one.
+	if (dpcd.dpcdRev == 0x00u || dpcd.dpcdRev == 0xffu) return 0u;
 	if ((dpcd.codingCap & 0x02u) == 0u) return 0u; // 0x0006 bit 1 = 128b/132b
 	if (dpcd.extCapPresent == 0u) return 0u;        // 0x000E bit 7 required before trusting 0x2200..0x2215
 	if (dpcd.extDpcdRev < 0x14u || dpcd.extDpcdRev == 0xffu) return 0u;
@@ -325,7 +363,8 @@ inline uint8_t validatedUhbrRatesMask(const DpcdCaps &dpcd) {
 	if (dpcd.extMaxLaneCount != 1u && dpcd.extMaxLaneCount != 2u && dpcd.extMaxLaneCount != 4u) return 0u;
 	if (!dpcd.uhbrValid || dpcd.uhbrRates == 0x00u || dpcd.uhbrRates == 0xffu) return 0u;
 
-	uint8_t mask = dpcd.uhbrRates & 0x07u;
+	uint8_t mask = dpcd.uhbrRates & cableUhbrRatesMask(dpcd.cableAttributes) &
+	               boardUhbrRatesMask(dpcd.boardMaxMbps);
 	if (mask == 0u) return 0u;
 
 	if (dpcd.lttprPresent) {
@@ -480,18 +519,58 @@ inline ActiveOutput detectOutputForOtg(const Io &io, uint32_t targetOtg) {
 	const uint32_t outMux = (otgCtrl >> 20) & 3u;
 
 	if (outMux == 2u) {
+		// DCN 4.1 shares OTG_OUT_MUX == 2 between HPO DP (128b/132b) and HPO HDMI 2.1 FRL.
+		// Never touch unclocked DP_SYM32_ENC or DP_DPHY_SYM32 registers (hangs DCN fabric).
+		const uint32_t hdmiStreamClk = io.read(io.cookie, kSeg2HdmiStreamClkCntl);
+		const bool isHdmiFrlOtg = (hdmiStreamClk != 0xffffffffu &&
+		                           (hdmiStreamClk & 0x8u) != 0u &&
+		                           (hdmiStreamClk & 0x7u) == targetOtg);
+		const uint32_t dpStreamClk = (!isHdmiFrlOtg && io.readSeg)
+		                                 ? io.readSeg(io.cookie, 1u, kHpoSeg1DpstreamclkCntl)
+		                                 : 0u;
+		const uint32_t symSeClk = (!isHdmiFrlOtg && io.readSeg)
+		                              ? io.readSeg(io.cookie, 1u, kHpoSeg1Symclk32SeCntl)
+		                              : 0u;
+		const uint32_t symLeClk = (!isHdmiFrlOtg && io.readSeg)
+		                              ? io.readSeg(io.cookie, 1u, kSeg1Symclk32LeCntl)
+		                              : 0u;
+		auto seClockReady = [&](uint32_t se) -> bool {
+			if (io.readSeg) {
+				if (dpStreamClk == 0xffffffffu || symSeClk == 0xffffffffu) return false;
+				const uint32_t enBit = 1u << (se * 4u + 3u);
+				if ((dpStreamClk & enBit) == 0u || (symSeClk & enBit) == 0u) return false;
+			}
+			const uint32_t seClk = io.read(io.cookie, kHpoStreamEnc0ClkCntl + se * kHpoStride);
+			if (seClk == 0xffffffffu || (seClk & 1u) == 0u) return false;
+			// When hardware clock-on readback bits (DISPCLK[4]/SOCCLK[8]) are active,
+			// require both DPSTREAMCLK[12] and SYMCLK32[16] ON before reading DP_SYM32_ENC.
+			if ((seClk & 0x00110u) != 0u && (seClk & 0x11000u) != 0x11000u) return false;
+			return true;
+		};
+		auto leClockReady = [&](uint32_t le) -> bool {
+			if (io.readSeg) {
+				if (symLeClk == 0xffffffffu) return false;
+				if ((symLeClk & (1u << (le * 4u + 3u))) == 0u) return false;
+			}
+			const uint32_t leClk = io.read(io.cookie, kHpoLinkEnc0ClkCntl + le * kHpoStride);
+			return leClk != 0xffffffffu && (leClk & 0x11u) == 0x11u;
+		};
+
 		uint32_t activeSe = 0xffffffffu;
-		for (uint32_t se = 0u; se < 4u; ++se) {
-			const uint32_t off = se * kHpoStride;
-			const uint32_t encCtl = io.read(io.cookie, kHpoSym32Enc0Control + off);
-			const uint32_t vidCtl = io.read(io.cookie, kHpoSym32Enc0VidStreamCtl + off);
-			const uint32_t inMux = io.read(io.cookie, kHpoStreamEnc0InputMux + off);
-			if (inMux == 0xffffffffu) continue;
-			const bool enabled = (encCtl != 0xffffffffu && (encCtl & 1u) != 0u) ||
-			                     (vidCtl != 0xffffffffu && (vidCtl & 1u) != 0u);
-			if (enabled && (inMux & 7u) == targetOtg) {
-				activeSe = se;
-				break;
+		if (!isHdmiFrlOtg) {
+			for (uint32_t se = 0u; se < 4u; ++se) {
+				if (!seClockReady(se)) continue;
+				const uint32_t off = se * kHpoStride;
+				const uint32_t encCtl = io.read(io.cookie, kHpoSym32Enc0Control + off);
+				const uint32_t vidCtl = io.read(io.cookie, kHpoSym32Enc0VidStreamCtl + off);
+				const uint32_t inMux = io.read(io.cookie, kHpoStreamEnc0InputMux + off);
+				if (inMux == 0xffffffffu) continue;
+				const bool enabled = (encCtl != 0xffffffffu && (encCtl & 1u) != 0u) ||
+				                     (vidCtl != 0xffffffffu && (vidCtl & 1u) != 0u);
+				if (enabled && (inMux & 7u) == targetOtg) {
+					activeSe = se;
+					break;
+				}
 			}
 		}
 		uint32_t activeLe = 0xffffffffu;
@@ -501,6 +580,7 @@ inline ActiveOutput detectOutputForOtg(const Io &io, uint32_t targetOtg) {
 		}
 		if (activeSe != 0xffffffffu && activeLe == 0xffffffffu) {
 			for (uint32_t le = 0u; le < 4u && activeLe == 0xffffffffu; ++le) {
+				if (!leClockReady(le)) continue;
 				const uint32_t loff = le * kHpoStride;
 				const uint32_t dphy = io.read(io.cookie, kHpoDphySym320Control + loff);
 				if (dphy == 0xffffffffu || (dphy & 1u) == 0u) continue;
@@ -515,7 +595,7 @@ inline ActiveOutput detectOutputForOtg(const Io &io, uint32_t targetOtg) {
 				}
 			}
 		}
-		if (activeSe != 0xffffffffu && activeLe == 0xffffffffu) {
+		if (activeSe != 0xffffffffu && activeLe == 0xffffffffu && leClockReady(activeSe)) {
 			const uint32_t dphy = io.read(io.cookie, kHpoDphySym320Control + activeSe * kHpoStride);
 			if (dphy != 0xffffffffu && (dphy & 1u) != 0u) activeLe = activeSe;
 		}
@@ -1169,6 +1249,7 @@ inline bool dpcdWrite(const Io &io, uint32_t auxInst, uint32_t hpdIdx,
 inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, DpcdCaps *out) {
 	if (!out) return kInvalid;
 	*out = DpcdCaps {};
+	if (auxInst < 6u) out->boardMaxMbps = __atomic_load_n(&gBoardDpMaxMbps[auxInst], __ATOMIC_ACQUIRE);
 
 	Session s {};
 	s.io = io;
@@ -1279,7 +1360,7 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 		if (readDpcdBytes(s, 0x2210u, &feat, 1u)) {
 			out->dprxFeature = feat;
 		}
-		// Only read 0x2215/0x2216 when extended receiver capabilities (0x000E[7]) are present.
+		// Only read 0x2215..0x2217 when extended receiver capabilities (0x000E[7]) are present.
 		uint8_t uhbr = 0u;
 		if (readDpcdBytes(s, 0x2215u, &uhbr, 1u)) {
 			out->uhbrValid = true;
@@ -1288,6 +1369,10 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 		uint8_t uhbrRdInt = 0u;
 		if (readDpcdBytes(s, 0x2216u, &uhbrRdInt, 1u)) {
 			out->uhbrAuxRdInt = uhbrRdInt;
+		}
+		uint8_t cable = 0u;
+		if (readDpcdBytes(s, 0x2217u, &cable, 1u)) {
+			out->cableAttributes = cable;
 		}
 	}
 	if (effectiveRev >= 0x13u) {

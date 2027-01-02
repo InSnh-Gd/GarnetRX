@@ -131,8 +131,8 @@ static std::map<uint64_t, uint64_t> gBarMem;
 static BringupContext             gCtxStore;
 static DeviceContext              gDevStore;
 static uint64_t                   gBarReads = 0;
-static uint64_t                   gBarWrites = 0;
-static uint64_t                   gStoreFences = 0;
+[[maybe_unused]] static uint64_t  gBarWrites = 0;
+[[maybe_unused]] static uint64_t  gStoreFences = 0;
 
 static inline uint64_t pa_of_mc(uint64_t mc) {
     return gCtx->gmc.vram_base_offset + (mc - gCtx->gmc.vram_start);

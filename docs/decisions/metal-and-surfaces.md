@@ -163,7 +163,30 @@ Keep watchdog health criteria and dwell unchanged. Match buffered registry outpu
 
 ---
 
+## 9. UMQ-Safe Singular `setPurgeable`, Bounded `VkDevice` Recovery Gate, and `GarnetMetalOps` ABI 8 (`0.3.5`)
+
+- **Status**: Accepted and Implemented (`0.3.5`)
+- **Date**: 2026-12-29
+- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_ioaccel_res_pure.h,garnet_ioaccel_res.hpp,garnet_ioaccel_res.cpp}`, `src/garnet-metal/core/gm_vk_device.{h,c}`, `src/garnet-metal/tests/test-core-vk-device.c`)
+
+### Context
+Native macOS graphics stacks rely on `IOAccelResource2::setPurgeable` for memory pressure reclamation and on bounded device-lost recovery so transient GPU resets do not permanently wedge clients. On Garnet, however, active MES user-mode queues (UMQs) and DisplayPipe scanout hold live hardware references to mapped `GarnetSharedVramBo` backing store, and Garnet does not yet support live UMQ preemption strictly for purge reclamation.
+
+### Decision
+- **Implement singular UMQ-safe `setPurgeable` only (no plural `s_set_resources_purgeable`)**: track `purgeable_state`, `purged`, `session_refcnt`, `scanout_pin_cnt`, `active_io_cnt`, and `prepare_depth` per `GarnetSharedVramBo`. Reclaim `Empty` backing VRAM immediately only when safely unmapped and unpinned (detaching under leaf `gResRegLock` and executing IOVA/DisplayVM eviction, GL2 DCC invalidation, and `vram_reclaim_or_defer()` strictly outside `gResRegLock` and Ranks 0..4). Fail closed with `kIOReturnBusy` while UMQ-mapped, scanout-pinned, prepared, or under in-flight I/O.
+- **Defer live UMQ preemption to `0.4.0`**: do not forcibly unmap or reclaim UMQ-resident resources while queues are live; rely on quiesced S3 selective discard (`Volatile`/`Empty`) for suspended memory reclamation until `0.4.0`.
+- **Probe before lifting a `VkDevice` quarantine**: while quarantined, new command buffers and Metal 4 commits schedule `gm_vk_try_recover()` on a background queue. It submits an empty batch to every queue and lifts the quarantine only when all fences signal, so a wait that merely took too long no longer disables the application. A `VkDevice` that the driver itself reports lost and a latched kernel hang are not recoverable this way and stay quarantined until the application restarts.
+- **Gate `VkDevice` quarantine clearing with a 5-minute sliding window**: `gm_vk_recovery_budget_used()`, `gm_vk_recovery_allowed()`, and `gm_vk_try_clear_quarantine()` clear `VK_ERROR_DEVICE_LOST` quarantine only when kernel health and a clean probe succeed within `GM_VK_RECOVERY_MAX_ATTEMPTS = 3` over `GM_VK_RECOVERY_WINDOW_NS = 300 s`, failing closed on budget exhaustion, non-`VK_ERROR_DEVICE_LOST` errors, or clock regression.
+- **Extend `GarnetMetalOps` to ABI 8**: append `reportGPURestart`, `describeDriverAllocations`, singular `setPurgeable`, `validateTransaction`, `triage`, `reportVRRStampInfo`, `systemWillSleep`, `systemDidWake`, `displayModeWillChange`, `displayModeDidChange`, and `submitSwapCopy`. `ioaccel_res_describe_allocations()` excludes purged BOs and avoids double-counting aliased `sharedVramBo` handles.
+
+### Alternatives Considered
+- **Add plural `s_set_resources_purgeable` or live UMQ preemption in `0.3.5`**: deferred to `0.4.0`; partial multi-resource purge rollback and live UMQ preemption significantly expand deadlock and GPUVM fault risk relative to singular fail-closed `setPurgeable`.
+- **Unconditionally clear `submit_fault` on device-lost retry**: rejected; unbounded clears risk retry loops against a genuinely hung or link-lost GPU.
+
+---
+
 ## Change Log
+- `2026-12-29`: Added Decision 9 documenting `0.3.5` singular UMQ-safe `setPurgeable` (deferring live UMQ preemption to `0.4.0`), bounded 5-minute `VkDevice` recovery gating, and `GarnetMetalOps` ABI 8 contracts.
 - `2026-12-22`: Implemented archive-driven sparse RADV Darwin entrypoint tables (`LC_DYLD_CHAINED_FIXUPS`, `-Wl,-undefined,dynamic_lookup` removed) and GarnetMetal cold-start fixes (`LC_UUID`, single pipecache load, lazy pretranslate worker spawn).
 - `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).
 - `2026-12-18`: Implemented userspace zero-syscall read-only timeline counter page consumer (`0x80000004`) and submit-boundary BAR0 `gm_bytes_ring` WC drain.

@@ -8,6 +8,7 @@
 #ifndef GarnetPrimaryFramebuffer_hpp
 #define GarnetPrimaryFramebuffer_hpp
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifndef GARNET_BOOTKC_LATEBIND
@@ -15,6 +16,10 @@
 #endif
 
 class GarnetDriver;
+namespace rdna4fbprimary {
+struct PrimaryFbTriageData;
+struct VrrStampInfo;
+}
 
 // Cross-module primary framebuffer lifecycle hooks (stubbed in syskc_latebind.cpp
 // when GARNET_BOOTKC_LATEBIND=1).
@@ -51,6 +56,11 @@ void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, boo
 bool     garnet_primary_fb_prepare_for_secondary(GarnetDriver *driver, uint32_t secondarySegs);
 void     garnet_primary_fb_notify_secondary_inactive(GarnetDriver *driver);
 void     garnet_primary_fb_set_late_display_callback(void (*callback)(GarnetDriver *driver));
+bool     garnet_primary_fb_get_triage_data(GarnetDriver *driver,
+                                           rdna4fbprimary::PrimaryFbTriageData *outData,
+                                           char *outText, size_t outTextCap);
+bool     garnet_primary_fb_vrr_stamp_info(GarnetDriver *driver,
+                                          rdna4fbprimary::VrrStampInfo *outInfo);
 
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -111,8 +121,12 @@ public:
     IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
     bool       start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void       stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+    bool       didTerminate(IOService *provider, IOOptionBits options, bool *defer) APPLE_KEXT_OVERRIDE;
     void       free(void) APPLE_KEXT_OVERRIDE;
     void       systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
+    unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) APPLE_KEXT_OVERRIDE;
+    unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) APPLE_KEXT_OVERRIDE;
+    unsigned long powerStateForDomainState(IOPMPowerFlags domainState) APPLE_KEXT_OVERRIDE;
 
     IOReturn        enableController(void) GARNET_FB_OVERRIDE;
     bool            isConsoleDevice(void) GARNET_FB_OVERRIDE;
@@ -234,6 +248,9 @@ public:
     void     onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
     bool     prepareForSecondaryDisplay(GarnetDriver *driver, uint32_t secondarySegs);
     void     onSecondaryDisplayInactive(GarnetDriver *driver);
+    bool     getTriageData(rdna4fbprimary::PrimaryFbTriageData *outData,
+                           char *outText = nullptr, size_t outTextCap = 0u);
+    bool     getVrrStampInfo(rdna4fbprimary::VrrStampInfo *outInfo);
 
 private:
     struct IrqSlot {
@@ -258,6 +275,11 @@ private:
     void                markConsoleDirtyLocked();
     void                rebuildModeTableLocked();
     void                clampModesAfterRebuildLocked();
+    IOReturn            handlePowerStateTransitionUnlocked(IOSelect attribute, uintptr_t value);
+    IOReturn            handleSystemPowerAttrUnlocked(uintptr_t value);
+    IOReturn            ingestSecondaryDataPacketLocked(const uint8_t *raw, size_t len);
+    void                refreshPmBootPropertiesUnlocked(bool publishBootHandoff = false);
+    void                enforceWsaaDeferWatchdogLocked();
     void                publishActiveModeDimsLocked();
     void                publishActiveModeDimsLocked(IODisplayModeID modeId);
     void                recordHwCommittedLocked();
@@ -305,7 +327,9 @@ private:
                                      bool *outHdrChanged = nullptr,
                                      bool hdrStateChanged = false,
                                      bool forceDmlResize = false);
-    IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
+    IOReturn applyPlaneDepthOnlyLocked(IOIndex depth,
+                                       bool *outHdrChanged = nullptr,
+                                       bool *outHdrActive = nullptr);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive,
                                       bool forceReprogram = false);
     void     syncHdrExitTimer();
@@ -442,7 +466,13 @@ private:
     bool                        fPmRegistered { false };
     bool                        fRegisteredPmChild { false };
     uint32_t                    fPowerState   { 2u };
+    volatile uint32_t           fPowerStateAtomic { 2u };
     uint32_t                    fConnPower    { 1u };
+    uint32_t                    fSystemPowerState { 1u };
+    volatile uint32_t           fDarkWakeAtomic { 0u };
+    rdna4fbprimary::HibernateBootState fPmBootState {};
+    rdna4fbprimary::SdpPacketRecord fLastSdp  {};
+    uint32_t                    fSdpIngestCount { 0u };
     bool                        fDdcAttached  { false };
     rdna4det::DchubbubS3Snapshot fDchubbubS3Snap {};
     rdna4aux::ActiveOutput      fActiveOutput {};
@@ -509,6 +539,7 @@ private:
     IOIndex                          fCurrentDepth { 0 };
     uint32_t                         fWsaaState    { 0u };
     volatile uint32_t                fWsaaDeferAtomic { 0u };
+    uint64_t                         fWsaaDeferEnterNs { 0ull };
     bool                             fWsaaTransactional { false };
     bool                             fWsaaDeferredModePending { false };
     bool                             fWsaaDeferredGammaPending { false };
@@ -547,6 +578,8 @@ private:
     alignas(8) volatile uint64_t fActiveModeDims { 0ull };
     uint64_t                    fLastHwVblNs    { 0ull };
     uint64_t                    fLastVblDispatchNs { 0ull };
+    alignas(8) volatile uint64_t fVblCountAtomic { 0ull };
+    alignas(8) volatile uint64_t fLastVblNsAtomic { 0ull };
     void     updateVblArmedLocked() {
         const bool armed = rdna4vbl::vbl_armed_for_flip(
             fVblSlot.used, fVblSlot.proc != nullptr, fVblSlot.enabled,

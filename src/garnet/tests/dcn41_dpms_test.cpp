@@ -710,13 +710,13 @@ int main() {
 		       "HPO DP (OTG_OUT_MUX=2, isDp=true) is classified as DP and admitted for HW DPMS");
 
 		// UHBR10 / UHBR13.5 / UHBR20 DMUB transmitter control: digmode=5, 0-based hpoInstance,
-		// 128b/132b symbol clock = rate_kbps / 320 (31250 / 42187 / 62500 in 10 kHz units).
+		// symclk_10khz is a tenth of the lane bit rate for 128b/132b too: 100000 / 135000 / 200000.
 		const uint8_t uhbrCodes[3] = {
 			rdna4aux::kDpLinkRateUhbr10,
 			rdna4aux::kDpLinkRateUhbr13_5,
 			rdna4aux::kDpLinkRateUhbr20,
 		};
-		const uint32_t wantSym[3] = { 31250u, 42187u, 62500u };
+		const uint32_t wantSym[3] = { 100000u, 135000u, 200000u };
 		for (uint32_t i = 0u; i < 3u; ++i) {
 			DmubCmd en {};
 			expect(build_phy_control_cmd(&en, hpoOut, 1u, uhbrCodes[i], 4u, 0u, 0u),
@@ -727,10 +727,10 @@ int main() {
 			       ((en.dw[3] >> 16) & 0xFFu) == kConnObjIdDp &&
 			       ((en.dw[3] >> 24) & 0xFFu) == 1u && // 0-based hpoLinkEnc=1
 			       en.dw[4] == 0u,
-			       "UHBR DMUB PHY enable encodes phy=1, mode=5, lanes=4, rate/320 symclk, 0-based hpoInstance, zero txffe");
+			       "UHBR DMUB PHY enable encodes phy=1, mode=5, lanes=4, rate/10 symclk, 0-based hpoInstance, zero txffe");
 		}
 		// TX FFE preset (action=3): parameterized across lane counts {1,2,4} and rates {UHBR10,13.5,20};
-		// packs preset[3:0] in mode_laneset, rate/320 symclk in dw[2], and lane bitmask in payload[12] (dw[4]).
+		// packs preset[3:0] in mode_laneset, rate/10 symclk in dw[2], and lane bitmask in payload[12] (dw[4]).
 		const uint8_t laneCounts[3] = { 1u, 2u, 4u };
 		const uint8_t wantLaneSel[3] = { 0x01u, 0x03u, 0x0fu };
 		for (uint32_t ri = 0u; ri < 3u; ++ri) {
@@ -745,7 +745,7 @@ int main() {
 				       ffe.dw[2] == wantSym[ri] &&
 				       ((ffe.dw[3] >> 24) & 0xFFu) == 1u &&
 				       (ffe.dw[4] & 0xFFu) == wantLaneSel[li],
-				       "UHBR TX FFE action=3 packs preset, rate/320 symclk, hpoInstance, and txffe_lane_sel");
+				       "UHBR TX FFE action=3 packs preset, rate/10 symclk, hpoInstance, and txffe_lane_sel");
 			}
 		}
 		// 8b/10b DP rates retain rate_kbps / 100 symbol clock and txffe_lane_sel == 0.
@@ -820,6 +820,76 @@ int main() {
 		       "verify_optc_no_underflow pulses and releases bit 12 clear without touching bit 0 soft reset");
 		expect(mock.deniedWrites == 0u && mock.hazardReads == 0u,
 		       "DP primary dpStreamWake stays strictly within DCN41 allowlist");
+	}
+
+	// ---- MMIO 0xFFFFFFFF link-loss immediate poll exit (zero spin delays) ----
+	for (uint32_t dig = 0u; dig < 4u; ++dig) {
+		const uint32_t otg = (dig + 1u) & 3u;
+		const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
+		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+
+		struct LossHw {
+			uint32_t vidOff;
+			uint32_t fifoOff;
+			uint32_t otgOff;
+			uint32_t feClkOff;
+			uint32_t vidReads { 0u };
+			uint32_t fifoReads { 0u };
+			uint32_t pollTenUsDelays { 0u };
+		} loss {
+			rdna4modeset::kSeg2Dp0VidStreamCntl + db,
+			rdna4modeset::kSeg2Dig0FifoCtrl0 + db,
+			rdna4modeset::kSeg2Otg0Control + ob,
+			rdna4modeset::kSeg2Dig0FeClkCntl + db,
+		};
+
+		rdna4modeset::Hw hw {};
+		hw.cookie = &loss;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *st = static_cast<LossHw *>(c);
+			if (seg == 2u && off == st->vidOff) {
+				return (st->vidReads++ == 0u) ? 0x00010201u : 0xffffffffu;
+			}
+			if (seg == 2u && off == st->fifoOff) {
+				return (st->fifoReads++ < 2u) ? ((7u << 2) | 1u) : 0xffffffffu;
+			}
+			if (seg == 2u && off == st->otgOff) return 0x00010001u;
+			if (seg == 2u && off == st->feClkOff) return (3u) | 0x10u | (1u << 11);
+			return 0u;
+		};
+		hw.wrSeg = [](void *, uint32_t, uint32_t, uint32_t) -> bool { return true; };
+		hw.delayUs = [](void *c, uint32_t us) {
+			if (us == 10u) ++static_cast<LossHw *>(c)->pollTenUsDelays;
+		};
+		hw.dmubSubmit = [](void *, const uint32_t[16]) -> bool { return true; };
+
+		rdna4aux::ActiveOutput dpOut {};
+		dpOut.found = true;
+		dpOut.isDp = true;
+		dpOut.otg = otg;
+		dpOut.dig = dig;
+		dpOut.link = dig;
+		const OffResult offRes = dpStreamOff(hw, dpOut, nullptr);
+		expect(!offRes.streamBlanked && loss.pollTenUsDelays == 0u,
+		       "dpStreamOff exits DP_VID_STREAM_CNTL poll immediately on 0xFFFFFFFF without 10us spin");
+
+		rdna4aux::ActiveOutput hdmiOut {};
+		hdmiOut.found = true;
+		hdmiOut.isDp = false;
+		hdmiOut.otg = otg;
+		hdmiOut.dig = dig;
+		hdmiOut.link = dig;
+		hdmiOut.hpd = dig;
+		hdmiOut.digMode = kDigModeHdmiTmds;
+		HdmiSavedState hSaved {};
+		hSaved.valid = true;
+		hSaved.pllIdx = static_cast<uint8_t>(dig);
+		hSaved.digMode = kDigModeHdmiTmds;
+		hSaved.pixelClockKhz = 148500u;
+		loss.pollTenUsDelays = 0u;
+		const HdmiWakeResult hWake = hdmiTmdsWake(hw, hdmiOut, hSaved);
+		expect(!hWake.ok && !hWake.streamUnblanked && loss.pollTenUsDelays == 0u,
+		       "hdmiTmdsWake exits DIG_FIFO_CTRL0 reset poll immediately on 0xFFFFFFFF without 10us spin");
 	}
 
 	std::printf("dcn41_dpms_test: %d checks, %d failed\n", gChecks, gFail);

@@ -14,25 +14,25 @@ FB_EXTRA: list[int] = [96, 184, 185, 271, 273, 310, 311, 319, 322, 323, 324, 325
 # Hand-implemented non-pure overrides on classes that also use generated trampolines.
 HAND: dict[str, list[int]] = {
     "GarnetEventMachine": [35],
-    "GarnetVidMemory": [18],
+    "GarnetVidMemory": [18, 44],
     "GarnetResource": [18, 40, 46, 47],
-    "GarnetDisplayPipe": [277],
+    "GarnetDisplayPipe": [277, 295],
 }
 
 # (leaf_class, parent_class, non_pure_non_tramp_extra_override_slots)
 LEAVES: list[tuple[str, str, list[int]]] = [
-    ("GarnetAccelerator", "IOGraphicsAccelerator2", [18, 183, 184, 238, 239, 322, 329, 336, 348]),
+    ("GarnetAccelerator", "IOGraphicsAccelerator2", [18, 183, 184, 238, 239, 309, 315, 316, 322, 329, 336, 347, 348]),
     ("GarnetEventMachine", "IOAccelEventMachineFast2", [35]),
     ("GarnetTask", "IOAccelTask", []),
     ("GarnetDisplayMachine", "IOAccelDisplayMachine", []),
     ("GarnetSysMemory", "IOAccelSysMemory", []),
     ("GarnetMemoryMap", "IOAccelMemoryMap", [18]),
-    ("GarnetVidMemory", "IOAccelVidMemory", [18]),
+    ("GarnetVidMemory", "IOAccelVidMemory", [18, 44]),
     ("GarnetResource", "IOAccelResource2", [18, 40, 46, 47]),
     ("Garnet2DContext", "IOAccel2DContext2", []),
     ("GarnetSharedUserClient", "IOAccelSharedUserClient2", []),
     ("GarnetCommandQueue", "IOAccelCommandQueue", []),
-    ("GarnetDisplayPipe", "IOAccelDisplayPipe", [277]),
+    ("GarnetDisplayPipe", "IOAccelDisplayPipe", [277, 295]),
     ("GarnetStatistics", "IOAccelStatistics2", [36, 39, 40, 41]),
     ("IOAccelGarnetSubmitter", "IOAccelSubmitter2", [18, 95, 184, 185, 266, 286, 292]),
     ("GarnetFramebuffer", "IOFramebuffer", list(FB_EXTRA)),
@@ -113,6 +113,7 @@ TRAMP: dict[str, tuple[str, dict[int, str], str]] = {
         "GARNET_VC_DISPLAYPIPE",
         {
             267: "base",
+            276: "base",
             278: "base",
             279: "base",
         },

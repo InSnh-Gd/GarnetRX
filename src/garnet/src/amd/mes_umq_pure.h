@@ -44,7 +44,9 @@ extern "C" {
 #define GARNET_UMQ_USER_VA_MAX            0x0000800000000000ull
 #define GARNET_UMQ_PROCESS_VA_END_PFN     ((1ull << 36) - 1ull) /* 48-bit GFX12 user PFN ceiling */
 #define GARNET_UMQ_PROCESS_QUANTUM_US     100000ull             /* 100 ms default MES process quantum */
-#define GARNET_UMQ_GANG_QUANTUM_US        10000ull              /* 10 ms default MES gang quantum */
+/* When more queues are in use than the hardware has slots, a queue that ran out of work keeps
+ * its slot until this ends. With 10000 that held up running work for 5 ms each time. */
+#define GARNET_UMQ_GANG_QUANTUM_US        1000ull
 #define GARNET_UMQ_VM_CONTEXT_CNTL        0x00000007u           /* ENABLE=1 | DEPTH=3 (4-level) | BLK=0 | RETRY=0 */
 #define GARNET_UMQ_MAX_PINNED_BOS         4u                    /* ring, rptr, wptr, optional eop */
 #define GARNET_UMQ_SLOT_NONE              0xFFFFFFFFu
@@ -169,6 +171,11 @@ static inline bool garnet_umq_ring_busy(uint32_t rptr_raw,
     if (out_moved) *out_moved = moved;
     const uint32_t pending = (((uint32_t)wptr_raw) - rptr_raw) & mask;
     return moved || (pending >= GARNET_UMQ_RPTR_BLOCK_DWORDS);
+}
+
+/* Work is outstanding right now; a write pointer that moved since the last look does not count. */
+static inline bool garnet_umq_ring_pending(uint32_t rptr_raw, uint64_t wptr_raw, uint32_t ring_size_bytes) {
+    return garnet_umq_ring_busy(rptr_raw, wptr_raw, ring_size_bytes, wptr_raw, (bool *)0);
 }
 
 static inline bool garnet_umq_va_ok(uint64_t va, uint64_t align, uint64_t bytes) {
@@ -509,7 +516,7 @@ static inline void garnet_umq_tombstone_slot(struct GarnetUmqTable *t, uint32_t 
     t->slot_tombstoned[gslot] = true;
     const uint32_t sess_slot = gslot / GARNET_UMQ_MAX_QUEUES_PER_SESSION;
     if (sess_slot < GARNET_UMQ_MAX_SESSIONS) {
-        t->session_tombstoned[sess_slot] = true;
+        __atomic_store_n(&t->session_tombstoned[sess_slot], true, __ATOMIC_RELEASE);
     }
 }
 

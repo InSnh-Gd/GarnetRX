@@ -31,7 +31,6 @@ public enum GarnetPaths {
     public static let displayAudioExecutableName = "GarnetDisplayAudio"
     public static let displayAudioBundlePath = audioHalDir + "/GarnetDisplayAudio.driver"
     public static let displayAudioPayloadRelPath = "optional/GarnetDisplayAudio.driver"
-    public static let videoSmokeBinPath = nativeSupportDir + "/garnet-vt-smoke"
     public static let appInstallPath = "/Applications/Garnet.app"
     public static let mediaExtensionBundleRelPath = "Contents/PlugIns/GarnetVideoDecoder.appex"
     public static let mediaExtensionBundleID = "org.garnet.app.videodecoder"
@@ -78,6 +77,7 @@ public enum GarnetPaths {
 
     public static let logsDir = "/Library/Logs/Garnet"
     public static let recoveryLogPath = "/Library/Logs/Garnet/recovery.log"
+    public static let failedBootDriverLogPath = "/Library/Logs/Garnet/driver-failed-boot.log"
     public static let recoveryCompletePath = "/Library/Logs/Garnet/recovery-complete.txt"
     public static let translateLogsDir = "/Library/Logs/GarnetTranslate"
     public static let xlateDumpDir = "/private/tmp/garnet-xlate"

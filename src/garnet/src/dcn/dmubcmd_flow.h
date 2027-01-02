@@ -167,6 +167,9 @@ inline rdna4dm_send_out send(E &e,
     for (uint32_t n = 0; n < pollMax; n++) {
         o.polls += 1u;
         curRptr = e.rptr();
+        if (curRptr == 0xFFFFFFFFu) {
+            break;
+        }
         if (curRptr == next) {
             done = true;
             break;

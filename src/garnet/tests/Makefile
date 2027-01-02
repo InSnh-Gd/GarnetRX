@@ -81,6 +81,7 @@ TESTS += $(BUILD)/smu14_od_layout_test
 TESTS += $(BUILD)/garnet_fan_control_test
 TESTS += $(BUILD)/smu14_fan_ppt_test
 TESTS += $(BUILD)/dcn41_uhbr_test
+TESTS += $(BUILD)/dcn41_sec_dp_test
 TESTS += $(BUILD)/garnet_ioaccel_res_pure_test
 TESTS += $(BUILD)/garnet_dma_mapper_pure_test
 TESTS += $(BUILD)/display_vm_test
@@ -249,6 +250,9 @@ $(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $
 $(BUILD)/dcn41_uhbr_test: dcn41_uhbr_test.cpp $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_dmub.h ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c $(BUILD)/dcn41_hdmi_frl.o | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_uhbr_test.cpp $(BUILD)/dcn41_hdmi_frl.o -x c++ ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_core.c ../../dcn41/dcn41_dmub.c -o $@
 
+$(BUILD)/dcn41_sec_dp_test: dcn41_sec_dp_test.cpp $(SRC)/dcn/dcn41_sec_dp_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_hpd_pure.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_dmub.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_sec_dp_test.cpp -x c++ ../../dcn41/dcn41_allow.c -o $@
+
 $(BUILD)/dcn_dsc_hdr_test: dcn_dsc_hdr_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_dsc_hdr_test.cpp -o $@
 
@@ -294,7 +298,10 @@ $(BUILD)/garnet_boot_watchdog_test: garnet_boot_watchdog_test.cpp $(SRC)/amd/gar
 $(BUILD)/kcq_recover_actual.inc: test-kcq-recover-production.py $(SRC)/amd/garnet_ring_compute.cpp $(SRC)/amd/garnet_ring_gfx.cpp | $(BUILD)
 	python3 $< "$@" "$(SRC)/amd/garnet_ring_compute.cpp" "$(SRC)/amd/garnet_ring_gfx.cpp"
 
-$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(BUILD)/kcq_recover_actual.inc $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
+$(BUILD)/restart_notify_actual.inc: test-kcq-recover-production.py $(SRC)/amd/garnet_hang_recovery.cpp | $(BUILD)
+	python3 $< "$@" "$(SRC)/amd/garnet_hang_recovery.cpp"
+
+$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(BUILD)/kcq_recover_actual.inc $(BUILD)/restart_notify_actual.inc $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 $(BUILD)/garnet_pcie_atomic_test: garnet_pcie_atomic_test.cpp $(SRC)/amd/garnet_pcie_atomic_pure.h | $(BUILD)
@@ -514,7 +521,7 @@ $(BUILD)/dcn_dp_dual_mode_test: dcn_dp_dual_mode_test.cpp $(SRC)/dcn/dcn_dp_dual
 $(BUILD)/dcn_hdmi_y420_test: dcn_hdmi_y420_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn_hdmi_y420_pure.h $(SRC)/dcn/dcn_dp_dual_mode_pure.h $(SRC)/dcn/dcn_hdmi_modeset_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h $(BUILD)/dcn41_hdmi_frl.o $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 
-$(BUILD)/dcn_hdmi_auto_test $(BUILD)/dcn_hdmi_modeset_test $(BUILD)/dcn_dp_dual_mode_test $(BUILD)/dcn_hdmi_y420_test $(BUILD)/dcn_secondary_plane_test $(BUILD)/dcn_multi_display_sim_test: $(SRC)/dcn/dcn_cold_link_pure.h
+$(BUILD)/dcn_hdmi_auto_test $(BUILD)/dcn_hdmi_modeset_test $(BUILD)/dcn_dp_dual_mode_test $(BUILD)/dcn_hdmi_y420_test $(BUILD)/dcn_secondary_plane_test $(BUILD)/dcn_multi_display_sim_test: $(SRC)/dcn/dcn_cold_link_pure.h $(SRC)/dcn/dcn41_sec_dp_pure.h
 
 $(BUILD)/garnet_s3_pm_test: garnet_s3_pm_test.cpp $(SRC)/amd/garnet_s3_pm_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@

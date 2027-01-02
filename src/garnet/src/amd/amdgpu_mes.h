@@ -86,6 +86,14 @@ constexpr Register CP_MES_DC_BASE_HI           = {0x5855, 1};
 
 constexpr Register CP_MQD_BASE_ADDR            = {0x1fa9, 0};
 constexpr Register CP_MQD_BASE_ADDR_HI         = {0x1faa, 0};
+constexpr Register CP_VMID_RESET               = {0x1e53, 0}; // [15:0] VMIDs, [23:16] pipe 0 queues
+constexpr Register CP_GFX_HPD_STATUS0          = {0x1e72, 0}; // [4:0] QUEUE_STATE, [7:5] MAPPED_QUEUE
+constexpr Register CP_GFX_INDEX_MUTEX          = {0x1e78, 0}; // [0] REQUEST, [3:1] CLIENTID
+constexpr Register CP_GFX_HQD_ACTIVE           = {0x1e80, 0};
+constexpr Register CP_GFX_HQD_VMID             = {0x1e81, 0};
+constexpr Register CP_GFX_HQD_RPTR             = {0x1e88, 0};
+constexpr Register CP_RB_DOORBELL_CONTROL      = {0x1e8d, 0};
+constexpr Register SPI_COMPUTE_QUEUE_RESET     = {0x1f73, 0};
 constexpr Register CP_HQD_ACTIVE               = {0x1fab, 0};
 constexpr Register CP_HQD_VMID                 = {0x1fac, 0};
 constexpr Register CP_HQD_PERSISTENT_STATE     = {0x1fad, 0};
@@ -97,6 +105,7 @@ constexpr Register CP_HQD_PQ_RPTR_REPORT_ADDR_HI = {0x1fb5, 0};
 constexpr Register CP_HQD_PQ_WPTR_POLL_ADDR    = {0x1fb6, 0};
 constexpr Register CP_HQD_PQ_WPTR_POLL_ADDR_HI = {0x1fb7, 0};
 constexpr Register CP_HQD_PQ_DOORBELL_CONTROL  = {0x1fb8, 0};
+constexpr Register CP_HQD_DEQUEUE_REQUEST      = {0x1fc1, 0};
 constexpr Register CP_HQD_PQ_CONTROL           = {0x1fba, 0};
 constexpr Register CP_MQD_CONTROL              = {0x1fcb, 0};
 constexpr Register CP_HQD_EOP_BASE_ADDR        = {0x1fce, 0};
@@ -427,12 +436,6 @@ inline constexpr uint32_t mes_remove_after_reset_flags(bool resetAcked, uint32_t
                 : 0u);
 }
 
-inline constexpr uint32_t mes_remove_umq_after_reset_flags(bool resetAcked, uint32_t schedVersion) {
-    return (resetAcked && (schedVersion & kMES_VERSION_MASK) >= kMES_RemoveAfterResetMinVersion)
-               ? kRemoveQueueFlag_remove_after_reset
-               : 0u;
-}
-
 struct MESInstance {
     bool     inited;
     bool     enabled;
@@ -531,10 +534,31 @@ kern_return_t mes_kiq_setting(const DeviceContext &dev, uint32_t me, uint32_t pi
 kern_return_t mes_enable_unmapped_doorbell_handling(const DeviceContext &dev, bool enable);
 kern_return_t mes_read_sched_version(const DeviceContext &dev, MESContext &mes, MESPipe pipe);
 kern_return_t mes_queue_init(const DeviceContext &dev, MESContext &mes, MESPipe pipe);
+// A user queue on a hardware slot, as its registers show it.
+struct UserHqdState {
+    bool     active;
+    uint32_t pipe;
+    uint32_t queue;
+    uint32_t doorbell; // dwords
+    uint32_t vmid;
+    uint32_t rptr;
+};
+// The queue the graphics engine works on; inactive for queue 0, the kernel's own.
+UserHqdState mes_mapped_gfx_hqd(const DeviceContext &dev);
+// Takes a user queue off its hardware slot without MES, which waits behind a hung one.
+// kIOReturnNotFound: it is not on one.
+kern_return_t mes_reset_user_hqd(const DeviceContext &dev, uint32_t queueType, uint32_t doorbell);
+
+struct MesStuckQueue {
+    uint32_t queue_type;
+    uint32_t doorbell;
+};
+// stuck: the user queue to reset when MES has not answered after kMesStuckQueueUs.
+inline constexpr uint64_t kMesStuckQueueUs = 300000u;
 kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe pipe,
                              const uint32_t *pkt, uint32_t api_status_off_dw,
                              uint64_t timeout_us, bool callerHoldsGfxOff = false,
-                             bool teardownOwnsGfxOff = false);
+                             bool teardownOwnsGfxOff = false, const MesStuckQueue *stuck = nullptr);
 kern_return_t mes_query_sched_status(const DeviceContext &dev, MESContext &mes, MESPipe pipe);
 kern_return_t mes_set_hw_resources(DeviceContext &dev, MESContext &mes, GMCContext &gmc,
                                    const MESSetHwResourcesInput &in, MESPipe pipe = MESPipe::Sched);

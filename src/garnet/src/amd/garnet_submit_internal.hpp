@@ -390,6 +390,7 @@ struct G5CreditState {
 
 extern Hang             gHang;
 extern Hang             gKcqHang;
+extern uint64_t         gKcqLastWsSeq;
 extern G2ResetCounters  gG2Stat;
 extern KcqResetCounters gKcqResetStat;
 extern rdna4native::g2::ResetImpact gResetImpact; // guarded by gHangLock
@@ -851,6 +852,9 @@ void     ring_note_submit_stamp(uint64_t seqno, uint32_t slot, uint64_t nowNs);
 
 // Compute KCQ ring (garnet_ring_compute.cpp)
 void     kcq_s3_reset_state_locked();
+uint64_t n1c_compute_hang_ns();
+uint64_t kcq_hang_threshold_ns(uint64_t retired);
+uint64_t gfx_hang_threshold_ns(uint64_t retired);
 IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n);
 IOReturn kcq_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibBytes,
                     uint32_t nIbs, bool hasFence, uint64_t fenceAddr, uint64_t *outTaggedSeq);
@@ -870,7 +874,18 @@ IOReturn bo_gpu_gl2_inv_async(uint64_t *seqOut = nullptr);
 void     n1c_s3_rezero_sdma_src(BringupContext &ctx);
 
 // Hang detection & G1/G2 recovery (garnet_hang_recovery.cpp)
+constexpr uint32_t kRestartRingGfx   = 0u;
+constexpr uint32_t kRestartRingKcq   = 1u;
+constexpr uint32_t kRestartRingLatch = 2u;
+
+typedef void (*GpuRestartNotifyFn)(void *ctx, uint32_t ringKind, uint32_t guiltyPid, const char *reason);
+// ctx must be an OSObject or null: it is retained while the callback runs.
+void     n1c_set_gpu_restart_callback(GpuRestartNotifyFn fn, void *ctx);
+void     n1c_notify_gpu_restart(uint32_t ringKind, uint32_t guiltyPid, const char *reason);
+
 void     hang_log(const char *tag, uint64_t emitted, uint64_t retired);
+void     hang_log_gpu_state(const char *why);
+bool     evict_hung_user_queue(const char *why, uint32_t sampleMs);
 void     hang_announce(const char *why);
 IOReturn hang_poll();
 uint64_t recovery_budget_used_now();
