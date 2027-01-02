@@ -426,7 +426,7 @@ bool NativeSurfaceContext::init_for_gfx12_sku_rev(bool is_navi48,
     info.max_sa_per_se = 2u;
     info.num_cu = num_cu;
     info.max_good_cu_per_se = (num_cu + num_se - 1u) / num_se;
-    info.max_good_cu_per_sa = (info.max_good_cu_per_se + 1u) / 2u;
+    info.max_good_cu_per_sa = ((num_cu + (num_se * 4u) - 1u) / (num_se * 4u)) * 2u;
     info.max_render_backends = is_navi48 ? 16u : 8u;
     info.has_graphics = true;
     info.has_image_opcodes = true;

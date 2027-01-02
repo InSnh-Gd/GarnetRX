@@ -20,13 +20,14 @@ inline gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_
     p.is_gfx12 = (info.gfx_level == GFX12);
     p.gc_version = (info.family == CHIP_GFX1200) ? GM_NATIVE_GC_12_0_0_NAVI44
                                                  : GM_NATIVE_GC_12_0_1_NAVI48;
-    p.num_se = info.num_se ? info.num_se : 2u;
+    p.num_se = info.num_se ? info.num_se : (info.family == CHIP_GFX1201 ? 4u : 2u);
     p.max_se = info.max_se ? info.max_se : p.num_se;
     p.max_sa_per_se = info.max_sa_per_se ? info.max_sa_per_se : 2u;
     p.max_good_cu_per_sa = info.max_good_cu_per_sa ? info.max_good_cu_per_sa : 8u;
     p.max_good_cu_per_se = info.max_good_cu_per_se
                                ? info.max_good_cu_per_se
-                               : (p.max_good_cu_per_sa * p.max_sa_per_se);
+                               : (info.num_cu ? ((info.num_cu + p.num_se - 1u) / p.num_se)
+                                              : (p.max_good_cu_per_sa * p.max_sa_per_se));
     p.num_cu = info.num_cu ? info.num_cu : (p.num_se * p.max_good_cu_per_se);
     p.scratch_wavesize_granularity_shift = info.scratch_wavesize_granularity_shift
                                                ? info.scratch_wavesize_granularity_shift

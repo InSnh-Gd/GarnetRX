@@ -555,3 +555,9 @@ constexpr WatchdogAccelGate garnet_watchdog_accel_gate_step(
 	}
 	return waitedMs >= budgetMs ? WatchdogAccelGate::TimedOut : WatchdogAccelGate::Pending;
 }
+
+// IONVRAM-SYNCNOW-PROPERTY is a command property on macOS 26 / OpenCore IODTNVRAM
+// that can return false even after setProperty() stored the variable; confirm via read-back.
+constexpr bool garnet_watchdog_nvram_write_ok(bool setOk, bool syncOk, bool readBackMatch) {
+	return setOk && (syncOk || readBackMatch);
+}

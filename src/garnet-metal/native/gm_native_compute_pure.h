@@ -603,7 +603,11 @@ static inline bool gm_native_gpu_profile_from_geometry(gm_native_gpu_profile_t *
     const uint64_t max_sa_per_se = 2ull;
     const uint64_t num_se64 = (uint64_t)num_se;
     const uint64_t cu_per_se64 = ((uint64_t)num_cu_total + num_se64 - 1ull) / num_se64;
-    const uint64_t cu_per_sa64 = (cu_per_se64 + max_sa_per_se - 1ull) / max_sa_per_se;
+    /* GFX12 harvests whole WGPs (2 CUs/WGP); round per-SA CU count up to WGP granularity. */
+    const uint64_t wgps_per_sa64 =
+        ((uint64_t)num_cu_total + (num_se64 * max_sa_per_se * 2ull) - 1ull) /
+        (num_se64 * max_sa_per_se * 2ull);
+    const uint64_t cu_per_sa64 = wgps_per_sa64 * 2ull;
     if (cu_per_se64 > (uint64_t)UINT32_MAX || cu_per_sa64 > (uint64_t)UINT32_MAX)
         return false;
     uint64_t max_scratch_waves64 = 32ull;

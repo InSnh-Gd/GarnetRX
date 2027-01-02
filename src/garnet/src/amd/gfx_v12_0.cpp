@@ -315,6 +315,7 @@ gfx_get_cu_info(const DeviceContext &dev, GFXConfig &cfg)
     cfg.num_active_cus = 0u;
     memset(cfg.active_cu_bitmap, 0, sizeof(cfg.active_cu_bitmap));
 
+    gfx_select_se_sh(dev, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
     const uint32_t activeSa = gfx_get_sa_active_bitmap(dev, cfg);
     for (uint32_t se = 0u; se < cfg.max_shader_engines; ++se) {
         for (uint32_t sh = 0u; sh < cfg.max_sh_per_se; ++sh) {

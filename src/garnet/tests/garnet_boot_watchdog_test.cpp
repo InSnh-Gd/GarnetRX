@@ -419,6 +419,12 @@ int main() {
 	}
 	check(garnet_watchdog_gate_poll_ms(0u) <= 25u, "first second polls quickly");
 
+	// NVRAM write confirmation when IONVRAM-SYNCNOW-PROPERTY returns false.
+	check(garnet_watchdog_nvram_write_ok(true, true, false), "set+sync succeeds without readback");
+	check(garnet_watchdog_nvram_write_ok(true, false, true), "set+readback succeeds when syncnow returns false");
+	check(!garnet_watchdog_nvram_write_ok(true, false, false), "set without sync or readback fails closed");
+	check(!garnet_watchdog_nvram_write_ok(false, true, true), "failed setProperty always fails closed");
+
 	std::printf("garnet_boot_watchdog_test: %d/%d checks passed, %d failed\n",
 	            gRun - gFail, gRun, gFail);
 	return gFail ? 1 : 0;

@@ -261,21 +261,33 @@ IOService *open_nvram_service() {
     return nvram;
 }
 
-uint32_t read_watchdog_nvram_count() {
-    IOService *nvram = open_nvram_service();
-    if (!nvram) return 0u;
+bool read_watchdog_nvram_count_from(IOService *nvram, uint32_t *outCount) {
+    if (outCount) *outCount = 0u;
+    if (!nvram) return false;
     OSObject *prop = nvram->copyProperty(GARNET_WATCHDOG_NVRAM_KEY);
-    nvram->release();
-    if (!prop) return 0u;
+    if (!prop) return false;
     uint32_t count = 0u;
+    bool parsed = false;
     if (OSData *data = OSDynamicCast(OSData, prop)) {
         count = garnet_watchdog_parse_count(
             static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength());
+        parsed = true;
     } else if (OSString *str = OSDynamicCast(OSString, prop)) {
         count = garnet_watchdog_parse_count(
             reinterpret_cast<const uint8_t *>(str->getCStringNoCopy()), str->getLength());
+        parsed = true;
     }
     prop->release();
+    if (parsed && outCount) *outCount = count;
+    return parsed;
+}
+
+uint32_t read_watchdog_nvram_count() {
+    IOService *nvram = open_nvram_service();
+    if (!nvram) return 0u;
+    uint32_t count = 0u;
+    (void)read_watchdog_nvram_count_from(nvram, &count);
+    nvram->release();
     return count;
 }
 
@@ -289,12 +301,18 @@ bool write_watchdog_nvram_count(uint32_t count) {
     if (!nvram) return false;
     bool stored = false;
     if (OSData *data = OSData::withBytes(buf, static_cast<unsigned int>(len))) {
-        stored = nvram->setProperty(GARNET_WATCHDOG_NVRAM_KEY, data);
+        const bool setOk = nvram->setProperty(GARNET_WATCHDOG_NVRAM_KEY, data);
         data->release();
-        if (stored) {
-            const bool synced = nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_NVRAM_KEY);
-            stored = synced;
+        bool syncOk = false;
+        bool readBackMatch = false;
+        if (setOk) {
+            syncOk = nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_NVRAM_KEY);
+            if (!syncOk) {
+                uint32_t readBack = 0u;
+                readBackMatch = read_watchdog_nvram_count_from(nvram, &readBack) && readBack == count;
+            }
         }
+        stored = garnet_watchdog_nvram_write_ok(setOk, syncOk, readBackMatch);
     }
     nvram->release();
     return stored;
@@ -316,12 +334,10 @@ void read_current_os_version(char *out, size_t outCap) {
     }
 }
 
-size_t read_watchdog_nvram_sig(char *out, size_t outCap) {
+size_t read_watchdog_nvram_sig_from(IOService *nvram, char *out, size_t outCap) {
     if (out && outCap > 0u) out[0] = '\0';
-    IOService *nvram = open_nvram_service();
     if (!nvram) return 0u;
     OSObject *prop = nvram->copyProperty(GARNET_WATCHDOG_SIG_NVRAM_KEY);
-    nvram->release();
     if (!prop) return 0u;
     size_t len = 0u;
     if (OSData *data = OSDynamicCast(OSData, prop)) {
@@ -332,6 +348,15 @@ size_t read_watchdog_nvram_sig(char *out, size_t outCap) {
             reinterpret_cast<const uint8_t *>(str->getCStringNoCopy()), str->getLength(), out, outCap);
     }
     prop->release();
+    return len;
+}
+
+size_t read_watchdog_nvram_sig(char *out, size_t outCap) {
+    if (out && outCap > 0u) out[0] = '\0';
+    IOService *nvram = open_nvram_service();
+    if (!nvram) return 0u;
+    const size_t len = read_watchdog_nvram_sig_from(nvram, out, outCap);
+    nvram->release();
     return len;
 }
 
@@ -348,12 +373,19 @@ bool write_watchdog_nvram_sig(const char *sig) {
     if (!nvram) return false;
     bool stored = false;
     if (OSData *data = OSData::withBytes(sig, static_cast<unsigned int>(len))) {
-        stored = nvram->setProperty(GARNET_WATCHDOG_SIG_NVRAM_KEY, data);
+        const bool setOk = nvram->setProperty(GARNET_WATCHDOG_SIG_NVRAM_KEY, data);
         data->release();
-        if (stored) {
-            const bool synced = nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_SIG_NVRAM_KEY);
-            stored = synced;
+        bool syncOk = false;
+        bool readBackMatch = false;
+        if (setOk) {
+            syncOk = nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_SIG_NVRAM_KEY);
+            if (!syncOk) {
+                char readBack[kWatchdogSigMaxLen + 1u] {};
+                readBackMatch = read_watchdog_nvram_sig_from(nvram, readBack, sizeof(readBack)) > 0u &&
+                                !garnet_watchdog_build_sig_changed(readBack, sig);
+            }
         }
+        stored = garnet_watchdog_nvram_write_ok(setOk, syncOk, readBackMatch);
     }
     nvram->release();
     return stored;

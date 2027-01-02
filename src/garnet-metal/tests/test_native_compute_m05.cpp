@@ -227,6 +227,19 @@ static int test_all_six_rdna4_sku_profiles() {
         CHECK(!gm_native_derive_scratch_tmpring_size(&prof, prof.max_scratch_waves, 100u,
                                                      &tmpring, &total_bytes));
     }
+
+    /* Harvested Navi 48 (56 CUs across 4 SEs = 14 CUs/SE = 4 WGPs + 3 WGPs per SE):
+     * max_good_cu_per_sa rounds up to WGP granularity (8) so max_scratch_waves matches Mesa (2048),
+     * while max_good_cu_per_se stays 14 so FORCE_SIMD_DIST (bit 23) is enabled for 1-wave WGs. */
+    {
+        gm_native_gpu_profile_t prof56 = {};
+        CHECK(gm_native_gpu_profile_from_geometry(&prof56, GM_NATIVE_GC_12_0_1_NAVI48, 4u, 56u));
+        CHECK(prof56.max_good_cu_per_se == 14u);
+        CHECK(prof56.max_good_cu_per_sa == 8u);
+        CHECK(prof56.max_scratch_waves == 2048u);
+        const uint32_t lim56_1w = gm_native_derive_compute_resource_limits(&prof56, 1u, 0u);
+        CHECK((lim56_1w & (1u << 23)) != 0u); /* 14 % 4 != 0 => FORCE_SIMD_DIST=1 */
+    }
     return 0;
 }
 
