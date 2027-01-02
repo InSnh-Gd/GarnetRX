@@ -1008,6 +1008,8 @@ inline bool bringup_secondary_dp_link_ex(const rdna4modeset::Hw &source,
 		if (!diagOut) return;
 		diagOut->stage = st;
 		diagOut->dprefClkHz = dprefClkHz;
+		diagOut->hpoSe = activeUseUhbr ? hpoSe : 0xFFFFFFFFu;
+		diagOut->hpoLe = activeUseUhbr ? hpoLe : 0xFFFFFFFFu;
 		if (guard.fault.lost) return;
 		if (touchedOtg && (touchedDigFe || hpoLive)) {
 			diagOut->domainPgStatus = hw.rdSeg(hw.cookie, 2u, pgStatReg);
@@ -1133,20 +1135,25 @@ inline bool bringup_secondary_dp_link_ex(const rdna4modeset::Hw &source,
 
 	auto enableDccgForOtg = [&]() -> bool {
 		if (touchedDccg) return true;
-		const uint32_t gate3Before = hw.rdSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3);
 		const uint32_t gate5Before = hw.rdSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5);
 		const uint32_t dtbBefore = hw.rdSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DtbclkPCntl);
-		if (gate3Before == 0xffffffffu || gate5Before == 0xffffffffu || dtbBefore == 0xffffffffu) {
+		if (gate5Before == 0xffffffffu || dtbBefore == 0xffffffffu) {
 			return false;
 		}
-		const uint32_t gate3Mask = rdna4hdmiauto::dccg_gate_disable3_mask(otg);
 		const uint32_t gate5Bit = 1u << otg;
-		addedGate3Mask = (~gate3Before) & gate3Mask;
 		addedGate5Bit = (~gate5Before) & gate5Bit;
 		const uint32_t nextDtb = (dtbBefore & ~(0x3u << dtbShift)) | dtbEnBit;
 
 		bool ok = true;
-		ok &= hw.wrSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3, gate3Before | gate3Mask);
+		// SYMCLK32_SE/LE bits in DCCG_GATE_DISABLE_CNTL3 belong strictly to DP 128b/132b HPO;
+		// never touch them on 8b/10b DIO or index LE by otg (which can collide with primary HPO).
+		if (activeUseUhbr) {
+			const uint32_t gate3Before = hw.rdSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3);
+			if (gate3Before == 0xffffffffu) return false;
+			const uint32_t gate3Mask = rdna4hdmiauto::dccg_gate_disable3_hpo_mask(hpoSe, hpoLe);
+			addedGate3Mask = (~gate3Before) & gate3Mask;
+			ok &= hw.wrSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3, gate3Before | gate3Mask);
+		}
 		ok &= hw.wrSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, gate5Before | gate5Bit);
 		ok &= hw.wrSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DtbclkPCntl, nextDtb);
 		touchedDccg = true;
@@ -1502,7 +1509,9 @@ inline bool disable_secondary_dp_or_tmds_hw(const rdna4modeset::Hw &source,
                                             uint8_t dpLanes = 4u,
                                             bool dscEnabled = false,
                                             uint32_t dscPriPipe = 0xFFFFFFFFu,
-                                            uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
+                                            uint32_t dscPartnerPipe = 0xFFFFFFFFu,
+                                            uint32_t hpoSeOverride = 0xFFFFFFFFu,
+                                            uint32_t hpoLeOverride = 0xFFFFFFFFu) {
 	using namespace rdna4modeset;
 	rdna4cold::Fault fault {};
 	rdna4cold::Guard<Hw> guard { source, fault };
@@ -1530,8 +1539,8 @@ inline bool disable_secondary_dp_or_tmds_hw(const rdna4modeset::Hw &source,
 
 	const bool isHpoDp = sec.isDp && rdna4aux::isUhbrRateCode(dpRateCode);
 
-	const uint32_t hpoSe = otg & 3u;
-	const uint32_t hpoLe = link & 3u;
+	const uint32_t hpoSe = (hpoSeOverride < 4u) ? hpoSeOverride : (otg & 3u);
+	const uint32_t hpoLe = (hpoLeOverride < 4u) ? hpoLeOverride : (link & 3u);
 	const rdna4uhbr::HpoHw hpoHw = makeHpoHw(hw);
 	const rdna4aux::ActiveOutput hpoOut = make_secondary_dp_output(sec, true, hpoSe, hpoLe);
 	const rdna4aux::ActiveOutput dioOut = make_secondary_dp_output(sec, false);
@@ -1619,7 +1628,10 @@ inline bool disable_secondary_dp_or_tmds_hw(const rdna4modeset::Hw &source,
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
 	rmw(1u, rdna4hdmiauto::kSeg1DtbclkPCntl, dtbEnBit, 0u);
-	rmw(2u, rdna4hdmiauto::kSeg2DccgGateDisable3, rdna4hdmiauto::dccg_gate_disable3_mask(otg), 0u);
+	if (isHpoDp) {
+		rmw(2u, rdna4hdmiauto::kSeg2DccgGateDisable3,
+		    rdna4hdmiauto::dccg_gate_disable3_hpo_mask(hpoSe, hpoLe), 0u);
+	}
 	rmw(1u, rdna4hdmiauto::kSeg1DccgGateDisable5, 1u << otg, 0u);
 
 	if (isHpoDp) {

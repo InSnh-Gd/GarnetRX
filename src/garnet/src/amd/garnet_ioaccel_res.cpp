@@ -2865,6 +2865,20 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
 
     const uint64_t boKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sn.bo));
     const uint64_t mdLen = static_cast<uint64_t>(sn.md->getLength());
+    const bool logUnplugPg = vramToSys && sn.size >= (4ull * 1024ull * 1024ull) &&
+                             garnet_unplug_diag_enabled();
+    auto emitUnplugPg = [&](const char *phase, IOReturn rcVal) {
+        if (!logUnplugPg || !gCtx || !gCtx->dev || !gCtx->dev->rmmio) return;
+        const DeviceContext &dev = *gCtx->dev;
+        const uint32_t alive = RREG32(dev, 0x0de3u);
+        const uint32_t dram = dev.ip.isResolved(IPBlock::DMU, 2)
+                                  ? RREG32(dev, dev.ip.getBase(IPBlock::DMU, 2) + 0x04fcu)
+                                  : 0u;
+        IORES_LOG("unplug-diag: iores-pg[%s] dir=1 kb=%llu swiz=%u rc=%#x dfAllow=%u dram=%#010x 0de3=%#010x",
+                  phase, static_cast<unsigned long long>(sn.size >> 10),
+                  static_cast<unsigned>(sn.swizzle_mode), rcVal,
+                  smu_df_cstate_allowed_now() ? 1u : 0u, dram, alive);
+    };
 
     if (sn.swizzle_mode == kSwizzle64k2d) {
         // 2D-tiled surfaces require SDMA7 COPY_TILED_SUB_WINDOW hardware detile/tile;
@@ -2873,12 +2887,14 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
             if (vramToSys) dma_telemetry_note_readback(false, false);
             return kIOReturnNotReady;
         }
+        emitUnplugPg("pre", kIOReturnSuccess);
         PagingIovaLease lease {};
         IOReturn xferRc = acquire_paging_iova(boKey, sn.md, mdLen, &lease);
         if (xferRc == kIOReturnSuccess) {
             xferRc = sdma_paged_tiled_transfer(*gCtx, lease, sn, vramToSys);
             release_paging_iova(lease, n1c_hung());
         }
+        emitUnplugPg("post", xferRc);
         if (vramToSys) dma_telemetry_note_readback(xferRc == kIOReturnSuccess, false);
         if (xferRc == kIOReturnSuccess && outDidTransfer) {
             *outDidTransfer = true;
@@ -2893,12 +2909,14 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
     // Fast path: persistent bounded-LRU IOVA + concurrent multi-slot VMID 0 GART + SDMA0
     // (zero staging bounce buffer, zero CPU copy, strictly outside Ranks 0..4).
     if (act == PagingAction::kSdmaTransfer) {
+        emitUnplugPg("pre", kIOReturnSuccess);
         PagingIovaLease lease {};
         IOReturn rc = acquire_paging_iova(boKey, sn.md, mdLen, &lease);
         if (rc == kIOReturnSuccess) {
             rc = sdma_paged_transfer(*gCtx, lease, sn.gpu_mc, sn.size, plan, vramToSys);
             release_paging_iova(lease, n1c_hung());
         }
+        emitUnplugPg("post", rc);
         if (rc == kIOReturnSuccess) {
             if (vramToSys) dma_telemetry_note_readback(true, false);
             if (outDidTransfer) *outDidTransfer = true;

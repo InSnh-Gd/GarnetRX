@@ -695,10 +695,13 @@ inline bool disable_secondary_head_hw(const rdna4modeset::Hw &source,
                                       SecondaryFrlOff *frlOut = nullptr,
                                       bool dscEnabled = false,
                                       uint32_t dscPriPipe = 0xFFFFFFFFu,
-                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu) {
+                                      uint32_t dscPartnerPipe = 0xFFFFFFFFu,
+                                      uint32_t hpoSe = 0xFFFFFFFFu,
+                                      uint32_t hpoLe = 0xFFFFFFFFu) {
 	if (sec.isDp || !frl) {
 		return rdna4hdmiauto::disable_secondary_link_hw(
-		    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe);
+		    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe,
+		    hpoSe, hpoLe);
 	}
 	const SecondaryFrlOff off = disable_secondary_frl_link_hw(
 	    source, sec, primaryOtg, dscEnabled, dscPriPipe, dscPartnerPipe);
@@ -713,7 +716,8 @@ inline bool disable_secondary_head_hw(const rdna4modeset::Hw &source,
 	if (phy == UINT32_MAX) return false;
 	if ((fe & 0x10u) == 0u && (phy & 1u) == 0u) return true;
 	return rdna4hdmiauto::disable_secondary_link_hw(
-	    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe);
+	    source, sec, primaryOtg, dpRateCode, dpLanes, dscEnabled, dscPriPipe, dscPartnerPipe,
+	    hpoSe, hpoLe);
 }
 
 } // namespace rdna4hdmifrl
