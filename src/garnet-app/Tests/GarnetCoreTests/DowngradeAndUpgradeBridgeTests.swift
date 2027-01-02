@@ -108,6 +108,8 @@ private func writeBridgeMinimalPayload(
     }
 
     try writeBundle("Garnet.kext", id: "org.garnet.driver", exec: "Garnet")
+    try writeBundle("GarnetHDAU.kext", id: "org.garnet.hdau", exec: "GarnetHDAU")
+    try writeBundle("optional/GarnetPCIBarCompat.kext", id: "org.garnet.pcibarcompat", exec: "GarnetPCIBarCompat")
     try writeBundle(
         "variants/\(shortID)/GarnetAccel.kext",
         id: "org.garnet.accel",
@@ -137,6 +139,9 @@ private func writeBridgeMinimalPayload(
         "LICENSE.amdgpu",
         "default-app-denylist.txt",
         "layout-fingerprint.json",
+        "recover-uninstall.sh",
+        "deploy-common.sh",
+        "com.garnet.recovery.plist",
         "native-bundle-check",
         "mtlprobe-direct",
         "garnettest"
@@ -144,13 +149,18 @@ private func writeBridgeMinimalPayload(
         try Data("stub-\(rel)\n".utf8).write(to: root.appendingPathComponent(rel))
     }
 
+    let vkDir = root.appendingPathComponent("optional/vulkan")
+    try fm.createDirectory(at: vkDir, withIntermediateDirectories: true)
+    let icdLibPath = include040Artifacts
+        ? "/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib"
+        : "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
+    try Data("{\"file_format_version\":\"1.0.0\",\"ICD\":{\"api_version\":\"1.4.305\",\"library_path\":\"\(icdLibPath)\"}}\n".utf8)
+        .write(to: vkDir.appendingPathComponent("radeon_icd.x86_64.json"))
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: vkDir.appendingPathComponent("radv-app.sh"))
+
     if include040Artifacts {
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: root.appendingPathComponent("garnet-shader-prewarm"))
-        let vkDir = root.appendingPathComponent("optional/vulkan")
-        try fm.createDirectory(at: vkDir, withIntermediateDirectories: true)
         try Data("standalone-radv-040".utf8).write(to: vkDir.appendingPathComponent("libvulkan_radeon.dylib"))
-        try Data("{\"file_format_version\":\"1.0.0\",\"ICD\":{\"api_version\":\"1.4.305\",\"library_path\":\"/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib\"}}\n".utf8)
-            .write(to: vkDir.appendingPathComponent("radeon_icd.x86_64.json"))
     }
 
     let variantsIdx = """
@@ -179,12 +189,58 @@ private func writeBridgeMinimalPayload(
         "CHIPS=navi48 navi44",
         "AMD_FIRMWARE_LICENSE=LICENSE.amdgpu",
         "GARNET_BUNDLE_ID=org.garnet.driver",
+        "HDAU_BUNDLE_ID=org.garnet.hdau",
         "ACCEL_BUNDLE_ID=org.garnet.accel",
+        "PCIBARCOMPAT_BUNDLE_ID=org.garnet.pcibarcompat",
         "DEFAULT_LAYOUT_ID=\(layoutID)",
         "GARNET_VERSION=\(version)",
         "ACCEL_VERSION=\(version)"
     ]
     if let skidHex = trustAnchorSKIDHex {
+        var skidBytes: [UInt8] = []
+        var idx = skidHex.startIndex
+        while idx < skidHex.endIndex {
+            let next = skidHex.index(idx, offsetBy: 2)
+            if let byte = UInt8(skidHex[idx..<next], radix: 16) {
+                skidBytes.append(byte)
+            }
+            idx = next
+        }
+        let anchorPlist: [String: Any] = [
+            "CFBundleIdentifier": "org.garnet.anchor-injector",
+            "CFBundleName": "GarnetAnchorInjector",
+            "CFBundleVersion": "1.0.0",
+            "CFBundleShortVersionString": "1.0.0",
+            "CFBundlePackageType": "KEXT",
+            "OSBundleRequired": "Root",
+            "OSBundleLibraries": [
+                "org.b00t0x.AMFIAnchor": "0.1.0"
+            ],
+            "IOKitPersonalities": [
+                "org.garnet.anchor-injector": [
+                    "CFBundleIdentifier": "org.b00t0x.AMFIAnchor",
+                    "IOClass": "AMFIAnchorProvider",
+                    "IOProviderClass": "IOResources",
+                    "IOResourceMatch": "IOKit",
+                    "IOMatchCategory": "org.garnet.anchor-injector",
+                    "AMFIAnchorProviderID": "org.garnet.anchor-injector",
+                    "AMFIAnchorConfig": [
+                        "SchemaVersion": 1,
+                        "Anchors": [
+                            "org.garnet.code-signing": [
+                                "Enabled": true,
+                                "SPKI": Data(repeating: 0x55, count: 128),
+                                "SKID": Data(skidBytes)
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        try writeBridgeTestPlist(
+            anchorPlist,
+            to: root.appendingPathComponent("optional/GarnetAnchorInjector.kext/Contents/Info.plist")
+        )
         manifest.append("TRUST_ANCHOR_ENABLED=1")
         manifest.append("TRUST_ANCHOR_ID=org.garnet.code-signing")
         manifest.append("TRUST_ANCHOR_SKID=\(skidHex)")
@@ -238,9 +294,12 @@ func runDowngradeAndUpgradeBridgeTests(tempRoot: URL, check: (String, Bool) -> V
     check("GarnetControlOdV2WireRequest encodes to 52 bytes",
           wireBytes?.count == GarnetControlOdV2WireRequest.wireSize && wireBytes?.count == 52)
     if let b = wireBytes {
-        let softMax = UInt16(b[44]) | (UInt16(b[45]) << 8)
-        check("GarnetControlOdV2WireRequest packs busyBoost at byte 25 and softMaxMhz at offset 44",
-              b[0] == UInt8(RDNA4OdV2ABI.opSetV2) && b[25] == 1 && softMax == 2550)
+        let softMax = UInt16(b[48]) | (UInt16(b[49]) << 8)
+        check("GarnetControlOdV2WireRequest packs structSize=52, op at 4, busyBoost at 29, softMaxMhz at 48",
+              b[0] == UInt8(GarnetControlOdV2WireRequest.wireSize)
+              && b[4] == UInt8(RDNA4OdV2ABI.opSetV2)
+              && b[29] == 1
+              && softMax == 2550)
     }
     let badWire = GarnetControlOdV2WireRequest(
         v2Flags: RDNA4OdV2ABI.flagHasVfOffset,

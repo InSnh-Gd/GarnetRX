@@ -6159,8 +6159,9 @@ struct GarnetCoreTestsRunner {
         wdMock.nvramRecoverActionValue = "uninstall"
         wdMock.nvramRecoverEspStatusValue = "ok"
         let clearedLive = SystemDiskInstaller.clearBootWatchdogAndRecoveryNVRAMBestEffort(env: realRootEnv)
-        check("clearBootWatchdogAndRecoveryNVRAMBestEffort clears all 3 keys on live root",
-              clearedLive.count == 3
+        check("clearBootWatchdogAndRecoveryNVRAMBestEffort clears all 4 keys on live root",
+              clearedLive.count == 4
+              && clearedLive.contains(DowngradeAndUpgradeBridge.odRollbackNVRAMKey)
               && wdMock.nvramWatchdogValue == nil
               && wdMock.nvramRecoverActionValue == nil
               && wdMock.nvramRecoverEspStatusValue == nil)
