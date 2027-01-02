@@ -85,20 +85,40 @@ struct CfgStore {
     uint64_t value;
 };
 
-// 12 stores matching IOAccelConfig requirements (headless: +0x47 = 0).
-constexpr CfgStore kCfgStores[12] = {
-    { 0x00u, 0u, 0ull                   },
-    { 0x08u, 4u, 0x00480000ull          },
-    { 0x64u, 4u, 0x00000002ull          },
-    { 0x0cu, 8u, 0x0000000000000007ull  },
-    { 0x14u, 8u, 0x0000002000000000ull  },
-    { 0x20u, 8u, 0x0000000040000000ull  },
-    { 0x28u, 8u, 0x0000100000000008ull  },
-    { 0x30u, 4u, 0x40004000ull          },
-    { 0x47u, 1u, 0x00ull                },
-    { 0x68u, 8u, 0x000000010000000aull  },
-    { 0x88u, 8u, 0x0000000000000000ull  },
-    { 0x5cu, 4u, 0x00000004ull          },
+constexpr uint32_t kDefaultIoAccelAlignMask = 255u;         // 256-byte row alignment mask (+0x50)
+constexpr uint32_t kMinIoAccelAlignMask     = 63u;          // 64-byte minimum row alignment mask
+constexpr uint32_t kMaxIoAccelAlignMask     = 255u;         // 256-byte maximum row alignment mask
+constexpr uint32_t kDefaultIoAccelMaxBpr    = 0x7fffffffu;  // max bytesPerRow (+0x54)
+
+constexpr bool ioaccel_align_mask_valid(uint32_t mask) {
+    // Valid power-of-two-minus-one masks in [63, 255]: 63 (64B), 127 (128B), 255 (256B).
+    return mask >= kMinIoAccelAlignMask &&
+           mask <= kMaxIoAccelAlignMask &&
+           ((mask & (mask + 1u)) == 0u);
+}
+
+constexpr uint32_t resolve_ioaccel_align_mask(bool present, uint32_t argVal) {
+    return (present && ioaccel_align_mask_valid(argVal)) ? argVal : kDefaultIoAccelAlignMask;
+}
+
+// 14 stores matching IOAccelConfig requirements (headless: +0x47 = 0).
+// Indices [1] (+0x08) and [6] (+0x28) are static_assert'd in native_disp_pure.h;
+// always append new stores at the end to preserve those indices.
+constexpr CfgStore kCfgStores[14] = {
+    { 0x00u, 0u, 0ull                       },
+    { 0x08u, 4u, 0x00480000ull              },
+    { 0x64u, 4u, 0x00000002ull              },
+    { 0x0cu, 8u, 0x0000000000000007ull      },
+    { 0x14u, 8u, 0x0000002000000000ull      },
+    { 0x20u, 8u, 0x0000000040000000ull      },
+    { 0x28u, 8u, 0x0000100000000008ull      },
+    { 0x30u, 4u, 0x40004000ull              },
+    { 0x47u, 1u, 0x00ull                    },
+    { 0x68u, 8u, 0x000000010000000aull      },
+    { 0x88u, 8u, 0x0000000000000000ull      },
+    { 0x5cu, 4u, 0x00000004ull              },
+    { 0x50u, 4u, kDefaultIoAccelAlignMask   },
+    { 0x54u, 4u, kDefaultIoAccelMaxBpr      },
 };
 
 inline void st_le(uint8_t *buf, uint32_t off, uint8_t width, uint64_t val) {
@@ -134,7 +154,8 @@ inline uint32_t config_check(const uint8_t *buf) {
 }
 
 inline int config_populate(uint8_t *cfg, uint32_t bytes, uint64_t namePtr,
-                           uint64_t vramBytes = 0ull) {
+                           uint64_t vramBytes = 0ull,
+                           uint32_t alignMask = kDefaultIoAccelAlignMask) {
     if (cfg == nullptr || bytes != kCfgBytes || namePtr == 0ull) return 1;
     uint8_t work[kCfgBytes];
     for (uint32_t i = 0u; i < kCfgBytes; ++i) work[i] = cfg[i];
@@ -142,6 +163,7 @@ inline int config_populate(uint8_t *cfg, uint32_t bytes, uint64_t namePtr,
     if (vramBytes != 0ull) {
         st_le(work, kOffVramRam, 8u, vramBytes);
     }
+    st_le(work, kOffLim50, 4u, resolve_ioaccel_align_mask(true, alignMask));
     const uint32_t chk = config_check(work);
     if (chk != kCfgOk) return (int)(10u + chk);
     for (uint32_t i = 0u; i < kCfgBytes; ++i) cfg[i] = work[i];

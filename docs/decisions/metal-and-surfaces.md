@@ -18,6 +18,7 @@ Cross-process `IOSurface` sharing (Electron/Chromium/XMCL -> `WindowServer`) pre
   - Rejected: brittle across macOS minor updates; runtime `GarnetOffsetProber` fails closed safely if Apple shifts struct layout.
 - **Require `surf_bpr % 256 == 0` in userspace preflight**:
   - Rejected: broke zero-copy on ~75% of interactive mouse-resize widths (`cap2-gpu.sample` showed `96/169` texture creations falling back to CPU standin and `218.6 ms` resize frame spikes).
+  - **Reconciled with Decision 11 (`0.4.0`)**: userspace preflight continues to accept 64B-aligned `IOSurface`s from any caller so zero-copy never regresses, while `Garnet.kext` now advertises `IOAccelConfig +0x50 = 255` (256B) up front so macOS allocators align new surfaces to 256B natively.
 
 ---
 
@@ -357,7 +358,25 @@ Measured with 40 new kernels: a pipeline takes 2.5 ms, and the first one of the 
 Turn it on when it covers kernels of any size, and when a pipeline that needs a kernel in compilation waits for it instead of compiling it again.
 ---
 
+## 11. `IOAccelConfig` `+0x50 = 255` (256B Row Alignment) and `+0x54 = 0x7fffffff` (`0.4.0`)
+
+- **Status**: Accepted (`UNTESTED / RELEASE-BLOCKING` on live macOS hardware; Linux ASan+UBSan `native_metal_test` / `bootargs_alias_test` / `native_disp_test` pass)
+- **Date**: 2027-01-02
+- **Repos**: `Garnet` (`src/garnet/src/amd/native_metal_pure.h`, `src/garnet/src/GarnetAccelLink.cpp`, `src/garnet/tests/native_metal_test.cpp`)
+
+### Context
+`garnetmetal::kCfgStores` previously left `IOAccelConfig +0x50` (row-alignment mask) and `+0x54` (maximum `bytesPerRow`) untouched, relying on whatever defaults `IOAcceleratorFamily2` pre-populated (typically 64B/128B row alignment). On GFX12, linear/tiled surface pitches prefer 256B alignment, so surfaces allocated with narrower strides hit pitch-mismatch paths.
+
+### Decision
+- Append `{ 0x50u, 4u, 255ull }` (256B row alignment mask) and `{ 0x54u, 4u, 0x7fffffffull }` (max `bytesPerRow`) to `garnetmetal::kCfgStores[12 -> 14]` in `src/garnet/src/amd/native_metal_pure.h`, preserving indices `[1]` (`+0x08`) and `[6]` (`+0x28`) verified by `static_assert` in `native_disp_pure.h`, and preserving the fail-closed `+0x4c == 0` check.
+- Reconcile with **Decision 1** above: Decision 1 rejected *refusing* 64B-aligned `IOSurface`s in userspace preflight (which broke zero-copy on ~75% of resize widths). Userspace preflight continues to accept 64B-aligned `IOSurface`s from any caller; advertising `+0x50 = 255` up front in `IOAccelConfig` is complementary, steering macOS surface allocators toward native 256B pitches without rejecting narrower surfaces.
+- Provide instant live macOS A/B rollback via boot-arg `garnet-ioaccel-align-mask` (default `255`; accepts valid power-of-two-minus-one masks `63`, `127`, `255`; invalid values fall back to `255`), e.g. `garnet-ioaccel-align-mask=127` if any application expects `<= 128B` alignment.
+- **Verification Status (`UNTESTED / RELEASE-BLOCKING`)**: Requires live macOS hardware verification (Safari `5000x2600` compositing, `WindowServer` live resize, and AppleGVA video surfaces) before `0.4.0` release.
+
+---
+
 ## Change Log
+- `2027-01-02`: Added Decision 11 advertising `IOAccelConfig +0x50 = 255` (256B) and `+0x54 = 0x7fffffff` with `garnet-ioaccel-align-mask=127` rollback, reconciled with Decision 1 (`UNTESTED / RELEASE-BLOCKING`).
 - `2026-12-31`: Measured background pretranslation; it stays opt-in, and the scan of the disk cache runs once a day.
 - `2026-12-30`: Recorded why pure-native `GARNET_NATIVE_PRETRANSLATE=1` remains opt-in in `0.4.0-alpha` (compiler runs under `runnerMutex`).
 - `2026-12-30`: Recorded two rejected ways to lower the compositor frame cost.

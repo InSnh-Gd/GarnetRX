@@ -44,23 +44,52 @@ void test_config_and_open_verdicts(Suite &s) {
     s.check(native_open_verdict(true, true, true, false) == kNotReady, "unlinked bridge not ready");
     s.check(native_open_verdict(true, true, true, true) == kOk, "healthy bridge admits open");
 
-    // Atomic IOAccelConfig population (pre-existing limits at 0x4c/0x50/0x54 required)
+    // Atomic IOAccelConfig population (pre-existing limit at 0x4c required;
+    // +0x50 alignment mask and +0x54 max bytesPerRow are populated by kCfgStores).
     std::array<uint8_t, kCfgBytes> cfg{};
     const uint64_t name_ptr = 0xFFFFFF8012345000ull;
-    // Missing limit fields -> atomic failure leaves cfg untouched
+    // Missing +0x4c limit field -> atomic failure leaves cfg untouched
     s.check(config_populate(cfg.data(), kCfgBytes, name_ptr) == static_cast<int>(10u + kCfgLimit4c),
             "config_populate fails when limit4c is zero");
-    s.check(ld_le(cfg.data() + kOffName, 8u) == 0ull, "failed config_populate leaves target untouched");
+    s.check(ld_le(cfg.data() + kOffName, 8u) == 0ull &&
+            ld_le(cfg.data() + kOffLim50, 4u) == 0ull &&
+            ld_le(cfg.data() + kOffLim54, 4u) == 0ull,
+            "failed config_populate leaves target untouched");
 
-    // Populate required pre-existing limits -> succeeds and forces headless pipeUC=0
+    // Populate required pre-existing +0x4c limit -> succeeds, forces headless pipeUC=0,
+    // and advertises +0x50 = 255 (256B row alignment mask) and +0x54 = 0x7fffffff.
     st_le(cfg.data(), kOffLim4c, 4u, 0x100u);
-    st_le(cfg.data(), kOffLim50, 4u, 0x200u);
-    st_le(cfg.data(), kOffLim54, 4u, 0x400u);
     cfg[kOffPipeUC] = 1u;
-    s.check(config_populate(cfg.data(), kCfgBytes, name_ptr) == 0, "config_populate succeeds with valid limits");
+    s.check(config_populate(cfg.data(), kCfgBytes, name_ptr) == 0, "config_populate succeeds with valid limit4c");
     s.check(ld_le(cfg.data() + kOffName, 8u) == name_ptr && cfg[kOffPipeUC] == 0u,
             "config_populate writes name pointer and clears pipeUC");
+    s.check(ld_le(cfg.data() + kOffLim50, 4u) == 255ull &&
+            ld_le(cfg.data() + kOffLim54, 4u) == 0x7fffffffull,
+            "config_populate advertises +0x50=255 and +0x54=0x7fffffff by default");
     s.check(config_populate(cfg.data(), kCfgBytes - 1u, name_ptr) == 1, "wrong struct size rejected");
+
+    // Boot-arg override helper: accepts 63/127/255, rejects/defaults invalid masks to 255.
+    s.check(resolve_ioaccel_align_mask(false, 127u) == 255u, "absent align mask defaults to 255");
+    s.check(resolve_ioaccel_align_mask(true, 63u) == 63u &&
+            resolve_ioaccel_align_mask(true, 127u) == 127u &&
+            resolve_ioaccel_align_mask(true, 255u) == 255u,
+            "valid power-of-two-minus-one align masks accepted");
+    s.check(resolve_ioaccel_align_mask(true, 0u) == 255u &&
+            resolve_ioaccel_align_mask(true, 31u) == 255u &&
+            resolve_ioaccel_align_mask(true, 64u) == 255u &&
+            resolve_ioaccel_align_mask(true, 100u) == 255u &&
+            resolve_ioaccel_align_mask(true, 128u) == 255u &&
+            resolve_ioaccel_align_mask(true, 256u) == 255u &&
+            resolve_ioaccel_align_mask(true, 511u) == 255u &&
+            resolve_ioaccel_align_mask(true, 0xffffffffu) == 255u,
+            "invalid align masks rejected and defaulted to 255");
+    s.check(config_populate(cfg.data(), kCfgBytes, name_ptr, 0ull, 127u) == 0 &&
+            ld_le(cfg.data() + kOffLim50, 4u) == 127ull &&
+            ld_le(cfg.data() + kOffLim54, 4u) == 0x7fffffffull,
+            "config_populate applies valid 127 align mask rollback override");
+    s.check(config_populate(cfg.data(), kCfgBytes, name_ptr, 0ull, 100u) == 0 &&
+            ld_le(cfg.data() + kOffLim50, 4u) == 255ull,
+            "config_populate rejects invalid align mask and falls back to 255");
 
     // Real VRAM propagation preserves discrete GPU flag (bit 21 = 0) and keeps
     // IOAccelConfig +0x88 (peer_group_id) strictly 0 so SPDisplaysReporter never

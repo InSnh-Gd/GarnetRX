@@ -418,11 +418,17 @@ void op_device_close(void *ctx) {
 int op_populate_config(uint8_t *cfg, uint32_t bytes) {
     const amdgpu::BringupContext &bctx = garnet_bringup_ctx();
     const uint64_t realVram = bctx.gmc.real_vram_size;
+    uint32_t alignArg = 0u;
+    const bool alignPresent = PE_parse_boot_argn("garnet-ioaccel-align-mask", &alignArg, sizeof(alignArg));
+    const uint32_t alignMask = garnetmetal::resolve_ioaccel_align_mask(alignPresent, alignArg);
     const int rc = garnetmetal::config_populate(
         cfg, bytes, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kAccelName)),
-        realVram);
+        realVram, alignMask);
     if (rc != 0) {
         MNLOG("populate_config: refused rc %d", rc);
+    } else if (alignPresent) {
+        MNLOG("populate_config: garnet-ioaccel-align-mask=%u -> effective=%u",
+              alignArg, alignMask);
     }
     return rc;
 }
