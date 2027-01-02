@@ -1253,6 +1253,18 @@ native_m3_xr10_test = executable(
 )
 test('native-m3-xr10', native_m3_xr10_test, suite: ['host', 'metal', 'native'])
 
+native_mrt_selfread_test = executable(
+  'garnet-native-mrt-selfread-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_mrt_selfread.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_threads],
+)
+test('native-mrt-selfread', native_mrt_selfread_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',
