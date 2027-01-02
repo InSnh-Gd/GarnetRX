@@ -870,10 +870,10 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 		                             : 0u;
 		const uint32_t dram = dmuSeg2 ? amdgpu::RREG32(*dctx, dmuSeg2 + rdna4det::kSeg2DramStateCntl) : 0u;
 		const uint32_t detPri = (dmuSeg2 && primaryOtg < rdna4det::kNumPipes)
-		                            ? amdgpu::RREG32(*dctx, dmuSeg2 + rdna4det::kSeg2DetBuf0Size + primaryOtg)
+		                            ? amdgpu::RREG32(*dctx, dmuSeg2 + rdna4det::kSeg2Det0Ctrl + primaryOtg)
 		                            : 0u;
 		const uint32_t detSec = (dmuSeg2 && secOtg < rdna4det::kNumPipes)
-		                            ? amdgpu::RREG32(*dctx, dmuSeg2 + rdna4det::kSeg2DetBuf0Size + secOtg)
+		                            ? amdgpu::RREG32(*dctx, dmuSeg2 + rdna4det::kSeg2Det0Ctrl + secOtg)
 		                            : 0u;
 		RDNA4LOG("unplug-diag: tear[%s] priOtg=%u secOtg=%u dfAllow=%u dram=%#010x detPri=%#010x detSec=%#010x 0de3=%#010x",
 		         phase, primaryOtg, secOtg, amdgpu::smu_df_cstate_allowed_now() ? 1u : 0u,
