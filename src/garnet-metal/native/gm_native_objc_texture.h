@@ -299,6 +299,50 @@ NSError * _Nullable append_image_copy_dispatch(GarnetNativeCommandBuffer *cmd, c
                                                 const std::vector<id> &used,
                                                 const gm_native_bo_access_t * _Nullable bufAccess = nullptr);
 
+/* GPU XR10 pack/unpack compute copy converting between packed Apple XR10 ('w30r' 4B /
+ * 'w40a' 8B) and linear RGBA16Float (8B, raw R32G32_UINT view when image-backed).
+ * `pack == false` unpacks XR10 -> RGBA16Float; `pack == true` packs RGBA16Float -> XR10. */
+NSError * _Nullable submit_xr10_copy(GarnetDeviceCore &core, uint32_t mtlFormat, bool pack,
+                                      const CopyEnd &src, const CopyEnd &dst,
+                                      const copy::Extent &extent);
+
+NSError * _Nullable append_xr10_copy_dispatch(GarnetNativeCommandBuffer *cmd, uint32_t mtlFormat,
+                                               bool pack, const CopyEnd &src, const CopyEnd &dst,
+                                               const copy::Extent &extent,
+                                               GarnetNativeTexture * _Nullable written,
+                                               const std::vector<id> &used,
+                                               const gm_native_bo_access_t * _Nullable bufAccess = nullptr);
+
+/* Lazily-imported GPU host BO backing Compute UMQ XR10 IOSurface syncs. */
+struct Xr10IosHostCache {
+    std::mutex mu;
+    gm::native::NativeBuffer bo = {};
+    uintptr_t surf_base = 0u;
+    size_t alloc_size = 0u;
+    bool import_tried = false;
+};
+
+void retire_xr10_ios_host_cache(GarnetDeviceCore &core, Xr10IosHostCache &cache,
+                                IOSurfaceRef _Nullable surf);
+
+bool sync_buffer_shadow_from_parent(GarnetDeviceCore &core, const ValidatedTexDesc &desc,
+                                    uint64_t parentGpuVA, const void * _Nullable parentCpu,
+                                    uint64_t parentBpr, bool managedDual,
+                                    uint64_t shadowGpuVA, void * _Nullable shadowCpu,
+                                    uint64_t shadowBpr, NSError * _Nullable * _Nullable outError);
+
+void sync_buffer_shadow_to_parent(GarnetDeviceCore &core, const ValidatedTexDesc &desc,
+                                  uint64_t shadowGpuVA, const void * _Nullable shadowCpu,
+                                  uint64_t shadowBpr, uint64_t parentGpuVA,
+                                  void * _Nullable parentCpu, uint64_t parentBpr,
+                                  bool managedDual);
+
+void sync_xr10_iosurface_rows(GarnetDeviceCore * _Nullable core, Xr10IosHostCache &cache,
+                              const ValidatedTexDesc &desc, bool pack,
+                              uintptr_t surfBase, size_t allocSize, size_t planeOff,
+                              uint32_t iosBytesPerRow, void *iosPlaneCpu,
+                              uint64_t fp16GpuVA, void *fp16Cpu, uint32_t fp16Pitch);
+
 /* Texture<->buffer and texture<->texture blit recorders (invoked by BlitCommandEncoder). */
 void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
                             id sourceBuffer, NSUInteger sourceOffset,

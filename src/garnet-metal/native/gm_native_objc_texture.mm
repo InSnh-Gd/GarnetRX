@@ -90,32 +90,6 @@ static void cpu_barrier_acquire() {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
 
-/* A buffer-backed texture that the GPU cannot use in place has an aligned copy. XR10 rows are also
- * converted, because the copy is RGBA16Float. */
-static void gm_copy_buffer_rows_to_shadow(const gm::native::mtl::ValidatedTexDesc &desc,
-                                          const uint8_t *buffer, uint64_t bufferPitch,
-                                          uint8_t *shadow, uint64_t shadowPitch) {
-    const bool xr10 = gm::native::xr10::is_xr10_mtl_format(desc.pixel_format);
-    for (uint64_t y = 0; y < desc.height; ++y) {
-        const uint8_t *src = buffer + y * bufferPitch;
-        uint8_t *dst = shadow + y * shadowPitch;
-        if (xr10) gm::native::xr10::transcode_xr10_row_to_rgba16f(desc.pixel_format, src, dst, desc.width);
-        else std::memcpy(dst, src, static_cast<size_t>(static_cast<uint64_t>(desc.width) * desc.bpe));
-    }
-}
-
-static void gm_copy_shadow_rows_to_buffer(const gm::native::mtl::ValidatedTexDesc &desc,
-                                          const uint8_t *shadow, uint64_t shadowPitch,
-                                          uint8_t *buffer, uint64_t bufferPitch) {
-    const bool xr10 = gm::native::xr10::is_xr10_mtl_format(desc.pixel_format);
-    for (uint64_t y = 0; y < desc.height; ++y) {
-        const uint8_t *src = shadow + y * shadowPitch;
-        uint8_t *dst = buffer + y * bufferPitch;
-        if (xr10) gm::native::xr10::transcode_rgba16f_row_to_xr10(desc.pixel_format, src, dst, desc.width);
-        else std::memcpy(dst, src, static_cast<size_t>(static_cast<uint64_t>(desc.width) * desc.bpe));
-    }
-}
-
 /* Metal's zero stride means tight packing, including 2D and 3D regions. Keep
  * this normalization at the ObjC boundary so both tiled and linear paths use
  * exactly the same pitch/slice arithmetic. */
@@ -255,6 +229,7 @@ void begin_parent_copy_run() {
     uint32_t _iosMirrorSeed;   /* surface seed the mirror matches */
     BOOL _iosMirrorSynced;
     BOOL _iosGpuWritten;       /* the surface has received GPU results from this texture */
+    gm::native::mtl::Xr10IosHostCache _xr10IosHostCache;
     gm::native::NativePurgeableTracker _purgeableState;
     std::mutex _purgeableMu;
     std::shared_ptr<gm::native::mtl::SparseResource> _sparse; /* shared with views */
@@ -1660,16 +1635,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     gm::native::mtl::TexDescInput in;
     in.texture_type = static_cast<uint64_t>(td.textureType);
     in.pixel_format = static_cast<uint32_t>(td.pixelFormat);
-    /* The GPU has no XR10 format: such a texture is an RGBA16Float copy, converted row by row by the
-     * CPU, so the buffer needs CPU memory. */
+    /* XR10 uses an RGBA16Float shadow converted via Compute UMQ GPU pack/unpack (or CPU fallback). */
     const bool xr10 = gm::native::xr10::is_xr10_mtl_format(in.pixel_format);
-    if (xr10 && !subBO.cpu) {
-        if (error) {
-            *error = gm::native::mtl::make_native_objc_error(
-                5, @"XR10 texture over a buffer without CPU memory");
-        }
-        return nil;
-    }
     in.width = static_cast<uint64_t>(td.width);
     in.height = static_cast<uint64_t>(td.height);
     in.depth = static_cast<uint64_t>(td.depth);
@@ -1797,10 +1764,20 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
                 return nil;
             }
         }
-        if (subBO.cpu) {
-            const uint8_t *srcBase = static_cast<const uint8_t *>(subBO.cpu) + offset;
-            uint8_t *dstBase = static_cast<uint8_t *>(shadowBo.cpu);
-            gm_copy_buffer_rows_to_shadow(_desc, srcBase, bytesPerRow, dstBase, effectiveBpr);
+        if (xr10 || subBO.cpu) {
+            NSError *xrErr = nil;
+            const void *parentCpu = subBO.cpu ? static_cast<const uint8_t *>(subBO.cpu) + offset : nullptr;
+            if (!gm::native::mtl::sync_buffer_shadow_from_parent(
+                    *core, _desc, subBO.gpu_va + offset, parentCpu, bytesPerRow, false,
+                    shadowBo.gpu_va, shadowBo.cpu, effectiveBpr, &xrErr)) {
+                std::lock_guard<std::mutex> runLock(core->runnerMutex);
+                if (core->runner && core->runner->is_initialized()) core->runner->free_buffer(shadowBo);
+                if (error) {
+                    *error = xrErr ?: gm::native::mtl::make_native_objc_error(
+                        5, @"XR10 texture over a non-CPU buffer requires GPU XR10 pack/unpack");
+                }
+                return nil;
+            }
         } else {
             constexpr uint64_t kMaxBatch = 256ull;
             std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> rowCopies;
@@ -1873,6 +1850,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (void)dealloc {
+    if (_core) gm::native::mtl::retire_xr10_ios_host_cache(*_core, _xr10IosHostCache, _iosurface);
     if (_ownsHiZMetaBO && _core) {
         gm::native::mtl::retire_or_defer_buffer(*_core, _hizMetaBO);
         _ownsHiZMetaBO = NO;
@@ -2051,12 +2029,12 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     root->_parentCopyRun = tParentCopyRun;
     root->_parentChanged.store(false, std::memory_order_release);
     void *parentCpu = [root->_parentBuffer contents];
-    const uint64_t effBpr = root->_linearLayout.mips[0].pitch_bytes;
-    if (parentCpu) {
-        const uint8_t *srcBase = static_cast<const uint8_t *>(parentCpu) + root->_bufferOffset;
-        uint8_t *dstBase = static_cast<uint8_t *>(root->_bo.cpu);
-        gm_copy_buffer_rows_to_shadow(root->_desc, srcBase, root->_bufferBytesPerRow, dstBase, effBpr);
-        cpu_barrier_release();
+    const void *srcBase = parentCpu ? static_cast<const uint8_t *>(parentCpu) + root->_bufferOffset : nullptr;
+    if (root->_core) {
+        (void)gm::native::mtl::sync_buffer_shadow_from_parent(
+            *root->_core, root->_desc, [root->_parentBuffer gmBaseGpuVA] + root->_bufferOffset,
+            srcBase, root->_bufferBytesPerRow, [root->_parentBuffer gmIsManagedDualCopy] != NO,
+            root->_bo.gpu_va, root->_bo.cpu, root->_linearLayout.mips[0].pitch_bytes, nullptr);
     }
 }
 - (void)gmBeginRepitchWrite:(BOOL)overwrite {
@@ -2082,15 +2060,14 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         return;
     }
     std::lock_guard<std::mutex> lock(root->_repitchMu);
-    if (![root->_parentBuffer gmIsReadOnly]) {
+    if (![root->_parentBuffer gmIsReadOnly] && root->_core) {
         void *parentCpu = [root->_parentBuffer contents];
-        const uint64_t effBpr = root->_linearLayout.mips[0].pitch_bytes;
-        if (parentCpu) {
-            cpu_barrier_acquire();
-            const uint8_t *srcBase = static_cast<const uint8_t *>(root->_bo.cpu);
-            uint8_t *dstBase = static_cast<uint8_t *>(parentCpu) + root->_bufferOffset;
-            gm_copy_shadow_rows_to_buffer(root->_desc, srcBase, effBpr, dstBase, root->_bufferBytesPerRow);
-        }
+        void *dstBase = parentCpu ? static_cast<uint8_t *>(parentCpu) + root->_bufferOffset : nullptr;
+        gm::native::mtl::sync_buffer_shadow_to_parent(
+            *root->_core, root->_desc, root->_bo.gpu_va, root->_bo.cpu,
+            root->_linearLayout.mips[0].pitch_bytes,
+            [root->_parentBuffer gmBaseGpuVA] + root->_bufferOffset,
+            dstBase, root->_bufferBytesPerRow, [root->_parentBuffer gmIsManagedDualCopy] != NO);
     }
 }
 - (void)gmSyncToParentBuffer {
@@ -2640,25 +2617,22 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         const auto &mip0 = _linearLayout.mips[0];
         auto *dst = static_cast<uint8_t *>(_bo.cpu);
         const auto *src = static_cast<const uint8_t *>(base);
+        GarnetNativeTexture *root = [self gmRootTexture];
         if (xr10Transcode) {
-            for (uint32_t y = 0u; y < _desc.height; ++y) {
-                gm::native::xr10::transcode_xr10_row_to_rgba16f(
-                    _desc.pixel_format,
-                    src + static_cast<uint64_t>(y) * _iosBytesPerRow,
-                    dst + static_cast<uint64_t>(y) * mip0.pitch_bytes,
-                    _desc.width);
-            }
+            gm::native::mtl::sync_xr10_iosurface_rows(
+                _core.get(), root->_xr10IosHostCache, _desc, false, surfBase, allocSize, planeOff,
+                _iosBytesPerRow, base, _bo.gpu_va + _boOffset, _bo.cpu, mip0.pitch_bytes);
         } else if (mip0.pitch_bytes == _iosBytesPerRow && rowBytes == _iosBytesPerRow) {
             std::memcpy(dst, src, static_cast<size_t>(static_cast<uint64_t>(_desc.height) * rowBytes));
+            cpu_barrier_release();
         } else {
             for (uint32_t y = 0u; y < _desc.height; ++y) {
                 std::memcpy(dst + static_cast<uint64_t>(y) * mip0.pitch_bytes,
                             src + static_cast<uint64_t>(y) * _iosBytesPerRow,
                             static_cast<size_t>(rowBytes));
             }
+            cpu_barrier_release();
         }
-        cpu_barrier_release();
-        GarnetNativeTexture *root = [self gmRootTexture];
         root->_iosMirrorSeed = seed;
         root->_iosMirrorSynced = YES;
     }
@@ -2719,23 +2693,21 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     const bool boundsOk = base && gm::native::iosurface_locked_plane_bounds_ok(
                                       surfBase, planeBase, span, allocSize, &planeOff);
     if (boundsOk) {
-        cpu_barrier_acquire();
         const auto &mip0 = _linearLayout.mips[0];
         const auto *src = static_cast<const uint8_t *>(_bo.cpu);
         auto *dst = static_cast<uint8_t *>(base);
+        GarnetNativeTexture *root = [self gmRootTexture];
         if (xr10Transcode) {
-            for (uint32_t y = 0u; y < _desc.height; ++y) {
-                gm::native::xr10::transcode_rgba16f_row_to_xr10(
-                    _desc.pixel_format,
-                    src + static_cast<uint64_t>(y) * mip0.pitch_bytes,
-                    dst + static_cast<uint64_t>(y) * _iosBytesPerRow,
-                    _desc.width);
-            }
+            gm::native::mtl::sync_xr10_iosurface_rows(
+                _core.get(), root->_xr10IosHostCache, _desc, true, surfBase, allocSize, planeOff,
+                _iosBytesPerRow, base, _bo.gpu_va + _boOffset, _bo.cpu, mip0.pitch_bytes);
         } else if (mip0.pitch_bytes == _iosBytesPerRow) {
+            cpu_barrier_acquire();
             gm::native::copy_rows_wc_streaming(
                 dst, src, static_cast<size_t>(rowBytes),
                 static_cast<size_t>(_iosBytesPerRow), static_cast<size_t>(_desc.height));
         } else {
+            cpu_barrier_acquire();
             for (uint32_t y = 0u; y < _desc.height; ++y) {
                 gm::native::copy_rows_wc_streaming(
                     dst + static_cast<uint64_t>(y) * _iosBytesPerRow,

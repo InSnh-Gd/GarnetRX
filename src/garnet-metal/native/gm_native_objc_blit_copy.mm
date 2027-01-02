@@ -64,6 +64,15 @@ static void append_image_copy(GarnetNativeCommandBuffer *cmd, const CopyEnd &src
         [cmd gmRecordEncodeError:failure];
 }
 
+static void append_xr10_copy(GarnetNativeCommandBuffer *cmd, uint32_t mtlFormat, bool pack,
+                             const CopyEnd &src, const CopyEnd &dst, const copy::Extent &extent,
+                             GarnetNativeTexture *syncDst, const std::vector<id> &used,
+                             const gm_native_bo_access_t * _Nullable bufAccess = nullptr) {
+    if (NSError *failure =
+            append_xr10_copy_dispatch(cmd, mtlFormat, pack, src, dst, extent, syncDst, used, bufAccess))
+        [cmd gmRecordEncodeError:failure];
+}
+
 static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload, id bufferObject,
                                   NSUInteger offset, NSUInteger bytesPerRow, NSUInteger bytesPerImage,
                                   id textureObject, NSUInteger slice, NSUInteger level, MTLOrigin origin,
@@ -84,13 +93,12 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
         return;
     }
     const auto &td = [tex gmValidatedDesc];
-    if (gm::native::xr10::is_xr10_mtl_format(td.pixel_format)) {
-        reject(5, @"does not support raw buffer copies on RGBA16Float-backed XR10 textures");
-        return;
-    }
+    const bool isXr10 = gm::native::xr10::is_xr10_mtl_format(td.pixel_format);
+    const uint32_t callerBpe =
+        isXr10 ? gm::native::xr10::xr10_logical_bpe(td.pixel_format) : td.bpe;
     uint64_t normalizedBpr = bytesPerRow, normalizedBpi = bytesPerImage;
     if (!gm_native_blit_normalize_texture_pitches(
-            size.width, size.height, size.depth, td.bpe, td.blk_w,
+            size.width, size.height, size.depth, callerBpe, td.blk_w,
             &normalizedBpr, &normalizedBpi)) {
         reject(5, @"has invalid row/image pitch");
         return;
@@ -136,7 +144,39 @@ static void record_buffer_texture(GarnetNativeCommandBuffer *cmdBuf, bool upload
 
     CopyEnd linear;
     linear.mem = memory;
-    if (is_linear_texture(tex)) {
+    const bool texIsLinear = is_linear_texture(tex);
+    if (isXr10) {
+        CopyEnd texEnd;
+        if (texIsLinear) {
+            if (!linear_memory(tex, level, slice, x, y, z, texEnd.mem)) {
+                reject(5, @"subresource out of range");
+                return;
+            }
+        } else {
+            texEnd.texture = tex;
+            texEnd.level = level;
+            texEnd.slice = slice;
+            texEnd.x = x;
+            texEnd.y = y;
+            texEnd.z = z;
+        }
+        if (!gm::native::xr10::xr10_buf_tex_copy_gpu_eligible(
+                td.pixel_format, td.sample_count, extent.width, extent.height, extent.depth,
+                linear.mem.va, linear.mem.row_pitch, linear.mem.slice_pitch,
+                texIsLinear,
+                texIsLinear ? texEnd.mem.va : 0ull,
+                texIsLinear ? texEnd.mem.row_pitch : 0ull,
+                texIsLinear ? texEnd.mem.slice_pitch : 0ull,
+                gm::native::xr10::xr10_gpu_copy_enabled())) {
+            reject(5, @"requires 4-byte aligned GPU XR10 copy operands");
+            return;
+        }
+        append_xr10_copy(cmdBuf, td.pixel_format, /*pack=*/!upload,
+                         upload ? linear : texEnd, upload ? texEnd : linear,
+                         extent, syncDst, {buf, tex}, &bufAccess);
+        return;
+    }
+    if (texIsLinear) {
         CopyEnd texels;
         if (!linear_memory(tex, level, slice, x, y, z, texels.mem)) {
             reject(5, @"subresource out of range");
