@@ -2915,6 +2915,76 @@ static int test_gfxoff_vport_prime_packet_and_env(void) {
     return 0;
 }
 
+static int test_cb_rounding_and_sx_mrt_8bit_10bit_parity() {
+    ++g_tests_run;
+
+    /* All 8/10-bit normalized and sRGB color targets must encode CB_COLOR_INFO.ROUND_MODE = 0
+     * (ROUND_BY_HALF = round-to-nearest), never ROUND_TRUNCATE. */
+    const gm_native_gfx_format_t norm_fmts[] = {
+        GM_NATIVE_FMT_A8_UNORM,
+        static_cast<gm_native_gfx_format_t>(10u), /* R8Unorm */
+        static_cast<gm_native_gfx_format_t>(11u), /* R8Unorm_sRGB */
+        static_cast<gm_native_gfx_format_t>(12u), /* R8Snorm */
+        static_cast<gm_native_gfx_format_t>(30u), /* RG8Unorm */
+        static_cast<gm_native_gfx_format_t>(31u), /* RG8Unorm_sRGB */
+        static_cast<gm_native_gfx_format_t>(32u), /* RG8Snorm */
+        GM_NATIVE_FMT_RGBA8_UNORM,
+        GM_NATIVE_FMT_RGBA8_SRGB,
+        static_cast<gm_native_gfx_format_t>(72u), /* RGBA8Snorm */
+        GM_NATIVE_FMT_BGRA8_UNORM,
+        GM_NATIVE_FMT_BGRA8_SRGB,
+        GM_NATIVE_FMT_RGB10A2_UNORM,
+        GM_NATIVE_FMT_BGR10A2_UNORM,
+    };
+    for (gm_native_gfx_format_t f : norm_fmts) {
+        uint32_t info = 0u;
+        CHECK(gm_native_gfx_encode_cb_color_info(f, false, &info));
+        CHECK((info & GM_NATIVE_CB_INFO_ROUND_TRUNCATE) == GM_NATIVE_CB_INFO_ROUND_BY_HALF);
+        CHECK((info & GM_NATIVE_CB_INFO_BLEND_CLAMP) != 0u);
+    }
+
+    /* Float, XR10 (RGBA16F-backed), and integer targets must set ROUND_TRUNCATE (bit 18). */
+    const gm_native_gfx_format_t trunc_fmts[] = {
+        GM_NATIVE_FMT_RGBA16_FLOAT,
+        GM_NATIVE_FMT_R32_FLOAT,
+        GM_NATIVE_FMT_RGBA32_FLOAT,
+        GM_NATIVE_FMT_BGRA10_XR,
+        GM_NATIVE_FMT_BGR10_XR,
+        static_cast<gm_native_gfx_format_t>(73u), /* RGBA8Uint */
+        static_cast<gm_native_gfx_format_t>(91u), /* RGB10A2Uint */
+    };
+    for (gm_native_gfx_format_t f : trunc_fmts) {
+        uint32_t info = 0u;
+        CHECK(gm_native_gfx_encode_cb_color_info(f, false, &info));
+        CHECK((info & GM_NATIVE_CB_INFO_ROUND_TRUNCATE) != 0u);
+    }
+
+    /* FP16 RNE export classification: 8-bit normalized/sRGB yes; FP16 / 10-bit FP32 export no. */
+    CHECK(gm_native_gfx_format_needs_fp16_rne_export(GM_NATIVE_FMT_RGBA8_UNORM));
+    CHECK(gm_native_gfx_format_needs_fp16_rne_export(GM_NATIVE_FMT_BGRA8_UNORM));
+    CHECK(gm_native_gfx_format_needs_fp16_rne_export(GM_NATIVE_FMT_BGRA8_SRGB));
+    CHECK(gm_native_gfx_format_needs_fp16_rne_export(GM_NATIVE_FMT_A8_UNORM));
+    CHECK(gm_native_gfx_format_needs_fp16_rne_export(static_cast<gm_native_gfx_format_t>(72u)));
+    CHECK(!gm_native_gfx_format_needs_fp16_rne_export(GM_NATIVE_FMT_RGBA16_FLOAT));
+    CHECK(!gm_native_gfx_format_needs_fp16_rne_export(GM_NATIVE_FMT_BGRA10_XR));
+    CHECK(!gm_native_gfx_format_needs_fp16_rne_export(GM_NATIVE_FMT_RGB10A2_UNORM));
+    CHECK(!gm_native_gfx_format_needs_fp16_rne_export(GM_NATIVE_FMT_BGR10A2_UNORM));
+
+    /* SX_PS_DOWNCONVERT / SX_BLEND_OPT_EPSILON parity for 8-bit sRGB and SNORM targets. */
+    uint32_t dc = 0u, eps = 0u, opt = 0u;
+    gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(11u), &dc, &eps, &opt);
+    CHECK(dc == 5u && eps == 0u && opt == 2u); /* R8Unorm_sRGB */
+    gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(31u), &dc, &eps, &opt);
+    CHECK(dc == 5u && eps == 0u && opt == 2u); /* RG8Unorm_sRGB */
+    gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(12u), &dc, &eps, &opt);
+    CHECK(dc == 5u && eps == 6u && opt == 2u); /* R8Snorm */
+    gm_native_gfx_sx_mrt_params(static_cast<gm_native_gfx_format_t>(72u), &dc, &eps, &opt);
+    CHECK(dc == 5u && eps == 6u && opt == 0u); /* RGBA8Snorm */
+    gm_native_gfx_sx_mrt_params(GM_NATIVE_FMT_RGB10A2_UNORM, &dc, &eps, &opt);
+    CHECK(dc == 0u && eps == 0u && opt == 0u); /* 32_ABGR full FP32 export */
+    return 0;
+}
+
 int main() {
     if (test_icb_expander_is_ordered_in_the_render_ib() != 0)
         return 1;
@@ -2965,6 +3035,8 @@ int main() {
     if (test_store_action_writeback_decisions() != 0)
         return 1;
     if (test_gfxoff_vport_prime_packet_and_env() != 0)
+        return 1;
+    if (test_cb_rounding_and_sx_mrt_8bit_10bit_parity() != 0)
         return 1;
 
     std::printf("PASS: test_native_m2_gfx (%d suites passed across all 6 RDNA 4 SKUs)\n",

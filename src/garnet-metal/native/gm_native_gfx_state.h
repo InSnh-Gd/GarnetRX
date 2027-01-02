@@ -1091,17 +1091,44 @@ static inline bool gm_native_gfx_encode_cb_color_info(gm_native_gfx_format_t fmt
                     GM_NATIVE_CB_INFO_NUMBER_TYPE(num_type) |
                     GM_NATIVE_CB_INFO_COMP_SWAP(swap) |
                     GM_NATIVE_CB_INFO_SIMPLE_FLOAT;
-    const bool round_mode = num_type != GM_NATIVE_CB_NUM_UNORM &&
-                            num_type != GM_NATIVE_CB_NUM_SNORM &&
-                            num_type != GM_NATIVE_CB_NUM_SRGB;
-    if (round_mode)
-        info |= GM_NATIVE_CB_INFO_ROUND_MODE;
+    const bool round_truncate = num_type != GM_NATIVE_CB_NUM_UNORM &&
+                                num_type != GM_NATIVE_CB_NUM_SNORM &&
+                                num_type != GM_NATIVE_CB_NUM_SRGB;
+    if (round_truncate)
+        info |= GM_NATIVE_CB_INFO_ROUND_TRUNCATE;
     if (blend_clamp)
         info |= GM_NATIVE_CB_INFO_BLEND_CLAMP;
     if (num_type == GM_NATIVE_CB_NUM_UINT || num_type == GM_NATIVE_CB_NUM_SINT)
         info |= GM_NATIVE_CB_INFO_BLEND_BYPASS;
     *out_info = info;
     return true;
+}
+
+/*
+ * Returns true for 8-bit normalized/sRGB color targets exported via SPI_SHADER_FP16_ABGR
+ * that require round-to-nearest-even FP32->FP16 packing (matching Apple M5 / dc56b60e74)
+ * rather than RTZ truncation. 10-bit UNORM targets (RGB10A2Unorm / BGR10A2Unorm) export
+ * full FP32 via SPI_SHADER_32_ABGR and rely directly on CB ROUND_BY_HALF (ROUND_MODE=0);
+ * FP16 targets (RGBA16Float / XR10) keep RTZ matching Apple M5.
+ */
+static inline bool gm_native_gfx_format_needs_fp16_rne_export(gm_native_gfx_format_t fmt) {
+    switch ((uint32_t)fmt) {
+    case GM_NATIVE_FMT_A8_UNORM:
+    case 10u: /* R8Unorm */
+    case 11u: /* R8Unorm_sRGB */
+    case 12u: /* R8Snorm */
+    case 30u: /* RG8Unorm */
+    case 31u: /* RG8Unorm_sRGB */
+    case 32u: /* RG8Snorm */
+    case GM_NATIVE_FMT_RGBA8_UNORM:
+    case GM_NATIVE_FMT_RGBA8_SRGB:
+    case 72u: /* RGBA8Snorm */
+    case GM_NATIVE_FMT_BGRA8_UNORM:
+    case GM_NATIVE_FMT_BGRA8_SRGB:
+        return true;
+    default:
+        return false;
+    }
 }
 
 static inline uint32_t gm_native_gfx_encode_blend_control(const gm_native_gfx_blend_state_t *b) {
@@ -2166,6 +2193,7 @@ static inline void gm_native_gfx_sx_mrt_params(gm_native_gfx_format_t fmt,
     switch ((uint32_t)fmt) {
     case GM_NATIVE_FMT_RGBA8_UNORM:
     case GM_NATIVE_FMT_BGRA8_UNORM:
+    case 72u: /* RGBA8Snorm */
         dc = 5u; eps = 6u; /* SX_RT_EXPORT_8_8_8_8, 8BIT_FORMAT_0_5 */
         break;
     case GM_NATIVE_FMT_RGBA8_SRGB:
@@ -2176,8 +2204,14 @@ static inline void gm_native_gfx_sx_mrt_params(gm_native_gfx_format_t fmt,
         dc = 5u; eps = 6u; opt = 1u; /* MRT_COLOR_OPT_DISABLE (!has_rgb) */
         break;
     case 10u: /* R8Unorm */
+    case 12u: /* R8Snorm */
     case 30u: /* RG8Unorm */
+    case 32u: /* RG8Snorm */
         dc = 5u; eps = 6u; opt = 2u; /* MRT_ALPHA_OPT_DISABLE (!has_alpha) */
+        break;
+    case 11u: /* R8Unorm_sRGB */
+    case 31u: /* RG8Unorm_sRGB */
+        dc = 5u; eps = 0u; opt = 2u; /* SX_RT_EXPORT_8_8_8_8, sRGB keeps eps=0, !has_alpha */
         break;
     case 20u: case 22u: case 23u: case 24u: case 25u: /* R16* */
     case 60u: case 62u: case 63u: case 64u: case 65u: /* RG16* */

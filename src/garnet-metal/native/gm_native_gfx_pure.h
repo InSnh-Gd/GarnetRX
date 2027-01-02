@@ -590,7 +590,12 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_CB_INFO_BLEND_CLAMP                  (1u << 15)
 #define GM_NATIVE_CB_INFO_BLEND_BYPASS                 (1u << 16)
 #define GM_NATIVE_CB_INFO_SIMPLE_FLOAT                 (1u << 17)
+/* GFX12 CB_COLOR0_INFO.ROUND_MODE[18] (Mesa ac_descriptors.c:1607-1617):
+ *   0 = ROUND_BY_HALF (round-to-nearest for UNORM/SNORM/SRGB targets)
+ *   1 = ROUND_TRUNCATE (truncate toward zero for FLOAT/UINT/SINT targets) */
 #define GM_NATIVE_CB_INFO_ROUND_MODE                   (1u << 18)
+#define GM_NATIVE_CB_INFO_ROUND_BY_HALF                0u
+#define GM_NATIVE_CB_INFO_ROUND_TRUNCATE               GM_NATIVE_CB_INFO_ROUND_MODE
 
 /* CB_COLOR0_FDCC_CONTROL (0x028C70) - aligned with Mesa 27 gfx12.json & ac_descriptors.c */
 #define GM_NATIVE_CB_FDCC_MAX_UCOM_256B                (1u << 2) /* MAX_UNCOMPRESSED_BLOCK_SIZE(1) = 256B */
