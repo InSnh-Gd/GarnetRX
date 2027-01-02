@@ -327,7 +327,9 @@ private:
                                      bool *outHdrChanged = nullptr,
                                      bool hdrStateChanged = false,
                                      bool forceDmlResize = false);
-    IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
+    IOReturn applyPlaneDepthOnlyLocked(IOIndex depth,
+                                       bool *outHdrChanged = nullptr,
+                                       bool *outHdrActive = nullptr);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive,
                                       bool forceReprogram = false);
     void     syncHdrExitTimer();

@@ -1899,7 +1899,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
     {
         rdna4dcn::ScopedDisplayTransition transGuard;
         if (depthOnly) {
-            rc = applyPlaneDepthOnlyLocked(depth);
+            rc = applyPlaneDepthOnlyLocked(depth, &modesetHdrChanged, &hdrActive);
         } else {
             // Immediately disable active HDCP encryption and scrub secrets before reprogramming link/OTG.
             garnet::dcn::sharedDisplayHdcpController().onModesetBegin(0u);
@@ -1913,7 +1913,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
                 // Never return kIOReturnSuccess for depth=1 when link fell back below 10 bpc:
                 // reconcile hardware plane to 8-bit ARGB8888 and fail closed so WindowServer
                 // retries with depth=0 instead of rendering ARGB2101010 into an 8-bit plane.
-                const IOReturn restoreRc = applyPlaneDepthOnlyLocked(0);
+                const IOReturn restoreRc = applyPlaneDepthOnlyLocked(0, &modesetHdrChanged, &hdrActive);
                 if (restoreRc == kIOReturnSuccess) {
                     fCurrentMode  = displayMode;
                     fCurrentDepth = 0;
@@ -2004,6 +2004,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         __atomic_store_n(&fTransformAtomic, prevTransform, __ATOMIC_RELEASE);
         publishActiveModeDimsLocked();
     }
+    const bool finalHdrChanged = hdrChanged || modesetHdrChanged || (fHdrActive != prevHdrActive);
+    const bool finalHdrActive = fHdrActive;
     const uint32_t finalTransform = fTransform;
     bool hdcpIsHpo = false, hdcpIsFrl = false;
     const rdna4hdcp::DisplayBinding hdcpBinding = buildHdcpBindingLocked(&hdcpIsHpo, &hdcpIsFrl);
@@ -2039,15 +2041,18 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
             rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         }
         rdna4disp_on_mode_change();
-        if (hdrChanged) {
+        if (finalHdrChanged) {
             // Update DDC HDR10 state strictly OUTSIDE fFbLock.
-            garnet_ddc_set_hdr_active(0u, hdrActive);
+            garnet_ddc_set_hdr_active(0u, finalHdrActive);
         }
         if (finalTransform == 0u && prevTransform == 0u) {
             reprogramCursorAfterModeset();
         }
         syncUclkWatchdog();
         syncHdrExitTimer();
+    } else if (finalHdrChanged) {
+        // Update DDC HDR10 state strictly OUTSIDE fFbLock even if modeset rolled back after HDR exit.
+        garnet_ddc_set_hdr_active(0u, finalHdrActive);
     }
     return rc;
 }
