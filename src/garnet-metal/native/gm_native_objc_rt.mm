@@ -1565,12 +1565,26 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
 - (void)sampleCountersInBuffer:(id)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier {
-    (void)sampleBuffer;
-    (void)sampleIndex;
-    (void)barrier;
     if (_ended) return;
-    [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-        1, @"UNSUPPORTED: sampleCountersInBuffer on acceleration structure encoder")];
+    if (!sampleBuffer || ![sampleBuffer isKindOfClass:[GarnetNativeCounterSampleBuffer class]] ||
+        static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer).device != _device) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"sampleCountersInBuffer requires a valid GarnetNativeCounterSampleBuffer")];
+        return;
+    }
+    GarnetNativeCounterSampleBuffer *csb =
+        static_cast<GarnetNativeCounterSampleBuffer *>(sampleBuffer);
+    uint64_t dstVA = 0ull;
+    NSError *err = nil;
+    if (![csb gmValidateSampleIndex:sampleIndex outGpuVA:dstVA error:&err]) {
+        [_cmdBuf gmRecordEncodeError:err ?: gm::native::mtl::make_native_objc_error(
+            5, @"sampleCountersInBuffer sampleIndex out of bounds")];
+        return;
+    }
+    [_cmdBuf gmAppendSampleTimestamp:csb
+                         sampleIndex:sampleIndex
+                            dstGpuVA:dstVA
+                               invL2:barrier];
 }
 
 - (void)endEncoding {
@@ -2811,29 +2825,18 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
     geomDatas.reserve(geomCount);
     std::vector<RtCurveBuildItem> curveItems;
     std::vector<RtMotionBuildItem> motionItems;
+    std::vector<gm::native::rt::NativeRtSidecarRefitExpectation> reqSidecarMeta;
+    reqSidecarMeta.reserve(geomCount);
     for (uint32_t gi = 0u; gi < geomCount; ++gi) {
         MTLAccelerationStructureGeometryDescriptor *g = pd.geometryDescriptors[gi];
-        const uint8_t expectedSidecarKind =
-            (gi < srcMeta.sidecar_kinds.size()) ? srcMeta.sidecar_kinds[gi] : 0u;
         if (curveCls && [g isKindOfClass:curveCls]) {
-            if (expectedSidecarKind != 1u) {
-                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-                    5, @"refitAccelerationStructure: geometry descriptor kind mismatch (expected curve)")];
-                return;
-            }
             RtCurveBuildItem item{};
             if (!parse_curve_geom_desc(g, gi, _cmdBuf, item, verr)) {
                 [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                     5, [NSString stringWithUTF8String:verr.c_str()])];
                 return;
             }
-            if (gi >= srcMeta.sidecar_layout.slots.size() ||
-                !srcMeta.sidecar_layout.slots[gi].active ||
-                item.payloadBytes > srcMeta.sidecar_layout.slots[gi].payload_bytes) {
-                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-                    5, @"refitAccelerationStructure: curve sidecar slot missing or undersized")];
-                return;
-            }
+            reqSidecarMeta.push_back({gi, 1u, item.payloadBytes});
             gm::native::rt::Bvh8GeomData gd{};
             gd.geometry_id = gi | (g.opaque ? gm::native::rt::kVkGeomOpaqueFlag : 0u);
             gd.first_id = primOffsets[gi];
@@ -2848,24 +2851,13 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
         const bool isMotBox = (motBoxCls && [g isKindOfClass:motBoxCls]);
         if (isMotTri || isMotBox) {
             const uint8_t reqKind = isMotTri ? 2u : 3u;
-            if (expectedSidecarKind != reqKind) {
-                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-                    5, @"refitAccelerationStructure: geometry descriptor kind mismatch (expected motion)")];
-                return;
-            }
             RtMotionBuildItem item{};
             if (!parse_motion_geom_desc(pd, g, isMotTri, gi, _cmdBuf, item, verr)) {
                 [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
                     5, [NSString stringWithUTF8String:verr.c_str()])];
                 return;
             }
-            if (gi >= srcMeta.sidecar_layout.slots.size() ||
-                !srcMeta.sidecar_layout.slots[gi].active ||
-                item.payloadBytes > srcMeta.sidecar_layout.slots[gi].payload_bytes) {
-                [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-                    5, @"refitAccelerationStructure: motion sidecar slot missing or undersized")];
-                return;
-            }
+            reqSidecarMeta.push_back({gi, reqKind, item.payloadBytes});
             gm::native::rt::Bvh8GeomData gd{};
             gd.geometry_id = gi | (g.opaque ? gm::native::rt::kVkGeomOpaqueFlag : 0u);
             gd.first_id = primOffsets[gi];
@@ -2876,11 +2868,7 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
             motionItems.push_back(std::move(item));
             continue;
         }
-        if (expectedSidecarKind != 0u) {
-            [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-                5, @"refitAccelerationStructure: geometry descriptor kind mismatch (expected sidecar geometry)")];
-            return;
-        }
+        reqSidecarMeta.push_back({gi, 0u, 0ull});
         if ([g isKindOfClass:[MTLAccelerationStructureTriangleGeometryDescriptor class]]) {
             auto *tg = static_cast<MTLAccelerationStructureTriangleGeometryDescriptor *>(g);
             if (tg.vertexBuffer) [_cmdBuf gmRetainInFlight:tg.vertexBuffer];
@@ -2903,6 +2891,13 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
             return;
         }
         geomDatas.push_back(gd);
+    }
+    if (!srcPending &&
+        !gm::native::rt::validate_sidecar_refit_meta(
+            srcMeta.sidecar_kinds, srcMeta.sidecar_layout, reqSidecarMeta, verr)) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, [NSString stringWithUTF8String:verr.c_str()])];
+        return;
     }
 
     uint64_t totalAuxAabbBytes = 0ull;
@@ -2955,7 +2950,9 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
             std::vector<uint32_t> execPrimOffsets;
             if (!get_rt_blas_meta(srcAS, execSrcMeta) ||
                 !gm::native::rt::validate_multi_geom_blas_refit(
-                    execSrcMeta.geom_signatures, reqGeomSigs, execPrimOffsets, execErr)) {
+                    execSrcMeta.geom_signatures, reqGeomSigs, execPrimOffsets, execErr) ||
+                !gm::native::rt::validate_sidecar_refit_meta(
+                    execSrcMeta.sidecar_kinds, execSrcMeta.sidecar_layout, reqSidecarMeta, execErr)) {
                 return gm::native::mtl::make_native_objc_error(
                     5, @(execErr.empty() ? "refitAccelerationStructure: missing source BLAS geometry metadata"
                                          : execErr.c_str()));
@@ -3016,7 +3013,7 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
         std::vector<gm::native::rt::Bvh8GeomData> localGeomDatas = geomDatas;
         if (hasSidecarExpand) {
             const uint64_t aabbBytes = std::max<uint64_t>(256ull, totalAuxAabbBytes);
-            const uint64_t sidecarBytes = std::max<uint64_t>(256ull, srcMeta.sidecar_layout.total_bytes);
+            const uint64_t sidecarBytes = std::max<uint64_t>(256ull, execSrcMeta.sidecar_layout.total_bytes);
             const uint64_t kfTblBytes =
                 motionItems.empty() ? 0ull : std::max<uint64_t>(256ull, totalKfTableBytes);
             if (!runner.alloc_private_buffer_aligned(aabbBytes, 256ull, bAuxAabb, aerr) ||
@@ -3028,7 +3025,7 @@ static bool has_as_cycle(GarnetNativeAccelerationStructure *target,
                     2, [NSString stringWithFormat:@"RT refit sidecar alloc failed: %s", aerr.c_str()]);
             }
             if (!expand_sidecar_items_on_gpu(
-                    kCurves, kMotion, runner, curveItems, motionItems, srcMeta.sidecar_layout,
+                    kCurves, kMotion, runner, curveItems, motionItems, execSrcMeta.sidecar_layout,
                     bAuxAabb, bSidecar, bKfAddrs, bPc, localGeomDatas, &rtErr)) {
                 cleanup();
                 return rtErr;

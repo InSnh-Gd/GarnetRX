@@ -314,11 +314,46 @@ static void test_tlas_sidecar_table_rtts() {
     ++g_pass;
 }
 
+static void test_sidecar_refit_meta_validation() {
+    std::string err;
+
+    /* Plain single-geometry triangle BLAS refit (no sidecar). */
+    NativeRtMultiGeomSidecarLayout empty_layout{};
+    CHECK(validate_sidecar_refit_meta({0u}, empty_layout, {{0u, 0u, 0ull}}, err),
+          "plain BLAS refit meta passes");
+    CHECK(!validate_sidecar_refit_meta({0u}, empty_layout, {{0u, 1u, 128ull}}, err),
+          "curve refit onto plain BLAS rejected");
+    CHECK(!validate_sidecar_refit_meta({0u, 0u}, empty_layout, {{0u, 0u, 0ull}}, err),
+          "geometry count mismatch rejected");
+
+    /* Multi-geometry RTDT BLAS: geom 0 = curve, geom 1 = plain AABB, geom 2 = motion triangle. */
+    NativeRtMultiGeomSidecarLayout rtdt{};
+    CHECK(plan_rt_multi_geom_sidecar_layout(
+              {{0u, 320ull, true}, {1u, 0ull, false}, {2u, 512ull, true}}, rtdt, err),
+          "plan RTDT sidecar layout");
+    const std::vector<uint8_t> kinds = {1u, 0u, 2u};
+    CHECK(validate_sidecar_refit_meta(
+              kinds, rtdt, {{0u, 1u, 320ull}, {1u, 0u, 0ull}, {2u, 2u, 256ull}}, err),
+          "matching RTDT refit meta passes (including smaller payload)");
+    CHECK(!validate_sidecar_refit_meta(
+              kinds, rtdt, {{0u, 1u, 321ull}, {1u, 0u, 0ull}, {2u, 2u, 256ull}}, err),
+          "oversized curve payload rejected");
+    CHECK(!validate_sidecar_refit_meta(
+              kinds, rtdt, {{0u, 1u, 320ull}, {1u, 0u, 0ull}, {2u, 3u, 256ull}}, err),
+          "motion tri vs motion aabb kind mismatch rejected");
+    CHECK(!validate_sidecar_refit_meta(
+              kinds, rtdt, {{0u, 0u, 0ull}, {1u, 0u, 0ull}, {2u, 2u, 256ull}}, err),
+          "plain geometry replacing sidecar geometry rejected");
+
+    ++g_pass;
+}
+
 int main() {
     test_gates_and_sidecar_slot();
     test_sidecar_header_layouts();
     test_expand_pcs_and_fail_closed_validation();
     test_tlas_sidecar_table_rtts();
+    test_sidecar_refit_meta_validation();
     std::printf("test_native_m3_rt_cm: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

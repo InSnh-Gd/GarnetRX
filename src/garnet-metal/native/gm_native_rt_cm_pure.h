@@ -760,6 +760,50 @@ inline bool pack_rt_sidecar_dir_header_and_table(
     return true;
 }
 
+struct NativeRtSidecarRefitExpectation {
+    uint32_t geom_index    = 0u;
+    uint8_t  sidecar_kind  = 0u; /* 0=none, 1=curve, 2=motion_tri, 3=motion_aabb */
+    uint64_t payload_bytes = 0ull;
+};
+
+/* Validate refit geometry sidecar kinds and slot capacities against the source BLAS metadata.
+ * Shared between encode-time (!srcPending) and execute-time (srcPending) refit checks. */
+inline bool validate_sidecar_refit_meta(
+    const std::vector<uint8_t> &src_sidecar_kinds,
+    const NativeRtMultiGeomSidecarLayout &src_layout,
+    const std::vector<NativeRtSidecarRefitExpectation> &reqs,
+    std::string &out_error) {
+    if (src_sidecar_kinds.size() != reqs.size()) {
+        out_error = "refitAccelerationStructure: source BLAS sidecar geometry count mismatch";
+        return false;
+    }
+    for (size_t i = 0u; i < reqs.size(); ++i) {
+        const auto &req = reqs[i];
+        const uint8_t expected_kind = src_sidecar_kinds[i];
+        if (req.sidecar_kind != expected_kind) {
+            if (req.sidecar_kind == 1u) {
+                out_error = "refitAccelerationStructure: geometry descriptor kind mismatch (expected curve)";
+            } else if (req.sidecar_kind == 2u || req.sidecar_kind == 3u) {
+                out_error = "refitAccelerationStructure: geometry descriptor kind mismatch (expected motion)";
+            } else {
+                out_error = "refitAccelerationStructure: geometry descriptor kind mismatch (expected sidecar geometry)";
+            }
+            return false;
+        }
+        if (req.sidecar_kind != 0u) {
+            if (req.geom_index >= src_layout.slots.size() ||
+                !src_layout.slots[req.geom_index].active ||
+                req.payload_bytes > src_layout.slots[req.geom_index].payload_bytes) {
+                out_error = (req.sidecar_kind == 1u)
+                                ? "refitAccelerationStructure: curve sidecar slot missing or undersized"
+                                : "refitAccelerationStructure: motion sidecar slot missing or undersized";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace gm::native::rt
 
 #endif /* GARNET_METAL_NATIVE_GM_NATIVE_RT_CM_PURE_H */
