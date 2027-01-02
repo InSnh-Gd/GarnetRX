@@ -83,8 +83,8 @@ constexpr uint32_t kTimelineSubmitStructInMax =
                           2u * RDNA4N_TIMELINE_MAX_DEPS * sizeof(rdna4n_timeline_dep) +
                           RDNA4N_MAX_IBS * sizeof(rdna4n_cs_ib));
 
-// Complete table for selectors 0..60 (RDNA4N_SEL_COUNT_2_2 == 61).
-constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_2] = {
+// Complete table for selectors 0..62 (RDNA4N_SEL_COUNT_MAX == 63; slot 61 reserved for GEMVA_BATCH).
+constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_MAX] = {
     /*  0 */ make_fixed(RDNA4N_SEL_HELLO, RDNA4N_SEL_HELLO, true, 2u, 4u, 0u, 0u),
     /*  1 */ make_opt_sout(RDNA4N_SEL_QUERYINFO, RDNA4N_SEL_QUERYINFO, true, 0u, 0u, RDNA4N_CHIP_INFO_WORDS, 0u, sizeof(rdna4n_info)),
     /*  2 */ make_readregs(RDNA4N_SEL_READREGS),
@@ -146,6 +146,8 @@ constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_2] = {
     /* 58 */ make_fixed(RDNA4N_SEL_TRACE_READ, RDNA4N_SEL_TRACE_READ, true, 0u, 0u, 0u, sizeof(rdna4n_trace_read_out)),
     /* 59 */ make_fixed(RDNA4N_SEL_IOACCEL_RES_IMPORT, RDNA4N_SEL_IOACCEL_RES_IMPORT, true, 0u, 0u, sizeof(rdna4n_ioaccel_res_import_in), sizeof(rdna4n_ioaccel_res_import_out)),
     /* 60 */ make_fixed(RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, true, 0u, 0u, sizeof(rdna4n_ioaccel_res_sync_in), sizeof(rdna4n_ioaccel_res_sync_out)),
+    /* 61 */ make_unassigned(61u),
+    /* 62 */ make_fixed(RDNA4N_SEL_PROTECTED_IOSURF_IMPORT, RDNA4N_SEL_PROTECTED_IOSURF_IMPORT, true, 0u, 0u, sizeof(rdna4n_protected_iosurf_import_in), sizeof(rdna4n_protected_iosurf_import_out)),
 };
 
 constexpr bool selector_wire_args_ok(uint32_t rawSel,
@@ -154,7 +156,7 @@ constexpr bool selector_wire_args_ok(uint32_t rawSel,
                                      bool hasStIn, bool hasStOut,
                                      bool hasScalarOut = true,
                                      uint64_t si1 = 0ull) {
-    if (rawSel >= RDNA4N_SEL_COUNT_2_2) return false;
+    if (rawSel >= RDNA4N_SEL_COUNT_MAX) return false;
     const SelectorWireSpec &sp = kSelectorWireTable[rawSel];
     if (!sp.defined) return false;
     if (sic != sp.scalarIn) return false;
@@ -173,7 +175,7 @@ constexpr bool selector_wire_args_ok(uint32_t rawSel,
 }
 
 constexpr bool selector_is_retired_unsupported(uint32_t rawSel) {
-    if (rawSel >= RDNA4N_SEL_COUNT_2_2) return true;
+    if (rawSel >= RDNA4N_SEL_COUNT_MAX) return true;
     const SelectorWireSpec &sp = kSelectorWireTable[rawSel];
     return !sp.defined ||
            rawSel == RDNA4N_SEL_METAL_NUB_PUBLISH ||

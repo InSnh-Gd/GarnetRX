@@ -55,6 +55,14 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                            const rdna4n_ioaccel_res_sync_in *in,
                            rdna4n_ioaccel_res_sync_out *out);
 
+// WindowServer-only protected video IOSurface GPU-VM import (selector 62).
+// Strictly gated on UID 88 + proc_name == "WindowServer" + callerTask == fTask;
+// maps IOMemoryDescriptor (via IOSubMemoryDescriptor::withSubRange) into GPU VM ONLY
+// with zero CPU VA exposure.
+IOReturn handle_protected_iosurface_import(const N1cRef &ref, task_t callerTask,
+                                           const rdna4n_protected_iosurf_import_in *in,
+                                           rdna4n_protected_iosurf_import_out *out);
+
 // Called outside s->lock (Rank 1) via detached_sys_release() when a Session BO
 // aliasing a GarnetSharedVramBo is freed (only pass leak=true in OOM fallback).
 void release_shared_bo(void *sharedBoPtr, bool leak);

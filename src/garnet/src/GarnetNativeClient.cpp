@@ -461,15 +461,28 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         return kIOReturnBadArgument;
     }
 
-    if (rawSelector >= RDNA4N_SEL_COUNT_2_2) {
+    if (rawSelector >= RDNA4N_SEL_COUNT_MAX) {
         return kIOReturnUnsupported;
     }
 
-    const bool isAdmin = (fRole == kRoleAdmin);
-    const bool isApp = (fRole == kRoleApp || fRole == kRoleVideoHelper);
-    const bool isVideoHelper = (fRole == kRoleVideoHelper);
-    if (!selector_permitted(static_cast<Route>(fRoute), isAdmin, isApp, rawSelector, isVideoHelper)) {
-        return kIOReturnNotPrivileged;
+    if (rawSelector == RDNA4N_SEL_PROTECTED_IOSURF_IMPORT) {
+        char comm[MAXCOMLEN + 1] {};
+        garnet_webkit::current_proc_name(comm, sizeof(comm));
+        const uint32_t curUid = static_cast<uint32_t>(kauth_getuid());
+        if (!route_valid(fRoute) ||
+            fRole != kRoleWindowServer ||
+            fUid != kWindowServerUid ||
+            !import_caller_ok(current_task(), fTask) ||
+            !garnet_ioaccel::protected_iosurface_caller_allowed(curUid, comm)) {
+            return kIOReturnNotPrivileged;
+        }
+    } else {
+        const bool isAdmin = (fRole == kRoleAdmin);
+        const bool isApp = (fRole == kRoleApp || fRole == kRoleVideoHelper);
+        const bool isVideoHelper = (fRole == kRoleVideoHelper);
+        if (!selector_permitted(static_cast<Route>(fRoute), isAdmin, isApp, rawSelector, isVideoHelper)) {
+            return kIOReturnNotPrivileged;
+        }
     }
 
     const garnet::native_abi::SelectorWireSpec &spec = garnet::native_abi::kSelectorWireTable[rawSelector];
@@ -834,6 +847,17 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         rdna4n_ioaccel_res_sync_out out {};
         memcpy(&in, args->structureInput, sizeof(in));
         const IOReturn rc = amdgpu::ioaccel_res::handle_sync_state(ref, fTask, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
+    case RDNA4N_SEL_PROTECTED_IOSURF_IMPORT: {
+        rdna4n_protected_iosurf_import_in in {};
+        rdna4n_protected_iosurf_import_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::ioaccel_res::handle_protected_iosurface_import(
+            ref, fTask, &in, &out);
         memcpy(args->structureOutput, &out, sizeof(out));
         args->structureOutputSize = sizeof(out);
         return rc;

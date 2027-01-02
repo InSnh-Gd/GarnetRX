@@ -2106,6 +2106,92 @@ void test_driver_allocation_accounting() {
            nullAcc.summary.totalVramBytes == (3ull << 20));
 }
 
+void test_protected_iosurface_ws_gate_prologue_and_subrange() {
+    // 1. Strict UID-88 + exact "WindowServer" security gate (fail closed for all others).
+    static_assert(kProtectedIosurfWindowServerUid == 88u, "WindowServer UID must be 88");
+    assert(protected_iosurface_caller_allowed(88u, "WindowServer"));
+    // (b) UID 0 + "WindowServer" MUST be rejected (even root cannot invoke protected import).
+    assert(!protected_iosurface_caller_allowed(0u, "WindowServer"));
+    assert(!protected_iosurface_caller_allowed(501u, "WindowServer"));
+    // (c) UID 88 + non-exact process names MUST be rejected.
+    assert(!protected_iosurface_caller_allowed(88u, "WindowServer2"));
+    assert(!protected_iosurface_caller_allowed(88u, "Safari"));
+    assert(!protected_iosurface_caller_allowed(88u, "WindowServe"));
+    assert(!protected_iosurface_caller_allowed(88u, "windowserver"));
+    assert(!protected_iosurface_caller_allowed(88u, " WindowServer"));
+    assert(!protected_iosurface_caller_allowed(88u, ""));
+    assert(!protected_iosurface_caller_allowed(88u, nullptr));
+
+    // 2. BootKC x86-64 function prologue verification (fail closed on bad stubs/data).
+    const uint8_t framedStub[]    = { 0x55u, 0x48u, 0x89u, 0xE5u, 0x41u, 0x57u, 0x41u, 0x56u };
+    const uint8_t cetFramedStub[] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x89u, 0xE5u };
+    const uint8_t leafPtrGetter[] = { 0x48u, 0x8Bu, 0x87u, 0x90u, 0x00u, 0x00u, 0x00u, 0xC3u };
+    const uint8_t leafU32Getter[] = { 0x8Bu, 0x47u, 0x40u, 0xC3u };
+    const uint8_t int3Trap[]      = { 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu };
+    const uint8_t ud2Trap[]       = { 0x0Fu, 0x0Bu, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u };
+    const uint8_t zeroes[]        = { 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    const uint8_t bareRet[]       = { 0xC3u, 0x90u, 0x90u, 0x90u };
+
+    assert(verify_x86_func_prologue(framedStub, sizeof(framedStub), false));
+    assert(verify_x86_func_prologue(cetFramedStub, sizeof(cetFramedStub), false));
+    assert(!verify_x86_func_prologue(leafPtrGetter, sizeof(leafPtrGetter), false));
+    assert(verify_x86_func_prologue(leafPtrGetter, sizeof(leafPtrGetter), true, 8u));
+    assert(!verify_x86_func_prologue(leafU32Getter, sizeof(leafU32Getter), true, 8u));
+    assert(verify_x86_func_prologue(leafU32Getter, sizeof(leafU32Getter), true, 4u));
+    assert(!verify_x86_func_prologue(int3Trap, sizeof(int3Trap), true));
+    assert(!verify_x86_func_prologue(ud2Trap, sizeof(ud2Trap), true));
+    assert(!verify_x86_func_prologue(zeroes, sizeof(zeroes), true));
+    assert(!verify_x86_func_prologue(bareRet, sizeof(bareRet), true));
+    assert(!verify_x86_func_prologue(nullptr, 8u, true));
+    assert(!verify_x86_func_prologue(framedStub, 3u, true));
+
+    // 3. Subrange planner for IOSubMemoryDescriptor::withSubRange (page-aligned, bounded).
+    const ProtectedIosurfSubrangePlan p0 =
+        plan_protected_iosurf_subrange(4ull << 20, 0ull, 1920ull * 1080ull);
+    assert(p0.ok && p0.useSubRange && p0.pageStart == 0ull && p0.inPageOffset == 0ull &&
+           p0.mapBytes == align_up_page(1920ull * 1080ull));
+
+    // Full-range mapping sets useSubRange=false while still providing valid pageStart/mapBytes.
+    const ProtectedIosurfSubrangePlan pFull =
+        plan_protected_iosurf_subrange(4ull << 20, 0ull, 4ull << 20);
+    assert(pFull.ok && !pFull.useSubRange && pFull.pageStart == 0ull &&
+           pFull.inPageOffset == 0ull && pFull.mapBytes == (4ull << 20));
+
+    // Plane 1 starting at a 256B-aligned non-4K offset inside the parent descriptor.
+    const uint64_t uvOff = 2073600ull; // 1920*1080 = 0x1FA400 (256B aligned, inPageOffset = 0x400)
+    const ProtectedIosurfSubrangePlan pUv =
+        plan_protected_iosurf_subrange(4ull << 20, uvOff, 1920ull * 540ull);
+    assert(pUv.ok && pUv.useSubRange && pUv.pageStart == (uvOff & ~4095ull) &&
+           pUv.inPageOffset == 0x400ull && (pUv.mapBytes & 4095ull) == 0ull &&
+           pUv.pageStart + pUv.mapBytes <= (4ull << 20));
+
+    // Reject unaligned mdLen, misaligned (<256B) plane offset, out-of-bounds span, or >cap.
+    assert(!plan_protected_iosurf_subrange(4097ull, 0ull, 4096ull).ok);
+    assert(!plan_protected_iosurf_subrange(4ull << 20, 128ull, 4096ull).ok);
+    assert(!plan_protected_iosurf_subrange(4ull << 20, (4ull << 20) - 4096ull, 8192ull).ok);
+    assert(!plan_protected_iosurf_subrange(512ull << 20, 0ull, (256ull << 20) + 4096ull).ok);
+    assert(!plan_protected_iosurf_subrange(4ull << 20, 0ull, 0ull).ok);
+
+    // 4. Selector 62 ABI wire contract (40 B in, 32 B out) and reserved slot 61.
+    static_assert(RDNA4N_SEL_PROTECTED_IOSURF_IMPORT == 62u, "sel 62");
+    static_assert(RDNA4N_SEL_COUNT_MAX == 63u, "63 selector slots");
+    assert(!garnet::native_abi::selector_wire_args_ok(61u, 0u, 0u, 0u, 0u, false, false));
+    assert(garnet::native_abi::selector_is_retired_unsupported(61u));
+    assert(!garnet::native_abi::selector_is_retired_unsupported(RDNA4N_SEL_PROTECTED_IOSURF_IMPORT));
+    assert(garnet::native_abi::selector_wire_args_ok(
+        RDNA4N_SEL_PROTECTED_IOSURF_IMPORT, 0u, 0u,
+        sizeof(rdna4n_protected_iosurf_import_in),
+        sizeof(rdna4n_protected_iosurf_import_out), true, true));
+    assert(!garnet::native_abi::selector_wire_args_ok(
+        RDNA4N_SEL_PROTECTED_IOSURF_IMPORT, 1u, 0u,
+        sizeof(rdna4n_protected_iosurf_import_in),
+        sizeof(rdna4n_protected_iosurf_import_out), true, true));
+    assert(!garnet::native_abi::selector_wire_args_ok(
+        RDNA4N_SEL_PROTECTED_IOSURF_IMPORT, 0u, 0u,
+        sizeof(rdna4n_protected_iosurf_import_in) - 4u,
+        sizeof(rdna4n_protected_iosurf_import_out), true, true));
+}
+
 int main() {
     struct Descriptor {
         unsigned depth = 1u;
@@ -2150,6 +2236,7 @@ int main() {
     test_purged_bo_is_replaced_when_backed_again();
     test_umq_safe_purgeable_and_selective_s3();
     test_driver_allocation_accounting();
+    test_protected_iosurface_ws_gate_prologue_and_subrange();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

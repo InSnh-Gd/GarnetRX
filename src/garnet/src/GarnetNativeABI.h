@@ -127,7 +127,11 @@ enum {
     /* IOAccelResource2 shared VRAM import and sync state (ABI 2.2, selectors 59..60) */
     RDNA4N_SEL_IOACCEL_RES_IMPORT     = 59,
     RDNA4N_SEL_IOACCEL_RES_SYNC_STATE = 60,
-    RDNA4N_SEL_COUNT_2_2              = 61
+    RDNA4N_SEL_COUNT_2_2              = 61,
+    /* Slot 61 reserved for ABI 2.3 RDNA4N_SEL_GEMVA_BATCH (feat/041-nocopy-pager). */
+    /* WindowServer-only protected video IOSurface GPU-VM import (selector 62) */
+    RDNA4N_SEL_PROTECTED_IOSURF_IMPORT = 62,
+    RDNA4N_SEL_COUNT_MAX               = 63
 };
 
 /* ---- Bounded buffer copy/fill payload ---- */
@@ -1009,9 +1013,45 @@ struct rdna4n_ioaccel_res_sync_out {
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_sync_out) == 32,
                      "rdna4n_ioaccel_res_sync_out must be 32 B");
 
+/* ---- WindowServer-only protected video IOSurface GPU-VM import (selector 62) ---- */
+#define RDNA4N_PROT_IOSURF_OK              0u
+#define RDNA4N_PROT_IOSURF_ERR_NOT_PRIV    1u
+#define RDNA4N_PROT_IOSURF_ERR_UNAVAILABLE 2u
+#define RDNA4N_PROT_IOSURF_ERR_NOT_FOUND   3u
+#define RDNA4N_PROT_IOSURF_ERR_BAD_ARG     4u
+#define RDNA4N_PROT_IOSURF_ERR_NO_MEM      5u
+#define RDNA4N_PROT_IOSURF_ERR_DMA         6u
+
+#define RDNA4N_PROT_IOSURF_F_SUBRANGE      (1u << 0)
+
+struct rdna4n_protected_iosurf_import_in {
+    uint32_t iosurface_id;  /*  0: IOSurfaceID accessible to WindowServer fTask */
+    uint32_t plane_index;   /*  4: plane index (0 for single-plane / Y, 1+ for chroma) */
+    uint32_t width;         /*  8: plane width in pixels */
+    uint32_t height;        /* 12: plane height in pixels */
+    uint32_t bytes_per_row; /* 16: plane row stride in bytes */
+    uint32_t flags;         /* 20: RDNA4N_PROT_IOSURF_F_* */
+    uint64_t plane_offset;  /* 24: byte offset when F_SUBRANGE is set (else 0) */
+    uint64_t plane_size;    /* 32: byte span when F_SUBRANGE is set (else 0) */
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_protected_iosurf_import_in) == 40,
+                     "rdna4n_protected_iosurf_import_in must be 40 B");
+
+struct rdna4n_protected_iosurf_import_out {
+    uint32_t bo_handle;          /*  0: session BO handle 1..RDNA4N_MAX_BOS-1 (GPU-only, zero CPU VA) */
+    uint32_t status;             /*  4: RDNA4N_PROT_IOSURF_* */
+    uint64_t bo_size;            /*  8: page-aligned mapped GPU BO size in bytes */
+    uint64_t plane_offset_in_bo; /* 16: sub-page byte offset to plane start inside BO (0..4095) */
+    uint64_t alloc_size;         /* 24: total kernel IOSurface IOMemoryDescriptor length in bytes */
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_protected_iosurf_import_out) == 32,
+                     "rdna4n_protected_iosurf_import_out must be 32 B");
+
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_1_17 == 46, "ABI 1.17 selector count");
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_0 == 57, "ABI 2.0 selector count");
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_1 == 59, "ABI 2.1 selector count");
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_2 == 61, "ABI 2.2 selector count");
+RDNA4N_STATIC_ASSERT(RDNA4N_SEL_PROTECTED_IOSURF_IMPORT == 62, "protected IOSurface import slot");
+RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_MAX == 63, "selector table upper bound");
 
 #endif /* GARNET_NATIVE_ABI_H */

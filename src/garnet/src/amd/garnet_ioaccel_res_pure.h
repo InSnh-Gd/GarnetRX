@@ -1903,4 +1903,102 @@ struct DriverAllocAccumulator {
     }
 };
 
+// ---- WindowServer-only protected video IOSurface GPU-VM import policy ------
+
+constexpr uint32_t kProtectedIosurfWindowServerUid = 88u;
+constexpr uint64_t kProtectedIosurfMaxBytes        = 256ull << 20; // 256 MiB ceiling per plane import
+
+// Exact process-name match against "WindowServer" (rejects null, prefixes, suffixes).
+constexpr bool protected_iosurface_proc_name_ok(const char *procName) {
+    if (procName == nullptr) return false;
+    constexpr const char kTarget[] = "WindowServer";
+    for (size_t i = 0u; i < sizeof(kTarget); ++i) {
+        if (procName[i] != kTarget[i]) return false;
+    }
+    return true;
+}
+
+// Strict WindowServer-only security gate for RDNA4N_SEL_PROTECTED_IOSURF_IMPORT.
+// Requires BOTH exact proc_name == "WindowServer" AND uid == 88 (kWindowServerUid).
+// Root (UID 0), non-WindowServer UID-88 processes, and prefixed/suffixed names
+// (e.g. "WindowServer2", "Safari") fail closed.
+constexpr bool protected_iosurface_caller_allowed(uint32_t uid, const char *procName) {
+    return uid == kProtectedIosurfWindowServerUid &&
+           protected_iosurface_proc_name_ok(procName);
+}
+
+// Fail-closed x86-64 function entry prologue verification for dynamically resolved
+// BootKC IOSurface / IOSurfaceRoot symbols.
+// Accepts optional Intel CET endbr64 (F3 0F 1E FA) followed by either:
+//   - Standard XNU frame-pointer prologue: 55 48 89 E5 (push rbp; mov rbp, rsp), OR
+//   - When allowLeafFieldGetter is true, a verified leaf field getter matching
+//     decode_x86_this_field_getter() with optional exact width requirement (4 or 8 B).
+// Rejects trap/padding/unmapped/data bytes (0x00, 0xCC, 0x90, 0x0F0B, bare ret, etc.).
+inline bool verify_x86_func_prologue(const uint8_t *code, size_t codeLen,
+                                     bool allowLeafFieldGetter = false,
+                                     uint32_t requiredLeafWidthBytes = 0u) {
+    if (!code || codeLen < 4u) return false;
+    size_t off = 0u;
+    if (code[0] == 0xF3u && code[1] == 0x0Fu && code[2] == 0x1Eu && code[3] == 0xFAu) {
+        off = 4u; // Optional CET endbr64.
+    }
+    if (off + 4u <= codeLen &&
+        code[off] == 0x55u && code[off + 1u] == 0x48u &&
+        code[off + 2u] == 0x89u && code[off + 3u] == 0xE5u) {
+        return true;
+    }
+    if (allowLeafFieldGetter) {
+        uint32_t fieldOff = 0u;
+        uint32_t fieldWidth = 0u;
+        if (decode_x86_this_field_getter(code, codeLen, &fieldOff, &fieldWidth)) {
+            if (requiredLeafWidthBytes == 0u || fieldWidth == requiredLeafWidthBytes) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct ProtectedIosurfSubrangePlan {
+    bool     ok           { false };
+    bool     useSubRange  { false };
+    uint64_t pageStart    { 0ull }; // 4 KiB-aligned byte offset into parent IOMemoryDescriptor
+    uint64_t inPageOffset { 0ull }; // Sub-page byte offset (0..4095) to plane start inside mapped BO
+    uint64_t mapBytes     { 0ull }; // 4 KiB-aligned byte length to wire/map into GPU VM
+};
+
+// Pure page-aligned subrange planner for protected IOSurface IOMemoryDescriptor GPU-VM
+// mapping via IOSubMemoryDescriptor::withSubRange(). Enforces whole-page mapping inside
+// [0, mdLen), overflow safety, and bounded import size; never maps past mdLen.
+constexpr ProtectedIosurfSubrangePlan plan_protected_iosurf_subrange(
+    uint64_t mdLen,
+    uint64_t planeByteOffset,
+    uint64_t requestedSpan,
+    uint64_t maxImportBytes = kProtectedIosurfMaxBytes) {
+    ProtectedIosurfSubrangePlan p {};
+    if (mdLen == 0ull || (mdLen & (kVramPageSize - 1ull)) != 0ull) return p;
+    if (maxImportBytes == 0ull || planeByteOffset >= mdLen) return p;
+    if (requestedSpan == 0ull || requestedSpan > mdLen - planeByteOffset) return p;
+    // GFX12 linear texture base addresses require 256-byte alignment.
+    if ((planeByteOffset & (kLinearPitchAlign - 1ull)) != 0ull) return p;
+
+    const uint64_t pageStart = planeByteOffset & ~(kVramPageSize - 1ull);
+    const uint64_t inPageOff = planeByteOffset & (kVramPageSize - 1ull);
+    const uint64_t spanEnd   = planeByteOffset + requestedSpan;
+    const uint64_t pageEnd   = align_up_page(spanEnd);
+    if (pageEnd == 0ull || pageEnd > mdLen || pageEnd <= pageStart) return p;
+
+    const uint64_t mapBytes = pageEnd - pageStart;
+    if (mapBytes == 0ull || mapBytes > maxImportBytes || (mapBytes & (kVramPageSize - 1ull)) != 0ull) {
+        return p;
+    }
+
+    p.ok           = true;
+    p.useSubRange  = (pageStart != 0ull) || (mapBytes != mdLen);
+    p.pageStart    = pageStart;
+    p.inPageOffset = inPageOff;
+    p.mapBytes     = mapBytes;
+    return p;
+}
+
 } // namespace garnet_ioaccel

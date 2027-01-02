@@ -160,8 +160,8 @@ void test_open_and_selector_policy(Suite &s) {
 }
 
 void test_selector_wire_contract_0_to_58(Suite &s) {
-    // Every slot 0..60 must self-identify its exact selector index.
-    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_2_2; ++i) {
+    // Every slot 0..62 must self-identify its exact selector index.
+    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_MAX; ++i) {
         s.check(kSelectorWireTable[i].selector == i, "wire table index matches selector number");
     }
 
@@ -412,10 +412,25 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
                                    16u, sizeof(rdna4n_ioaccel_res_sync_out), true, true),
             "sel 60 IOACCEL_RES_SYNC_STATE exact (0,0,40,32)");
 
-    // Bounds rejection >= 61 (RDNA4N_SEL_COUNT_2_2)
-    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_2, 0u, 0u, 0u, 0u, false, false) &&
+    // 61: Reserved unassigned gap for ABI 2.3 GEMVA_BATCH; 62: Protected IOSurface import (WS-only).
+    s.check(!kSelectorWireTable[61u].defined && !kSelectorWireTable[61u].active &&
+            selector_is_retired_unsupported(61u) &&
+            !selector_wire_args_ok(61u, 0u, 0u, 0u, 0u, false, false),
+            "slot 61 remains reserved/unassigned for GEMVA_BATCH");
+    s.check(kSelectorWireTable[RDNA4N_SEL_PROTECTED_IOSURF_IMPORT].defined &&
+            kSelectorWireTable[RDNA4N_SEL_PROTECTED_IOSURF_IMPORT].active &&
+            !selector_is_retired_unsupported(RDNA4N_SEL_PROTECTED_IOSURF_IMPORT) &&
+            selector_wire_args_ok(RDNA4N_SEL_PROTECTED_IOSURF_IMPORT, 0u, 0u,
+                                  sizeof(rdna4n_protected_iosurf_import_in),
+                                  sizeof(rdna4n_protected_iosurf_import_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_PROTECTED_IOSURF_IMPORT, 0u, 0u,
+                                   16u, sizeof(rdna4n_protected_iosurf_import_out), true, true),
+            "sel 62 PROTECTED_IOSURF_IMPORT exact (0,0,40,32)");
+
+    // Bounds rejection >= 63 (RDNA4N_SEL_COUNT_MAX)
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_MAX, 0u, 0u, 0u, 0u, false, false) &&
             !selector_wire_args_ok(0xFFFFFFFFu, 0u, 0u, 0u, 0u, false, false),
-            "selectors >= 61 rejected");
+            "selectors >= 63 rejected");
 }
 
 void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
@@ -434,9 +449,10 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
         s.check(retPos != std::string::npos && wirePos != std::string::npos && retPos < wirePos,
                 "GarnetNativeClient.cpp rejects retired selectors (9..14, 22..26, 44..45) with kIOReturnUnsupported BEFORE payload wire checks");
     }
-    s.check(nc.find("rawSelector >= RDNA4N_SEL_COUNT_2_2") != std::string::npos &&
-            nc.find("rawSelector >= RDNA4N_SEL_COUNT_2_1") == std::string::npos,
-            "GarnetNativeClient.cpp upper selector bound matches RDNA4N_SEL_COUNT_2_2 (61)");
+    s.check(nc.find("rawSelector >= RDNA4N_SEL_COUNT_MAX") != std::string::npos &&
+            nc.find("rawSelector >= RDNA4N_SEL_COUNT_2_1") == std::string::npos &&
+            nc.find("protected_iosurface_caller_allowed(") != std::string::npos,
+            "GarnetNativeClient.cpp upper selector bound matches RDNA4N_SEL_COUNT_MAX (63) and enforces WindowServer-only protected IOSurface gate");
     s.check(nc.find("n1c_ctx(ref, &in, &out)") != std::string::npos &&
             vm.find("IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out)") != std::string::npos,
             "RDNA4N_SEL_CTX returns rdna4n_ctx via structureOutput");

@@ -18,6 +18,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/task.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -25,6 +27,7 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/fcntl.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -40,6 +43,7 @@
 #endif
 
 #include "../GarnetMetalOps.h"
+#include "../webkit_mmap_hook.hpp"
 #include "../webkit_mmap_hook_pure.h"
 #include "amdgpu_log.h"
 #include "amdgpu_sysmem.h"
@@ -207,12 +211,15 @@ struct GarnetResEntry {
     GarnetSharedVramBo *bo            { nullptr };
 };
 
-using SurfU64GetterFn  = uint64_t (*)(const void *);
-using SurfU32GetterFn  = uint32_t (*)(const void *);
-using AccelLockFn      = void (*)(void *);
-using ResPrepareFn     = bool (*)(void *);
-using ResCompleteFn    = void (*)(void *);
-using ResDirtyLevelFn  = void (*)(void *, uint32_t, uint32_t);
+using SurfU64GetterFn       = uint64_t (*)(const void *);
+using SurfU32GetterFn       = uint32_t (*)(const void *);
+using SurfRootLookupFn      = OSObject *(*)(void *, uint32_t, task_t);
+using SurfGetMemDescFn      = IOMemoryDescriptor *(*)(const void *);
+using SurfGetPlaneOffsetFn  = uint64_t (*)(const void *, size_t);
+using AccelLockFn           = void (*)(void *);
+using ResPrepareFn          = bool (*)(void *);
+using ResCompleteFn         = void (*)(void *);
+using ResDirtyLevelFn       = void (*)(void *, uint32_t, uint32_t);
 
 struct MetaCache {
     volatile uint32_t  inited            { 0u }; // 0=uninited, 1=ready, 2=failed
@@ -220,6 +227,7 @@ struct MetaCache {
     const OSMetaClass *vidMem            { nullptr };
     const OSMetaClass *memDesc           { nullptr };
     const OSMetaClass *ioSurface         { nullptr };
+    const OSMetaClass *ioSurfaceRoot     { nullptr };
     const OSMetaClass *res2              { nullptr };
     const OSMetaClass *accel2            { nullptr };
     uint64_t           kernelTextSlide   { 0ull };
@@ -240,6 +248,11 @@ struct MetaCache {
     uint64_t           surfGetIdFn         { 0ull };
     uint64_t           surfGetSeedFn       { 0ull };
     uint64_t           surfGetPlaneCountFn { 0ull };
+    uint64_t           surfRootLookupFn    { 0ull };
+    uint64_t           surfGetMemDescFn    { 0ull };
+    uint64_t           surfGetProtOptsFn   { 0ull };
+    uint64_t           surfGetPlaneOffFn   { 0ull };
+    bool               protSurfFnsReady    { false };
     uint32_t           surfOffW            { 0u };
     uint32_t           surfOffH            { 0u };
     uint32_t           surfOffBpr          { 0u };
@@ -1010,6 +1023,8 @@ bool resolve_bootkc_iosurface_getters_locked() {
     uint64_t diskGMeta = 0ull, diskMetaPtr = 0ull, diskGetMeta = 0ull;
     uint64_t diskGetW = 0ull, diskGetH = 0ull, diskGetBpr = 0ull, diskGetId = 0ull, diskGetSeed = 0ull,
              diskGetPlaneCount = 0ull;
+    uint64_t diskRootGMeta = 0ull, diskRootLookup = 0ull, diskGetMemDesc = 0ull,
+             diskGetProtOpts = 0ull, diskGetPlaneOff = 0ull;
     bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.stroff), strtab, sub.strsize);
     const size_t totalSymBytes = static_cast<size_t>(sub.nsyms) * 16u;
     size_t pos = 0u;
@@ -1058,11 +1073,43 @@ bool resolve_bootkc_iosurface_getters_locked() {
             } else if (!diskGetPlaneCount && garnet_webkit::cstr_equals_bounded(
                     strtab, sub.strsize, strx, "__ZNK9IOSurface13getPlaneCountEv")) {
                 diskGetPlaneCount = val;
+            } else if (!diskRootGMeta && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN13IOSurfaceRoot10gMetaClassE")) {
+                diskRootGMeta = val;
+            } else if (!diskRootLookup && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN13IOSurfaceRoot13lookupSurfaceEjP4task")) {
+                diskRootLookup = val;
+            } else if (!diskGetMemDesc && (garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface19getMemoryDescriptorEv") ||
+                    garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN9IOSurface19getMemoryDescriptorEv"))) {
+                diskGetMemDesc = val;
+            } else if (!diskGetProtOpts && (garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface20getProtectionOptionsEv") ||
+                    garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN9IOSurface20getProtectionOptionsEv"))) {
+                diskGetProtOpts = val;
+            } else if (!diskGetPlaneOff && (garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface20getBaseOffsetOfPlaneEj") ||
+                    garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface20getBaseOffsetOfPlaneEm") ||
+                    garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface16getOffsetOfPlaneEj") ||
+                    garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface16getOffsetOfPlaneEm") ||
+                    garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface14getPlaneOffsetEj") ||
+                    garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface14getPlaneOffsetEm"))) {
+                diskGetPlaneOff = val;
             }
         }
         pos += chunk;
         if (diskGMeta && diskMetaPtr && diskGetMeta &&
-            diskGetW && diskGetH && diskGetBpr && diskGetId && diskGetSeed && diskGetPlaneCount) break;
+            diskGetW && diskGetH && diskGetBpr && diskGetId && diskGetSeed && diskGetPlaneCount &&
+            diskRootGMeta && diskRootLookup && diskGetMemDesc && diskGetProtOpts && diskGetPlaneOff) {
+            break;
+        }
     }
 
     IOFree(symBuf, kSymScanChunkBytes);
@@ -1143,6 +1190,55 @@ bool resolve_bootkc_iosurface_getters_locked() {
     }
     gMeta.surfFnsReady = true;
 
+    // Verify protected-IOSurface BootKC symbols independently with fail-closed slide +
+    // x86-64 prologue verification (never fatal to non-protected ioaccel_res getters).
+    if (gMeta.ioSurfaceRoot && diskRootGMeta != 0ull &&
+        diskRootLookup != 0ull && diskGetMemDesc != 0ull) {
+        const uint64_t liveRootMeta =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gMeta.ioSurfaceRoot));
+        const uint64_t rootSlide = liveRootMeta - diskRootGMeta;
+        const uint64_t fnLookup  = diskRootLookup + slide;
+        const uint64_t fnGetMd   = diskGetMemDesc + slide;
+        uint8_t cLookup[20] {};
+        uint8_t cGetMd[20] {};
+        if (rootSlide == slide &&
+            fn_ok(fnLookup) && fn_ok(fnGetMd) &&
+            safe_kv_read(fnLookup, cLookup, sizeof(cLookup)) &&
+            safe_kv_read(fnGetMd, cGetMd, sizeof(cGetMd)) &&
+            verify_x86_func_prologue(cLookup, sizeof(cLookup), /*allowLeafFieldGetter=*/false) &&
+            verify_x86_func_prologue(cGetMd, sizeof(cGetMd), /*allowLeafFieldGetter=*/true,
+                                     /*requiredLeafWidthBytes=*/8u)) {
+            gMeta.surfRootLookupFn = fnLookup;
+            gMeta.surfGetMemDescFn = fnGetMd;
+            if (diskGetProtOpts != 0ull) {
+                const uint64_t fnProt = diskGetProtOpts + slide;
+                uint8_t cProt[20] {};
+                if (fn_ok(fnProt) && safe_kv_read(fnProt, cProt, sizeof(cProt)) &&
+                    verify_x86_func_prologue(cProt, sizeof(cProt), /*allowLeafFieldGetter=*/true)) {
+                    gMeta.surfGetProtOptsFn = fnProt;
+                }
+            }
+            if (diskGetPlaneOff != 0ull) {
+                const uint64_t fnPlaneOff = diskGetPlaneOff + slide;
+                uint8_t cPlaneOff[20] {};
+                if (fn_ok(fnPlaneOff) && safe_kv_read(fnPlaneOff, cPlaneOff, sizeof(cPlaneOff)) &&
+                    verify_x86_func_prologue(cPlaneOff, sizeof(cPlaneOff), /*allowLeafFieldGetter=*/false)) {
+                    gMeta.surfGetPlaneOffFn = fnPlaneOff;
+                }
+            }
+            gMeta.protSurfFnsReady = true;
+        } else {
+            IORES_LOG("protected iosurface resolve fail-closed: slideMatch=%u lookupOk=%u mdOk=%u",
+                      (rootSlide == slide) ? 1u : 0u, fn_ok(fnLookup) ? 1u : 0u,
+                      fn_ok(fnGetMd) ? 1u : 0u);
+        }
+    } else {
+        IORES_LOG("protected iosurface resolve fail-closed: missing BootKC symbols (rootMeta=%u lookup=%u md=%u)",
+                  (gMeta.ioSurfaceRoot && diskRootGMeta != 0ull) ? 1u : 0u,
+                  (diskRootLookup != 0ull) ? 1u : 0u,
+                  (diskGetMemDesc != 0ull) ? 1u : 0u);
+    }
+
     // Decode exact field offsets when getters are simple leaf loads (zero indirect calls under lock).
     uint8_t cW[16] {}, cH[16] {}, cBpr[16] {}, cId[16] {};
     uint32_t oW = 0u, oH = 0u, oBpr = 0u, oId = 0u;
@@ -1209,12 +1305,13 @@ bool ensure_meta_cache() {
             if (!sm || !vm || !md || !surf || !r2 || !acc) {
                 return false; // Transient early boot before IOAcceleratorFamily2 registers.
             }
-            gMeta.sysMem    = sm;
-            gMeta.vidMem    = vm;
-            gMeta.memDesc   = md;
-            gMeta.ioSurface = surf;
-            gMeta.res2      = r2;
-            gMeta.accel2    = acc;
+            gMeta.sysMem        = sm;
+            gMeta.vidMem        = vm;
+            gMeta.memDesc       = md;
+            gMeta.ioSurface     = surf;
+            gMeta.ioSurfaceRoot = lookup_meta("IOSurfaceRoot");
+            gMeta.res2          = r2;
+            gMeta.accel2        = acc;
             uint64_t metaVt = 0ull, metaGetFn = 0ull;
             if (safe_kv_read(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r2)), &metaVt, sizeof(metaVt)) &&
                 kptr_aligned(metaVt) &&
@@ -6331,6 +6428,307 @@ void flush_recycle_pool_pid(int32_t pid) {
 
 void flush_recycle_pool_all() {
     flush_recycle_pool_impl(0, true);
+}
+
+// WindowServer-only protected video IOSurface GPU-VM import (selector 62).
+// Strictly enforces UID 88 + proc_name == "WindowServer" + callerTask == fTask + s->ws,
+// resolves the surface through BootKC-verified IOSurfaceRoot::lookupSurface(id, fTask) +
+// IOSurface::getMemoryDescriptor(), wraps the validated range in IOSubMemoryDescriptor::withSubRange
+// (linked com.apple.kpi.iokit), and installs a read-only GPU-only kBoHost BO (zero CPU VA exposure).
+IOReturn handle_protected_iosurface_import(const N1cRef &ref, task_t callerTask,
+                                           const rdna4n_protected_iosurf_import_in *in,
+                                           rdna4n_protected_iosurf_import_out *out) {
+    if (!in || !out) return kIOReturnBadArgument;
+    bzero(out, sizeof(*out));
+
+    // Defense-in-depth WindowServer-only gate (mirrors GarnetNativeClient.cpp).
+    char comm[MAXCOMLEN + 1] {};
+    garnet_webkit::current_proc_name(comm, sizeof(comm));
+    const uint32_t curUid = static_cast<uint32_t>(kauth_getuid());
+    if (!callerTask || callerTask != current_task() ||
+        !protected_iosurface_caller_allowed(curUid, comm)) {
+        out->status = RDNA4N_PROT_IOSURF_ERR_NOT_PRIV;
+        return kIOReturnNotPrivileged;
+    }
+
+    // Validate wire arguments fail-closed before touching BootKC or IOKit objects.
+    if (in->iosurface_id == 0u ||
+        in->width == 0u || in->height == 0u ||
+        in->width > kMaxSurfaceDim || in->height > kMaxSurfaceDim ||
+        in->bytes_per_row == 0u ||
+        (in->bytes_per_row & (kLinearPitchAlign - 1u)) != 0u ||
+        (in->flags & ~RDNA4N_PROT_IOSURF_F_SUBRANGE) != 0u) {
+        out->status = RDNA4N_PROT_IOSURF_ERR_BAD_ARG;
+        return kIOReturnBadArgument;
+    }
+    const bool explicitSubrange = (in->flags & RDNA4N_PROT_IOSURF_F_SUBRANGE) != 0u;
+    if (!explicitSubrange && (in->plane_offset != 0ull || in->plane_size != 0ull)) {
+        out->status = RDNA4N_PROT_IOSURF_ERR_BAD_ARG;
+        return kIOReturnBadArgument;
+    }
+    const uint64_t minPlaneBytes =
+        static_cast<uint64_t>(in->bytes_per_row) * static_cast<uint64_t>(in->height);
+    if (minPlaneBytes == 0ull || minPlaneBytes / in->height != in->bytes_per_row ||
+        minPlaneBytes > kProtectedIosurfMaxBytes) {
+        out->status = RDNA4N_PROT_IOSURF_ERR_BAD_ARG;
+        return kIOReturnBadArgument;
+    }
+
+    if (!ensure_meta_cache() || !gMeta.protSurfFnsReady ||
+        !gMeta.ioSurfaceRoot || !gMeta.ioSurface || !gMeta.memDesc ||
+        !gMeta.surfRootLookupFn || !gMeta.surfGetMemDescFn) {
+        out->status = RDNA4N_PROT_IOSURF_ERR_UNAVAILABLE;
+        return kIOReturnUnsupported;
+    }
+
+    ScopedPmAccess pm;
+    if (!pm.entered) {
+        out->status = RDNA4N_PROT_IOSURF_ERR_UNAVAILABLE;
+        return pm.status;
+    }
+
+    // Verify session belongs to WindowServer and GPU is open before dropping locks.
+    uint32_t savedId = 0u;
+    {
+        Session *s = session_acquire(ref);
+        if (!s) {
+            out->status = RDNA4N_PROT_IOSURF_ERR_NOT_PRIV;
+            return kIOReturnNotOpen;
+        }
+        const bool isWsSess = s->ws;
+        const IOReturn gateRc = gpu_gate(s);
+        savedId = s->id;
+        IOLockUnlock(s->lock);
+        if (!isWsSess) {
+            out->status = RDNA4N_PROT_IOSURF_ERR_NOT_PRIV;
+            return kIOReturnNotPrivileged;
+        }
+        if (gateRc != kIOReturnSuccess || !gCtx || !gCtx->dev) {
+            out->status = RDNA4N_PROT_IOSURF_ERR_UNAVAILABLE;
+            return (gateRc != kIOReturnSuccess) ? gateRc : kIOReturnNotReady;
+        }
+    }
+
+    // Look up IOSurfaceRoot singleton and bind surfaceID strictly to callerTask (fTask).
+    OSDictionary *match = IOService::serviceMatching("IOSurfaceRoot");
+    IOService *rootSvc = match ? IOService::copyMatchingService(match) : nullptr;
+    if (match) match->release();
+    if (!rootSvc || OSMetaClassBase::safeMetaCast(rootSvc, gMeta.ioSurfaceRoot) == nullptr) {
+        if (rootSvc) rootSvc->release();
+        out->status = RDNA4N_PROT_IOSURF_ERR_UNAVAILABLE;
+        return kIOReturnUnsupported;
+    }
+
+    const auto lookupFn =
+        reinterpret_cast<SurfRootLookupFn>(static_cast<uintptr_t>(gMeta.surfRootLookupFn));
+    OSObject *surfObj = lookupFn(rootSvc, in->iosurface_id, callerTask);
+    rootSvc->release();
+    if (!surfObj || OSMetaClassBase::safeMetaCast(surfObj, gMeta.ioSurface) == nullptr) {
+        if (surfObj) surfObj->release();
+        out->status = RDNA4N_PROT_IOSURF_ERR_NOT_FOUND;
+        return kIOReturnNotFound;
+    }
+
+    // Verify surface ID and protection options when BootKC getters are available.
+    if (gMeta.surfGetIdFn != 0ull) {
+        const auto getIdFn =
+            reinterpret_cast<SurfU32GetterFn>(static_cast<uintptr_t>(gMeta.surfGetIdFn));
+        if (getIdFn(surfObj) != in->iosurface_id) {
+            surfObj->release();
+            out->status = RDNA4N_PROT_IOSURF_ERR_NOT_FOUND;
+            return kIOReturnNotFound;
+        }
+    }
+    if (gMeta.surfGetProtOptsFn != 0ull) {
+        const auto getProtFn =
+            reinterpret_cast<SurfU32GetterFn>(static_cast<uintptr_t>(gMeta.surfGetProtOptsFn));
+        if (getProtFn(surfObj) == 0u) {
+            surfObj->release();
+            out->status = RDNA4N_PROT_IOSURF_ERR_BAD_ARG;
+            return kIOReturnBadArgument;
+        }
+    }
+
+    // Extract kernel IOMemoryDescriptor directly (zero CPU VA exposure).
+    const auto getMdFn =
+        reinterpret_cast<SurfGetMemDescFn>(static_cast<uintptr_t>(gMeta.surfGetMemDescFn));
+    IOMemoryDescriptor *rawMd = getMdFn(surfObj);
+    if (!rawMd || OSMetaClassBase::safeMetaCast(rawMd, gMeta.memDesc) == nullptr) {
+        surfObj->release();
+        out->status = RDNA4N_PROT_IOSURF_ERR_UNAVAILABLE;
+        return kIOReturnUnsupported;
+    }
+
+    const uint64_t mdLen = static_cast<uint64_t>(rawMd->getLength());
+    uint64_t planeByteOffset = 0ull;
+    uint64_t requestedSpan = minPlaneBytes;
+    if (explicitSubrange) {
+        planeByteOffset = in->plane_offset;
+        requestedSpan = (in->plane_size != 0ull) ? in->plane_size : minPlaneBytes;
+        if (requestedSpan < minPlaneBytes) {
+            surfObj->release();
+            out->status = RDNA4N_PROT_IOSURF_ERR_BAD_ARG;
+            return kIOReturnBadArgument;
+        }
+    } else if (in->plane_index > 0u) {
+        if (gMeta.surfGetPlaneOffFn == 0ull) {
+            surfObj->release();
+            out->status = RDNA4N_PROT_IOSURF_ERR_UNAVAILABLE;
+            return kIOReturnUnsupported;
+        }
+        const auto getPlaneOffFn =
+            reinterpret_cast<SurfGetPlaneOffsetFn>(static_cast<uintptr_t>(gMeta.surfGetPlaneOffFn));
+        planeByteOffset = getPlaneOffFn(surfObj, static_cast<size_t>(in->plane_index));
+        if (planeByteOffset == 0ull) {
+            surfObj->release();
+            out->status = RDNA4N_PROT_IOSURF_ERR_BAD_ARG;
+            return kIOReturnBadArgument;
+        }
+    }
+
+    const ProtectedIosurfSubrangePlan subPlan =
+        plan_protected_iosurf_subrange(mdLen, planeByteOffset, requestedSpan, kProtectedIosurfMaxBytes);
+    if (!subPlan.ok) {
+        surfObj->release();
+        out->status = RDNA4N_PROT_IOSURF_ERR_BAD_ARG;
+        return kIOReturnBadArgument;
+    }
+
+    // Wrap the validated page-aligned subrange in IOSubMemoryDescriptor (com.apple.kpi.iokit)
+    // with kIODirectionOut (device read-only); IOSubMemoryDescriptor retains rawMd internally.
+    IOSubMemoryDescriptor *subMd = IOSubMemoryDescriptor::withSubRange(
+        rawMd,
+        static_cast<IOByteCount>(subPlan.pageStart),
+        static_cast<IOByteCount>(subPlan.mapBytes),
+        kIODirectionOut);
+    surfObj->release();
+    surfObj = nullptr;
+    if (!subMd) {
+        out->status = RDNA4N_PROT_IOSURF_ERR_NO_MEM;
+        return kIOReturnNoMemory;
+    }
+
+    // Reserve host-import quota before wiring/mapping pages (strict lock discipline).
+    const uint64_t mapBytes = subPlan.mapBytes;
+    const uint64_t sysCap = host_cap_now();
+    IOReturn reserveRc = kIOReturnSuccess;
+    {
+        ScopedLock vp(gVramPoolLock);
+        if (gPciBarCount == 0u) {
+            reserveRc = kIOReturnNotPermitted;
+        } else if (would_exceed(gSysHeldBytes + gSysPendingBytes, mapBytes, sysCap)) {
+            reserveRc = kIOReturnNoMemory;
+        } else {
+            gSysPendingBytes += mapBytes;
+        }
+    }
+    if (reserveRc != kIOReturnSuccess) {
+        subMd->release();
+        out->status = RDNA4N_PROT_IOSURF_ERR_NO_MEM;
+        return reserveRc;
+    }
+
+    auto rollbackPending = [mapBytes]() {
+        ScopedLock vp(gVramPoolLock);
+        gSysPendingBytes = (gSysPendingBytes >= mapBytes) ? (gSysPendingBytes - mapBytes) : 0ull;
+    };
+
+    const IOReturn prepRc = subMd->prepare(kIODirectionOut);
+    if (prepRc != kIOReturnSuccess) {
+        subMd->release();
+        rollbackPending();
+        out->status = RDNA4N_PROT_IOSURF_ERR_DMA;
+        return prepRc;
+    }
+
+    constexpr size_t kPciBarsSnapBytes = sizeof(PciBar) * kMaxPciBars;
+    auto *pciBarsSnap = static_cast<PciBar *>(IOMalloc(kPciBarsSnapBytes));
+    if (!pciBarsSnap) {
+        subMd->complete(kIODirectionOut);
+        subMd->release();
+        rollbackPending();
+        out->status = RDNA4N_PROT_IOSURF_ERR_NO_MEM;
+        return kIOReturnNoMemory;
+    }
+    bzero(pciBarsSnap, kPciBarsSnapBytes);
+    uint32_t pciBarCountSnap = 0u;
+    {
+        ScopedLock tbl(gSessionTableLock);
+        pciBarCountSnap = (gPciBarCount <= kMaxPciBars) ? gPciBarCount : kMaxPciBars;
+        for (uint32_t i = 0u; i < pciBarCountSnap; ++i) {
+            pciBarsSnap[i] = gPciBars[i];
+        }
+    }
+
+    const uint64_t dramTop = __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE);
+    GarnetDmaMapping dma {};
+    const kern_return_t mkr = dma.mapScatterGather(
+        subMd, 0ull, mapBytes, garnet_dma::kGpuDmaAddressBits,
+        /*checkPciBars=*/true, pciBarsSnap, pciBarCountSnap, dramTop);
+    IOFree(pciBarsSnap, kPciBarsSnapBytes);
+    const uint64_t expectedPages = mapBytes >> kPageShift;
+    if (mkr != kIOReturnSuccess || !dma.valid() ||
+        dma.pageCount != static_cast<uint32_t>(expectedPages)) {
+        dma.release();
+        subMd->complete(kIODirectionOut);
+        subMd->release();
+        rollbackPending();
+        out->status = RDNA4N_PROT_IOSURF_ERR_DMA;
+        return (mkr != kIOReturnSuccess) ? mkr : kIOReturnNotAligned;
+    }
+
+    // Re-acquire WindowServer Session::lock, commit quota, and install GPU-only RO kBoHost BO.
+    Session *s = session_acquire(ref);
+    const bool alive = (s != nullptr) && session_unchanged(savedId, s->id) &&
+                       s->open && s->ws && !n1c_hung();
+    {
+        ScopedLock vp(gVramPoolLock);
+        gSysPendingBytes = (gSysPendingBytes >= mapBytes) ? (gSysPendingBytes - mapBytes) : 0ull;
+        if (alive) gSysHeldBytes += mapBytes;
+    }
+    if (!alive) {
+        if (s) IOLockUnlock(s->lock);
+        dma.release();
+        subMd->complete(kIODirectionOut);
+        subMd->release();
+        out->status = RDNA4N_PROT_IOSURF_ERR_UNAVAILABLE;
+        return kIOReturnAborted;
+    }
+
+    const uint32_t handle = session_alloc_bo_handle(s);
+    if (handle == 0u) {
+        {
+            ScopedLock vp(gVramPoolLock);
+            gSysHeldBytes = (gSysHeldBytes >= mapBytes) ? (gSysHeldBytes - mapBytes) : 0ull;
+        }
+        IOLockUnlock(s->lock);
+        dma.release();
+        subMd->complete(kIODirectionOut);
+        subMd->release();
+        out->status = RDNA4N_PROT_IOSURF_ERR_NO_MEM;
+        return kIOReturnNoResources;
+    }
+
+    Bo &b = s->bo[handle];
+    b = Bo {};
+    b.kind       = kBoHost;
+    b.hro        = 1u; // Strictly GPU read-only; clientMemoryForType refuses kBoHost (zero CPU VA).
+    b.size       = mapBytes;
+    b.hmd        = subMd;
+    b.dma        = dma;
+    b.hpages     = dma.pages;
+    b.pageCount  = dma.pageCount;
+    b.sysCounted = 1u;
+    s->hostBytes += mapBytes;
+    telemetry_v2_add_sys(mapBytes);
+    IOLockUnlock(s->lock);
+
+    out->bo_handle          = handle;
+    out->status             = RDNA4N_PROT_IOSURF_OK;
+    out->bo_size            = mapBytes;
+    out->plane_offset_in_bo = subPlan.inPageOffset;
+    out->alloc_size         = mdLen;
+    return kIOReturnSuccess;
 }
 
 } // namespace ioaccel_res
