@@ -71,7 +71,10 @@ int main(void) {
         id<MTLBuffer> bscratch = [dev newBufferWithLength:bsz.buildScratchBufferSize options:MTLResourceStorageModePrivate];
 
         MTLAccelerationStructureInstanceDescriptor inst = { 0 };
-        inst.transformationMatrix = (MTLPackedFloat4x3){{{ 1,0,0 }, { 0,1,0 }, { 0,0,1 }, { 0,0,0 }}};
+        inst.transformationMatrix.columns[0] = MTLPackedFloat3Make(1.0f, 0.0f, 0.0f);
+        inst.transformationMatrix.columns[1] = MTLPackedFloat3Make(0.0f, 1.0f, 0.0f);
+        inst.transformationMatrix.columns[2] = MTLPackedFloat3Make(0.0f, 0.0f, 1.0f);
+        inst.transformationMatrix.columns[3] = MTLPackedFloat3Make(0.0f, 0.0f, 0.0f);
         inst.mask = 0xFFu;
         inst.accelerationStructureIndex = 0u;
         id<MTLBuffer> instBuf = [dev newBufferWithBytes:&inst length:sizeof(inst) options:MTLResourceStorageModeShared];
