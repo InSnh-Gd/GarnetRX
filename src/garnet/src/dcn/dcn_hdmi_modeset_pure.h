@@ -2028,8 +2028,6 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	bool touchedOtg = false;
 	bool touchedScdc = false;
 	bool touchedDmubPhy = false;
-	bool touchedDccg = false;
-	uint32_t addedGate5Bit = 0u;
 	bool touchedOptcClk = false;
 	bool touchedOptcSrc = false;
 	bool touchedOtgClk = false;
@@ -2178,11 +2176,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			if (touchedOptcClk) {
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcInClkCtrl + odmOff, 3u, 0u);
 			}
-			if (touchedDccg) {
-				if (addedGate5Bit != 0u) {
-					(void)safe_rmw(hw, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, addedGate5Bit, 0u);
-				}
-			}
+			// Leave DCCG_GATE_DISABLE_CNTL5 DTBCLK_P gate disables ungated (DCN 4.01 / Linux dccg401).
 			if (touchedDto) {
 				(void)safe_rmw(hw, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + route.otg * 4u, 0x1090u, 0u);
 				if (origPixRateDiv != 0xFFFFFFFFu) {
@@ -2768,10 +2762,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			return res;
 		}
 		const uint32_t gate5Bit = 1u << route.otg;
-		addedGate5Bit = (~gate5Before) & gate5Bit;
 
 		const bool clkOk = safe_wr(hw, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, gate5Before | gate5Bit);
-		touchedDccg = true;
 		if (!clkOk) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = HdmiFailSubstage::DccgWrite;

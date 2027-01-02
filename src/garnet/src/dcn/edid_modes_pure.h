@@ -992,7 +992,10 @@ inline bool rewriteDisplayId2TimingsForCoreDisplay(uint8_t *ext) {
         const size_t bytes = ext[pos + 2u];
         if ((tag == 0u && bytes == 0u) || bytes > end - pos - 3u) break;
         // Revision bits 6:4 announce longer descriptors, which type I does not have.
-        if (tag == 0x22u && (ext[pos + 1u] & 0x70u) == 0u && bytes >= 20u && (bytes % 20u) == 0u) {
+        const uint8_t rev = ext[pos + 1u];
+        if (tag == 0x22u && (rev & 0x70u) == 0u && bytes >= 20u && (bytes % 20u) == 0u) {
+            // Type VII rev 2+ uses byte 3 bit 7 for YCbCr 4:2:0, whereas Type I uses it for Preferred.
+            const bool clear420Bit = (rev & 0x07u) >= 2u;
             for (size_t off = 0u; off < bytes; off += 20u) {
                 uint8_t *e = ext + pos + 3u + off;
                 const uint32_t units = (readLe24(e) + 1u + 5u) / 10u;
@@ -1000,6 +1003,7 @@ inline bool rewriteDisplayId2TimingsForCoreDisplay(uint8_t *ext) {
                 e[0] = static_cast<uint8_t>(stored);
                 e[1] = static_cast<uint8_t>(stored >> 8);
                 e[2] = static_cast<uint8_t>(stored >> 16);
+                if (clear420Bit) e[3] &= static_cast<uint8_t>(~0x80u);
             }
             ext[pos] = 0x03u;
             ext[pos + 1u] = 0x01u;

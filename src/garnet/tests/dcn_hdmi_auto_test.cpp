@@ -1682,7 +1682,10 @@ void test_secondary_dp_cold_start_and_rollback() {
 		       (mock.rd(1u, rdna4modeset::kSeg1Otg0PixRateCntl + 1u * 4u) & 0x1090u) == 0u &&
 		       mock.rd(1u, rdna4modeset::kSeg1DpDto0Modulo + 1u * 4u) == 0u &&
 		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << 5)) == 0u &&
-		       (mock.rd(1u, kSeg1DccgGateDisable5) & (1u << 1)) == 0u &&
+		       ((mock.rd(1u, kSeg1DccgGateDisable5) & (1u << 1)) != 0u) ==
+		           (wantStage != SecondaryDpFailStage::RaiseClocks &&
+		            wantStage != SecondaryDpFailStage::PowerDomainUngate &&
+		            wantStage != SecondaryDpFailStage::DmubEncoderSetup) &&
 		       (mock.rd(2u, kSeg2DccgGateDisable3) & dccg_gate_disable3_mask(1u)) == 0u &&
 		       (mock.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl + db) & 1u) == 0u &&
 		       (mock.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be) & 1u) == 0u &&
@@ -1695,7 +1698,7 @@ void test_secondary_dp_cold_start_and_rollback() {
 		       mock.rd(2u, rdna4modeset::kSeg2Otg0ClkCtrl) == 0x00000103u &&
 		       mock.rd(2u, rdna4modeset::kSeg2OptcInClkCtrl) == 0x00000007u &&
 		       mock.rd(2u, kSeg2DccgGateDisable3) == dccg_gate_disable3_mask(0u) &&
-		       mock.rd(1u, kSeg1DccgGateDisable5) == 1u &&
+		       (mock.rd(1u, kSeg1DccgGateDisable5) & 1u) == 1u &&
 		       mock.rd(1u, kSeg1DtbclkPCntl) == (1u << 2) &&
 		       ((mock.rd(1u, rdna4modeset::kSeg1OtgPixRateDiv) >> 1) & 0xfu) == 2u &&
 		       (mock.rd(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 1u) == 1u &&
@@ -2183,7 +2186,7 @@ void test_multidisplay_fallback_and_agdc_metadata() {
 		       (hwState.rd(2u, rdna4modeset::kSeg2Otg0Control + rdna4modeset::kSeg2OtgStride) & 0x10001u) == 0u &&
 		       hwState.rd(2u, kSeg2DccgGateDisable3) ==
 		           (dccg_gate_disable3_mask(0u) | dccg_gate_disable3_mask(1u)) &&
-		       hwState.rd(1u, kSeg1DccgGateDisable5) == 1u &&
+		       hwState.rd(1u, kSeg1DccgGateDisable5) == ((1u << 0) | (1u << 1)) &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Otg0Control) == 0x10001u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl) == 1u &&
 		       hwState.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl) == 1u,
@@ -2213,7 +2216,7 @@ void test_multidisplay_fallback_and_agdc_metadata() {
 			                                 /*dpLanes=*/4u, false, 0xFFFFFFFFu, 0xFFFFFFFFu,
 			                                 /*hpoSe=*/2u, /*hpoLe=*/1u) &&
 			       uhbrHw.rd(2u, kSeg2DccgGateDisable3) == (priMask | secMask) &&
-			       uhbrHw.rd(1u, kSeg1DccgGateDisable5) == ((1u << 0) | (3u << 10)) &&
+			       uhbrHw.rd(1u, kSeg1DccgGateDisable5) == ((1u << 0) | (1u << 2) | (3u << 10)) &&
 			       uhbrHw.rd(1u, rdna4uhbr::kSeg1DpstreamclkCntl) == 0u &&
 			       uhbrHw.rd(1u, rdna4uhbr::kSeg1Symclk32SeCntl) == 0u &&
 			       uhbrHw.rd(1u, rdna4uhbr::kSeg1Symclk32LeCntl) == 0u,

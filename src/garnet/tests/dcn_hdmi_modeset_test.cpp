@@ -1811,14 +1811,14 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 		       (hw.regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB] & 3u) == 0u &&
 		       (hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] &
 		        rdna4hdmiauto::dccg_gate_disable3_mask(secRoute.otg)) == 0u &&
-		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] & (1u << secRoute.otg)) == 0u &&
+		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] & (1u << secRoute.otg)) != 0u &&
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeEnCntl + be] & 1u) == 0u &&
 		       (hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + secRoute.link] & 1u) == 0u &&
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] & 1u) == 0u,
 		       "cold-start rollback turns off secondary VTG/OPP/OTG/OPTC/DCCG/DIG-BE/SYMCLK/FIFO");
 		expect(hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control] == 0x00010201u &&
 		       hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] == rdna4hdmiauto::dccg_gate_disable3_mask(0u) &&
-		       hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] == 1u &&
+		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] & 1u) == 1u &&
 		       hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + 0u] == 0x00000011u,
 		       "cold-start rollback preserves primary OTG0/DCCG0/SYMCLK0 intact");
 	}
@@ -4306,8 +4306,6 @@ const TeardownStep kTmdsTeardown[] = {
 	{ 1, 0x1, 0x0086, 0x00000000 },
 	{ 0, 0x1, 0x0068, 0x00000000 },
 	{ 1, 0x1, 0x0068, 0x00000006 },
-	{ 0, 0x1, 0x0069, 0x00000000 },
-	{ 1, 0x1, 0x0069, 0x02080000 },
 	{ 0, 0x2, 0x21b9, 0x00000000 },
 	{ 1, 0x2, 0x21b9, 0x00000000 },
 	{ 0, 0x2, 0x21b8, 0x00000000 },
@@ -4352,8 +4350,6 @@ const TeardownStep kDpTeardown[] = {
 	{ 1, 0x1, 0x0086, 0x00000000 },
 	{ 0, 0x1, 0x0068, 0x00000000 },
 	{ 1, 0x1, 0x0068, 0x00000006 },
-	{ 0, 0x1, 0x0069, 0x00000000 },
-	{ 1, 0x1, 0x0069, 0x02080000 },
 	{ 0, 0x2, 0x21b9, 0x00000000 },
 	{ 1, 0x2, 0x21b9, 0x00000000 },
 	{ 0, 0x2, 0x21b8, 0x00000000 },
@@ -4854,9 +4850,9 @@ void test_secondary_frl_dsc_odm_teardown_order_and_pg_guard() {
 		       (h.reg(1u, rdna4modeset::kSeg1DscClkDtoCtrl) & ((1u << 1) | (1u << 2))) == 0u &&
 		       (h.reg(2u, rdna4hdmiauto::kSeg2OppPipe0Control + 2u * rdna4hdmiauto::kSeg2OppPipeStride) & 1u) == 0u &&
 		       (h.reg(2u, rdna4hdmiauto::kSeg2DccgGateDisable3) & siblingHpoBits) == siblingHpoBits &&
-		       (h.reg(1u, rdna4hdmiauto::kSeg1DccgGateDisable5) & (1u << 1)) == 0u &&
+		       (h.reg(1u, rdna4hdmiauto::kSeg1DccgGateDisable5) & (1u << 1)) != 0u &&
 		       h.primaryUntouched(),
-		       "FRL+DSC+ODM unplug clears DSC, ODM partner, and DCCG5 without clobbering DP-HPO DCCG3 or primary");
+		       "FRL+DSC+ODM unplug clears DSC and ODM partner without clobbering DCCG3/DCCG5 or primary");
 	}
 
 	// 2. Power-gated DSC domain (DOMAIN16..19_PG_STATUS[31:30] == 2): configureSingleDscEngine(..., false)
