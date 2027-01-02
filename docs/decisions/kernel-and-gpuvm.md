@@ -377,7 +377,43 @@ Checked on an RX 9060 XT: an endless draw costs its program 2.3 to 2.7 s and an 
 
 ---
 
+## 17. Hybrid GFX12 SQ Shader Trap Handler, 2-Page TBA/TMA VA Pre-Reservation, and UTCL2 Burst-Storm Quarantine (`0.4.0`, `D4`)
+
+- **Status**: Accepted and Implemented (`0.4.0`, default-ON with `garnet-sq-trap=0` triage kill-switch; Linux ASan+UBSan offline tests verified; live macOS RX 9070 XT / RX 9060 XT silicon verification — bad shader reads/writes, illegal instructions, endless draws, S3 resume TBA reload — remains **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2027-01-02
+- **Repos**: `Garnet` (`src/garnet/src/amd/{sq_trap_pure.h,amdgpu_gfx.h,amdgpu_mes.h,gfx_v12_0.cpp,mes_v12_1.cpp,mes_umq.hpp,mes_umq.cpp,mes_umq_pure.h,native_metal_pure.h,utcl2_fault_pure.h,garnet_submit_pure.h,garnet_submit_internal.hpp,garnet_session_vm.cpp,garnet_hang_recovery.cpp,garnet_ring_gfx.cpp}`, `src/garnet/tests/{kernel_tiers_test,utcl2_fault_test,gfx_golden_test,mes_resources_test,native_metal_test,bootargs_alias_test}.cpp`)
+
+### Context
+Without a GFX12 SQ first-level trap handler, any shader touching unmapped memory (`MEM_VIOL`) or executing an illegal instruction halts its wave permanently; on graphics draws this wedges the geometry/raster pipe until reboot. Conversely, blindly resuming every `MEM_VIOL` without coordinating with `utcl2_fault_pure.h` would either trigger immediate 1st-fault session quarantine / WindowServer full-hang on recoverable faults or silently mask sustained memory-violation storms.
+
+### Decision
+1. **2-Page Reserved Kernel GPU VA (`D4`) across ALL VMs `1..15`**:
+   - Carve out 2 fixed kernel-owned 4 KiB pages at the top of the low kernel-reserved GPU VA window `[0x0000..0x3FFFF]` (strictly disjoint from null guard `0x0000`, `kBufferIbVa` `0x1000`, and 4-slot VCN5 staging `0x2000..0x39FFF`, and strictly below `kVaFirst = 0x40000`):
+     - **Page 0 (`0x3E000`)**: RO+X GFX12 first-level SQ shader trap handler (`TBA`), mapped `kPteValid | kPteRead | kPteExec` (never writable) into every client/UMQ VM in `n1c_open()`.
+     - **Page 1 (`0x3F000`)**: Reserved kernel-private `TMA` fault-PC ring page (unmapped in `0.4.0`, populated in `0.4.1` for zero VA/ABI rework).
+   - Enforce collision rejection in `pt_va_precheck()` / `gemva_check()` (`VA_OP_MAP`/`UNMAP`/`CLEAR`/`REPLACE`), `garnet_umq_va_ok()` (`GARNET_UMQ_USER_VA_MIN = 0x40000`), and `native_metal_pure.h` (`kTaskVaReserve = 0x40000`).
+2. **GFX12 First-Level Trap Handler Page (`sq_trap_pure.h`)**:
+   - Exact 22-word GFX12 ISA handler (`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201` verified, padded to 4 KiB with `s_endpgm`): saves `SCC` (`HW_REG_WAVE_STATE_PRIV` bit 9) in `ttmp12`; on `ILLEGAL_INST | HOST_TRAP` (`0xc0`) or non-zero `s_trap` (`ttmp1[31:28]`), checks `HW_REG_WAVE_STATUS.MUST_EXPORT` (bit 27), emits `exp mrt0 off, off, off, off done` when required, and terminates with `s_endpgm`; otherwise clears `HW_REG_WAVE_EXCP_FLAG_PRIV.MEM_VIOL` (bit 4), masks `ttmp1 &= 0xffff`, restores `EXECZ`/`VCCZ`/`SCC`, and resumes via `s_rfe_b64 [ttmp0, ttmp1]`.
+   - Shared single 4 KiB VRAM page (`gSqTrapPageVram`), re-uploaded on S3 resume (`n1c_s3_restore_contexts()`).
+3. **Register, MES & Lock-Order Wiring**:
+   - Program `SQ_SHADER_TBA_LO/HI` (`GC 1, 0x09E6/0x09E7`) and `SPI_GDBG_PER_VMID_CNTL.TRAP_EN` (`GC 0, 0x1F72`) across ALL non-kernel VMIDs `1..15` (`gfx_program_sq_trap_vmids()` in `gfx_v12_0.cpp`, never touching VMID 0 and preserving the `SH_MEM_CONFIG`/`SH_MEM_BASES` ownership split).
+   - Wire `MESAddQueueInput::{trap_handler_addr, trap_en}` into `MES_AddQueue` (`mes_add_hw_queue()`) and `MesUmqManager::createQueue()`.
+   - On 2 s draw/dispatch hang (`g2_recover()` / `evict_hung_user_queue()`), broadcast `SQ_CMD` (`GC 0, 0x111B`, `CMD=5`, `MODE=1`, `CHECK_VMID=1`, `DATA=1`, `vmid << 28`) across all SEs (`GRBM_GFX_INDEX = 7u << 29`) strictly under Rank-0 `ScopedGfxOffGuard` + per-pulse `ScopedGrbmSelect` + `rlc_safe_mode` + `gfx_index_mutex` (never inside `gVramPoolLock`, `gVmidLock`, or `gRingLock`, and never holding hardware mutexes across sleep). Fall back to existing KGQ/HQD reset if waves do not drain.
+4. **UTCL2 Burst-Storm Quarantine & Decision 8 / 16 Alignment**:
+   - Under `garnet-sq-trap` (default ON), `decide_fault_action()` returns `FaultAction::TrapContinue` for recoverable `MEM_VIOL` faults below `kDefaultBurstStormThreshold = 64` faults per `1 s` sliding window (including IH-coalesced counts), updating per-VMID and per-session fault telemetry (`trapFaultCount`), and quarantines/isolates/escalates (`EscalationReason::BurstStormThreshold`) once the burst threshold is exceeded.
+   - `FED`, `UCE`, kernel `VMID 0`, and unowned MES VMIDs ALWAYS immediately `EscalateFullHang`. Setting `garnet-sq-trap=0` disables TBA/TRAP_EN/MES `trap_en` and restores legacy 1st-fault isolation/escalation.
+   - **Decision 8 preserved**: aborted-fence one-shot timeout reporting (`sqTrapAbortedSeq`) applies strictly to guilty non-`WindowServer` clients; `ownerIsWs` (`kWsVmid = 8`) is unconditionally exempt.
+   - **Decision 16 preserved**: the 300 ms `kMesStuckQueueUs` `mes_reset_user_hqd()` control-plane timeout remains strictly separate from the 2 s draw-hang timeout (`kSqTrapHangPulseMaxMs = 2000 ms`).
+
+### Consequences
+- Single bad shader memory accesses return 0 / drop writes and finish instead of halting graphics or hanging `WindowServer`; illegal instructions and endless draws terminate cleanly without wedging peer sessions.
+- Sustained fault storms still trigger deterministic per-VMID/UMQ quarantine or fail-closed escalation.
+- **`0.4.1` follow-up**: populate Page 1 (`0x3F000`) `tma_addr` fault-PC telemetry ring and queue-scoped `MES_SchOp::SUSPEND/RESUME/RESET` with zero VA/ABI rework.
+
+---
+
 ## Change Log
+- `2027-01-02`: Added Decision 17 documenting the hybrid GFX12 SQ shader trap handler, 2-page TBA/TMA VA pre-reservation (`0x3E000`/`0x3F000`), UTCL2 burst-storm quarantine, and Decision 8/16 alignment (`UNTESTED / RELEASE-BLOCKING`).
 - `2026-12-31`: Added Decision 16 on hung user queues.
 - `2026-12-29`: Added Decision 12 recording the `0.3.5` in-place sliding-window `RecoveryBudget`, tiered `8 s`/`20 s` hang thresholds, lock-free restart hook, selective quiesced S3 discard, driver allocation accounting, and deferral of opt-in Mode-1 TDR to `0.3.6`.
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
