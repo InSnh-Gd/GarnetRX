@@ -696,7 +696,9 @@ bool AMDGarnetPrimaryFramebuffer::applyAudioRateLocked(
     return ok;
 }
 
-IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
+IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth,
+                                                                bool *outHdrChanged,
+                                                                bool *outHdrActive) {
     rdna4fbprimary::PlaneFormatSpec pf {};
     if (!rdna4fbprimary::planeFormatForDepth(depth, &pf)) return kIOReturnBadArgument;
 
@@ -716,7 +718,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
         syncHdr10SignalingLocked(&chg, &act);
         fCurrentDepth = prevDepth;
         if (chg) {
-            garnet_ddc_set_hdr_active(0u, act);
+            if (outHdrChanged) *outHdrChanged = true;
+            if (outHdrActive) *outHdrActive = act;
         }
     }
 
@@ -728,8 +731,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
         }
         const uint32_t otg = activeOtg();
         rdna4dcn::ScopedDisplayTransition transGuard;
-        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-        if (txn.ok) {
+        PrimaryLeaseHolder lease(getRegistryEntryID());
+        if (lease.ensure()) {
             const uint64_t clearBytes64 =
                 (fConsoleRow != 0u && fConsoleH != 0u)
                     ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
@@ -758,6 +761,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
                 RDNA4LOG("primary-fb: programPlaneFormat(otg=%u depth=%d) FAILED", otg, static_cast<int>(depth));
             }
         } else {
+            RDNA4LOG("primary-fb: applyPlaneDepthOnlyLocked(otg=%u depth=%d) lease busy",
+                     otg, static_cast<int>(depth));
             rc = kIOReturnBusy;
         }
     }

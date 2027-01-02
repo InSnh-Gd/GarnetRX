@@ -31,14 +31,17 @@ struct PrimaryLeaseHolder {
     bool ensure() {
         if (token != 0ull) return true;
         if (rdna4displaytxn::covers(rdna4peer::kLeaseLocalDisplay, ownerId)) return true;
+        rdna4displaytxn::exclusive_wait(true);
         for (uint32_t retry = 0u; retry < 80u; ++retry) {
             uint64_t tok = 0ull;
             if (rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, ownerId, &tok)) {
                 token = tok;
+                rdna4displaytxn::exclusive_wait(false);
                 return true;
             }
             IOSleep(1);
         }
+        rdna4displaytxn::exclusive_wait(false);
         return false;
     }
 
