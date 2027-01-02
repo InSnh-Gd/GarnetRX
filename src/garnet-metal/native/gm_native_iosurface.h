@@ -1596,9 +1596,7 @@ inline uint64_t compute_ioaccel_import_vm_flags(uint64_t vm_flags, bool read_onl
     return flags;
 }
 
-/* Kernel SDMA pageon writes VRAM behind GFX GL2; invalidate GL2 before GPU reads.
- * Shared contract helper for live ioaccel_vram import callers (gm_native_objc_texture.mm
- * keeps allow_tiled = false until live RX 9060 XT verification completes). */
+/* Kernel SDMA pageon writes VRAM behind GFX GL2; invalidate GL2 before GPU reads. */
 constexpr bool ioaccel_import_needs_gl2_inv(bool pageon_done) {
     return pageon_done;
 }

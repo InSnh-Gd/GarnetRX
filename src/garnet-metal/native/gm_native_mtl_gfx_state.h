@@ -2,13 +2,9 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_mtl_gfx_state.h - Pure C++17 validation, layout, region-copy,
- * sampler, depth/stencil, render-pipeline, render-pass, texture-blit, and
- * drawable state helpers for the pure-native Objective-C++ GarnetMetal.bundle
- * render / texture / IOSurface / drawable stack.
- *
- * Intentionally free of Objective-C, Darwin, and Mesa headers so every
- * validation path is exhaustively unit-tested on Linux under ASan+UBSan.
+ * gm_native_mtl_gfx_state.h - Validation, layout, region-copy, sampler,
+ * depth/stencil, render-pipeline, render-pass, texture-blit, and drawable
+ * state helpers for the native GarnetMetal.bundle graphics stack.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_MTL_GFX_STATE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_MTL_GFX_STATE_H

@@ -2,9 +2,9 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_rt_cm_pure.h - Pure C++17 gates, sidecar header layouts
+ * gm_native_rt_cm_pure.h - Gating rules, sidecar header layouts
  * ('RTCV', 'RTMG', 'RTMT'), expand-pass push-constant packers (64B/64B/88B),
- * and fail-closed validation for pure-native RT curves and motion blur.
+ * and fail-closed validation for RT curves and motion blur.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_RT_CM_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_RT_CM_PURE_H

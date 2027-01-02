@@ -2,12 +2,9 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_mtl_state.h - Pure C++ validation, bounds checking, fill chunking,
- * dispatch-batch aliasing detection, and state helpers for the pure-native
- * Objective-C++ GarnetMetal.bundle compute/buffer/library/blit shell.
- *
- * Intentionally free of Objective-C, Darwin, and Mesa headers so every
- * validation path is exhaustively unit-tested on Linux under ASan+UBSan.
+ * gm_native_mtl_state.h - Validation, bounds checking, fill chunking,
+ * dispatch-batch aliasing detection, and state helpers for the native
+ * GarnetMetal.bundle compute, buffer, library, and blit shell.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_MTL_STATE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_MTL_STATE_H

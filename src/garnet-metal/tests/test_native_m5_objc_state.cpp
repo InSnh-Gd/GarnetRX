@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * test_native_m5_objc_state.cpp - Host ASan+UBSan unit tests for pure C++
+ * test_native_m5_objc_state.cpp - Host ASan+UBSan unit tests for native Metal state
  * validation, bounds checking, fill chunking, library container detection,
  * variant hashing, and same-BO-different-offset batch-split tracking used by
  * the M5 pure-native Objective-C++ GarnetMetal.bundle shell.

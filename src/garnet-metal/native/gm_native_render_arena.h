@@ -2,12 +2,8 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_render_arena.h - Pure C++ render hot-path arenas, flat pools,
+ * gm_native_render_arena.h - Render hot-path arenas, flat pools,
  * stage-table version cache, and dirty-bit state tracker.
- *
- * Zero Objective-C / Darwin / Mesa runtime dependencies so all hot-path
- * invariants (zero heap alloc, zero BO alloc after warmup, exact PM4 dirty
- * state elision) run under Linux ASan + UBSan unit benchmarks.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_RENDER_ARENA_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_RENDER_ARENA_H
