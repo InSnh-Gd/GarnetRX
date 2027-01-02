@@ -8,6 +8,7 @@
  */
 #include "native/gm_native_memory_caps_pure.h"
 #include "native/gm_native_mtl_gfx_state.h"
+#include "native/gm_native_tex_usage_pure.h"
 
 #include <cmath>
 #include <cstdint>
@@ -1050,8 +1051,89 @@ static int test_pipeline_writes_memory() {
     return 0;
 }
 
+static int test_unknown_texture_usage_expansion() {
+    ++g_tests_run;
+    constexpr uint64_t kRead  = static_cast<uint64_t>(MtlTextureUsage::ShaderRead);
+    constexpr uint64_t kWrite = static_cast<uint64_t>(MtlTextureUsage::ShaderWrite);
+    constexpr uint64_t kRT    = static_cast<uint64_t>(MtlTextureUsage::RenderTarget);
+    constexpr uint64_t kPFV   = static_cast<uint64_t>(MtlTextureUsage::PixelFormatView);
+
+    auto expand = [](uint32_t fmt, MtlTextureType type, uint32_t samples,
+                     uint64_t raw_usage, bool is_swizzled) -> uint64_t {
+        TexDescInput in{};
+        in.texture_type = static_cast<uint64_t>(type);
+        in.pixel_format = fmt;
+        in.width = 64u;
+        in.height = (type == MtlTextureType::Tex1D || type == MtlTextureType::Tex1DArray ||
+                     type == MtlTextureType::TexBuffer) ? 1u : 64u;
+        in.depth = 1u;
+        in.sample_count = samples;
+        in.storage_mode = static_cast<uint64_t>(
+            (samples > 1u || fmt >= 250u) ? MtlStorageMode::Private : MtlStorageMode::Shared);
+        in.usage = raw_usage;
+        ValidatedTexDesc out{};
+        std::string err;
+        if (validate_texture_desc(in, 0ull, out, err) != MtlStatus::Ok) {
+            return UINT64_MAX;
+        }
+        /* Internal ValidatedTexDesc::usage MUST remain unmutated (0 sentinel preserved). */
+        if (out.usage != raw_usage) return UINT64_MAX;
+        return effective_public_texture_usage(out, lookup_mtl_format_traits(out.pixel_format), is_swizzled);
+    };
+
+    /* Standard 2D renderable uncompressed color (RGBA8Unorm = 70). */
+    CHECK(expand(70u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kWrite | kRT | kPFV));
+    /* Explicit non-zero usage is returned verbatim without expansion. */
+    CHECK(expand(70u, MtlTextureType::Tex2D, 1u, kRead, false) == kRead);
+    CHECK(expand(70u, MtlTextureType::Tex2D, 1u, kRT, false) == kRT);
+    /* sRGB color (BGRA8Unorm_sRGB = 81): no ShaderWrite, yes RenderTarget + PixelFormatView. */
+    CHECK(expand(81u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kRT | kPFV));
+    /* Compressed BC7 (152): ShaderRead + PixelFormatView only (no ShaderWrite, no RenderTarget). */
+    CHECK(expand(152u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kPFV));
+    /* Depth (Depth32Float = 252) & DepthStencil (Depth32Float_Stencil8 = 260): no ShaderWrite. */
+    CHECK(expand(252u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kRT | kPFV));
+    CHECK(expand(260u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kRT | kPFV));
+    /* MSAA color (4x): no ShaderWrite, yes RenderTarget + PixelFormatView. */
+    CHECK(expand(70u, MtlTextureType::Tex2DMultisample, 4u, 0ull, false) == (kRead | kRT | kPFV));
+    /* 1D color: ShaderWrite yes, RenderTarget no. */
+    CHECK(expand(70u, MtlTextureType::Tex1D, 1u, 0ull, false) == (kRead | kWrite | kPFV));
+    /* TextureBuffer: ShaderRead | ShaderWrite only (no RenderTarget, no PixelFormatView). */
+    CHECK(expand(70u, MtlTextureType::TexBuffer, 1u, 0ull, false) == (kRead | kWrite));
+    /* Sample-only formats: RGB9E5Float (93) and A8Unorm (1) exclude ShaderWrite & RenderTarget. */
+    CHECK(expand(93u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kPFV));
+    CHECK(expand(1u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kPFV));
+    /* XR10 (552 linear, 553 sRGB): kFC_None -> no PixelFormatView. */
+    CHECK(expand(552u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kWrite | kRT));
+    CHECK(expand(553u, MtlTextureType::Tex2D, 1u, 0ull, false) == (kRead | kRT));
+    /* Swizzled view of usage==0 parent strips ShaderWrite | RenderTarget without mutating _desc.usage. */
+    CHECK(expand(70u, MtlTextureType::Tex2D, 1u, 0ull, true) == (kRead | kPFV));
+    /* Stencil-sampling view (X32_Stencil8 = 261) of Depth32Float_Stencil8 parent with usage==0. */
+    {
+        TexDescInput pin{};
+        pin.texture_type = static_cast<uint64_t>(MtlTextureType::Tex2D);
+        pin.pixel_format = 260u;
+        pin.width = 64u; pin.height = 64u;
+        pin.storage_mode = static_cast<uint64_t>(MtlStorageMode::Private);
+        pin.usage = 0ull;
+        ValidatedTexDesc parent{}, view{};
+        std::string err;
+        CHECK(validate_texture_desc(pin, 0ull, parent, err) == MtlStatus::Ok);
+        TexViewInput vi{};
+        vi.view_format = 261u;
+        vi.view_type = static_cast<uint64_t>(MtlTextureType::Tex2D);
+        vi.level_start = 0u; vi.level_count = 1u;
+        vi.slice_start = 0u; vi.slice_count = 1u;
+        CHECK(validate_texture_view(parent, vi, view, err) == MtlStatus::Ok);
+        CHECK(view.usage == 0ull);
+        CHECK(effective_public_texture_usage(view, lookup_mtl_format_traits(view.pixel_format), false) ==
+              (kRead | kPFV));
+    }
+    return 0;
+}
+
 int main() {
     int rc = 0;
+    rc |= test_unknown_texture_usage_expansion();
     rc |= test_pipeline_writes_memory();
     rc |= test_hw_linear_mip_layout();
     rc |= test_private_texture_dcc_policy();

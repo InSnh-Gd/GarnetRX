@@ -17,6 +17,7 @@
 
 #include "gm_native_hybrid_blit.h"
 #include "gm_native_resource_sync_pure.h"
+#include "gm_native_tex_usage_pure.h"
 #include "gm_native_xr10_pure.h"
 
 #include <algorithm>
@@ -1819,7 +1820,14 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (NSUInteger)mipmapLevelCount { return _desc.mipmap_levels; }
 - (NSUInteger)arrayLength { return _desc.array_length; }
 - (NSUInteger)sampleCount { return _desc.sample_count; }
-- (MTLTextureUsage)usage { return static_cast<MTLTextureUsage>(_desc.usage); }
+- (MTLTextureUsage)usage {
+    if (_desc.usage != MTLTextureUsageUnknown) {
+        return static_cast<MTLTextureUsage>(_desc.usage);
+    }
+    const auto *traits = gm::native::mtl::lookup_mtl_format_traits(_desc.pixel_format);
+    return static_cast<MTLTextureUsage>(gm::native::mtl::effective_public_texture_usage(
+        _desc, traits, !gm_swizzle_is_identity(_swizzle)));
+}
 - (MTLStorageMode)storageMode {
     return [self gmRootTexture]->_reportsPrivate ? MTLStorageModePrivate : static_cast<MTLStorageMode>(_desc.storage_mode);
 }
