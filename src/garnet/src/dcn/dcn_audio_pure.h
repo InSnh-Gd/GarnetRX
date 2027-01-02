@@ -1052,13 +1052,18 @@ inline bool disableDisplayAudio(const AudioHw &hw, const rdna4aux::ActiveOutput 
 		const uint32_t se = out.hpoStreamEnc;
 		if (se < kMaxDigInstances) {
 			const uint32_t hoff = se * rdna4uhbr::kSeg2HpoStride;
-			const uint32_t sdpAud = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpAudio0 + hoff);
-			if (sdpAud != 0xffffffffu) {
-				ok = hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpAudio0 + hoff, sdpAud & ~0x0fu) && ok;
-			}
-			const uint32_t apgCtl2 = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control2 + hoff);
-			if (apgCtl2 != 0xffffffffu) {
-				ok = hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control2 + hoff, apgCtl2 & ~1u) && ok;
+			const uint32_t seClk = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2DpStreamEnc0ClkCntl + hoff);
+			const bool seClocked = seClk != 0xffffffffu && (seClk & 1u) != 0u &&
+			                       ((seClk & 0x00110u) == 0u || (seClk & 0x11000u) == 0x11000u);
+			if (seClocked) {
+				const uint32_t sdpAud = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpAudio0 + hoff);
+				if (sdpAud != 0xffffffffu) {
+					ok = hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpAudio0 + hoff, sdpAud & ~0x0fu) && ok;
+				}
+				const uint32_t apgCtl2 = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control2 + hoff);
+				if (apgCtl2 != 0xffffffffu) {
+					ok = hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control2 + hoff, apgCtl2 & ~1u) && ok;
+				}
 			}
 		}
 		if (hw.wrAzaliaSeg2 && endpoint < kMaxAzaliaEndpoints) {

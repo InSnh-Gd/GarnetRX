@@ -409,7 +409,7 @@ bool read_primary_output_ro(uint32_t primaryOtg, rdna4aux::ActiveOutput *out) {
 		if (rdna4modeset::is_read_hazard_seg(2u, seg2Off)) return 0xFFFFFFFFu;
 		const uint32_t absDw = r->seg2 + seg2Off;
 		if (!r->dev || !r->dev->rmmio || absDw >= (r->dev->rmmioSize / 4u)) return 0xFFFFFFFFu;
-		return amdgpu::RREG32(*r->dev, absDw);
+		return dcn_rreg(&gDcn, absDw);
 	};
 	io.readSeg = [](void *c, uint32_t segIdx, uint32_t off) -> uint32_t {
 		const auto *r = static_cast<const RoCtx *>(c);
@@ -418,7 +418,7 @@ bool read_primary_output_ro(uint32_t primaryOtg, rdna4aux::ActiveOutput *out) {
 		if (base == 0u || !r->dev || !r->dev->rmmio) return 0xFFFFFFFFu;
 		const uint32_t absDw = base + off;
 		if (absDw >= (r->dev->rmmioSize / 4u)) return 0xFFFFFFFFu;
-		return amdgpu::RREG32(*r->dev, absDw);
+		return dcn_rreg(&gDcn, absDw);
 	};
 	*out = rdna4aux::detectOutputForOtg(io, primaryOtg);
 	return out->found;

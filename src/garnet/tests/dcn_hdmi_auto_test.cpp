@@ -2190,13 +2190,17 @@ void test_multidisplay_fallback_and_agdc_metadata() {
 		       "8b/10b disable_secondary_link_hw disables secondary PHY/DIG/OTG without touching HPO CNTL3 bits");
 
 		// UHBR teardown with resolved non-identity (hpoSe=2, hpoLe=1) on otg=2/link=2 must
-		// clear only (se=2, le=1) in CNTL3 and preserve primary UHBR's (se=0, le=2) bits.
+		// clear DTBCLK_P2 + DPSTREAMCLK2 + SYMCLK32_SE2/LE1 while leaving DCCG_GATE_DISABLE_CNTL3
+		// SYMCLK32 root-gate disables ungated (DCN 4.01 root_clock_optimization=0).
 		{
 			RollbackHw uhbrHw;
 			const uint32_t priMask = dccg_gate_disable3_hpo_mask(/*se=*/0u, /*le=*/2u);
 			const uint32_t secMask = dccg_gate_disable3_hpo_mask(/*se=*/2u, /*le=*/1u);
 			uhbrHw.regs[RollbackHw::key(2u, kSeg2DccgGateDisable3)] = priMask | secMask;
-			uhbrHw.regs[RollbackHw::key(1u, kSeg1DccgGateDisable5)] = (1u << 0) | (1u << 2);
+			uhbrHw.regs[RollbackHw::key(1u, kSeg1DccgGateDisable5)] = (1u << 0) | (1u << 2) | (3u << 10);
+			uhbrHw.regs[RollbackHw::key(1u, rdna4uhbr::kSeg1DpstreamclkCntl)] = (2u | 8u) << 8;
+			uhbrHw.regs[RollbackHw::key(1u, rdna4uhbr::kSeg1Symclk32SeCntl)] = (1u | 8u) << 8;
+			uhbrHw.regs[RollbackHw::key(1u, rdna4uhbr::kSeg1Symclk32LeCntl)] = (1u | 8u) << 4;
 			rdna4modeset::Hw uhw {};
 			uhw.cookie = &uhbrHw;
 			uhw.rdSeg = [](void *c, uint32_t s, uint32_t o) -> uint32_t { return static_cast<RollbackHw *>(c)->rd(s, o); };
@@ -2208,9 +2212,12 @@ void test_multidisplay_fallback_and_agdc_metadata() {
 			expect(disable_secondary_link_hw(uhw, uhbrRt, /*primaryOtg=*/0u, /*dpRateCode=*/0x01u,
 			                                 /*dpLanes=*/4u, false, 0xFFFFFFFFu, 0xFFFFFFFFu,
 			                                 /*hpoSe=*/2u, /*hpoLe=*/1u) &&
-			       uhbrHw.rd(2u, kSeg2DccgGateDisable3) == priMask &&
-			       uhbrHw.rd(1u, kSeg1DccgGateDisable5) == 1u,
-			       "UHBR disable_secondary_link_hw clears resolved (hpoSe,hpoLe) without disturbing primary SYMCLK32_LE2");
+			       uhbrHw.rd(2u, kSeg2DccgGateDisable3) == (priMask | secMask) &&
+			       uhbrHw.rd(1u, kSeg1DccgGateDisable5) == ((1u << 0) | (3u << 10)) &&
+			       uhbrHw.rd(1u, rdna4uhbr::kSeg1DpstreamclkCntl) == 0u &&
+			       uhbrHw.rd(1u, rdna4uhbr::kSeg1Symclk32SeCntl) == 0u &&
+			       uhbrHw.rd(1u, rdna4uhbr::kSeg1Symclk32LeCntl) == 0u,
+			       "UHBR disable_secondary_link_hw stops HPO stream/symbol clocks without root-gating CNTL3/5");
 		}
 	}
 }
