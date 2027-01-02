@@ -3,6 +3,8 @@
 #import "gm_native_objc_render_encoder_internal.h"
 #import "gm_native_objc_sync.h"
 
+#include "gm_native_objc_mtl4_barrier_pure.h"
+
 #import <objc/message.h>
 
 using gm::native::mtl::make_native_objc_error;
@@ -314,29 +316,38 @@ API_AVAILABLE(macos(26.0))
 
 /* ---- Barriers and fences ---- */
 
-/* Work of earlier encoders is drained before the pass; inside the pass the inner
- * encoder flushes between the draws on either side. */
-- (void)gmBarrierAfter:(NSUInteger)after before:(NSUInteger)before
-            visibility:(NSUInteger)visibility {
+/* Work of earlier encoders is drained before the pass; inside the pass preserve
+ * caller stage masks and visibility options (failing closed on unknown bits). */
+- (void)gmBarrierKind:(gm::native::mtl::Mtl4BarrierKind)kind
+                after:(NSUInteger)after before:(NSUInteger)before
+           visibility:(NSUInteger)visibility {
     if (!gm_mtl4_valid_barrier(after, before, visibility)) {
         [self gmFail:@"invalid Metal 4 barrier stages"];
         return;
     }
-    [_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                         afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageVertex];
+    const auto plan = gm::native::mtl::plan_stage_barrier_for_render(
+        kind, after, before, visibility, true);
+    if (plan.emit_in_pass) {
+        [_encoder memoryBarrierWithScope:static_cast<MTLBarrierScope>(plan.scope)
+                             afterStages:static_cast<MTLRenderStages>(plan.after_render_stages)
+                            beforeStages:static_cast<MTLRenderStages>(plan.before_render_stages)];
+    }
+    if (plan.drain_at_end) _drainAfter = true;
 }
 - (void)barrierAfterEncoderStages:(NSUInteger)after beforeEncoderStages:(NSUInteger)before
                 visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility];
+    [self gmBarrierKind:gm::native::mtl::Mtl4BarrierKind::IntraEncoder
+                  after:after before:before visibility:visibility];
 }
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before
               visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility];
+    [self gmBarrierKind:gm::native::mtl::Mtl4BarrierKind::AfterQueue
+                  after:after before:before visibility:visibility];
 }
 - (void)barrierAfterStages:(NSUInteger)after beforeQueueStages:(NSUInteger)before
          visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility];
-    _drainAfter = true;
+    [self gmBarrierKind:gm::native::mtl::Mtl4BarrierKind::BeforeQueue
+                  after:after before:before visibility:visibility];
 }
 
 - (BOOL)gmCheckFence:(id)fence stages:(NSUInteger)stages {

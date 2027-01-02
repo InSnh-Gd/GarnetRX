@@ -1150,6 +1150,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [_innerCompute endEncoding];
         _innerCompute = nil;
     }
+    if (_drainAfter) {
+        [_innerCB gmAppendBarrier];
+        _drainAfter = NO;
+    }
 }
 
 @end

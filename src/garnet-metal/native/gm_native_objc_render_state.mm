@@ -13,6 +13,19 @@
 #import "gm_native_objc_texture.h"
 #import "gm_native_objc_vft.h"
 
+#include "gm_native_objc_mtl4_barrier_pure.h"
+
+static_assert(MTLBarrierScopeBuffers == gm::native::mtl::kMtlBarrierScopeBuffers &&
+              MTLBarrierScopeTextures == gm::native::mtl::kMtlBarrierScopeTextures &&
+              MTLBarrierScopeRenderTargets == gm::native::mtl::kMtlBarrierScopeRenderTargets,
+              "MTLBarrierScope ABI mismatch");
+static_assert(MTLRenderStageVertex == gm::native::mtl::kMtlRenderStageVertex &&
+              MTLRenderStageFragment == gm::native::mtl::kMtlRenderStageFragment &&
+              MTLRenderStageTile == gm::native::mtl::kMtlRenderStageTile &&
+              MTLRenderStageObject == gm::native::mtl::kMtlRenderStageObject &&
+              MTLRenderStageMesh == gm::native::mtl::kMtlRenderStageMesh,
+              "MTLRenderStages ABI mismatch");
+
 using gm::native::mtl::make_native_objc_error;
 using gm::native::mtl::kMaxBufferBindings;
 using gm::native::render_detail::RecordedDraw;
@@ -139,17 +152,21 @@ GM_SAMPLER_LOD(Tile)
 }
 
 /* Earlier passes of the queue are already ordered before this pass starts via
- * cross-engine waits and GFX ring FIFO; within the pass, record an in-pass
- * memory barrier at the exact draw position instead of mutating the previous
- * command-buffer batch out of order. */
+ * cross-engine waits and GFX ring FIFO; within the pass, preserve caller stage
+ * masks at the exact draw position (failing closed on unknown stage bits). */
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before {
     if (_ended) return;
     if (!after || !before) {
         [self gmFail:@"a barrier needs stages on both sides"];
         return;
     }
-    [(id<MTLRenderCommandEncoder>)self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                                                  afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageVertex];
+    const auto plan = gm::native::mtl::plan_stage_barrier_for_render(
+        gm::native::mtl::Mtl4BarrierKind::AfterQueue, after, before, 0u, false);
+    if (plan.emit_in_pass) {
+        [(id<MTLRenderCommandEncoder>)self memoryBarrierWithScope:static_cast<MTLBarrierScope>(plan.scope)
+                                                      afterStages:static_cast<MTLRenderStages>(plan.after_render_stages)
+                                                     beforeStages:static_cast<MTLRenderStages>(plan.before_render_stages)];
+    }
 }
 
 /* ---- Tile stage bindings, kept by the tile state ---- */
@@ -296,28 +313,23 @@ GM_SAMPLER_LOD(Tile)
 - (void)textureBarrier { [self gmRecordBarrierFlushCb:YES flushDb:YES syncPfp:NO]; }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after
                   beforeStages:(MTLRenderStages)before {
-    (void)after;
-    const BOOL wantTex = (scope & (MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets)) != 0;
-    const BOOL preFs = (before & (MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)) != 0;
-    const BOOL wantPfp = preFs && ((scope & MTLBarrierScopeBuffers) != 0);
-    [self gmRecordBarrierFlushCb:wantTex flushDb:wantTex syncPfp:wantPfp];
+    const auto plan = gm::native::mtl::plan_render_memory_barrier(scope, after, before);
+    [self gmRecordBarrierFlushCb:plan.flush_cb flushDb:plan.flush_db syncPfp:plan.sync_pfp];
 }
 - (void)memoryBarrierWithResources:(const id __unsafe_unretained *)resources count:(NSUInteger)count
                        afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
-    (void)after;
     if (count && !resources) {
         [self gmFail:@"memoryBarrierWithResources NULL array"];
         return;
     }
     if (count == 0u) return;
-    BOOL wantTex = NO;
-    BOOL wantBuf = NO;
+    MTLBarrierScope scope = 0;
     for (NSUInteger i = 0; i < count; ++i) {
-        if ([resources[i] isKindOfClass:[GarnetNativeBuffer class]]) wantBuf = YES;
-        else wantTex = YES;
+        if ([resources[i] isKindOfClass:[GarnetNativeBuffer class]]) scope |= MTLBarrierScopeBuffers;
+        else scope |= MTLBarrierScopeTextures;
     }
-    const BOOL preFs = (before & (MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh)) != 0;
-    [self gmRecordBarrierFlushCb:wantTex flushDb:wantTex syncPfp:(wantBuf && preFs)];
+    const auto plan = gm::native::mtl::plan_render_memory_barrier(scope, after, before);
+    [self gmRecordBarrierFlushCb:plan.flush_cb flushDb:plan.flush_db syncPfp:plan.sync_pfp];
 }
 
 /* ---- Residency ---- */

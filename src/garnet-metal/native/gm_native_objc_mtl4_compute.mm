@@ -5,6 +5,8 @@
 #import "gm_native_objc_drawable.h"
 #import "gm_native_objc_sync.h"
 
+#include "gm_native_objc_mtl4_barrier_pure.h"
+
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 
@@ -100,12 +102,7 @@ GarnetNativeBuffer *gm_mtl4_buffer_for_address(GarnetDevice *device, uint64_t ad
 }
 
 BOOL gm_mtl4_valid_barrier(NSUInteger after, NSUInteger before, NSUInteger visibility) {
-    /* MTLStages bits: vertex..mesh, resource state, dispatch, blit, acceleration, ML. */
-    constexpr NSUInteger known = 0x1full | (0x1full << 26);
-    auto stages = [](NSUInteger s) {
-        return s && (s == static_cast<NSUInteger>(INT64_MAX) || !(s & ~known));
-    };
-    return stages(after) && stages(before) && !(visibility & ~NSUInteger(3));
+    return gm::native::mtl::validate_mtl4_barrier_args(after, before, visibility) ? YES : NO;
 }
 
 namespace {
@@ -224,27 +221,33 @@ API_AVAILABLE(macos(26.0))
 
 /* ---- Barriers ---- */
 
-- (void)gmBarrierAfter:(NSUInteger)after before:(NSUInteger)before
-            visibility:(NSUInteger)visibility {
+- (void)gmBarrierKind:(gm::native::mtl::Mtl4BarrierKind)kind
+                after:(NSUInteger)after before:(NSUInteger)before
+           visibility:(NSUInteger)visibility {
     if (_ended) return;
     if (!gm_mtl4_valid_barrier(after, before, visibility)) {
         [_innerCB gmRecordEncodeError:make_native_objc_error(5, @"invalid Metal 4 barrier stages")];
         return;
     }
-    [_innerCB gmAppendBarrier];
+    const auto plan = gm::native::mtl::plan_stage_barrier_for_compute(kind, after, before, visibility);
+    if (plan.emit_now) [_innerCB gmAppendBarrier];
+    if (plan.drain_at_end) _drainAfter = YES;
 }
 
 - (void)barrierAfterEncoderStages:(NSUInteger)after beforeEncoderStages:(NSUInteger)before
                 visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility];
+    [self gmBarrierKind:gm::native::mtl::Mtl4BarrierKind::IntraEncoder
+                  after:after before:before visibility:visibility];
 }
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before
               visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility];
+    [self gmBarrierKind:gm::native::mtl::Mtl4BarrierKind::AfterQueue
+                  after:after before:before visibility:visibility];
 }
 - (void)barrierAfterStages:(NSUInteger)after beforeQueueStages:(NSUInteger)before
          visibilityOptions:(NSUInteger)visibility {
-    [self gmBarrierAfter:after before:before visibility:visibility];
+    [self gmBarrierKind:gm::native::mtl::Mtl4BarrierKind::BeforeQueue
+                  after:after before:before visibility:visibility];
 }
 
 /* ---- Blit commands without a method of their own ---- */

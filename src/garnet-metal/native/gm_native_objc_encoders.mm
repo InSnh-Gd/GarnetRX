@@ -98,7 +98,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     size_t _cachedImageTableBytes;
     uint8_t _cachedImageTableData[gm::native::mtl::ComputeImageTable::fullSizeBytes];
     BOOL _ended;
-    MTLDispatchType _dispatchType; /* reported only: hazards are tracked either way */
+    MTLDispatchType _dispatchType; /* MTLDispatchTypeConcurrent tags dispatches to suppress implicit auto-hazards; explicit barriers still emit */
 }
 
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
@@ -184,6 +184,16 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     if (_ended) return;
     if (!scope || (scope & ~(MTLBarrierScopeBuffers | MTLBarrierScopeTextures))) {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid compute barrier scope")];
+        return;
+    }
+    [_cmdBuf gmAppendBarrier];
+}
+
+- (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before {
+    if (_ended) return;
+    if (!after || !before) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"a barrier needs stages on both sides")];
         return;
     }
     [_cmdBuf gmAppendBarrier];
@@ -1932,7 +1942,7 @@ static bool gm_compute_texture_fits(id object, uint32_t access) {
     GarnetNativeCommandBuffer *_cmdBuf;
     std::vector<gm::native::mtl::PassSampleRequest> _endSampleTimestamps;
     BOOL _ended;
-    MTLDispatchType _dispatchType; /* reported only: hazards are tracked either way */
+    MTLDispatchType _dispatchType; /* unused on blit encoders; blit commands always order sequentially (only compute applies MTLDispatchTypeConcurrent) */
 }
 
 - (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf

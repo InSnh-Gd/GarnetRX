@@ -1136,6 +1136,15 @@ native_m3_mtl4_indirect_test = executable(
 )
 test('native-m3-mtl4-indirect', native_m3_mtl4_indirect_test, suite: ['host', 'metal', 'native'])
 
+native_barrier_plumbing_test = executable(
+  'garnet-native-barrier-plumbing-test',
+  files('../../src/garnet-metal/native/tests/test_native_barrier_plumbing.cpp'),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('native-barrier-plumbing', native_barrier_plumbing_test, suite: ['host', 'metal', 'native'])
+
 native_m3_tile_test = executable(
   'garnet-native-m3-tile-test',
   files(

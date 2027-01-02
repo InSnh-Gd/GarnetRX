@@ -46,6 +46,7 @@ __attribute__((visibility("hidden")))
     std::map<NSUInteger, NSUInteger> _tgLengths;
     GarnetNativeMTL4CommandAllocator *_allocator;
     BOOL _ended;
+    BOOL _drainAfter;
 }
 - (BOOL)gmBindComputePipeline;
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)indirectBuffer
