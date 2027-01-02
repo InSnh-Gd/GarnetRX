@@ -24,10 +24,12 @@ Beta pre-release for `main`, compared against `0.3.2` (build `30501`). Adds Disp
   - Protected live HUBP surface, COMPBUF, peer DET, and DP-HPO `DCCG_GATE_DISABLE_CNTL3` across multi-display hotplug/unplug transitions, guarded unclocked HPO DP probes, kept DCN 4.01 `SYMCLK32` and `DTBCLK_P` root-gate disables ungated on teardown/rollback (matching Linux `dccg401`), continued secondary DET rollback on link-off failures, settled one frame and used `kOptcUnderflowMask` in DP primary modesets, and added opt-in unplug diagnostics.
   - Retried depth-only display lease acquisition under WindowServer flip contention and unlocked `fFbLock` before DDC HDR updates; classified `w30r` as Apple XR10 instead of PQ ARGB2101010; cleared DisplayID 2.0 Type VII rev 2+ bit 7 (YCbCr 4:2:0) when rewritten to Type I so CoreDisplay does not misread it as Preferred.
   - Exited remaining DCN, DMUB, and modeset polls immediately on `0xFFFFFFFF` PCIe link loss, cleared dirty console VRAM before returning scanout, and fixed the 5 s hold watchdog dropping modes prepared early by macOS.
+- **Metal and `metal2vulkan` (`da5ad66e3`)**
+  - Bumped `M2V_COMMIT` on `garnet-v030-runtime` from `8a05270f` to `da5ad66e3` for Issue #33 (`REDMetal.dylib` lowering fixes, argument-buffer sampler support for static texture slots, RayTracing handle refusal classification fix, and compiler/runtime gates).
 - **Kernel, MES UMQ, hang recovery, watchdog, and Navi 48**
   - Isolated hung user queues by evicting only the offending program via hardware HQD reset (`mes_reset_user_hqd()`, re-verifying `ACTIVE`/doorbell/`VMID` inside `rlc_safe_mode` and polling `gfx_index_mutex` release per Linux) before kernel-queue recovery, and recovered stalled `WindowServer` jobs without parking `WindowServer` or stopping the GPU.
   - Removed user queues with a plain `REMOVE_QUEUE` (without `remove_after_reset`) even after a reset or firmware error, and stopped handing out tombstoned session slots when healthy slots are available.
-  - Confirmed boot-watchdog NVRAM writes via read-back instead of failing solely on `IONVRAM-SYNCNOW-PROPERTY` returning `false`, and rounded `max_good_cu_per_sa` up to WGP granularity (2 CUs/WGP) in `gfx_get_cu_info()` for harvested 56-CU Navi 48 GPUs.
+  - Confirmed boot-watchdog NVRAM writes via read-back instead of failing solely on `IONVRAM-SYNCNOW-PROPERTY` returning `false`, and selected broadcast `GRBM_GFX_INDEX` in `gfx_get_cu_info()` before reading active shader-array bitmaps on harvested Navi 48 GPUs.
   - Expanded shared surface table capacity, fixed reuse of `setPurgeable(Empty)` shared surfaces, and fixed a use-after-free when unloading the accelerator during a GPU restart notification.
 
 ## [0.3.2] - 2026-12-31
