@@ -893,10 +893,22 @@ void testFailureRollbacksRestoreExactState() {
 		mock.injectUnderflow = true;
 		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, dpcd, t160, 1900000u, 1800000u);
 		assert(r.status == rdna4modeset::kUnderflow && r.rolledBack);
+		assert((r.diagOptcG & rdna4det::kOptcUnderflowMask) == 0x0400u);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotal] == origVTot);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0PixelFormat + rdna4modeset::kSeg2DigStride] == origPfmt);
 		assert(mock.dpcd[0x0100u] == 0x14u);
 		assert(mock.dpcd[0x0160u] == 0x00u);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// Case B2: Non-underflow OPTC bit 11 (0x0800) must not falsely trigger kUnderflow
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal] = 0x00000800u;
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, dpcd, t160, 1900000u, 1800000u);
+		assert(r.status == rdna4modeset::kOk);
+		assert(r.diagOptcG == 0u);
 		assert(mock.deniedWrites == 0u);
 	}
 

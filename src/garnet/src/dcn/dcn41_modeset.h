@@ -3070,6 +3070,7 @@ struct ApplyResult {
 	uint32_t fallbackSteps { 0u };
 	bool hdr10Applied { false };
 	bool hdr10UsedVsc { false };
+	uint32_t diagOptcG { 0u };
 };
 
 struct LinkLadderExecOut {
@@ -4429,14 +4430,31 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 	}
 
-	// 9. Clear any transition underflow latch, then verify live OTG frame progression & rate.
+	// 9. Wait one stabilized frame after unblanking so transition underflow latches settle,
+	//    clear the latch (never touching bit 0 soft reset), then verify live frame rate and
+	//    DCN 4.01 underflow bits (rdna4det::kOptcUnderflowMask = 0x2400; exclude non-underflow bit 11).
+	const uint32_t pollUs = frame_verify_poll_us(wantMilliHz);
+	{
+		const uint32_t fSettle0 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+		const uint64_t tSettle0 = hw.nowUs(hw.cookie);
+		if (fSettle0 != 0xffffffffu) {
+			for (;;) {
+				const uint32_t fNow = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
+				if (fNow == 0xffffffffu || fNow != fSettle0) break;
+				const uint64_t tNow = hw.nowUs(hw.cookie);
+				if (tNow < tSettle0 || (tNow - tSettle0) >= 60000ULL) break;
+				hw.delayUs(hw.cookie, pollUs);
+			}
+		}
+	}
 	uint32_t optcG = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB);
-	if (optcG != 0xffffffffu && (optcG & 1u) == 0u) {
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB, (optcG & ~0x80003c00u) | 0x1000u);
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB, optcG & ~0x80003c00u);
+	if (optcG != 0xffffffffu && (optcG & rdna4det::kOptcSoftResetBit) == 0u) {
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB,
+		               (optcG & ~rdna4det::kOptcWriteClearMask) | rdna4det::kOptcUnderflowClear);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB,
+		               optcG & ~rdna4det::kOptcWriteClearMask);
 	}
 	const uint32_t budgetUs = frame_verify_budget_us(wantMilliHz);
-	const uint32_t pollUs = frame_verify_poll_us(wantMilliHz);
 	const uint64_t t0 = hw.nowUs(hw.cookie);
 	const uint32_t f0 = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0StatusFrame + ob);
 	bool mmioLost = (f0 == 0xffffffffu);
@@ -4475,8 +4493,9 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	}
 
 	optcG = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInGlobal + odmB);
-	if (optcG != 0xffffffffu && (optcG & 0x2c00u) != 0u) {
+	if (optcG != 0xffffffffu && (optcG & rdna4det::kOptcUnderflowMask) != 0u) {
 		res.status = kUnderflow;
+		res.diagOptcG = optcG;
 		rollback();
 		return res;
 	}
