@@ -52,6 +52,15 @@
     _renderDone = commandBuffer;
 }
 
+static dispatch_queue_t gm_drawable_present_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("garnet.native.drawable.present", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 - (void)gmPresentAtTime:(CFTimeInterval)time afterDuration:(CFTimeInterval)duration {
     GarnetNativeCommandBuffer *wait = nil;
     {
@@ -59,7 +68,17 @@
         std::swap(wait, _renderDone);
     }
     void (^show)(id) = ^(id) {
-        [self gmCompletePresentAtTime:time > 0.0 ? time : CACurrentMediaTime() + duration];
+        double targetSec = 0.0;
+        const int64_t delayNs = gm::native::compute_drawable_present_delay_ns(
+            CACurrentMediaTime(), time, duration, targetSec);
+        if (delayNs > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs),
+                           gm_drawable_present_queue(), ^{
+                [self gmCompletePresentAtTime:targetSec];
+            });
+        } else {
+            [self gmCompletePresentAtTime:targetSec];
+        }
     };
     if (wait) [wait addCompletedHandler:show];
     else show(nil);

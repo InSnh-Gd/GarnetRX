@@ -27,9 +27,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1304,6 +1306,50 @@ inline constexpr DrawablePresentSyncMode resolve_drawable_present_sync_mode(
         return DrawablePresentSyncMode::HostImportZeroCopy;
     }
     return DrawablePresentSyncMode::LinearMirrorCopy;
+}
+
+enum class DrawablePresentMode : uint8_t {
+    Immediate            = 0u,
+    AtTime               = 1u,
+    AfterMinimumDuration = 2u,
+};
+
+inline DrawablePresentMode resolve_drawable_present_mode(double present_time,
+                                                         double min_duration) {
+    if (std::isfinite(min_duration) && min_duration > 0.0) {
+        return DrawablePresentMode::AfterMinimumDuration;
+    }
+    if (std::isfinite(present_time) && present_time > 0.0) {
+        return DrawablePresentMode::AtTime;
+    }
+    return DrawablePresentMode::Immediate;
+}
+
+inline int64_t compute_drawable_present_delay_ns(double now_sec,
+                                                 double present_time,
+                                                 double min_duration,
+                                                 double &out_target_sec) {
+    const double safe_now = std::isfinite(now_sec) ? now_sec : 0.0;
+    const auto mode = resolve_drawable_present_mode(present_time, min_duration);
+    if (mode == DrawablePresentMode::Immediate) {
+        out_target_sec = safe_now;
+        return 0;
+    }
+    const double target = (mode == DrawablePresentMode::AfterMinimumDuration)
+                              ? (safe_now + min_duration)
+                              : present_time;
+    if (!std::isfinite(target) || target <= safe_now) {
+        out_target_sec = (std::isfinite(target) && target > 0.0) ? target : safe_now;
+        return 0;
+    }
+    out_target_sec = target;
+    const double delta_ns = (target - safe_now) * 1e9;
+    constexpr double kMaxInt64Ns = 9.2233720368547747e18; /* largest double <= INT64_MAX */
+    if (!std::isfinite(delta_ns) || delta_ns >= kMaxInt64Ns) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    const int64_t ns = static_cast<int64_t>(std::llround(delta_ns));
+    return ns > 0 ? ns : 0;
 }
 
 /* ---- WindowServer commitAndHold Semantics & Bounded 1 ms Flush Queue ---- */

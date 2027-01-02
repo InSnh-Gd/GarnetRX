@@ -3203,7 +3203,40 @@ static void test_shared_contents_move_policy() {
     CHECK(refused([](auto &i) { i.env_override = "0"; }), "GARNET_SHARED_READBACK_GTT=0 disables");
 }
 
+static void test_timed_drawable_presentation() {
+    CHECK(resolve_drawable_present_mode(0.0, 0.0) == DrawablePresentMode::Immediate,
+          "zero time/duration selects Immediate");
+    CHECK(resolve_drawable_present_mode(-1.0, 0.0) == DrawablePresentMode::Immediate,
+          "negative time selects Immediate");
+    CHECK(resolve_drawable_present_mode(12.5, 0.0) == DrawablePresentMode::AtTime,
+          "positive time selects AtTime");
+    CHECK(resolve_drawable_present_mode(12.5, 0.008) == DrawablePresentMode::AfterMinimumDuration,
+          "positive min_duration takes precedence");
+    CHECK(resolve_drawable_present_mode(std::numeric_limits<double>::quiet_NaN(), 0.0) ==
+              DrawablePresentMode::Immediate,
+          "NaN time falls back to Immediate");
+    CHECK(resolve_drawable_present_mode(0.0, std::numeric_limits<double>::infinity()) ==
+              DrawablePresentMode::Immediate,
+          "Inf duration falls back to Immediate");
+
+    double target_sec = 0.0;
+    CHECK(compute_drawable_present_delay_ns(10.0, 0.0, 0.0, target_sec) == 0 && target_sec == 10.0,
+          "immediate present has zero delay");
+    CHECK(compute_drawable_present_delay_ns(10.0, 9.5, 0.0, target_sec) == 0 && target_sec == 9.5,
+          "past presentAtTime fires immediately");
+    CHECK(compute_drawable_present_delay_ns(10.0, 10.00625, 0.0, target_sec) == 6250000 &&
+              target_sec == 10.00625,
+          "future presentAtTime computes exact 160 Hz period delay");
+    CHECK(compute_drawable_present_delay_ns(10.0, 0.0, 0.016, target_sec) == 16000000 &&
+              target_sec > 10.0159 && target_sec < 10.0161,
+          "presentAfterMinimumDuration computes exact delay");
+    CHECK(compute_drawable_present_delay_ns(10.0, 1e20, 0.0, target_sec) ==
+              std::numeric_limits<int64_t>::max(),
+          "huge future delay clamps without signed overflow");
+}
+
 int main() {
+    test_timed_drawable_presentation();
     test_shared_contents_move_policy();
     test_draw_list();
     test_wc_bar0_memcpy_helpers();

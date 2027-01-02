@@ -840,8 +840,9 @@ int main(int argc, const char **argv) {
         uint32_t presentedInterp = 0;
         simd_float4x4 prevCubeM = cube_matrix(0);
         NSUInteger lastOutIdx = 0;
+        id<MTLCommandBuffer> lastPresentCb = nil;
 
-        for (uint32_t f = 0; f < frames; ++f) {
+        for (uint32_t f = 0; f < frames; ++f) @autoreleasepool {
             const simd_float4x4 curCubeM = cube_matrix(f);
             MTLAccelerationStructureInstanceDescriptor *instPtr = (MTLAccelerationStructureInstanceDescriptor *)instBuf.contents;
             instPtr[1].transformationMatrix = pack_4x3(curCubeM);
@@ -921,48 +922,73 @@ int main(int argc, const char **argv) {
             const CFTimeInterval tEnd = CACurrentMediaTime();
 
             if (useWindow && layer) {
+                // Present one drawable at a time so the 3-drawable CAMetalLayer pool never
+                // starves, and route timed presents through the command buffer.
                 if (mode == PTModeFSR3FrameGen && f > 0) {
-                    id<CAMetalDrawable> dMid = [layer nextDrawable];
-                    id<CAMetalDrawable> dReal = [layer nextDrawable];
-                    if (dMid && dReal) {
-                        id<MTLCommandBuffer> pcb = [queue commandBuffer];
-                        id<MTLBlitCommandEncoder> blit = [pcb blitCommandEncoder];
-                        [blit copyFromTexture:interpTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                                   sourceSize:MTLSizeMake(outW, outH, 1) toTexture:dMid.texture destinationSlice:0
-                             destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                        [blit copyFromTexture:upscaled[currIdx] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                                   sourceSize:MTLSizeMake(outW, outH, 1) toTexture:dReal.texture destinationSlice:0
-                             destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                        [blit endEncoding];
-                        finish_cb(pcb, "present_copy_2x");
-                        const uint64_t readyNs = (uint64_t)(CACurrentMediaTime() * (double)NSEC_PER_SEC);
-                        garnet_fx_presents presents = {0, 0};
-                        if (garnet_fx_schedule(lastRealTargetNs, readyNs, displayPeriodNs, true, &presents)) {
-                            if (presents.interpolated) {
-                                [dMid presentAtTime:(CFTimeInterval)presents.interpolated / (CFTimeInterval)NSEC_PER_SEC];
+                    const uint64_t readyNs = (uint64_t)(CACurrentMediaTime() * (double)NSEC_PER_SEC);
+                    garnet_fx_presents presents = {0, 0};
+                    const bool scheduled = garnet_fx_schedule(lastRealTargetNs, readyNs, displayPeriodNs, true, &presents);
+                    if (scheduled && presents.interpolated) {
+                        @autoreleasepool {
+                            id<CAMetalDrawable> dMid = [layer nextDrawable];
+                            if (dMid) {
+                                id<MTLCommandBuffer> pcbMid = [queue commandBuffer];
+                                id<MTLBlitCommandEncoder> blit = [pcbMid blitCommandEncoder];
+                                [blit copyFromTexture:interpTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                           sourceSize:MTLSizeMake(outW, outH, 1) toTexture:dMid.texture destinationSlice:0
+                                     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                                [blit endEncoding];
+                                [pcbMid presentDrawable:dMid atTime:(CFTimeInterval)presents.interpolated / (CFTimeInterval)NSEC_PER_SEC];
+                                [pcbMid commit];
+                                lastPresentCb = pcbMid;
                                 ++presentedInterp;
                             }
-                            [dReal presentAtTime:(CFTimeInterval)presents.real / (CFTimeInterval)NSEC_PER_SEC];
-                            lastRealTargetNs = presents.real;
-                        } else {
-                            [dReal present];
+                        }
+                    }
+                    @autoreleasepool {
+                        id<CAMetalDrawable> dReal = [layer nextDrawable];
+                        if (dReal) {
+                            id<MTLCommandBuffer> pcbReal = [queue commandBuffer];
+                            id<MTLBlitCommandEncoder> blit = [pcbReal blitCommandEncoder];
+                            [blit copyFromTexture:upscaled[currIdx] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                       sourceSize:MTLSizeMake(outW, outH, 1) toTexture:dReal.texture destinationSlice:0
+                                 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                            [blit endEncoding];
+                            if (scheduled && presents.real) {
+                                [pcbReal presentDrawable:dReal atTime:(CFTimeInterval)presents.real / (CFTimeInterval)NSEC_PER_SEC];
+                                lastRealTargetNs = presents.real;
+                            } else {
+                                [pcbReal presentDrawable:dReal];
+                                lastRealTargetNs = readyNs;
+                            }
+                            [pcbReal commit];
+                            lastPresentCb = pcbReal;
                         }
                     }
                 } else {
-                    id<CAMetalDrawable> dReal = [layer nextDrawable];
-                    if (dReal) {
-                        id<MTLCommandBuffer> pcb = [queue commandBuffer];
-                        id<MTLBlitCommandEncoder> blit = [pcb blitCommandEncoder];
-                        [blit copyFromTexture:upscaled[currIdx] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                                   sourceSize:MTLSizeMake(outW, outH, 1) toTexture:dReal.texture destinationSlice:0
-                             destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                        [blit endEncoding];
-                        [pcb presentDrawable:dReal];
-                        finish_cb(pcb, "present_copy_1x");
-                        lastRealTargetNs = (uint64_t)(CACurrentMediaTime() * (double)NSEC_PER_SEC);
+                    @autoreleasepool {
+                        id<CAMetalDrawable> dReal = [layer nextDrawable];
+                        if (dReal) {
+                            id<MTLCommandBuffer> pcb = [queue commandBuffer];
+                            id<MTLBlitCommandEncoder> blit = [pcb blitCommandEncoder];
+                            [blit copyFromTexture:upscaled[currIdx] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                       sourceSize:MTLSizeMake(outW, outH, 1) toTexture:dReal.texture destinationSlice:0
+                                 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                            [blit endEncoding];
+                            [pcb presentDrawable:dReal];
+                            [pcb commit];
+                            lastPresentCb = pcb;
+                            lastRealTargetNs = (uint64_t)(CACurrentMediaTime() * (double)NSEC_PER_SEC);
+                        }
                     }
                 }
-                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+                NSEvent *ev = nil;
+                while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                                untilDate:nil
+                                                   inMode:NSDefaultRunLoopMode
+                                                  dequeue:YES]) != nil) {
+                    [NSApp sendEvent:ev];
+                }
             }
 
             if (f >= warmup) {
@@ -974,6 +1000,10 @@ int main(int argc, const char **argv) {
                 ++measured;
             }
             prevCubeM = curCubeM;
+        }
+        if (lastPresentCb) {
+            [lastPresentCb waitUntilCompleted];
+            require(lastPresentCb.status == MTLCommandBufferStatusCompleted, "final present command buffer failed");
         }
 
         // Read back final output for finiteness + optional PSNR + optional PPM dumps.

@@ -1392,6 +1392,26 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
         CHECK(!iosurface_planar_cpu_mirror_allowed(
             IoSurfaceBackingPath::HostImport, 65536ull, 512u, 2u,
             surfBase, surfBase + 4u, 16384ull, &outOff));
+
+        /* Timed drawable presentation mode and delay calculation. */
+        CHECK(resolve_drawable_present_mode(0.0, 0.0) == DrawablePresentMode::Immediate);
+        CHECK(resolve_drawable_present_mode(-1.0, 0.0) == DrawablePresentMode::Immediate);
+        CHECK(resolve_drawable_present_mode(12.5, 0.0) == DrawablePresentMode::AtTime);
+        CHECK(resolve_drawable_present_mode(12.5, 0.008) == DrawablePresentMode::AfterMinimumDuration);
+        CHECK(resolve_drawable_present_mode(std::numeric_limits<double>::quiet_NaN(), 0.0) ==
+              DrawablePresentMode::Immediate);
+        CHECK(resolve_drawable_present_mode(0.0, std::numeric_limits<double>::infinity()) ==
+              DrawablePresentMode::Immediate);
+
+        double targetSec = 0.0;
+        CHECK(compute_drawable_present_delay_ns(10.0, 0.0, 0.0, targetSec) == 0 && targetSec == 10.0);
+        CHECK(compute_drawable_present_delay_ns(10.0, 9.5, 0.0, targetSec) == 0 && targetSec == 9.5);
+        CHECK(compute_drawable_present_delay_ns(10.0, 10.00625, 0.0, targetSec) == 6250000 &&
+              targetSec == 10.00625);
+        CHECK(compute_drawable_present_delay_ns(10.0, 0.0, 0.016, targetSec) == 16000000 &&
+              targetSec > 10.0159 && targetSec < 10.0161);
+        CHECK(compute_drawable_present_delay_ns(10.0, 1e20, 0.0, targetSec) ==
+              std::numeric_limits<int64_t>::max());
     }
 
     ++g_suites_passed;

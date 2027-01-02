@@ -1230,7 +1230,7 @@ static const void *gm_resource_root(id obj) {
 
 - (void)gmAppendPendingDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime {
     std::lock_guard<std::mutex> lock(_stateMutex);
-    _pendingDrawables.push_back({drawable, presentationTime});
+    _pendingDrawables.push_back({drawable, presentationTime, 0.0});
 }
 
 - (BOOL)gmAllocateTransientBytes:(const void *)bytes
@@ -1540,13 +1540,23 @@ static const void *gm_resource_root(id obj) {
     if (!err) {
         for (const auto &pd : drawables) {
             if (!pd.drawable) continue;
+            const auto presentMode = gm::native::resolve_drawable_present_mode(
+                pd.presentTime, pd.minimumDuration);
             if ([pd.drawable isKindOfClass:[GarnetNativeDrawable class]]) {
                 GarnetNativeDrawable *gd = static_cast<GarnetNativeDrawable *>(pd.drawable);
-                if (pd.minimumDuration > 0.0) {
+                if (presentMode == gm::native::DrawablePresentMode::AfterMinimumDuration) {
                     [gd presentAfterMinimumDuration:pd.minimumDuration];
+                } else if (presentMode == gm::native::DrawablePresentMode::AtTime) {
+                    [gd presentAtTime:pd.presentTime];
                 } else {
-                    [gd gmCompletePresentAtTime:(pd.presentTime > 0.0) ? pd.presentTime : CACurrentMediaTime()];
+                    [gd gmCompletePresentAtTime:CACurrentMediaTime()];
                 }
+            } else if (presentMode == gm::native::DrawablePresentMode::AfterMinimumDuration &&
+                       [pd.drawable respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
+                [pd.drawable presentAfterMinimumDuration:pd.minimumDuration];
+            } else if (presentMode == gm::native::DrawablePresentMode::AtTime &&
+                       [pd.drawable respondsToSelector:@selector(presentAtTime:)]) {
+                [pd.drawable presentAtTime:pd.presentTime];
             } else if ([pd.drawable respondsToSelector:@selector(present)]) {
                 [pd.drawable present];
             }
