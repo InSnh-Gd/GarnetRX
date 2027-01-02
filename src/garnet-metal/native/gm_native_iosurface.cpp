@@ -557,11 +557,63 @@ IoSurfaceImportPlan plan_iosurface_import(const NativeSurfaceContext &surf_ctx,
         return plan;
     }
 
-    /* Protected surfaces must never enter unprotected ioaccel_vram. */
+    /* Protected surfaces must never enter unprotected ioaccel_vram or CPU VA host_import.
+     * WindowServer (is_windowserver) routes strictly to the kernel GPU-VM-only protected
+     * import path (selector 62, UID 88 + proc_name == "WindowServer"); all other processes
+     * fail closed with IoSurfaceImportReject::ProtectedSurface. */
     if (desc.protection_options != 0u) {
-        plan.path = IoSurfaceBackingPath::Rejected;
-        plan.reject_reason = IoSurfaceImportReject::ProtectedSurface;
-        plan.diagnostic = "protected IOSurface cannot enter unprotected ioaccel_vram";
+        const IoSurfaceImportReject prot_rej = protected_iosurface_route_check(
+            desc.is_windowserver, desc.protection_options, desc.iosurface_id, desc.bytes_per_row);
+        if (prot_rej != IoSurfaceImportReject::None) {
+            plan.path = IoSurfaceBackingPath::Rejected;
+            plan.reject_reason = prot_rej;
+            if (!desc.is_windowserver) {
+                plan.diagnostic = "protected IOSurface cannot enter unprotected ioaccel_vram";
+            } else if (desc.iosurface_id == 0u) {
+                plan.diagnostic = "protected WindowServer IOSurface requires non-zero iosurface_id";
+            } else {
+                plan.diagnostic = "protected WindowServer IOSurface bytes_per_row must be 256-byte aligned";
+            }
+            return plan;
+        }
+        const DcnPipeFormatSpec prot_spec = resolve_dcn_scanout_format(desc.fourcc, desc.bytes_per_elem);
+        const PixelFormat eff_mtl_fmt =
+            (desc.mtl_format != PixelFormat::Invalid) ? desc.mtl_format : prot_spec.default_mtl_fmt;
+        const PixelFormatInfo *pfi = lookup_pixel_format(eff_mtl_fmt);
+        if (!pfi || pfi->bpe != desc.bytes_per_elem) {
+            plan.path = IoSurfaceBackingPath::Rejected;
+            plan.reject_reason = IoSurfaceImportReject::UnsupportedFormat;
+            plan.diagnostic = "unsupported Metal pixel format or BPE mismatch for protected IOSurface";
+            return plan;
+        }
+        NativeTextureDesc tdesc = {};
+        tdesc.texture_type = TextureType::Tex2D;
+        tdesc.pixel_format = eff_mtl_fmt;
+        tdesc.width = desc.width;
+        tdesc.height = desc.height;
+        tdesc.depth = 1u;
+        tdesc.mipmap_levels = 1u;
+        tdesc.array_length = 1u;
+        tdesc.sample_count = 1u;
+        tdesc.linear = true;
+        tdesc.force_sw_64kb_2d = false;
+        tdesc.allow_dcc = false;
+        tdesc.scanout = false;
+        tdesc.storage_write = false;
+        std::string surf_err;
+        if (!surf_ctx.compute_layout(tdesc, plan.surface_layout, surf_err)) {
+            plan.path = IoSurfaceBackingPath::Rejected;
+            plan.reject_reason = IoSurfaceImportReject::LayoutComputeFailed;
+            plan.diagnostic = "ac_compute_surface failed for protected IOSurface: " + surf_err;
+            return plan;
+        }
+        plan.path = IoSurfaceBackingPath::ProtectedGpuOnly;
+        plan.reject_reason = IoSurfaceImportReject::None;
+        plan.kernel_writable = false;
+        plan.gpu_pte_writable = false;
+        plan.dcc_compatible = false;
+        plan.linear_fallback = true;
+        plan.diagnostic = "protected WindowServer IOSurface routes to kernel GPU-VM-only import";
         return plan;
     }
 

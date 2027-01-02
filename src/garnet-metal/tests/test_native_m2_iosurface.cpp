@@ -895,9 +895,52 @@ static int test_ioaccel_vram_zerocopy_state_machine_and_caches() {
     prot.bytes_per_row = 1024u;
     prot.bytes_per_elem = 4u;
     prot.protection_options = 1u;
+    prot.is_windowserver = false;
     const IoSurfaceImportPlan p_prot = plan_iosurface_import(ctx, prot);
     CHECK(p_prot.path == IoSurfaceBackingPath::Rejected &&
           p_prot.reject_reason == IoSurfaceImportReject::ProtectedSurface);
+
+    /* Protected WindowServer IOSurface routes to GPU-VM-only path (zero CPU VA). */
+    IoSurfaceDesc prot_ws = prot;
+    prot_ws.is_windowserver = true;
+    const IoSurfaceImportPlan p_prot_ws = plan_iosurface_import(ctx, prot_ws);
+    CHECK(p_prot_ws.path == IoSurfaceBackingPath::ProtectedGpuOnly &&
+          p_prot_ws.reject_reason == IoSurfaceImportReject::None &&
+          !p_prot_ws.kernel_writable && !p_prot_ws.gpu_pte_writable &&
+          !p_prot_ws.dcc_compatible && p_prot_ws.surface_layout.valid &&
+          p_prot_ws.surface_layout.is_linear);
+    CHECK(!iosurface_host_import_allowed(
+              IoSurfaceBackingPath::ProtectedGpuOnly, 4096ull * 1024ull, 1024u, 4u, 0x100000ull));
+
+    /* Planar protected video (NV12 Y plane) in WindowServer also routes to ProtectedGpuOnly. */
+    IoSurfaceDesc prot_ws_nv12{};
+    prot_ws_nv12.iosurface_id = 501u;
+    prot_ws_nv12.fourcc = kIosFourccNV12_420v;
+    prot_ws_nv12.mtl_format = PixelFormat::R8Unorm;
+    prot_ws_nv12.width = 1920u;
+    prot_ws_nv12.height = 1080u;
+    prot_ws_nv12.bytes_per_row = 2048u;
+    prot_ws_nv12.bytes_per_elem = 1u;
+    prot_ws_nv12.plane_count = 2u;
+    prot_ws_nv12.plane_index = 0u;
+    prot_ws_nv12.protection_options = 1u;
+    prot_ws_nv12.is_windowserver = true;
+    const IoSurfaceImportPlan p_prot_ws_nv12 = plan_iosurface_import(ctx, prot_ws_nv12);
+    CHECK(p_prot_ws_nv12.path == IoSurfaceBackingPath::ProtectedGpuOnly &&
+          p_prot_ws_nv12.reject_reason == IoSurfaceImportReject::None &&
+          p_prot_ws_nv12.surface_layout.valid && p_prot_ws_nv12.surface_layout.is_linear);
+
+    /* Protected WindowServer with missing surfaceID or non-256B pitch fails closed. */
+    IoSurfaceDesc prot_ws_no_id = prot_ws;
+    prot_ws_no_id.iosurface_id = 0u;
+    const IoSurfaceImportPlan p_prot_ws_no_id = plan_iosurface_import(ctx, prot_ws_no_id);
+    CHECK(p_prot_ws_no_id.path == IoSurfaceBackingPath::Rejected &&
+          p_prot_ws_no_id.reject_reason == IoSurfaceImportReject::ProtectedSurface);
+    IoSurfaceDesc prot_ws_unaligned = prot_ws;
+    prot_ws_unaligned.bytes_per_row = 1040u;
+    const IoSurfaceImportPlan p_prot_ws_unaligned = plan_iosurface_import(ctx, prot_ws_unaligned);
+    CHECK(p_prot_ws_unaligned.path == IoSurfaceBackingPath::Rejected &&
+          p_prot_ws_unaligned.reject_reason == IoSurfaceImportReject::UnalignedStride);
 
     IoSurfaceDesc non_displayable = prot;
     non_displayable.protection_options = 0u;

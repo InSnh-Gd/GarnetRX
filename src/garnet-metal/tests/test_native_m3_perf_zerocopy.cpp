@@ -1908,6 +1908,20 @@ static void test_pre_pass_gl2_inv_and_ioaccel_zerocopy_gate() {
               IoSurfaceBackingPath::Rejected, 4096ull * 1024ull, 1024u, 4u, 0x100000ull),
           "HostImportFallback: Rejected (e.g. ProtectedSurface) never bypasses into host_import");
     CHECK(!iosurface_host_import_allowed(
+              IoSurfaceBackingPath::ProtectedGpuOnly, 4096ull * 1024ull, 1024u, 4u, 0x100000ull),
+          "HostImportFallback: ProtectedGpuOnly never bypasses into CPU-VA host_import");
+    CHECK(protected_iosurface_route_check(true, 1u, 500u, 1024u) == IoSurfaceImportReject::None,
+          "ProtectedSurface: WindowServer with valid surfaceID & 256B pitch admitted to ProtectedGpuOnly");
+    CHECK(protected_iosurface_route_check(false, 1u, 500u, 1024u) ==
+              IoSurfaceImportReject::ProtectedSurface,
+          "ProtectedSurface: non-WindowServer rejected with ProtectedSurface");
+    CHECK(protected_iosurface_route_check(true, 1u, 0u, 1024u) ==
+              IoSurfaceImportReject::ProtectedSurface,
+          "ProtectedSurface: WindowServer with zero surfaceID rejected");
+    CHECK(protected_iosurface_route_check(true, 1u, 500u, 1040u) ==
+              IoSurfaceImportReject::UnalignedStride,
+          "ProtectedSurface: WindowServer with non-256B pitch rejected");
+    CHECK(!iosurface_host_import_allowed(
               IoSurfaceBackingPath::HostImport, 4096ull * 1024ull, 256u, 3u, 0x100000ull),
           "HostImportFallback: bytes_per_row not divisible by bpe rejected");
     CHECK(iosurface_host_import_allowed(

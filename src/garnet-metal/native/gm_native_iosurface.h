@@ -109,6 +109,9 @@ inline constexpr uint32_t kDcnMaxScanoutPitchPx     = 16384u;
 /* ---- Kernel ioaccel_vram ABI status/flag masks (matching GarnetNativeABI.h) ---- */
 inline constexpr uint32_t kIoAccelResImportSelector       = 59u;
 inline constexpr uint32_t kIoAccelResSyncStateSelector    = 60u;
+inline constexpr uint32_t kProtectedIosurfImportSelector  = 62u;
+inline constexpr uint32_t kProtectedIosurfFlagSubrange    = (1u << 0);
+inline constexpr uint32_t kProtectedIosurfStatusOk        = 0u;
 
 inline constexpr uint32_t kIoAccelImportExpectCpuContents = (1u << 0);
 inline constexpr uint32_t kIoAccelImportWritable          = (1u << 1);
@@ -215,10 +218,11 @@ struct DcnDmlContract {
 /* ---- Pure-Native IOSurface Import & Layout Planner ---- */
 
 enum class IoSurfaceBackingPath : uint8_t {
-    Rejected    = 0u,
-    IoAccelVram = 1u, /* Zero-copy shared-VRAM scanout/render BO (tiled+DCC or linear) */
-    HostImport  = 2u, /* host_import staging/planar fallback */
-    CpuMirror   = 3u, /* CPU linear mirror; used for planar offsets below 256B alignment */
+    Rejected         = 0u,
+    IoAccelVram      = 1u, /* Zero-copy shared-VRAM scanout/render BO (tiled+DCC or linear) */
+    HostImport       = 2u, /* host_import staging/planar fallback */
+    CpuMirror        = 3u, /* CPU linear mirror; used for planar offsets below 256B alignment */
+    ProtectedGpuOnly = 4u, /* WindowServer-only protected video IOSurface: kernel GPU-VM only, zero CPU VA */
 };
 
 enum class IoSurfaceImportReject : uint8_t {
@@ -256,6 +260,7 @@ struct IoSurfaceDesc {
     bool        enforce_displayable_fourcc = false;
     bool        mutable_format     = false;
     bool        has_srgb_partner   = false;
+    bool        is_windowserver    = false; /* True only in WindowServer (enables ProtectedGpuOnly routing) */
 };
 
 struct IoSurfaceImportPlan {
@@ -270,6 +275,26 @@ struct IoSurfaceImportPlan {
     bool                  linear_fallback  = false;
     std::string           diagnostic;
 };
+
+/* Pure userspace gate for protected video IOSurface routing (protection_options != 0):
+ * - Non-WindowServer callers MUST be rejected with IoSurfaceImportReject::ProtectedSurface.
+ * - WindowServer callers route to IoSurfaceBackingPath::ProtectedGpuOnly (kernel GPU-VM only,
+ *   zero CPU VA) when iosurface_id != 0 and bytes_per_row is 256B-aligned. */
+inline constexpr IoSurfaceImportReject protected_iosurface_route_check(bool is_windowserver,
+                                                                       uint32_t protection_options,
+                                                                       uint32_t iosurface_id,
+                                                                       uint32_t bytes_per_row) {
+    if (protection_options == 0u) {
+        return IoSurfaceImportReject::None;
+    }
+    if (!is_windowserver || iosurface_id == 0u) {
+        return IoSurfaceImportReject::ProtectedSurface;
+    }
+    if (bytes_per_row == 0u || (bytes_per_row % kDcnLinearPitchAlignBytes) != 0u) {
+        return IoSurfaceImportReject::UnalignedStride;
+    }
+    return IoSurfaceImportReject::None;
+}
 
 /* Kernel RDNA4N_IOACCEL_IMPORT_F_WRITABLE vs GPU PTE AMDGPU_VM_PAGE_WRITEABLE invariants. */
 constexpr bool ioaccel_import_kernel_writable(uint32_t mtl_usage) {
@@ -1215,7 +1240,9 @@ inline bool iosurface_host_import_allowed(IoSurfaceBackingPath plan_path,
                                           uint32_t bytes_per_row,
                                           uint32_t bpe,
                                           uintptr_t base_addr) {
-    if (plan_path == IoSurfaceBackingPath::Rejected || plan_path == IoSurfaceBackingPath::CpuMirror ||
+    if (plan_path == IoSurfaceBackingPath::Rejected ||
+        plan_path == IoSurfaceBackingPath::CpuMirror ||
+        plan_path == IoSurfaceBackingPath::ProtectedGpuOnly ||
         bpe == 0u || (bytes_per_row % bpe) != 0u) {
         return false;
     }

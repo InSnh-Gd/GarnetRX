@@ -244,6 +244,8 @@ void begin_parent_copy_run() {
     std::shared_ptr<gm::native::NativeHostImportEntry> _hostImportBacking;
     std::shared_ptr<gm::native::HostImportSurfaceState> _iosHostImportState;
     std::shared_ptr<std::mutex> _iosHostImportMu;
+    BOOL _isProtectedIoSurface;
+    std::atomic<bool> _protectedNeedsGl2Inv;
     BOOL _reportsPrivate; /* private to the application, CPU-visible inside */
     /* CPU mirror of an IOSurface (root texture only). */
     std::mutex _iosMirrorMu;
@@ -581,7 +583,15 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         iosDesc.prefer_dcc_128b = zeroCopyOn;
         iosDesc.enforce_displayable_fourcc = zeroCopyOn;
         iosDesc.protection_options = query_iosurface_protection_options(surface);
+        iosDesc.is_windowserver = isWs;
 
+        if (iosDesc.protection_options != 0u && !core->surfaceCtxReady) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"protected IOSurface import requires initialized surface context");
+            }
+            return nil;
+        }
         if (core->surfaceCtxReady) {
             _iosPlan = gm::native::plan_iosurface_import(core->surfaceCtx, iosDesc);
             if (_iosPlan.path == gm::native::IoSurfaceBackingPath::Rejected) {
@@ -598,6 +608,127 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         _iosurface = surface;
         CFRetain(_iosurface);
         _hasIoSurface = YES;
+
+        /* WindowServer-only protected video IOSurface GPU-VM import (selector 62):
+         * binds strictly to kernel IOMemoryDescriptor with zero CPU VA exposure and
+         * NEVER calls IOSurfaceLock / IOSurfaceGetBaseAddress. Fails closed on error. */
+        if (_iosPlan.path == gm::native::IoSurfaceBackingPath::ProtectedGpuOnly) {
+            struct ProtectedIoSurfImportInWire {
+                uint32_t iosurface_id;
+                uint32_t plane_index;
+                uint32_t width;
+                uint32_t height;
+                uint32_t bytes_per_row;
+                uint32_t flags;
+                uint64_t plane_offset;
+                uint64_t plane_size;
+            };
+            struct ProtectedIoSurfImportOutWire {
+                uint32_t bo_handle;
+                uint32_t status;
+                uint64_t bo_size;
+                uint64_t plane_offset_in_bo;
+                uint64_t alloc_size;
+            };
+            static_assert(sizeof(ProtectedIoSurfImportInWire) == 40u,
+                          "ProtectedIoSurfImportInWire must match GarnetNativeABI.h");
+            static_assert(sizeof(ProtectedIoSurfImportOutWire) == 32u,
+                          "ProtectedIoSurfImportOutWire must match GarnetNativeABI.h");
+
+            ProtectedIoSurfImportInWire inRec = {};
+            inRec.iosurface_id = iosDesc.iosurface_id;
+            inRec.plane_index = static_cast<uint32_t>(plane);
+            inRec.width = iosDesc.width;
+            inRec.height = iosDesc.height;
+            inRec.bytes_per_row = iosDesc.bytes_per_row;
+            inRec.flags = 0u;
+            inRec.plane_offset = 0ull;
+            inRec.plane_size = 0ull;
+
+            ProtectedIoSurfImportOutWire outRec = {};
+            size_t outSz = sizeof(outRec);
+            std::string perr;
+            bool kextOk = false;
+            {
+                std::lock_guard<std::mutex> runLock(core->runnerMutex);
+                if (core->runner && core->runner->is_initialized()) {
+                    kextOk = core->runner->call_kext_struct(
+                        gm::native::kProtectedIosurfImportSelector,
+                        &inRec, sizeof(inRec), &outRec, &outSz, perr);
+                }
+            }
+            bool boHandleDisposed = false;
+            bool protOk = false;
+            gm::native::NativeBuffer protBo{};
+            gm::native::NativeSurfaceLayout impLayout = _iosPlan.surface_layout;
+            uint32_t linPitchPx = 0u;
+            uint64_t linSliceBytes = 0ull;
+            if (kextOk && outSz == sizeof(outRec) &&
+                outRec.status == gm::native::kProtectedIosurfStatusOk &&
+                outRec.bo_handle != 0u && outRec.bo_size != 0ull &&
+                outRec.plane_offset_in_bo < outRec.bo_size &&
+                (outRec.plane_offset_in_bo & 255ull) == 0ull &&
+                gm::native::validate_ioaccel_vram_layout_bounds(
+                    true, _desc.width, _desc.height, _desc.bpe, 0ull,
+                    static_cast<uint32_t>(_iosBytesPerRow),
+                    outRec.bo_size - outRec.plane_offset_in_bo,
+                    &linPitchPx, &linSliceBytes) &&
+                impLayout.set_linear_pitch(linPitchPx, linSliceBytes)) {
+                impLayout.gfx12_dcc_enabled = false;
+                impLayout.dcc_max_compressed_block_size = 0u;
+                std::lock_guard<std::mutex> runLock(core->runnerMutex);
+                if (core->runner && core->runner->is_initialized()) {
+                    protOk = core->runner->import_ioaccel_vram_buffer(
+                        outRec.bo_handle, outRec.bo_size, 4096ull,
+                        false, protBo, perr, &boHandleDisposed);
+                }
+            }
+            if (!protOk) {
+                if (outRec.bo_handle != 0u && !boHandleDisposed) {
+                    std::lock_guard<std::mutex> runLock(core->runnerMutex);
+                    if (core->runner && core->runner->is_initialized()) {
+                        core->runner->free_kext_bo_handle(outRec.bo_handle);
+                    }
+                }
+                if (_iosurface) {
+                    CFRelease(_iosurface);
+                    _iosurface = nullptr;
+                }
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        5, [NSString stringWithFormat:@"protected WindowServer IOSurface import failed (status=%u): %s",
+                                                      outRec.status, perr.c_str()]);
+                }
+                return nil;
+            }
+            protBo.is_vram = false;
+            protBo.is_ioaccel_vram = false;
+            protBo.is_host_import = true;
+            protBo.is_read_only = true;
+            protBo.cpu = nullptr;
+            _desc.prefer_linear = true;
+            _surfaceLayout = impLayout;
+            std::string lerr;
+            (void)gm::native::mtl::compute_linear_texture_layout(
+                _desc, gm::native::mtl::kGfx12LinearRowAlign, _linearLayout, lerr);
+            if (!_linearLayout.mips.empty()) {
+                _linearLayout.mips[0].pitch_bytes = static_cast<uint32_t>(_iosBytesPerRow);
+                _linearLayout.mips[0].slice_bytes = linSliceBytes;
+                _linearLayout.mips[0].total_bytes = linSliceBytes;
+                _linearLayout.slice_stride_bytes = linSliceBytes;
+                _linearLayout.total_bytes = linSliceBytes;
+            }
+            _bo = protBo;
+            _boOffset = outRec.plane_offset_in_bo;
+            _ownsBO = YES;
+            _isProtectedIoSurface = YES;
+            _protectedNeedsGl2Inv.store(true, std::memory_order_release);
+            _core = std::move(core);
+            _device = device;
+            _framebufferOnly = NO;
+            _label = nil;
+            return self;
+        }
 
         /* Pure-native ioaccel_vram zero-copy path. */
         if (zeroCopyOn && core->surfaceCtxReady &&
@@ -1369,6 +1500,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     _iosurfacePlane = parent->_iosurfacePlane;
     _iosBytesPerRow = parent->_iosBytesPerRow;
     _hasIoSurface = parent->_hasIoSurface;
+    _isProtectedIoSurface = parent->_isProtectedIoSurface;
 
     /* A view keeps the parent's level placement; only the first slice moves its base. */
     const auto &pl = parent->_linearLayout;
@@ -1975,7 +2107,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 - (BOOL)gmIsReadOnly {
     if (_parentTexture) return [_parentTexture gmIsReadOnly];
-    return _parentBuffer ? [_parentBuffer gmIsReadOnly] : _isIoSurfaceHostImport && _bo.is_read_only;
+    return _parentBuffer ? [_parentBuffer gmIsReadOnly]
+                         : ((_isIoSurfaceHostImport || _isProtectedIoSurface) && _bo.is_read_only);
 }
 
 - (void)gmTrackPendingGpuWrite:(gm::native::PendingGpuTicket)ticket {
@@ -2210,6 +2343,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
         std::lock_guard<std::mutex> lock(*root->_iosHostImportMu);
         return root->_iosHostImportState->consume_gl2_inv() ? YES : NO;
     }
+    if (root->_isProtectedIoSurface) {
+        return root->_protectedNeedsGl2Inv.exchange(false, std::memory_order_acq_rel) ? YES : NO;
+    }
     return NO;
 }
 
@@ -2416,6 +2552,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
     if (outFenceValue) *outFenceValue = 0ull;
     GarnetNativeTexture *root = [self gmRootTexture];
     if (!root->_hasIoSurface) return;
+    if (root->_isProtectedIoSurface) {
+        root->_protectedNeedsGl2Inv.store(true, std::memory_order_release);
+        return;
+    }
     if (root->_isIoAccelVram) {
         if (![root gmSyncIoAccelSeedWithSkipPageon:overwrite
                                           forWrite:write
@@ -2460,6 +2600,10 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error {
+    if ([self gmRootTexture]->_isProtectedIoSurface) {
+        [self gmRootTexture]->_protectedNeedsGl2Inv.store(true, std::memory_order_release);
+        return YES;
+    }
     if ([self gmIsIoAccelVram]) {
         return [self gmSyncIoAccelSeedWithSkipPageon:NO forWrite:NO error:error];
     }
@@ -2526,6 +2670,9 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 }
 
 - (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error {
+    if ([self gmRootTexture]->_isProtectedIoSurface) {
+        return NO;
+    }
     if ([self gmIsIoAccelVram]) {
         return [self gmPublishIoAccelWriteWithError:error];
     }
@@ -2617,6 +2764,7 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
 - (void)gmCopyRegion:(MTLRegion)region bytes:(uint8_t *)bytes bytesPerRow:(NSUInteger)bytesPerRow
            toSurface:(BOOL)write {
     GarnetNativeTexture *root = [self gmRootTexture];
+    if (root->_isProtectedIoSurface) return;
     const size_t row = region.size.width * _desc.bpe;
     if (!root->_iosurface || region.origin.x + region.size.width > _desc.width ||
         region.origin.y + region.size.height > _desc.height || (bytesPerRow && bytesPerRow < row))
@@ -2846,7 +2994,8 @@ static inline bool gm_swizzle_allowed(MTLTextureSwizzleChannels s, uint64_t usag
       fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice {
-    if (!pixelBytes || _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless) {
+    if (!pixelBytes || _desc.storage_mode == gm::native::mtl::MtlStorageMode::Memoryless ||
+        [self gmRootTexture]->_isProtectedIoSurface) {
         return;
     }
     if (![self gmWaitForPendingGpuWrites:nil]) return;
