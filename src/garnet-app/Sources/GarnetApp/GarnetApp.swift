@@ -148,12 +148,20 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
         if menuItem.action == #selector(refreshFromChrome(_:)) {
             return !model.isBusy
         }
+        if menuItem.action == #selector(toggleMenuBarHudFromMenu(_:)) {
+            menuItem.state = (hudController?.isHudVisible == true) ? .on : .off
+            return true
+        }
         return true
     }
 
     /// One refresh entry point for every page: toolbar button and View > Refresh (Command-R).
     @objc private func refreshFromChrome(_ sender: Any?) {
         model.refreshAll()
+    }
+
+    @objc private func toggleMenuBarHudFromMenu(_ sender: Any?) {
+        hudController?.toggleHudVisible()
     }
 
     private func applyRefreshItemTitles() {
@@ -207,6 +215,8 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
         viewMenu.addItem(.separator())
         let toggleItem = viewMenu.addItem(withTitle: L10n.text(.menuToggleSidebar, lang), action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
         toggleItem.keyEquivalentModifierMask = [.command, .control]
+        let hudItem = viewMenu.addItem(withTitle: L10n.text(.menuToggleHud, lang), action: #selector(toggleMenuBarHudFromMenu(_:)), keyEquivalent: "")
+        hudItem.target = self
         viewMenu.addItem(.separator())
         viewMenu.addItem(languageMenuItem(lang))
         viewMenuItem.submenu = viewMenu
@@ -543,6 +553,15 @@ final class GarnetAppModel: ObservableObject {
     @Published var isCheckingForUpdates: Bool = false
     @Published var channelActionMessage: String = ""
     @Published var channelActionFailed: Bool = false
+
+    @Published var externalPayloadInspection: ExternalPayloadInspection?
+    @Published var isInspectingExternalPayload: Bool = false
+    @Published var externalPayloadTrustConfirmed: Bool = false
+    @Published var syncOpenCoreOnExternalInstall: Bool = true
+    @Published var externalInstallMessage: String = ""
+    @Published var externalInstallFailed: Bool = false
+    @Published var downgradePrepMessage: String = ""
+    @Published var downgradePrepFailed: Bool = false
 
     @Published var bootKCMigrationStatus: BootKCMigrationHostStatus?
     @Published var bootKCMigrationMessage: String = ""
@@ -2098,7 +2117,7 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
-    func checkForChannelUpdates() {
+    func checkForChannelUpdates(forceChannel: Bool = false) {
         guard !isCheckingForUpdates else { return }
         isCheckingForUpdates = true
         channelActionFailed = false
@@ -2112,6 +2131,7 @@ final class GarnetAppModel: ObservableObject {
                 do {
                     let res = try ChannelReleaseManager.checkForUpdates(
                         channelOverride: targetChannel,
+                        forceChannel: forceChannel,
                         persistCheckMetadata: true,
                         env: currentEnv
                     )
@@ -2137,6 +2157,126 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog("ERROR [Update Check]: \(error)")
             }
         }
+    }
+
+    func inspectExternalInstaller(at url: URL) {
+        guard !isInspectingExternalPayload else { return }
+        isInspectingExternalPayload = true
+        externalInstallFailed = false
+        externalInstallMessage = ""
+        externalPayloadTrustConfirmed = false
+        let currentEnv = env
+        let targetURL = url.standardizedFileURL
+
+        Task { [weak self] in
+            let outcome: Result<ExternalPayloadInspection, Error> = await Task.detached {
+                do {
+                    let info = try DowngradeAndUpgradeBridge.inspectExternalPayload(
+                        from: targetURL,
+                        verifyCodeSignatures: true,
+                        env: currentEnv
+                    )
+                    return .success(info)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard let self else { return }
+            self.isInspectingExternalPayload = false
+            switch outcome {
+            case .success(let info):
+                self.externalPayloadInspection = info
+                self.externalInstallFailed = false
+                self.externalInstallMessage = ""
+                self.appendLog("Verified external package: Garnet \(info.garnetVersion) (\(info.sourcePath))")
+            case .failure(let error):
+                self.externalPayloadInspection = nil
+                self.externalInstallFailed = true
+                self.externalInstallMessage = self.t(.msgExternalInspectFailed, "\(error)")
+                self.appendLog("ERROR [External Package]: \(error)")
+            }
+        }
+    }
+
+    func clearExternalInstaller() {
+        externalPayloadInspection = nil
+        externalPayloadTrustConfirmed = false
+        externalInstallFailed = false
+        externalInstallMessage = ""
+    }
+
+    func runExternalInstall(dryRun: Bool) {
+        guard let info = externalPayloadInspection else { return }
+        var args = ["install"]
+        if info.sourceKind == "dmg" {
+            args.append(contentsOf: ["--dmg", info.sourcePath])
+        } else {
+            args.append(contentsOf: ["--payload", info.sourcePath])
+        }
+        let effectiveMode: OpenCoreInstallMode = (info.isPre040Layout && info.trustStatus == .adHocOrUnsigned(pinnedSKID: GarnetBuildTrustAnchor.pinnedRoot?.skidHex.uppercased() ?? "")) ? .auxkc : selectedInstallMode
+        args.append(contentsOf: ["--mode", effectiveMode.rawValue])
+        args.append(installVulkanICD ? "--with-vulkan" : "--without-vulkan")
+        if allowExperimentalNavi48 {
+            args.append("--experimental-navi48")
+        }
+        if info.trustStatus.requiresExplicitTrustConfirmation {
+            guard externalPayloadTrustConfirmed else { return }
+            args.append("--allow-untrusted-payload")
+        }
+        if !dryRun, syncOpenCoreOnExternalInstall, let ocURL = activeOpenCoreConfigURL {
+            args.append(contentsOf: ["--sync-oc", ocURL.path])
+        }
+        if dryRun {
+            args.append("--dry-run")
+        }
+        externalInstallFailed = false
+        externalInstallMessage = dryRun
+            ? t(.msgExternalPreviewStart, info.garnetVersion)
+            : t(.msgExternalInstallStart, info.garnetVersion)
+        runCLI(
+            args: args,
+            requiresAdmin: !dryRun,
+            title: t(.actExternalInstall),
+            onSuccess: { [weak self] in
+                guard let self else { return }
+                self.externalInstallFailed = false
+                self.externalInstallMessage = dryRun ? self.t(.msgInstallPreviewDone) : self.t(.msgInstallComplete)
+                self.refreshAll()
+            },
+            onFailure: { [weak self] res in
+                guard let self else { return }
+                let summary = self.cliFailureSummary(res: res, title: self.t(.actExternalInstall))
+                self.externalInstallFailed = !summary.cancelled
+                self.externalInstallMessage = summary.message
+            }
+        )
+    }
+
+    func runPrepareForDowngrade(dryRun: Bool) {
+        var args = ["prepare-downgrade"]
+        if dryRun {
+            args.append("--dry-run")
+        }
+        downgradePrepFailed = false
+        downgradePrepMessage = dryRun ? t(.msgPrepareDowngradePreview) : t(.msgPrepareDowngradeStart)
+        runCLI(
+            args: args,
+            requiresAdmin: !dryRun,
+            title: t(.actPrepareDowngrade),
+            onSuccess: { [weak self] in
+                guard let self else { return }
+                self.downgradePrepFailed = false
+                self.downgradePrepMessage = dryRun ? self.t(.msgInstallPreviewDone) : self.t(.msgPrepareDowngradeDone)
+                self.refreshAll()
+            },
+            onFailure: { [weak self] res in
+                guard let self else { return }
+                let summary = self.cliFailureSummary(res: res, title: self.t(.actPrepareDowngrade))
+                self.downgradePrepFailed = !summary.cancelled
+                self.downgradePrepMessage = summary.message
+            }
+        )
     }
 
     func openVerifiedReleaseURL(_ rawURL: String) {

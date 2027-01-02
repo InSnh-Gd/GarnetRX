@@ -1867,7 +1867,11 @@ ensure_signed() {
         return 0
     fi
     printf 'build-all.sh: ad-hoc signing: %s\n' "$kext" >&2
-    codesign --force --deep --sign - "$kext" || return 1
+    if [ ! -d "$kext" ] && [ "$(basename "$kext")" = "garnetctl" ]; then
+        codesign --force --identifier org.garnet.cli --sign - "$kext" || return 1
+    else
+        codesign --force --deep --sign - "$kext" || return 1
+    fi
     codesign --verify --deep --strict "$kext"
 }
 ensure_kext_signed() {

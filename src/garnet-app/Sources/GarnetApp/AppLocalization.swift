@@ -943,6 +943,45 @@ enum L10nKey: String, CaseIterable {
     case msgRebuildingAux
     case msgRebuildAuxPreviewDone
     case msgRebuildAuxComplete
+    case menuToggleHud
+    case ocDpDsc
+    case ocDpDscNote
+    case appsSmuProfile
+    case appsSmuProfileNote
+    case instAllowChannelDowngrade
+    case instDowngradeSection
+    case instDowngradeNote
+    case instExternalDrop
+    case instChooseExternal
+    case instChooseExternalPrompt
+    case instInspectingExternal
+    case instPre040Badge
+    case instClearSelection
+    case instExternalTrustMatched
+    case instExternalDiffCATitle
+    case instExternalDiffCABody
+    case instExternalAdHocTitle
+    case instExternalAdHocBody
+    case instExternalTrustConfirmToggle
+    case instExternalSyncOCToggle
+    case instExternalMountEFINote
+    case instExternalUnlockSIPFirst
+    case instExternalInstallAction
+    case instExternalConfirmTitle
+    case instExternalConfirmBody
+    case instPrepare03xTitle
+    case instPrepare03xBody
+    case instPrepare03xAction
+    case instPrepare03xConfirmTitle
+    case instPrepare03xConfirmBody
+    case msgExternalInspectFailed
+    case msgExternalInstallStart
+    case msgExternalPreviewStart
+    case msgPrepareDowngradeStart
+    case msgPrepareDowngradePreview
+    case msgPrepareDowngradeDone
+    case actExternalInstall
+    case actPrepareDowngrade
 }
 
 /// Copy lookup for the two supported languages. Pure functions: no state, no actor isolation.
@@ -1989,6 +2028,45 @@ extension L10nKey {
         case .msgRebuildingAux: return "Rebuilding AuxKC…"
         case .msgRebuildAuxPreviewDone: return "AuxKC rebuild preview complete — review Activity Log."
         case .msgRebuildAuxComplete: return "AuxKC rebuild complete. Reboot to activate."
+        case .menuToggleHud: return "Menu Bar GPU Monitor"
+        case .ocDpDsc: return "DisplayPort Stream Compression (DSC)"
+        case .ocDpDscNote: return "Enables VESA DSC 1.2a visual-lossless stream compression for high-bandwidth 4K/8K high-refresh DisplayPort modes (default on; sets garnet-dp-dsc=0 when off)."
+        case .appsSmuProfile: return "SMU Power Profile"
+        case .appsSmuProfileNote: return "Automatically switches the GPU to this SMU profile through the privileged control helper when the app becomes active."
+        case .instAllowChannelDowngrade: return "Allow Channel Downgrade"
+        case .instDowngradeSection: return "Downgrade & External Package"
+        case .instDowngradeNote: return "Select an older or external Garnet DMG, app bundle, or payload folder to downgrade or cross-install while automatically cleaning incompatible components."
+        case .instExternalDrop: return "Drop a Garnet .dmg, Garnet.app, or payload folder here"
+        case .instChooseExternal: return "Choose Package…"
+        case .instChooseExternalPrompt: return "Select Package"
+        case .instInspectingExternal: return "Verifying external release package…"
+        case .instPre040Badge: return "0.3.x Legacy Layout"
+        case .instClearSelection: return "Clear"
+        case .instExternalTrustMatched: return "SHA256SUMS, code signatures, and Root CA trust anchor verified."
+        case .instExternalDiffCATitle: return "Signed by a Different Root CA"
+        case .instExternalDiffCABody: return "Package Root CA SKID (%1$@) differs from this app's pinned CA (%2$@). Sync OpenCore EFI so GarnetAnchorInjector.kext matches the target release."
+        case .instExternalAdHocTitle: return "Ad-Hoc Signed Release Package"
+        case .instExternalAdHocBody: return "This package does not carry a Root CA chain (this app pins %1$@). Legacy 0.3.x AuxKC mode requires amfi=0x80 in OpenCore."
+        case .instExternalTrustConfirmToggle: return "I verified this package source and want to install it"
+        case .instExternalSyncOCToggle: return "Also sync mounted OpenCore EFI (%1$@)"
+        case .instExternalMountEFINote: return "Mount your EFI partition on the OpenCore page if you want to sync BootKC/EFI kexts automatically during downgrade."
+        case .instExternalUnlockSIPFirst: return "Unlock Filesystem Protections (0x0002) and restart before removing 0.4.0 GPUBundles."
+        case .instExternalInstallAction: return "Install Selected Package"
+        case .instExternalConfirmTitle: return "Install Garnet %1$@ from External Package?"
+        case .instExternalConfirmBody: return "Incompatible 0.4.0-exclusive bundles and caches will be cleaned automatically so the target version boots cleanly."
+        case .instPrepare03xTitle: return "Prepare for Standalone 0.3.x Installer"
+        case .instPrepare03xBody: return "Removes GarnetVulkan.bundle, shader prewarm cache, control helper registration, and OverDrive V2 NVRAM state before you run an older 0.3.x Garnet.app."
+        case .instPrepare03xAction: return "Clean 0.4.0 Exclusive Files"
+        case .instPrepare03xConfirmTitle: return "Clean 0.4.0-Exclusive Components?"
+        case .instPrepare03xConfirmBody: return "This removes GarnetVulkan.bundle, garnet-shader-prewarm, pso-prewarm cache, and OverDrive V2 state so an older 0.3.x installer leaves no orphaned files."
+        case .msgExternalInspectFailed: return "Package verification failed: %1$@"
+        case .msgExternalInstallStart: return "Installing Garnet %1$@ from external package…"
+        case .msgExternalPreviewStart: return "Previewing external package Garnet %1$@…"
+        case .msgPrepareDowngradeStart: return "Cleaning 0.4.0-exclusive components…"
+        case .msgPrepareDowngradePreview: return "Previewing 0.4.0 downgrade cleanup…"
+        case .msgPrepareDowngradeDone: return "0.4.0-exclusive components cleaned. You can now run the 0.3.x installer and update OpenCore EFI."
+        case .actExternalInstall: return "Install External Package"
+        case .actPrepareDowngrade: return "Prepare for 0.3.x Downgrade"
         }
     }
 }

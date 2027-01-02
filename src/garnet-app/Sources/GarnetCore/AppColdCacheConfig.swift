@@ -116,7 +116,9 @@ public struct AppProfilePatch: Equatable, Sendable {
         experimentalAFMF: Bool? = nil,
         afmfStrict: Bool? = nil,
         fpsCap: Int? = nil,
-        gameMode: Bool? = nil
+        gameMode: Bool? = nil,
+        mpsFP32Exact: Bool? = nil,
+        smuProfileName: String? = nil
     ) {
         self.asyncPSO = asyncPSO
         self.disableAsyncPrewarm = disableAsyncPrewarm
@@ -126,6 +128,8 @@ public struct AppProfilePatch: Equatable, Sendable {
         self.afmfStrict = afmfStrict
         self.fpsCap = fpsCap
         self.gameMode = gameMode
+        self.mpsFP32Exact = mpsFP32Exact
+        self.smuProfileName = smuProfileName
     }
 }
 
@@ -848,6 +852,24 @@ public enum AppColdCacheConfig {
                 }
                 patch.fpsCap = try parseFpsCap(rawVal)
                 i += consumed
+            } else if tok == "--smu-profile" || tok.hasPrefix("--smu-profile=") {
+                guard sub == "set" else {
+                    throw AppColdCacheError.invalidArgument("Flag --smu-profile is only valid for 'app-profile set'")
+                }
+                let rawVal: String
+                let consumed: Int
+                if tok.hasPrefix("--smu-profile=") {
+                    rawVal = String(tok.dropFirst("--smu-profile=".count))
+                    consumed = 1
+                } else {
+                    guard i + 1 < rest.count else {
+                        throw AppColdCacheError.invalidArgument("Missing value for --smu-profile")
+                    }
+                    rawVal = rest[i + 1]
+                    consumed = 2
+                }
+                patch.smuProfileName = try parseSmuProfileOption(rawVal)
+                i += consumed
             } else if let (flagName, rawVal, consumed) = splitBoolOption(rest, at: i) {
                 guard sub == "set" else {
                     throw AppColdCacheError.invalidArgument("Flag \(flagName) is only valid for 'app-profile set'")
@@ -861,6 +883,7 @@ public enum AppColdCacheConfig {
                 case "--afmf": patch.experimentalAFMF = parsed
                 case "--afmf-strict": patch.afmfStrict = parsed
                 case "--game-mode": patch.gameMode = parsed
+                case "--mps-fp32-exact": patch.mpsFP32Exact = parsed
                 default:
                     throw AppColdCacheError.invalidArgument("Unknown flag \(flagName)")
                 }
@@ -962,8 +985,21 @@ public enum AppColdCacheConfig {
         "--no-disk-cache",
         "--afmf",
         "--afmf-strict",
-        "--game-mode"
+        "--game-mode",
+        "--mps-fp32-exact"
     ]
+
+    private static func parseSmuProfileOption(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.isEmpty || lower == "none" || lower == "off" {
+            return ""
+        }
+        guard GarnetURLRoute.isValidProfileName(trimmed) else {
+            throw AppColdCacheError.invalidArgument("Invalid --smu-profile name '\(raw)'")
+        }
+        return trimmed
+    }
 
     private static func parseFpsCap(_ raw: String) throws -> Int {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1016,6 +1052,10 @@ public enum AppColdCacheConfig {
         if let v = patch.afmfStrict { profile.afmfStrict = v }
         if let v = patch.fpsCap { profile.fpsCap = normalizeFpsCap(v) }
         if let v = patch.gameMode { profile.gameMode = v }
+        if let v = patch.mpsFP32Exact { profile.mpsFP32Exact = v }
+        if let v = patch.smuProfileName {
+            profile.smuProfileName = v.isEmpty ? nil : v
+        }
     }
 
     private static func nonEmpty(_ s: String?) -> String? {

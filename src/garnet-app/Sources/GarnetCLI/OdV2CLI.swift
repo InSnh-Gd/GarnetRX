@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Garnet Contributors.
 //
 // CLI subcommands for unprivileged JSON telemetry, OverDrive V2 status/control,
-// and MPS FP32 precision mode.
+// SMAppService helper registration, and MPS FP32 precision mode.
 
 import Foundation
 #if canImport(GarnetCore)
@@ -64,10 +64,131 @@ enum OdV2CLI {
         case "helper-status":
             print("Control Helper: \(GarnetControlXPCClient.helperStatus().rawValue)")
             return 0
+        case "register-helper":
+            switch GarnetControlXPCClient.registerHelper() {
+            case .success(let st):
+                print("Control Helper: \(st.rawValue)")
+                if st == .requiresApproval {
+                    print("Approve Garnet in System Settings -> General -> Login Items & Extensions -> Allow in the Background.")
+                }
+                return 0
+            case .failure(let err):
+                fputs("garnetctl od-v2 register-helper failed: \(err.localizedDescription)\n", stderr)
+                return 1
+            }
+        case "unregister-helper":
+            switch GarnetControlXPCClient.unregisterHelper() {
+            case .success(let st):
+                print("Control Helper: \(st.rawValue)")
+                return 0
+            case .failure(let err):
+                fputs("garnetctl od-v2 unregister-helper failed: \(err.localizedDescription)\n", stderr)
+                return 1
+            }
+        case "reset":
+            let res = GarnetControlXPCClient.resetOdStock(gpuIndex: 0)
+            if res.applied {
+                print("OverDrive V2 reset to stock defaults.")
+                return 0
+            }
+            fputs("garnetctl od-v2 reset: \(res.message)\n", stderr)
+            return 1
+        case "ack-rollback":
+            let res = GarnetControlXPCClient.ackOdRollback(gpuIndex: 0)
+            if res.applied {
+                print("OverDrive V2 rollback acknowledged.")
+                return 0
+            }
+            fputs("garnetctl od-v2 ack-rollback: \(res.message)\n", stderr)
+            return 1
+        case "apply-profile":
+            guard args.count >= 2 else {
+                fputs("Usage: garnetctl od-v2 apply-profile <name>\n", stderr)
+                return 2
+            }
+            let res = GarnetControlXPCClient.applyNamedProfile(args[1], gpuIndex: 0)
+            if res.applied {
+                print(res.message)
+                return 0
+            }
+            fputs("garnetctl od-v2 apply-profile: \(res.message)\n", stderr)
+            return 1
+        case "set":
+            return runSetOdV2(args: Array(args.dropFirst()))
         default:
-            print("Usage: garnetctl od-v2 status [--json] | helper-status")
+            print("Usage: garnetctl od-v2 status [--json] | helper-status | register-helper | unregister-helper | reset | ack-rollback | apply-profile <name> | set [--vf-mv <mV>] [--gfxclk-offset <MHz>] [--soft-min <MHz>] [--soft-max <MHz>] [--busy-boost on|off]")
             return 0
         }
+    }
+
+    private static func runSetOdV2(args: [String]) -> Int32 {
+        var req = GarnetControlOdV2WireRequest(op: RDNA4OdV2ABI.opSetV2)
+        var i = 0
+        while i < args.count {
+            let tok = args[i]
+            switch tok {
+            case "--vf-mv":
+                guard i + 1 < args.count, let mv = Int16(args[i + 1]), mv <= 0, mv >= RDNA4OdV2ABI.vfFloorMv else {
+                    fputs("garnetctl od-v2 set: --vf-mv expects an undervolt offset in \(RDNA4OdV2ABI.vfFloorMv)..0\n", stderr)
+                    return 2
+                }
+                req.vfOffsetMv = Array(repeating: mv, count: RDNA4OdV2ABI.vfZoneCount)
+                req.v2Flags |= RDNA4OdV2ABI.flagHasVfOffset
+                i += 2
+            case "--gfxclk-offset":
+                guard i + 1 < args.count, let mhz = Int16(args[i + 1]) else {
+                    fputs("garnetctl od-v2 set: --gfxclk-offset expects an integer MHz offset\n", stderr)
+                    return 2
+                }
+                req.gfxclkFoffsetMhz = mhz
+                req.v2Flags |= RDNA4OdV2ABI.flagHasGfxclkOffset
+                i += 2
+            case "--soft-min":
+                guard i + 1 < args.count, let mhz = UInt16(args[i + 1]) else {
+                    fputs("garnetctl od-v2 set: --soft-min expects an unsigned MHz clock\n", stderr)
+                    return 2
+                }
+                req.softMinMhz = mhz
+                req.v2Flags |= RDNA4OdV2ABI.flagHasSoftGfxclk
+                i += 2
+            case "--soft-max":
+                guard i + 1 < args.count, let mhz = UInt16(args[i + 1]) else {
+                    fputs("garnetctl od-v2 set: --soft-max expects an unsigned MHz clock\n", stderr)
+                    return 2
+                }
+                req.softMaxMhz = mhz
+                req.v2Flags |= RDNA4OdV2ABI.flagHasSoftGfxclk
+                i += 2
+            case "--busy-boost":
+                guard i + 1 < args.count else {
+                    fputs("garnetctl od-v2 set: --busy-boost expects on or off\n", stderr)
+                    return 2
+                }
+                switch args[i + 1].lowercased() {
+                case "on", "1", "true": req.busyBoost = true
+                case "off", "0", "false": req.busyBoost = false
+                default:
+                    fputs("garnetctl od-v2 set: --busy-boost expects on or off\n", stderr)
+                    return 2
+                }
+                req.v2Flags |= RDNA4OdV2ABI.flagHasBusyBoost
+                i += 2
+            default:
+                fputs("garnetctl od-v2 set: unknown option \(tok)\n", stderr)
+                return 2
+            }
+        }
+        guard req.v2Flags != 0 else {
+            fputs("garnetctl od-v2 set: specify at least one setting (--vf-mv, --gfxclk-offset, --soft-min/--soft-max, or --busy-boost)\n", stderr)
+            return 2
+        }
+        let res = GarnetControlXPCClient.setOdV2(req, gpuIndex: 0)
+        if res.applied {
+            print(res.message)
+            return 0
+        }
+        fputs("garnetctl od-v2 set: \(res.message)\n", stderr)
+        return 1
     }
 
     static func runMpsFP32(args: [String]) -> Int32 {

@@ -2842,6 +2842,94 @@ for rel, want in (("", 0o755), ("grba-v4", 0o755), ("grba-v4/part0", 0o755), ("g
     grep -Fq 'INSTALLED profile=native' "$base/output"
 }
 
+case_upgrade_03x_040_and_downgrade_cleanup() {
+    # 1. 0.3.x -> 0.4.0 upgrade reclaims stale /private/var/tmp/garnet-spv files (ignoring symlinks)
+    #    and refreshes an existing Garnet-managed radeon_icd.x86_64.json even when payload omits optional/vulkan/radeon_icd.x86_64.json.
+    fresh upgrade-03x-to-040
+    mkdir -p "$base/root/private/var/tmp/garnet-spv/sub" "$base/root/Library/Vulkan/icd.d"
+    printf 'stale-03x-spv\n' > "$base/root/private/var/tmp/garnet-spv/sub/entry.spv"
+    printf 'keep-target\n' > "$base/keep-outside"
+    ln -s "$base/keep-outside" "$base/root/private/var/tmp/garnet-spv/symlink-keep"
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib","api_version":"1.3.0"}}\n' \
+        > "$base/root/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
+
+    check add-vulkan-payload
+    rm -f "$base/payload/optional/vulkan/radeon_icd.x86_64.json"
+    printf '#!/bin/sh\nexit 0\n' > "$base/payload/garnet-shader-prewarm"
+    chmod 755 "$base/payload/garnet-shader-prewarm"
+    python3 - "$base/payload" <<'PY'
+import hashlib, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+files = sorted(x for x in p.rglob("*") if x.is_file() and x.name != "SHA256SUMS")
+with (p / "SHA256SUMS").open("w") as f:
+    for x in files:
+        f.write(f"{hashlib.sha256(x.read_bytes()).hexdigest()}  ./{x.relative_to(p).as_posix()}\n")
+PY
+    GARNET_SKIP_SHADER_PREWARM=1 deploy install
+    [ -d "$base/root/private/var/tmp/garnet-spv" ]
+    [ ! -e "$base/root/private/var/tmp/garnet-spv/sub" ]
+    [ -L "$base/root/private/var/tmp/garnet-spv/symlink-keep" ]
+    [ -f "$base/keep-outside" ]
+    [ -d "$base/root/Library/GPUBundles/GarnetVulkan.bundle" ]
+    [ -f "$base/root/Library/Application Support/Garnet/native/garnet-shader-prewarm" ]
+    [ -d "$base/root/Library/Application Support/Garnet/cache/pso-prewarm" ]
+    grep -Fq '/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib' \
+        "$base/root/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
+
+    # 2. 0.4.0 -> 0.3.x downgrade: build a pre-0.4.0 payload (bundled RADV inside GarnetMetal.bundle, no GarnetVulkan / prewarm).
+    rm -rf "$base/payload/optional/vulkan" "$base/payload/garnet-shader-prewarm"
+    mkdir -p "$base/GarnetMetal.bundle/Contents/Resources"
+    printf 'legacy-03x-radv\n' > "$base/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
+    chmod 755 "$base/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib"
+    python3 - "$base/GarnetMetal.bundle" "$base/payload" <<'PY'
+import hashlib, sys, tarfile
+from pathlib import Path
+bundle, payload = Path(sys.argv[1]), Path(sys.argv[2])
+with tarfile.open(payload / "GarnetMetal.bundle.tar", "w") as ar:
+    ar.add(bundle, arcname=bundle.name)
+files = sorted(x for x in payload.rglob("*") if x.is_file() and x.name != "SHA256SUMS")
+with (payload / "SHA256SUMS").open("w") as f:
+    for x in files:
+        f.write(f"{hashlib.sha256(x.read_bytes()).hexdigest()}  ./{x.relative_to(payload).as_posix()}\n")
+PY
+
+    # 2a. Full SIP (0x00000000) must block downgrade fail-closed because GarnetVulkan.bundle deletion mutates /Library/GPUBundles.
+    local sip_bin="$base/sip-downgrade-stubs"
+    mkdir -p "$sip_bin"
+    cat > "$sip_bin/csrutil" <<'SH'
+#!/usr/bin/env bash
+printf 'System Integrity Protection status: enabled.\n'
+SH
+    cat > "$sip_bin/ioreg" <<'SH'
+#!/usr/bin/env bash
+printf '    "csr-active-config" = <00000000>\n'
+SH
+    cat > "$sip_bin/ls-unrestricted" <<'SH'
+#!/usr/bin/env bash
+printf 'drwxr-xr-x  3 root  wheel  - 96 Jan  1 00:00 %s\n' "$2"
+SH
+    chmod 700 "$sip_bin/csrutil" "$sip_bin/ioreg" "$sip_bin/ls-unrestricted"
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_LS_BIN="$sip_bin/ls-unrestricted" \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --check
+    [ -d "$base/root/Library/GPUBundles/GarnetVulkan.bundle" ]
+
+    # 2b. Unlocked FS-SIP performs symmetric 0.4.0 artifact cleanup, rewrites ICD back to GarnetMetal.bundle, and deletes garnet-od-state NVRAM.
+    : > "$base/trace"
+    rm -f "$base/trace.nvram-state" "$base/trace.nvram-state.init"
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf 'garnet-od-state\tarmed')" \
+        GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    [ ! -e "$base/root/Library/GPUBundles/GarnetVulkan.bundle" ]
+    [ ! -e "$base/root/Library/Application Support/Garnet/native/garnet-shader-prewarm" ]
+    [ ! -e "$base/root/Library/Application Support/Garnet/cache/pso-prewarm" ]
+    grep -Fq '/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib' \
+        "$base/root/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
+    grep -Fqx 'nvram -d garnet-od-state' "$base/trace"
+}
+
 base=
 failures=0
 run_case() {
@@ -2919,5 +3007,6 @@ run_case z18-post-install-shader-prewarm case_post_install_shader_prewarm
 run_case z18-esp-free-space-preflight case_esp_free_space_preflight
 run_case z19-dev-metal-bundle-refused case_dev_metal_bundle_refused
 run_case z20-vaulted-opencore-refused case_vaulted_opencore_refused
-printf 'DEPLOY_SUITE cases=55 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z21-upgrade-03x-040-and-downgrade-cleanup case_upgrade_03x_040_and_downgrade_cleanup
+printf 'DEPLOY_SUITE cases=56 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

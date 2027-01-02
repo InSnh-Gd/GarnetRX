@@ -997,6 +997,40 @@ public enum BootKCMigrationRunner {
                         rollbackGuidance: BootKCMigrator.rollbackGuidance
                     )
                 }
+                let metalPlistURL = metalBundle.appendingPathComponent("Contents/Info.plist")
+                try rejectSymlinkPath(metalBundle.path)
+                try rejectSymlinkPath(metalPlistURL.path)
+                if let plistData = try? Data(contentsOf: metalPlistURL),
+                   let plistDict = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+                   let metalVer = (plistDict["CFBundleShortVersionString"] as? String) ?? (plistDict["CFBundleVersion"] as? String) {
+                    let manifestURL = env.url(forSystemPath: GarnetPaths.nativeSupportDir + "/MANIFEST.txt")
+                    if let manifestText = try? String(contentsOf: manifestURL, encoding: .utf8) {
+                        let manifestVer = manifestText
+                            .split(whereSeparator: \.isNewline)
+                            .first(where: { $0.hasPrefix("GARNET_VERSION=") })
+                            .map { String($0.dropFirst("GARNET_VERSION=".count)).trimmingCharacters(in: .whitespaces) }
+                        if let mv = manifestVer, !mv.isEmpty, mv != metalVer {
+                            throw BootKCMigrationError.liveVerificationFailed(
+                                detail: "Installed GarnetMetal.bundle (\(metalVer)) does not match installed MANIFEST.txt (\(mv)); pass --payload <dir> to synchronize Data-volume bundles before purging legacy AuxKC",
+                                rollbackGuidance: BootKCMigrator.rollbackGuidance
+                            )
+                        }
+                    }
+                    let kmOut = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only", "-b", SystemDiskInstaller.garnetBundleID])
+                    if kmOut.exitCode == 0,
+                       let openIdx = kmOut.stdout.lastIndex(of: "("),
+                       let closeIdx = kmOut.stdout.lastIndex(of: ")"),
+                       openIdx < closeIdx {
+                        let loadedVer = String(kmOut.stdout[kmOut.stdout.index(after: openIdx)..<closeIdx])
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !loadedVer.isEmpty && loadedVer != metalVer {
+                            throw BootKCMigrationError.liveVerificationFailed(
+                                detail: "Live BootKC Garnet.kext (\(loadedVer)) does not match Data-volume GarnetMetal.bundle (\(metalVer)); pass --payload <dir> to upgrade Data-volume bundles before purging legacy AuxKC",
+                                rollbackGuidance: BootKCMigrator.rollbackGuidance
+                            )
+                        }
+                    }
+                }
                 let icdURL = env.url(forSystemPath: GarnetPaths.vulkanICDPath)
                 if let icdText = try? String(contentsOf: icdURL, encoding: .utf8),
                    icdText.contains("GarnetVulkan.bundle") {

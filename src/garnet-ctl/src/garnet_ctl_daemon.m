@@ -3,15 +3,17 @@
 //
 // SMAppService privileged XPC LaunchDaemon (org.garnet.ctl-helper).
 // Verifies peer code signatures from the XPC message audit token and enforces
-// the root-owned allowlist before forwarding validated writes to type-0
-// GarnetUserClient. Kernel SKU bounds and anti-brick guards remain authoritative.
+// root-CA / install-path trust plus the root-owned allowlist before forwarding
+// validated writes to type-0 GarnetUserClient.
 
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <Security/Security.h>
 #import <dispatch/dispatch.h>
+#import <fcntl.h>
 #import <sys/stat.h>
 #import <time.h>
+#import <unistd.h>
 #import <xpc/xpc.h>
 
 #include "garnet_ctl_pure.h"
@@ -24,25 +26,122 @@ static uint64_t now_monotonic_ns(void) {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
 
-static size_t load_allowlist(garnet_ctl::AllowlistEntry *out, size_t cap) {
-    struct stat st {};
-    if (lstat(garnet_ctl::kAllowlistPath, &st) != 0) return 0u;
+static bool read_root_owned_config_file(const char *path, char *outBuf, size_t cap, size_t *outLen) {
+    if (!path || !outBuf || cap < 2u || !outLen) return false;
+    *outLen = 0u;
+    struct stat lst {};
+    if (lstat(path, &lst) != 0) return false;
     if (!garnet_ctl::allowlist_file_mode_safe(
-            S_ISREG(st.st_mode), S_ISLNK(st.st_mode),
-            static_cast<uint32_t>(st.st_uid), static_cast<uint32_t>(st.st_mode & 07777u))) {
+            S_ISREG(lst.st_mode), S_ISLNK(lst.st_mode),
+            static_cast<uint32_t>(lst.st_uid), static_cast<uint32_t>(lst.st_mode & 07777u))) {
+        return false;
+    }
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat fst {};
+    if (fstat(fd, &fst) != 0 ||
+        fst.st_dev != lst.st_dev || fst.st_ino != lst.st_ino ||
+        !garnet_ctl::allowlist_file_mode_safe(
+            S_ISREG(fst.st_mode), false,
+            static_cast<uint32_t>(fst.st_uid), static_cast<uint32_t>(fst.st_mode & 07777u)) ||
+        fst.st_size < 0 || static_cast<size_t>(fst.st_size) >= cap) {
+        close(fd);
+        return false;
+    }
+    size_t total = 0u;
+    const size_t want = static_cast<size_t>(fst.st_size);
+    while (total < want) {
+        const ssize_t n = read(fd, outBuf + total, want - total);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        total += static_cast<size_t>(n);
+    }
+    close(fd);
+    outBuf[total] = '\0';
+    *outLen = total;
+    return true;
+}
+
+static size_t load_allowlist(garnet_ctl::AllowlistEntry *out, size_t cap) {
+    char buf[16384];
+    size_t len = 0u;
+    if (!read_root_owned_config_file(garnet_ctl::kAllowlistPath, buf, sizeof(buf), &len)) {
         return 0u;
     }
-    FILE *f = fopen(garnet_ctl::kAllowlistPath, "r");
-    if (!f) return 0u;
     size_t count = 0u;
-    char line[256];
-    while (count < cap && fgets(line, sizeof(line), f) != nullptr) {
-        if (garnet_ctl::parse_allowlist_line(line, strlen(line), &out[count])) {
+    size_t pos = 0u;
+    while (count < cap && pos < len) {
+        size_t start = pos;
+        while (pos < len && buf[pos] != '\n') ++pos;
+        if (pos < len && buf[pos] == '\n') ++pos;
+        if (garnet_ctl::parse_allowlist_line(buf + start, pos - start, &out[count])) {
             ++count;
         }
     }
-    fclose(f);
     return count;
+}
+
+static void extract_code_trust(CFDictionaryRef info,
+                               bool *outIsAdhoc,
+                               NSData **outRootDer,
+                               NSString **outResolvedPath) {
+    if (outIsAdhoc) *outIsAdhoc = false;
+    if (outRootDer) *outRootDer = nil;
+    if (outResolvedPath) *outResolvedPath = nil;
+    if (!info) return;
+
+    NSNumber *flagsNum = (__bridge NSNumber *)CFDictionaryGetValue(info, kSecCodeInfoFlags);
+    if (outIsAdhoc && flagsNum) {
+        *outIsAdhoc = ((flagsNum.unsignedIntValue & kSecCodeSignatureAdhoc) != 0u);
+    }
+    NSArray *certs = (__bridge NSArray *)CFDictionaryGetValue(info, kSecCodeInfoCertificates);
+    if (outRootDer && certs.count > 0) {
+        SecCertificateRef rootCert = (__bridge SecCertificateRef)certs.lastObject;
+        if (rootCert) {
+            CFDataRef der = SecCertificateCopyData(rootCert);
+            if (der) {
+                *outRootDer = CFBridgingRelease(der);
+            }
+        }
+    }
+    NSURL *execURL = (__bridge NSURL *)CFDictionaryGetValue(info, kSecCodeInfoMainExecutable);
+    if (outResolvedPath && execURL.path.length > 0) {
+        *outResolvedPath = [execURL.path stringByResolvingSymlinksInPath];
+    }
+}
+
+static bool verify_builtin_peer_trust(CFDictionaryRef peerInfo) {
+    bool peerAdhoc = false;
+    NSData *peerRootDer = nil;
+    NSString *peerPath = nil;
+    extract_code_trust(peerInfo, &peerAdhoc, &peerRootDer, &peerPath);
+    const bool trustedPath =
+        (peerPath != nil) &&
+        ([peerPath hasPrefix:@"/Applications/Garnet.app/"] ||
+         [peerPath hasPrefix:@"/Library/Application Support/Garnet/native/"]);
+
+    SecCodeRef selfCode = nullptr;
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &selfCode) != errSecSuccess || !selfCode) {
+        return false;
+    }
+    CFDictionaryRef selfInfo = nullptr;
+    bool daemonAdhoc = true;
+    NSData *daemonRootDer = nil;
+    if (SecCodeCopySigningInformation(selfCode, kSecCSSigningInformation, &selfInfo) == errSecSuccess && selfInfo) {
+        extract_code_trust(selfInfo, &daemonAdhoc, &daemonRootDer, nullptr);
+        CFRelease(selfInfo);
+    }
+    CFRelease(selfCode);
+
+    const bool daemonHasRootCert = (!daemonAdhoc && daemonRootDer.length > 0);
+    return garnet_ctl::builtin_peer_trust_matches(
+        daemonHasRootCert,
+        static_cast<const uint8_t *>(daemonRootDer.bytes), daemonRootDer.length,
+        peerAdhoc,
+        static_cast<const uint8_t *>(peerRootDer.bytes), peerRootDer.length,
+        trustedPath);
 }
 
 static bool verify_xpc_peer(xpc_object_t msg, bool requireBuiltInOnly) {
@@ -58,12 +157,15 @@ static bool verify_xpc_peer(xpc_object_t msg, bool requireBuiltInOnly) {
         NSString *team  = (__bridge NSString *)CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier);
         const char *idStr   = ident ? ident.UTF8String : "";
         const char *teamStr = team ? team.UTF8String : "";
+        const bool builtinTrustOk = garnet_ctl::is_builtin_signing_id(idStr)
+            ? verify_builtin_peer_trust(info)
+            : false;
         if (requireBuiltInOnly) {
-            authorized = garnet_ctl::peer_authorized(idStr, teamStr, true, nullptr, 0u);
+            authorized = garnet_ctl::peer_authorized(idStr, teamStr, true, nullptr, 0u, builtinTrustOk);
         } else {
             garnet_ctl::AllowlistEntry entries[64] {};
             const size_t n = load_allowlist(entries, 64u);
-            authorized = garnet_ctl::peer_authorized(idStr, teamStr, true, entries, n);
+            authorized = garnet_ctl::peer_authorized(idStr, teamStr, true, entries, n, builtinTrustOk);
         }
         CFRelease(info);
     }
@@ -91,6 +193,20 @@ static io_connect_t open_root_garnet(uint32_t gpuIndex) {
     const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0u, &conn);
     IOObjectRelease(svc);
     return (kr == KERN_SUCCESS) ? conn : IO_OBJECT_NULL;
+}
+
+static garnet_ctl_status_t submit_od_v2_wire(uint32_t gpuIndex, const RDNA4OdRequestV2 *wire) {
+    io_connect_t conn = open_root_garnet(gpuIndex);
+    if (conn == IO_OBJECT_NULL) {
+        return GARNET_CTL_ERR_NOT_FOUND;
+    }
+    RDNA4OdStateV2 outSt {};
+    size_t outSz = sizeof(outSt);
+    const kern_return_t kr = IOConnectCallStructMethod(
+        conn, kGarnetUcOdV2Set, wire, sizeof(*wire), &outSt, &outSz);
+    IOServiceClose(conn);
+    if (kr == KERN_SUCCESS) return GARNET_CTL_OK;
+    return (kr == kIOReturnNotPermitted) ? GARNET_CTL_ERR_ROLLBACK_LOCKED : GARNET_CTL_ERR_IO;
 }
 
 static void send_status_reply(xpc_object_t msg, garnet_ctl_status_t st) {
@@ -137,18 +253,7 @@ static void handle_message(xpc_object_t msg) {
             send_status_reply(msg, enc);
             return;
         }
-        io_connect_t conn = open_root_garnet(gpuIndex);
-        if (conn == IO_OBJECT_NULL) {
-            send_status_reply(msg, GARNET_CTL_ERR_NOT_FOUND);
-            return;
-        }
-        RDNA4OdStateV2 outSt {};
-        size_t outSz = sizeof(outSt);
-        const kern_return_t kr = IOConnectCallStructMethod(
-            conn, kGarnetUcOdV2Set, &wire, sizeof(wire), &outSt, &outSz);
-        IOServiceClose(conn);
-        send_status_reply(msg, (kr == KERN_SUCCESS) ? GARNET_CTL_OK
-                               : (kr == kIOReturnNotPermitted ? GARNET_CTL_ERR_ROLLBACK_LOCKED : GARNET_CTL_ERR_IO));
+        send_status_reply(msg, submit_od_v2_wire(gpuIndex, &wire));
         return;
     }
 
@@ -181,6 +286,27 @@ static void handle_message(xpc_object_t msg) {
             conn, kGarnetUcHdrRefWhiteSet, &wire, sizeof(wire), &outSt, &outSz);
         IOServiceClose(conn);
         send_status_reply(msg, (kr == KERN_SUCCESS) ? GARNET_CTL_OK : GARNET_CTL_ERR_IO);
+        return;
+    }
+
+    if (op == garnet_ctl::XpcOp::ApplyProfile) {
+        const char *profileName = xpc_dictionary_get_string(msg, "profile");
+        if (!garnet_ctl::validate_profile_name(profileName)) {
+            send_status_reply(msg, GARNET_CTL_ERR_INVALID_ARG);
+            return;
+        }
+        char confBuf[32768];
+        size_t confLen = 0u;
+        const bool hasConf = read_root_owned_config_file(
+            garnet_ctl::kSmuProfilesPath, confBuf, sizeof(confBuf), &confLen);
+        RDNA4OdRequestV2 wire {};
+        const garnet_ctl_status_t st = garnet_ctl::resolve_named_smu_profile(
+            profileName, hasConf ? confBuf : nullptr, hasConf ? confLen : 0u, &wire);
+        if (st != GARNET_CTL_OK) {
+            send_status_reply(msg, st);
+            return;
+        }
+        send_status_reply(msg, submit_od_v2_wire(gpuIndex, &wire));
         return;
     }
 

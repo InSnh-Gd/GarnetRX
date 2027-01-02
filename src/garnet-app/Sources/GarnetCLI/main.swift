@@ -50,6 +50,10 @@ struct GarnetCLI {
                 return try cmdChannel(rest)
             case "install":
                 return try cmdInstall(rest)
+            case "prepare-downgrade":
+                return try cmdPrepareDowngrade(rest)
+            case "inspect-payload":
+                return try cmdInspectPayload(rest)
             case "rebuild-aux":
                 return try cmdRebuildAux(rest)
             case "uninstall":
@@ -169,7 +173,54 @@ struct GarnetCLI {
            FileManager.default.fileExists(atPath: resURL.appendingPathComponent("MANIFEST.txt").path) {
             return resURL
         }
-        throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot locate embedded Payload; pass --payload <dir>"])
+        throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot locate embedded Payload; pass --payload <dir> or --dmg <file>"])
+    }
+
+    private static func withCLIResolvedPayload<T>(
+        explicitPayload: String?,
+        explicitDMG: String?,
+        env: HostEnvironment,
+        body: (URL) throws -> T
+    ) throws -> T {
+        if explicitPayload != nil && explicitDMG != nil {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Pass either --payload or --dmg, not both"])
+        }
+        if let dmg = explicitDMG, !dmg.isEmpty {
+            return try DowngradeAndUpgradeBridge.withResolvedPayload(from: URL(fileURLWithPath: dmg), env: env) { url, _ in
+                try body(url)
+            }
+        }
+        if let exp = explicitPayload, !exp.isEmpty {
+            let cand = URL(fileURLWithPath: exp).standardizedFileURL
+            let ext = cand.pathExtension.lowercased()
+            if ext == "dmg" || ext == "app" {
+                return try DowngradeAndUpgradeBridge.withResolvedPayload(from: cand, env: env) { url, _ in
+                    try body(url)
+                }
+            }
+        }
+        return try body(try resolvePayloadURL(explicit: explicitPayload))
+    }
+
+    private static func inferExistingOCBarMode(configURL: URL, env: HostEnvironment, payloadURL: URL, installMode: OpenCoreInstallMode) -> OpenCoreMode {
+        if let resolved = try? OpenCoreValidator.resolveConfigURL(from: configURL),
+           let data = try? Data(contentsOf: resolved),
+           let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            let uefiQuirks = ((root["UEFI"] as? [String: Any])?["Quirks"] as? [String: Any]) ?? [:]
+            if let resize = uefiQuirks["ResizeAppleGpuBars"] as? Int {
+                if resize == -1 { return .full }
+                if resize == 0 { return .modeSmall }
+            }
+            let kernelAdd = ((root["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+            let hasCompat = kernelAdd.contains {
+                let bp = ($0["BundlePath"] as? String) ?? ""
+                let en = ($0["Enabled"] as? Bool) ?? false
+                return en && (bp == "GarnetPCIBarCompat.kext" || bp.hasSuffix("/GarnetPCIBarCompat.kext"))
+            }
+            if hasCompat { return .full }
+        }
+        let pf = PreflightChecker.run(env: env, payloadURL: payloadURL, installMode: installMode)
+        return pf.barRecommendation == .fullBar ? .full : .modeSmall
     }
 
     static func buildEnv(sysRoot: String?, runner: CommandRunning = ProcessCommandRunner()) -> HostEnvironment {
@@ -300,8 +351,8 @@ struct GarnetCLI {
     private static func cmdConfigureOC(_ args: [String]) throws -> Int32 {
         let parsed = try parse(
             args,
-            valueFlags: ["--config", "--mode", "--bar", "--amfi", "--install-mode", "--payload", "--sysroot"],
-            boolFlags: ["--bootkc", "--auxkc", "--seal-ssv", "--keep-fs-sip-unlocked", "--json"]
+            valueFlags: ["--config", "--mode", "--bar", "--amfi", "--install-mode", "--payload", "--dmg", "--sysroot"],
+            boolFlags: ["--bootkc", "--auxkc", "--seal-ssv", "--keep-fs-sip-unlocked", "--allow-untrusted-payload", "--json"]
         )
         guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "configure-oc requires --config <EFI-or-config.plist>"])
@@ -318,20 +369,44 @@ struct GarnetCLI {
             }
             amfiMode = parsedAmfi
         }
-        let payloadURL: URL? = try? resolvePayloadURL(explicit: parsed.options["--payload"])
-        if (mode == .full || installMode == .bootkc) && payloadURL == nil {
-            _ = try resolvePayloadURL(explicit: parsed.options["--payload"])
+        let allowUntrusted = parsed.flags.contains("--allow-untrusted-payload")
+        if allowUntrusted {
+            fputs("WARNING: --allow-untrusted-payload disables pinned Root CA payload trust verification\n", stderr)
         }
-        let result = try OpenCoreValidator.configure(
-            targetURL: URL(fileURLWithPath: targetPath),
-            mode: mode,
-            amfiMode: amfiMode,
-            payloadURL: payloadURL,
-            sealSSV: parsed.flags.contains("--seal-ssv"),
-            installMode: installMode,
-            keepFsSipUnlockedForInstall: parsed.flags.contains("--keep-fs-sip-unlocked"),
-            env: env
-        )
+        let hasExplicitSource = (parsed.options["--payload"] != nil || parsed.options["--dmg"] != nil)
+        let result: OpenCoreConfigureResult
+        if hasExplicitSource || mode == .full || installMode == .bootkc {
+            result = try withCLIResolvedPayload(
+                explicitPayload: parsed.options["--payload"],
+                explicitDMG: parsed.options["--dmg"],
+                env: env
+            ) { resolvedPayload in
+                try OpenCoreValidator.configure(
+                    targetURL: URL(fileURLWithPath: targetPath),
+                    mode: mode,
+                    amfiMode: amfiMode,
+                    payloadURL: resolvedPayload,
+                    sealSSV: parsed.flags.contains("--seal-ssv"),
+                    installMode: installMode,
+                    keepFsSipUnlockedForInstall: parsed.flags.contains("--keep-fs-sip-unlocked"),
+                    expectedRootAnchor: allowUntrusted ? nil : GarnetBuildTrustAnchor.pinnedRoot,
+                    env: env
+                )
+            }
+        } else {
+            let optionalPayload = try? resolvePayloadURL(explicit: nil)
+            result = try OpenCoreValidator.configure(
+                targetURL: URL(fileURLWithPath: targetPath),
+                mode: mode,
+                amfiMode: amfiMode,
+                payloadURL: optionalPayload,
+                sealSSV: parsed.flags.contains("--seal-ssv"),
+                installMode: installMode,
+                keepFsSipUnlockedForInstall: parsed.flags.contains("--keep-fs-sip-unlocked"),
+                expectedRootAnchor: allowUntrusted ? nil : GarnetBuildTrustAnchor.pinnedRoot,
+                env: env
+            )
+        }
         if parsed.flags.contains("--json") {
             try emitJSON(result)
         } else {
@@ -494,7 +569,7 @@ struct GarnetCLI {
             Array(args.dropFirst()),
             valueFlags: [
                 "--config", "--sysroot", "--hdr", "--link-bpc", "--high-refresh-synth",
-                "--scaler", "--uhbr", "--vrr", "--hdmi-frl",
+                "--scaler", "--uhbr", "--dp-dsc", "--vrr", "--hdmi-frl",
                 "--hdr-refwhite", "--hdr-slider", "--display",
             ],
             boolFlags: ["--json", "--defaults", "--live"]
@@ -545,6 +620,7 @@ struct GarnetCLI {
                 print("  High-refresh synthesis:   \(show.highRefreshSynth ? "ON (default)" : "OFF")")
                 print("  HiDPI scaler:             \(show.hidpiScaler ? "ON (default)" : "OFF")")
                 print("  DisplayPort UHBR:         \(show.dpUhbr ? "ON (default)" : "OFF")")
+                print("  DisplayPort DSC:          \(show.dpDsc ? "ON (default)" : "OFF (garnet-dp-dsc=0)")")
                 let vrrStr = show.vrrMode == 0 ? "off" : (show.vrrMode == 2 ? "force" : "standby (default)")
                 print("  Adaptive Sync / VRR:      \(vrrStr)")
                 print("  HDMI 2.1 FRL:             \(show.hdmiFrlOptIn ? "ON (default)" : "OFF (garnet-hdmi-frl=0)")")
@@ -622,6 +698,9 @@ struct GarnetCLI {
                 }
                 if let uhbrRaw = parsed.options["--uhbr"] {
                     opts.dpUhbr = try parseOnOff(uhbrRaw, flag: "--uhbr")
+                }
+                if let dscRaw = parsed.options["--dp-dsc"] {
+                    opts.dpDsc = try parseOnOff(dscRaw, flag: "--dp-dsc")
                 }
                 if let vrrRaw = parsed.options["--vrr"] {
                     switch vrrRaw.lowercased() {
@@ -787,7 +866,7 @@ struct GarnetCLI {
         }
         let parsed = try parse(
             args,
-            valueFlags: ["--payload", "--sysroot", "--mode"],
+            valueFlags: ["--payload", "--dmg", "--sync-oc", "--sysroot", "--mode"],
             boolFlags: ["--with-vulkan", "--without-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-untrusted-payload", "--allow-nonroot-sandbox", "--experimental-navi48"]
         )
         guard let installVulkanICD = InstallOptions.resolveInstallVulkanICD(
@@ -805,60 +884,141 @@ struct GarnetCLI {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"])
         }
         let installMode = resolvedMode.mode
-        let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
         let verifySig = try resolveSigVerify(noCodesignVerify: parsed.flags.contains("--no-codesign-verify"), env: env)
         let allowSandbox = try resolveAllowNonRootSandbox(parsed.flags.contains("--allow-nonroot-sandbox"), env: env)
-
-        if resolvedMode.autoDetected && !parsed.flags.contains("--json") {
-            print("Auto-detected BootKC installation; using --mode bootkc (pass --mode auxkc to override).")
-        }
-        if let warning = ChannelReleaseManager.downgradeWarning(payloadURL: payloadURL, env: env) {
-            fputs("WARNING: \(warning)\n", stderr)
-        }
-
+        let isDryRun = parsed.flags.contains("--dry-run")
         let allowUntrusted = parsed.flags.contains("--allow-untrusted-payload")
         if allowUntrusted {
             fputs("WARNING: --allow-untrusted-payload disables pinned Root CA payload trust verification\n", stderr)
         }
 
-        let opts = InstallOptions(
-            installVulkanICD: installVulkanICD,
-            dryRun: parsed.flags.contains("--dry-run"),
-            verifyCodeSignatures: verifySig,
-            allowNonRootSandbox: allowSandbox,
-            allowExperimentalNavi48: parsed.flags.contains("--experimental-navi48"),
-            installMode: installMode,
-            allowUntrustedPayload: allowUntrusted
+        return try withCLIResolvedPayload(
+            explicitPayload: parsed.options["--payload"],
+            explicitDMG: parsed.options["--dmg"],
+            env: env
+        ) { payloadURL in
+            if resolvedMode.autoDetected && !parsed.flags.contains("--json") {
+                print("Auto-detected BootKC installation; using --mode bootkc (pass --mode auxkc to override).")
+            }
+            if let warning = ChannelReleaseManager.downgradeWarning(payloadURL: payloadURL, env: env) {
+                fputs("WARNING: \(warning)\n", stderr)
+            }
+
+            let opts = InstallOptions(
+                installVulkanICD: installVulkanICD,
+                dryRun: isDryRun,
+                verifyCodeSignatures: verifySig,
+                allowNonRootSandbox: allowSandbox,
+                allowExperimentalNavi48: parsed.flags.contains("--experimental-navi48"),
+                installMode: installMode,
+                allowUntrustedPayload: allowUntrusted
+            )
+            let res = try SystemDiskInstaller.install(payloadURL: payloadURL, options: opts, env: env)
+            var ocSyncedPath: String?
+            if let syncOCPath = parsed.options["--sync-oc"], !syncOCPath.isEmpty, !isDryRun {
+                let targetURL = URL(fileURLWithPath: syncOCPath)
+                let barMode = inferExistingOCBarMode(configURL: targetURL, env: env, payloadURL: payloadURL, installMode: installMode)
+                let keepFs = (installMode == .bootkc) && env.readSIPStatus().filesystemProtectionsDisabled
+                let ocRes = try OpenCoreValidator.configure(
+                    targetURL: targetURL,
+                    mode: barMode,
+                    amfiMode: nil,
+                    payloadURL: payloadURL,
+                    installMode: installMode,
+                    keepFsSipUnlockedForInstall: keepFs,
+                    expectedRootAnchor: allowUntrusted ? nil : GarnetBuildTrustAnchor.pinnedRoot,
+                    env: env
+                )
+                ocSyncedPath = ocRes.configPath
+            }
+            if parsed.flags.contains("--json") {
+                try emitJSON(res)
+            } else {
+                print(res.message)
+                print("  Install Mode: \(res.installMode.rawValue)")
+                print("  Layout: \(res.matchedShortId) (\(res.matchedLayoutId))")
+                if let ocSyncedPath {
+                    print("  Synced OpenCore EFI: \(ocSyncedPath)")
+                }
+                if res.firmwareStagedCount > 0 {
+                    print("  Externalized Firmware Files: \(res.firmwareStagedCount) (\(GarnetPaths.firmwareDir))")
+                }
+                if res.legacyAuxKCKextsDetected {
+                    print(res.dryRun
+                        ? "  Legacy AuxKC Cleanup: /Library/Extensions/Garnet*.kext or AuxKC entries detected; will be automatically removed during BootKC install."
+                        : "  Legacy AuxKC Cleanup: automatically removed legacy /Library/Extensions/Garnet*.kext and stripped Garnet entries from AuxKC.")
+                }
+                print("  VA-GVA Driver: \(res.vaDriverInstalled ? "installed (\(GarnetPaths.vaDriverBundlePath))" : "not bundled")")
+                let mediaExt = res.mediaExtension ?? DiagnosticsManager.collectMediaExtensionStatus(env: env)
+                print("  MediaExtension (AV1/VP9): \(mediaExt.summary)")
+                if mediaExt.needsUserAction, let guidance = mediaExt.actionGuidance {
+                    print("  MediaExtension Action: \(guidance)")
+                    print("  Open Settings Command: open \(GarnetPaths.mediaExtensionSettingsURL)")
+                }
+                print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled (default)" : "disabled")")
+                print("  Foreign AuxKC kexts preserved: \(res.preservedForeignAuxKexts.count)")
+                for fk in res.preservedForeignAuxKexts {
+                    print("    - \(fk.bundleID): \(fk.bundlePath)")
+                }
+                if let bak = res.backupDirectory {
+                    print("  Backup: \(bak)")
+                }
+            }
+            return 0
+        }
+    }
+
+    private static func cmdPrepareDowngrade(_ args: [String]) throws -> Int32 {
+        let parsed = try parse(
+            args,
+            valueFlags: ["--sysroot"],
+            boolFlags: ["--dry-run", "--json", "--allow-nonroot-sandbox"]
         )
-        let res = try SystemDiskInstaller.install(payloadURL: payloadURL, options: opts, env: env)
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        let allowSandbox = try resolveAllowNonRootSandbox(parsed.flags.contains("--allow-nonroot-sandbox"), env: env)
+        let res = try DowngradeAndUpgradeBridge.prepareForLegacyDowngrade(
+            dryRun: parsed.flags.contains("--dry-run"),
+            allowNonRootSandbox: allowSandbox,
+            env: env
+        )
         if parsed.flags.contains("--json") {
             try emitJSON(res)
         } else {
             print(res.message)
-            print("  Install Mode: \(res.installMode.rawValue)")
-            print("  Layout: \(res.matchedShortId) (\(res.matchedLayoutId))")
-            if res.firmwareStagedCount > 0 {
-                print("  Externalized Firmware Files: \(res.firmwareStagedCount) (\(GarnetPaths.firmwareDir))")
+            for path in res.removedPaths {
+                print("  - \(res.dryRun ? "planned" : "removed"): \(path)")
             }
-            if res.legacyAuxKCKextsDetected {
-                print(res.dryRun
-                    ? "  Legacy AuxKC Cleanup: /Library/Extensions/Garnet*.kext or AuxKC entries detected; will be automatically removed during BootKC install."
-                    : "  Legacy AuxKC Cleanup: automatically removed legacy /Library/Extensions/Garnet*.kext and stripped Garnet entries from AuxKC.")
+            for key in res.clearedNVRAMKeys {
+                print("  - nvram: \(key)")
             }
-            print("  VA-GVA Driver: \(res.vaDriverInstalled ? "installed (\(GarnetPaths.vaDriverBundlePath))" : "not bundled")")
-            let mediaExt = res.mediaExtension ?? DiagnosticsManager.collectMediaExtensionStatus(env: env)
-            print("  MediaExtension (AV1/VP9): \(mediaExt.summary)")
-            if mediaExt.needsUserAction, let guidance = mediaExt.actionGuidance {
-                print("  MediaExtension Action: \(guidance)")
-                print("  Open Settings Command: open \(GarnetPaths.mediaExtensionSettingsURL)")
-            }
-            print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled (default)" : "disabled")")
-            print("  Foreign AuxKC kexts preserved: \(res.preservedForeignAuxKexts.count)")
-            for fk in res.preservedForeignAuxKexts {
-                print("    - \(fk.bundleID): \(fk.bundlePath)")
-            }
-            if let bak = res.backupDirectory {
-                print("  Backup: \(bak)")
+        }
+        return 0
+    }
+
+    private static func cmdInspectPayload(_ args: [String]) throws -> Int32 {
+        let parsed = try parse(
+            args,
+            valueFlags: ["--payload", "--dmg", "--sysroot"],
+            boolFlags: ["--json", "--no-codesign-verify"]
+        )
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        let verifySig = try resolveSigVerify(noCodesignVerify: parsed.flags.contains("--no-codesign-verify"), env: env)
+        guard let rawPath = parsed.options["--dmg"] ?? parsed.options["--payload"] ?? parsed.positional.first else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "inspect-payload requires --dmg <file> or --payload <dir-or-app>"])
+        }
+        let info = try DowngradeAndUpgradeBridge.inspectExternalPayload(
+            from: URL(fileURLWithPath: rawPath),
+            verifyCodeSignatures: verifySig,
+            env: env
+        )
+        if parsed.flags.contains("--json") {
+            try emitJSON(info)
+        } else {
+            print("External Payload: Garnet \(info.garnetVersion) (\(info.sourceKind), chip=\(info.targetSilicon) [\(info.targetPCIIDs)])")
+            print("  Pre-0.4.0 Layout: \(info.isPre040Layout ? "yes" : "no")")
+            print("  Trust Anchor: \(info.trustAnchorEnabled ? (info.trustAnchorSKID ?? "enabled") : "ad-hoc")")
+            if let warn = info.downgradeWarning {
+                print("  Notice: \(warn)")
             }
         }
         return 0
@@ -1449,12 +1609,12 @@ struct GarnetCLI {
         Usage: garnetctl <command> [options]
           preflight [--payload <dir>] [--mode auxkc|bootkc] [--sysroot <dir>] [--json]
           validate-oc --config <config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--json]
-          configure-oc --config <EFI-or-config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>] [--json]
+          configure-oc --config <EFI-or-config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>|--dmg <file>] [--allow-untrusted-payload] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           multi-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
             Toggle automatic DP / HDMI multi-display for up to 4 displays (enabled by default; sets garnet-multi-display=0 to disable, reboot required; alias: dual-display).
-          display-options <status|set> [--config <EFI-or-config.plist>] [--hdr on|off] [--hdr-refwhite <80..1000|auto>] [--hdr-slider off|auto|force] [--live] [--display <0..3|all>] [--link-bpc 8|10|12] [--high-refresh-synth on|off] [--scaler on|off] [--uhbr on|off] [--vrr off|standby|force] [--hdmi-frl on|off] [--defaults] [--json]
-            Inspect or update display, high-refresh, HiDPI, and HDR10 options (pass --live with --hdr-refwhite to update active HDR10 displays immediately without rebooting).
+          display-options <status|set> [--config <EFI-or-config.plist>] [--hdr on|off] [--hdr-refwhite <80..1000|auto>] [--hdr-slider off|auto|force] [--live] [--display <0..3|all>] [--link-bpc 8|10|12] [--high-refresh-synth on|off] [--scaler on|off] [--uhbr on|off] [--dp-dsc on|off] [--vrr off|standby|force] [--hdmi-frl on|off] [--defaults] [--json]
+            Inspect or update display, high-refresh, HiDPI, DSC, and HDR10 options (pass --live with --hdr-refwhite to update active HDR10 displays immediately without rebooting).
           display-rotate <status|list|set> [<0|90|180|270>] [--display <index|0xHEX|main>] [--json]
             Inspect online displays or rotate a display (0, 90, 180, or 270 degrees) via IOKit framebuffer transform.
           sip <status|unlock-fs|lock> [--config <EFI-or-config.plist>] [--json]
@@ -1463,8 +1623,10 @@ struct GarnetCLI {
             Guided three-step Pure BootKC migration with reboot-verified SIP tightening (Darwin 24/25).
           channel <status|set|check> [stable|cutting-edge] [--candidate <dir-or-file>] [--releases-url <https-url>] [--force-channel] [--config <path>] [--json]
             Inspect or change release channel (default stable) and check for verified updates.
-          install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]
-            Auto-detects active BootKC installations when --mode is omitted; pass --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
+          install [--payload <dir>|--dmg <file>] [--sync-oc <EFI-or-config.plist>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--allow-untrusted-payload] [--dry-run] [--json]
+            Auto-detects active BootKC installations when --mode is omitted; pass --dmg <file> (with optional --sync-oc) to install or downgrade from an external release image.
+          prepare-downgrade [--dry-run] [--sysroot <dir>] [--json]
+            Remove 0.4.0-exclusive system-disk bundles, caches, helper registration, and OverDrive V2 NVRAM state before running a standalone 0.3.x installer.
           rebuild-aux [--dry-run] [--sysroot <dir>] [--json]
             Re-verify installed kexts & host KC layout and atomically rebuild AuxiliaryKernelExtensions.kc after macOS point updates.
           uninstall [--remove-denylist] [--dry-run] [--json]
@@ -1475,7 +1637,7 @@ struct GarnetCLI {
           vt-run -- <command> [args...]
           app-profile list [--store <path>] [--json]
           app-profile show <app-or-id> [--store <path>] [--json]
-          app-profile set <app-or-id> [--async-pso=on|off] [--afmf=on|off] [--afmf-strict=on|off] [--fps-cap=<N|off>] [--game-mode=on|off] [--no-async-prewarm=on|off] [--no-gpl=on|off] [--no-disk-cache=on|off] [--store <path>] [--json]
+          app-profile set <app-or-id> [--async-pso=on|off] [--afmf=on|off] [--afmf-strict=on|off] [--fps-cap=<N|off>] [--game-mode=on|off] [--mps-fp32-exact=on|off] [--smu-profile=<name|none>] [--no-async-prewarm=on|off] [--no-gpl=on|off] [--no-disk-cache=on|off] [--store <path>] [--json]
           app-profile remove <app-or-id> [--store <path>] [--json]
           launch [--async-pso] [--store <path>] [--dry-run] [--json] <app-or-bundle-id> [-- args...]
           denylist <list|add-app|add-bundle|add-proc|remove-bundle|remove-proc|clear|sync> [...]

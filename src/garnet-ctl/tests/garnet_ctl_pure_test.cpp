@@ -93,9 +93,26 @@ void test_allowlist_and_peer_auth() {
     check(strcmp(e.signingId, "com.example.hud") == 0 && strcmp(e.teamId, "ABC123DEF0") == 0,
           "parsed allowlist fields match");
 
-    // Built-in Garnet.app/garnetctl authorized with valid code signature.
-    check(peer_authorized("org.garnet.app", "TEAM1", true, nullptr, 0u), "Garnet.app authorized");
-    check(!peer_authorized("org.garnet.app", "TEAM1", false, nullptr, 0u), "unsigned Garnet.app rejected");
+    // Built-in Garnet.app/garnetctl authorized only when code signature + trust anchor/path match.
+    check(peer_authorized("org.garnet.app", "TEAM1", true, nullptr, 0u, true), "Garnet.app authorized");
+    check(peer_authorized("org.garnet.cli", "", true, nullptr, 0u, true), "garnetctl authorized");
+    check(!peer_authorized("org.garnet.app", "TEAM1", true, nullptr, 0u, false),
+          "spoofed ad-hoc org.garnet.app rejected");
+    check(!peer_authorized("org.garnet.app", "TEAM1", false, nullptr, 0u, true), "unsigned Garnet.app rejected");
+
+    const uint8_t rootA[4] = {0x30, 0x82, 0x01, 0xAA};
+    const uint8_t rootB[4] = {0x30, 0x82, 0x01, 0xBB};
+    check(builtin_peer_trust_matches(true, rootA, sizeof(rootA), false, rootA, sizeof(rootA), false),
+          "CA-signed daemon accepts built-in peer chaining to identical root cert");
+    check(!builtin_peer_trust_matches(true, rootA, sizeof(rootA), true, rootA, sizeof(rootA), true),
+          "CA-signed daemon rejects ad-hoc spoof even in /Applications");
+    check(!builtin_peer_trust_matches(true, rootA, sizeof(rootA), false, rootB, sizeof(rootB), true),
+          "CA-signed daemon rejects built-in peer with different root cert");
+    check(builtin_peer_trust_matches(false, nullptr, 0u, true, nullptr, 0u, true),
+          "ad-hoc dev daemon accepts built-in peer in root-trusted install path");
+    check(!builtin_peer_trust_matches(false, nullptr, 0u, true, nullptr, 0u, false),
+          "ad-hoc dev daemon rejects built-in peer in /tmp");
+
     check(peer_authorized("com.example.hud", "ABC123DEF0", true, &e, 1u), "allowlisted app + matching team authorized");
     check(!peer_authorized("com.example.hud", "WRONGTEAM", true, &e, 1u), "mismatched teamId rejected");
     check(!peer_authorized("com.evil.tuner", "ABC123DEF0", true, &e, 1u), "unlisted app rejected");
@@ -103,6 +120,47 @@ void test_allowlist_and_peer_auth() {
     check(validate_profile_name("quiet-gaming_1.0"), "valid profile name accepted");
     check(!validate_profile_name("../etc/passwd"), "path traversal profile name rejected");
     check(!validate_profile_name(""), "empty profile name rejected");
+}
+
+void test_named_smu_profiles() {
+    RDNA4OdRequestV2 wire {};
+    check(resolve_named_smu_profile("default", nullptr, 0u, &wire) == GARNET_CTL_OK &&
+          wire.base.op == RDNA4_OD_OP_RESET_STOCK,
+          "built-in default profile resets stock");
+    check(resolve_named_smu_profile("quiet", nullptr, 0u, &wire) == GARNET_CTL_OK &&
+          wire.base.op == RDNA4_OD_OP_SET_V2 &&
+          wire.base.ppt_offset_pct == -10 &&
+          wire.busy_boost == 0u,
+          "built-in quiet profile reduces PPT and disables busy boost");
+    check(resolve_named_smu_profile("performance", nullptr, 0u, &wire) == GARNET_CTL_OK &&
+          wire.base.op == RDNA4_OD_OP_SET_V2 &&
+          wire.busy_boost == 1u,
+          "built-in performance profile enables busy boost");
+    check(resolve_named_smu_profile("unknown-profile", nullptr, 0u, &wire) == GARNET_CTL_ERR_NOT_FOUND,
+          "unconfigured profile returns NOT_FOUND");
+    check(resolve_named_smu_profile("../bad", nullptr, 0u, &wire) == GARNET_CTL_ERR_INVALID_ARG,
+          "invalid profile name rejected");
+
+    const char *conf =
+        "# Root-owned custom profiles\n"
+        "[render-uv]\n"
+        "ppt_offset_pct = -8\n"
+        "vf_offset_mv = -35\n"
+        "gfxclk_offset_mhz = 50\n"
+        "busy_boost = 1\n"
+        "fan_curve = 40:25,55:40,70:60,80:80,90:100\n"
+        "\n"
+        "[bad-overvolt]\n"
+        "vf_offset_mv = 15\n";
+    check(resolve_named_smu_profile("render-uv", conf, strlen(conf), &wire) == GARNET_CTL_OK &&
+          wire.base.ppt_offset_pct == -8 &&
+          wire.vf_offset_mv[0] == -35 && wire.vf_offset_mv[5] == -35 &&
+          wire.gfxclk_foffset_mhz == 50 &&
+          wire.base.point_count == RDNA4_OD_FAN_POINTS &&
+          wire.base.curve_pwm_pct[4] == 100u,
+          "custom smu-profiles.conf profile resolves cleanly");
+    check(resolve_named_smu_profile("bad-overvolt", conf, strlen(conf), &wire) == GARNET_CTL_ERR_INVALID_ARG,
+          "positive vf_offset_mv in smu-profiles.conf rejected fail-closed");
 }
 
 void test_rate_limiter() {
@@ -120,6 +178,7 @@ void test_rate_limiter() {
 int main() {
     test_od_v2_wire_roundtrip_and_rejection();
     test_allowlist_and_peer_auth();
+    test_named_smu_profiles();
     test_rate_limiter();
     printf("garnet_ctl_pure_test: %d checks, %d failed\n", gChecks, gFails);
     return gFails ? 1 : 0;

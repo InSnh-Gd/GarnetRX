@@ -9,6 +9,7 @@ GARNET_VENDOR_GUID='6E727447-6172-4E65-9452-65636F766572'
 ACTION_KEY="${GARNET_VENDOR_GUID}:GarnetRecoverAction"
 WATCHDOG_KEY="${GARNET_VENDOR_GUID}:GarnetBootWatchdog"
 STATUS_KEY="${GARNET_VENDOR_GUID}:GarnetRecoverEspStatus"
+OD_STATE_KEY='garnet-od-state'
 
 NVRAM_BIN=${GARNET_NVRAM_BIN:-/usr/sbin/nvram}
 KMUTIL_BIN=${GARNET_KMUTIL_BIN:-/usr/bin/kmutil}
@@ -597,9 +598,10 @@ run_uninstall_phase() {
 
     log_line "Triggered by $ACTION_KEY=uninstall"
 
-    # Clear the loop trigger first, then the watchdog and the ESP result token.
+    # Clear the loop trigger first, then the watchdog, OD rollback state, and the ESP result token.
     clear_key "$ACTION_KEY" || true
     clear_key "$WATCHDOG_KEY" || true
+    clear_key "$OD_STATE_KEY" || true
     clear_unproven_disk_strikes || true
     esp_status=$(nvram_value "$STATUS_KEY")
     clear_key "$STATUS_KEY" || true

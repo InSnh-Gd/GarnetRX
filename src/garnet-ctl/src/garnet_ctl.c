@@ -168,7 +168,7 @@ garnet_ctl_status_t garnet_ctl_read_od_v2(garnet_ctl_t *handle, garnet_ctl_od_v2
     const uint32_t sz = out->struct_size;
     memset(out, 0, sz);
     out->struct_size            = sz;
-    out->caps_mask              = st.base.caps_mask;
+    out->caps_mask              = st.base.caps_mask | st.v2_caps;
     out->v2_flags_active        = st.v2_flags_active;
     out->fan_mode               = st.base.fan_mode;
     out->fan_rpm                = st.base.fan_rpm;

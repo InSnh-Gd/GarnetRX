@@ -9192,6 +9192,7 @@ struct GarnetCoreTestsRunner {
             runDisplayRotationTests { name, ok in check(name, ok) }
             runAppLanguagePreferenceTests { name, ok in check(name, ok) }
             runOdV2AndRouteTests { name, ok in check(name, ok) }
+            try runDowngradeAndUpgradeBridgeTests(tempRoot: tempRoot) { name, ok in check(name, ok) }
             try runOptionalRealKCChecks()
         } catch {
             failed += 1

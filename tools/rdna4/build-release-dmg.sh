@@ -203,9 +203,13 @@ verify_ca_signed_target() {
 
 codesign --verify --deep --strict "$APP_BUILD/Garnet.app"
 codesign --verify --strict "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"
+codesign --verify --strict "$APP_BUILD/Garnet.app/Contents/Library/LaunchDaemons/garnet-ctl-helper"
+[ -f "$APP_BUILD/Garnet.app/Contents/Library/LaunchDaemons/org.garnet.ctl-helper.plist" ] \
+    || { echo "build-release-dmg: embedded org.garnet.ctl-helper.plist missing after app build" >&2; exit 1; }
 if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     verify_ca_signed_target "$APP_BUILD/Garnet.app"
     verify_ca_signed_target "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"
+    verify_ca_signed_target "$APP_BUILD/Garnet.app/Contents/Library/LaunchDaemons/garnet-ctl-helper"
 fi
 if [ -n "$MEDIA_EXT_SRC" ]; then
     EMBEDDED_APPEX="$APP_BUILD/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex"

@@ -589,7 +589,8 @@ clear_uninstall_nvram_keys() {
     for key in \
         '6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog' \
         '6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction' \
-        '6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus'; do
+        '6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus' \
+        'garnet-od-state'; do
         "$nvram_bin" -d "$key" >/dev/null 2>&1 || :
     done
     local strike_dir="$R/Library/Application Support/Garnet"

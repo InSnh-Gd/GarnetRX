@@ -553,6 +553,15 @@ struct OpenCoreAssistantView: View {
                 ))
                 .help(L10n.text(.ocUhbrNote, lang))
 
+                Toggle(L10n.text(.ocDpDsc, lang), isOn: Binding(
+                    get: { model.displayOptions.dpDsc },
+                    set: { newValue in
+                        model.displayOptions.dpDsc = newValue
+                        model.markDisplayOptionsEdited()
+                    }
+                ))
+                .help(L10n.text(.ocDpDscNote, lang))
+
                 Toggle(L10n.text(.ocHdmiFrl, lang), isOn: Binding(
                     get: { model.displayOptions.hdmiFrlOptIn },
                     set: { newValue in

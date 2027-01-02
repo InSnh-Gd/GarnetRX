@@ -307,6 +307,25 @@ private struct AppTuningProfileRow: View {
                 .help(L10n.text(.appsFrameRateCapNote, lang))
             }
 
+            HStack(spacing: 16) {
+                Picker(L10n.text(.appsSmuProfile, lang), selection: Binding<String>(
+                    get: { profile.smuProfileName ?? "" },
+                    set: { next in
+                        var updated = profile
+                        updated.smuProfileName = next.isEmpty ? nil : next
+                        onUpdate(updated)
+                    }
+                )) {
+                    Text(L10n.text(.commonNone, lang)).tag("")
+                    ForEach(smuProfileChoices(current: profile.smuProfileName), id: \.self) { name in
+                        Text(name).tag(name)
+                    }
+                }
+                .frame(maxWidth: 260)
+                .disabled(disabled)
+                .help(L10n.text(.appsSmuProfileNote, lang))
+            }
+
             DisclosureGroup(L10n.text(.appsTroubleshooting, lang)) {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(L10n.text(.appsDisableAsyncPrewarm, lang), isOn: Binding(
@@ -348,5 +367,13 @@ private struct AppTuningProfileRow: View {
             presets.sort()
         }
         return presets
+    }
+
+    private func smuProfileChoices(current: String?) -> [String] {
+        var choices = GarnetControlXPCClient.builtInProfileNames
+        if let cur = current, !cur.isEmpty, !choices.contains(cur) {
+            choices.append(cur)
+        }
+        return choices
     }
 }

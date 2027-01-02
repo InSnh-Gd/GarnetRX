@@ -165,11 +165,17 @@ check_gpubundles_sip_for_plan() {
         elif ! gpubundle_subtree_unrestricted "$zink_dst" || [ -z "$swap_ctl" ]; then
             need_fs_unlock=1
         fi
+    elif [ -e "$zink_dst" ] || [ -L "$zink_dst" ]; then
+        need_fs_unlock=1
     fi
 
     # RADV files are replaced one by one, so an existing unrestricted bundle needs no directory swap.
-    if [ -f "$work/optional/vulkan/libvulkan_radeon.dylib" ] \
-        && ! gpubundle_subtree_unrestricted "$GARNET_VULKAN_BUNDLE_PATH"; then
+    # Removing GarnetVulkan.bundle on downgrade to an older payload mutates /Library/GPUBundles (SF_RESTRICTED).
+    if [ -f "$work/optional/vulkan/libvulkan_radeon.dylib" ]; then
+        if ! gpubundle_subtree_unrestricted "$GARNET_VULKAN_BUNDLE_PATH"; then
+            need_fs_unlock=1
+        fi
+    elif [ -e "$GARNET_VULKAN_BUNDLE_PATH" ] || [ -L "$GARNET_VULKAN_BUNDLE_PATH" ]; then
         need_fs_unlock=1
     fi
 
@@ -1348,8 +1354,11 @@ fi
 if [ "$has_garnetctl" -eq 1 ]; then
     record_path "$support/garnetctl"
 fi
-if [ "$has_shader_prewarm" -eq 1 ]; then
+if [ "$has_shader_prewarm" -eq 1 ] || [ -e "$support/garnet-shader-prewarm" ]; then
     record_path "$support/garnet-shader-prewarm"
+fi
+if [ "$has_shader_prewarm" -eq 0 ] && [ -d "$GARNET_PSO_PREWARM_CACHE_DIR" ] && [ ! -L "$GARNET_PSO_PREWARM_CACHE_DIR" ]; then
+    record_path "$GARNET_PSO_PREWARM_CACHE_DIR"
 fi
 if [ "$has_vulkan_radv" -eq 1 ]; then
     if [ ! -e "$GARNET_VULKAN_BUNDLE_PATH" ] && [ ! -L "$GARNET_VULKAN_BUNDLE_PATH" ]; then
@@ -1357,10 +1366,14 @@ if [ "$has_vulkan_radv" -eq 1 ]; then
     fi
     record_path "$GARNET_SHARED_RADV_PATH"
     record_path "$GARNET_VULKAN_BUNDLE_PATH/Contents/Info.plist"
+elif [ -d "$GARNET_VULKAN_BUNDLE_PATH" ] && [ ! -L "$GARNET_VULKAN_BUNDLE_PATH" ]; then
+    record_path "$GARNET_VULKAN_BUNDLE_PATH"
 fi
 if [ "$has_vulkan_icd" -eq 1 ]; then
     record_path "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
     record_path "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
+elif [ -f "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" ] && [ ! -L "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" ]; then
+    record_path "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
 fi
 if [ "$has_vulkan_loader" -eq 1 ]; then
     record_path "$R/Library/Vulkan/lib/libvulkan.1.dylib"
@@ -1560,6 +1573,12 @@ if [ "$has_vulkan_radv" -eq 1 ]; then
 PLIST
     install_file_atomic "$stage/GarnetVulkan-Info.plist" "$GARNET_VULKAN_BUNDLE_PATH/Contents/Info.plist" 644
     install_file_atomic "$vulkan_radv_src" "$GARNET_SHARED_RADV_PATH" 755
+elif [ -d "$GARNET_VULKAN_BUNDLE_PATH" ] && [ ! -L "$GARNET_VULKAN_BUNDLE_PATH" ]; then
+    vk_existing_id=$(bundle_value "$GARNET_VULKAN_BUNDLE_PATH" CFBundleIdentifier 2>/dev/null || :)
+    if [ "$vk_existing_id" = "org.garnet.vulkan" ] && [ -z "$(find "$GARNET_VULKAN_BUNDLE_PATH" -type l -print)" ]; then
+        rm -rf "$GARNET_VULKAN_BUNDLE_PATH"
+        note "cleanup: removed standalone $GARNET_VULKAN_BUNDLE_PATH not present in target payload"
+    fi
 fi
 if [ "$has_vadriver" -eq 1 ]; then
     va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
@@ -1593,6 +1612,12 @@ if [ "$has_zink_gl_bundle" -eq 1 ]; then
         [ -f "$zink_dst/Contents/Resources/$zres" ] || continue
         chmod 755 "$zink_dst/Contents/Resources/$zres"
     done
+elif [ -d "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" ] && [ ! -L "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" ]; then
+    zink_existing_id=$(bundle_value "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" CFBundleIdentifier 2>/dev/null || :)
+    if [ "$zink_existing_id" = "org.garnet.GarnetZinkGLDriver" ] && [ -z "$(find "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" -type l -print)" ]; then
+        rm -rf "$R/Library/GPUBundles/$ZINK_GL_BUNDLE"
+        note "cleanup: removed $ZINK_GL_BUNDLE not present in target payload"
+    fi
 fi
 if [ "$has_display_audio" -eq 1 ]; then
     ensure_dir "${audio_dst%/*}"
@@ -1668,6 +1693,9 @@ fi
 if [ "$has_shader_prewarm" -eq 1 ]; then
     install_item "$work/garnet-shader-prewarm" "$support/garnet-shader-prewarm"
     chmod 755 "$support/garnet-shader-prewarm"
+elif [ -f "$support/garnet-shader-prewarm" ] && [ ! -L "$support/garnet-shader-prewarm" ]; then
+    rm -f "$support/garnet-shader-prewarm"
+    note "cleanup: removed $support/garnet-shader-prewarm not present in target payload"
 fi
 if [ -f "$work/recover-uninstall.sh" ] && [ ! -L "$work/recover-uninstall.sh" ]; then
     install_item "$work/recover-uninstall.sh" "$support/recover-uninstall.sh"
@@ -1722,6 +1750,24 @@ if [ "$has_vulkan_icd" -eq 1 ]; then
     install_item "$stage/com.garnet.vulkan-env.plist" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
     chmod 644 "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
+elif [ -f "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" ] && [ ! -L "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" ]; then
+    if grep -Fq '/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib' "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" \
+        || grep -Fq '/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib' "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"; then
+        if [ -f "$GARNET_SHARED_RADV_PATH" ]; then
+            sed 's|/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib|/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib|g' \
+                "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" > "$stage/radeon_icd.x86_64.json"
+            install_file_atomic "$stage/radeon_icd.x86_64.json" "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" 644
+            note "vulkan: migrated existing radeon_icd.x86_64.json to standalone GarnetVulkan.bundle RADV"
+        elif [ -f "$R/Library/GPUBundles/$METAL_BUNDLE/Contents/Resources/libvulkan_radeon.dylib" ]; then
+            sed 's|/Library/GPUBundles/GarnetVulkan.bundle/Contents/Resources/libvulkan_radeon.dylib|/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib|g' \
+                "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" > "$stage/radeon_icd.x86_64.json"
+            install_file_atomic "$stage/radeon_icd.x86_64.json" "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" 644
+            note "vulkan: migrated existing radeon_icd.x86_64.json back to bundled GarnetMetal.bundle RADV"
+        else
+            rm -f "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json"
+            note "vulkan: removed stale Garnet-managed radeon_icd.x86_64.json with no target RADV library"
+        fi
+    fi
 fi
 if [ "$has_vulkan_loader" -eq 1 ]; then
     ensure_dir "$R/Library/Vulkan/lib"
@@ -1881,10 +1927,18 @@ fi
 
 ensure_dir "$GARNET_XLATE_DUMP_DIR"
 ensure_dir "$GARNET_SPV_CACHE_DIR"
-ensure_dir "${GARNET_PSO_PREWARM_CACHE_DIR%/*}"
-ensure_dir "$GARNET_PSO_PREWARM_CACHE_DIR"
-chown root:wheel "${GARNET_PSO_PREWARM_CACHE_DIR%/*}" "$GARNET_PSO_PREWARM_CACHE_DIR"
-chmod 755 "${GARNET_PSO_PREWARM_CACHE_DIR%/*}" "$GARNET_PSO_PREWARM_CACHE_DIR"
+if [ ! -e "$extracted/$METAL_BUNDLE/Contents/Resources/libvulkan_radeon.dylib" ] && [ -d "$GARNET_SPV_CACHE_DIR" ] && [ ! -L "$GARNET_SPV_CACHE_DIR" ]; then
+    find -P "$GARNET_SPV_CACHE_DIR" -mindepth 1 ! -type l -delete 2>/dev/null || :
+fi
+if [ "$has_shader_prewarm" -eq 1 ] || [ -n "${GARNET_SHADER_PREWARM_BIN:-}" ]; then
+    ensure_dir "${GARNET_PSO_PREWARM_CACHE_DIR%/*}"
+    ensure_dir "$GARNET_PSO_PREWARM_CACHE_DIR"
+    chown root:wheel "${GARNET_PSO_PREWARM_CACHE_DIR%/*}" "$GARNET_PSO_PREWARM_CACHE_DIR"
+    chmod 755 "${GARNET_PSO_PREWARM_CACHE_DIR%/*}" "$GARNET_PSO_PREWARM_CACHE_DIR"
+elif [ -d "$GARNET_PSO_PREWARM_CACHE_DIR" ] && [ ! -L "$GARNET_PSO_PREWARM_CACHE_DIR" ] && [ -z "$(find "$GARNET_PSO_PREWARM_CACHE_DIR" -type l -print)" ]; then
+    rm -rf "$GARNET_PSO_PREWARM_CACHE_DIR"
+    rmdir "${GARNET_PSO_PREWARM_CACHE_DIR%/*}" 2>/dev/null || :
+fi
 chown root:wheel "$GARNET_XLATE_DUMP_DIR"; chmod 1777 "$GARNET_XLATE_DUMP_DIR"
 chown -hR nobody:nobody "$GARNET_SPV_CACHE_DIR"; chmod 755 "$GARNET_SPV_CACHE_DIR"
 for path in "$GARNET_TRANSLATE_LOGS_DIR/translate.stdout" "$GARNET_TRANSLATE_LOGS_DIR/translate.stderr"; do
@@ -1988,9 +2042,29 @@ run_post_install_shader_prewarm() {
     fi
     return 0
 }
+clear_legacy_downgrade_od_nvram() {
+    [ "$has_shader_prewarm" -eq 0 ] && [ "$has_vulkan_radv" -eq 0 ] || return 0
+    local nvram_bin=${GARNET_NVRAM_BIN:-}
+    if [ -n "$R" ] && [ -z "$nvram_bin" ]; then
+        return 0
+    fi
+    if [ -z "$nvram_bin" ]; then
+        if [ -x /usr/sbin/nvram ]; then
+            nvram_bin=/usr/sbin/nvram
+        elif command -v nvram >/dev/null 2>&1; then
+            nvram_bin=$(command -v nvram)
+        else
+            return 0
+        fi
+    fi
+    "$nvram_bin" -d garnet-od-state >/dev/null 2>&1 || :
+}
 clear_install_watchdog_strikes
+clear_legacy_downgrade_od_nvram
 arm_post_install_watchdog
-run_post_install_shader_prewarm
+if [ "$has_shader_prewarm" -eq 1 ] || [ -n "${GARNET_SHADER_PREWARM_BIN:-}" ]; then
+    run_post_install_shader_prewarm
+fi
 printf 'INSTALLED profile=%s mode=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$install_mode" "$backup" "$args"
 if [ "$install_mode" = bootkc ]; then
     [ "$legacy_aux_advisory" -eq 0 ] || printf 'LEGACY_AUXKC_ADVISORY=remove /Library/Extensions/Garnet*.kext while SIP 0x0003 is active before flipping to 0x00000000\n'

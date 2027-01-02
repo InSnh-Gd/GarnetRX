@@ -735,15 +735,18 @@ public enum SystemDiskInstaller {
     public static func checkGPUBundlesSIPWritable(
         env: HostEnvironment,
         targetPaths: [String],
+        removedPaths: [String] = [],
         operation: String,
         sip: SIPStatusInfo? = nil
     ) throws {
         guard env.sysRoot.path == "/" else { return }
         let protectedTargets = targetPaths.filter { $0 == gpuBundlesDir || $0.hasPrefix("\(gpuBundlesDir)/") }
-        guard !protectedTargets.isEmpty else { return }
+        let protectedRemovals = removedPaths.filter { $0 == gpuBundlesDir || $0.hasPrefix("\(gpuBundlesDir)/") }
+        let allProtected = Array(Set(protectedTargets + protectedRemovals)).sorted()
+        guard !allProtected.isEmpty else { return }
         let isDelete = operation.lowercased().contains("uninstall") || operation.lowercased().contains("remove")
         let needsFSUnlock: Bool = {
-            if isDelete { return true }
+            if isDelete || !protectedRemovals.isEmpty { return true }
             for path in protectedTargets {
                 if path == gpuBundlesDir || bundleSubtreeIsRestricted(at: path) {
                     return true
@@ -754,7 +757,7 @@ public enum SystemDiskInstaller {
         guard needsFSUnlock else { return }
         let effectiveSIP = sip ?? env.readSIPStatus()
         guard effectiveSIP.filesystemProtectionsDisabled else {
-            let names = protectedTargets.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
+            let names = allProtected.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
             throw SystemInstallError.preflightFailed(
                 "Full SIP protects /Library/GPUBundles (SF_RESTRICTED) and blocks \(operation) of \(names). Temporarily disable Filesystem Protections (csr-active-config 0x0002 or 0x0003, or macOS Recovery) before installing, upgrading, or uninstalling, then re-lock SIP to 0x00000000 for daily BootKC use (\(effectiveSIP.detail))."
             )
@@ -1145,7 +1148,8 @@ public enum SystemDiskInstaller {
         if resolvedSelfCLIURL != nil {
             planned.append(GarnetPaths.selfContainedCLIPath)
         }
-        if FileManager.default.fileExists(atPath: payloadRootResolved.appendingPathComponent("garnet-shader-prewarm").path) {
+        let hasPayloadShaderPrewarm = FileManager.default.fileExists(atPath: payloadRootResolved.appendingPathComponent("garnet-shader-prewarm").path)
+        if hasPayloadShaderPrewarm {
             planned.append(GarnetPaths.shaderPrewarmBinPath)
         }
         for f in nativeSupportFiles where f != "MANIFEST.txt" {
@@ -1263,9 +1267,16 @@ public enum SystemDiskInstaller {
             )
         }
 
+        let removedGPUBundles = DowngradeAndUpgradeBridge.removedGPUBundlesForPayload(
+            hasVADriver: hasVADriver,
+            hasZinkGLBundle: hasZinkGLBundle,
+            hasStandaloneRadv: hasPayloadStandaloneRadv,
+            env: env
+        )
         try checkGPUBundlesSIPWritable(
             env: env,
             targetPaths: planned,
+            removedPaths: removedGPUBundles,
             operation: "install/upgrade",
             sip: preflight.sip
         )
@@ -1737,6 +1748,12 @@ public enum SystemDiskInstaller {
                     to: radvDst,
                     posixPermissions: 0o755
                 )
+            } else {
+                let vkBundleURL = env.url(forSystemPath: GarnetPaths.vulkanBundlePath)
+                if DowngradeAndUpgradeBridge.isManagedGarnetBundle(at: vkBundleURL, expectedBundleID: GarnetPaths.vulkanBundleID) {
+                    try recordAndBackup(target: vkBundleURL)
+                    try fm.removeItem(at: vkBundleURL)
+                }
             }
             if hasVADriver {
                 let vaSrc = payloadRoot.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath)
@@ -1750,6 +1767,9 @@ public enum SystemDiskInstaller {
             if hasZinkGLBundle {
                 try recordAndBackup(target: zinkBundleDstURL)
                 try replaceDirectoryPreferringSwap(from: zinkBundleSrcURL, to: zinkBundleDstURL, isSandbox: isSandbox, env: env)
+            } else if DowngradeAndUpgradeBridge.isManagedGarnetBundle(at: zinkBundleDstURL, expectedBundleID: GarnetPaths.zinkGLBundleID) {
+                try recordAndBackup(target: zinkBundleDstURL)
+                try fm.removeItem(at: zinkBundleDstURL)
             }
             if hasDisplayAudio {
                 try recordAndBackup(target: displayAudioDstURL)
@@ -1888,14 +1908,27 @@ public enum SystemDiskInstaller {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cliDst.path)
             }
 
-            // Copy garnet-shader-prewarm when bundled so post-install and garnetctl prewarm-shaders can run it.
+            // Copy garnet-shader-prewarm when bundled; remove stale 0.4.0 prewarm binary & cache on downgrade.
             let prewarmSrc = payloadRoot.appendingPathComponent("garnet-shader-prewarm")
+            let prewarmDst = env.url(forSystemPath: GarnetPaths.shaderPrewarmBinPath)
             if fm.fileExists(atPath: prewarmSrc.path) {
                 try assertNotSymlink(url: prewarmSrc)
-                let prewarmDst = env.url(forSystemPath: GarnetPaths.shaderPrewarmBinPath)
                 try recordAndBackup(target: prewarmDst)
                 try replaceItem(from: prewarmSrc, to: prewarmDst)
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: prewarmDst.path)
+            } else {
+                if fm.fileExists(atPath: prewarmDst.path) {
+                    try assertNotSymlink(url: prewarmDst)
+                    try recordAndBackup(target: prewarmDst)
+                    try fm.removeItem(at: prewarmDst)
+                }
+                let psoDir = env.url(forSystemPath: GarnetPaths.psoPrewarmCacheDir)
+                if fm.fileExists(atPath: psoDir.path) {
+                    try assertNotSymlink(url: psoDir)
+                    try recordAndBackup(target: psoDir)
+                    try fm.removeItem(at: psoDir)
+                    _ = rmdir(psoDir.deletingLastPathComponent().path)
+                }
             }
 
             // Copy optional Vulkan ICD, loader, MoltenVK re-export bridge, LaunchAgent, and safe /usr/local symlinks
@@ -1964,7 +1997,19 @@ public enum SystemDiskInstaller {
                     to: radvDst
                 )
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: radvDst.path)
+            } else {
+                try DowngradeAndUpgradeBridge.reconcileExistingVulkanICDWhenSkipped(
+                    payloadRoot: payloadRoot,
+                    stagedHasBundledRadv: stagedHasBundledRadv,
+                    hasStandaloneRadv: hasPayloadStandaloneRadv,
+                    env: env,
+                    recordAndBackup: recordAndBackup
+                )
             }
+            DowngradeAndUpgradeBridge.purgeStaleSpvCacheContentsIfPureNative(
+                stagedHasBundledRadv: stagedHasBundledRadv,
+                env: env
+            )
 
             // Copy optional OpenGL 4.6 Zink runtime (/Library/Vulkan/gl/) + com.garnet.opengl-env.plist
             if hasPayloadOpenGL || hasZinkGLBundle {
@@ -2224,8 +2269,15 @@ public enum SystemDiskInstaller {
         } else {
             watchdogNote = ""
         }
-        let prewarmResult = runShaderPrewarmBestEffort(env: env)
-        let prewarmNote = prewarmResult.installSummarySuffix
+        if !hasPayloadStandaloneRadv && !hasPayloadShaderPrewarm {
+            _ = DowngradeAndUpgradeBridge.clearOdV2AndHelperStateBestEffort(env: env)
+        }
+        let prewarmNote: String
+        if hasPayloadShaderPrewarm {
+            prewarmNote = runShaderPrewarmBestEffort(env: env).installSummarySuffix
+        } else {
+            prewarmNote = ""
+        }
 
         let usrLocalVulkanNote = skipUsrLocalVulkanICDSymlink
             ? "; skipped optional /usr/local/share/vulkan/icd.d convenience link because a parent Vulkan directory is a symlink (primary ICD installed under /Library/Vulkan/icd.d)"
@@ -3023,10 +3075,12 @@ public enum SystemDiskInstaller {
     @discardableResult
     public static func clearBootWatchdogAndRecoveryNVRAMBestEffort(env: HostEnvironment) -> [String] {
         guard env.sysRoot.path == "/" else { return [] }
+        _ = GarnetControlXPCClient.unregisterHelperIfPresent()
         let keys = [
             DiagnosticsManager.bootWatchdogNVRAMKey,
             DiagnosticsManager.recoverActionNVRAMKey,
-            DiagnosticsManager.recoverEspStatusNVRAMKey
+            DiagnosticsManager.recoverEspStatusNVRAMKey,
+            DowngradeAndUpgradeBridge.odRollbackNVRAMKey
         ]
         var cleared: [String] = []
         for key in keys {

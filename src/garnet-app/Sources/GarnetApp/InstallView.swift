@@ -37,6 +37,7 @@ struct InstallView: View {
                 systemCheckSection
                 channelSection
                 installSection
+                InstallDowngradeSectionView(model: model)
                 migrationSection
                 uninstallSection
                 activityLogSection
@@ -257,6 +258,16 @@ struct InstallView: View {
             HStack(spacing: 10) {
                 StatusMessage(text: model.channelActionMessage, failed: model.channelActionFailed, inProgress: model.isCheckingForUpdates)
                 Spacer()
+                if let decision = model.channelUpdateResult?.decision,
+                   !decision.allowed,
+                   (decision.kind == .blockedDowngrade || decision.kind == .blockedChannelMismatch) {
+                    Button {
+                        model.checkForChannelUpdates(forceChannel: true)
+                    } label: {
+                        Label(L10n.text(.instAllowChannelDowngrade, lang), systemImage: "arrow.uturn.down")
+                    }
+                    .disabled(model.isCheckingForUpdates || model.isBusy)
+                }
                 if let releaseURL = model.channelUpdateResult?.releaseURL ?? model.channelStatus?.lastKnownReleaseURL {
                     Button {
                         model.openVerifiedReleaseURL(releaseURL)

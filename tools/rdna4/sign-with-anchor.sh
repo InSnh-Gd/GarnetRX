@@ -1,18 +1,32 @@
 #!/bin/bash
-# Sign a standalone Mach-O binary, .bundle, or .appex (inner dylibs first, then bundle seal)
+# Sign a standalone Mach-O binary, .bundle, or .appex (inner dylibs/helpers first, then bundle seal)
 # with an AMFIAnchor-compatible certificate chain via rcodesign.
-# Usage: bash tools/rdna4/sign-with-anchor.sh [--entitlements <PLIST>] <CA_DIR> <TARGET_PATH>
+# Usage: bash tools/rdna4/sign-with-anchor.sh [--entitlements <PLIST>] [--identifier <ID>] <CA_DIR> <TARGET_PATH>
 set -euo pipefail
 
 fail() { printf 'sign-with-anchor.sh: %s\n' "$*" >&2; exit 1; }
 entitlements_file=
-if [ "${1:-}" = '--entitlements' ]; then
-    [ "$#" -ge 4 ] || fail 'Usage: sign-with-anchor.sh [--entitlements <PLIST>] <CA_DIR> <TARGET_PATH>'
-    entitlements_file=$2
-    shift 2
-    [ -f "$entitlements_file" ] && [ ! -L "$entitlements_file" ] || fail "Missing or invalid entitlements plist: $entitlements_file"
-fi
-[ "$#" -eq 2 ] || fail 'Usage: sign-with-anchor.sh [--entitlements <PLIST>] <CA_DIR> <TARGET_PATH>'
+explicit_identifier=
+while [ "$#" -gt 2 ]; do
+    case "${1:-}" in
+        --entitlements)
+            [ "$#" -ge 4 ] || fail 'Usage: sign-with-anchor.sh [--entitlements <PLIST>] [--identifier <ID>] <CA_DIR> <TARGET_PATH>'
+            entitlements_file=$2
+            shift 2
+            [ -f "$entitlements_file" ] && [ ! -L "$entitlements_file" ] || fail "Missing or invalid entitlements plist: $entitlements_file"
+            ;;
+        --identifier)
+            [ "$#" -ge 4 ] || fail 'Usage: sign-with-anchor.sh [--entitlements <PLIST>] [--identifier <ID>] <CA_DIR> <TARGET_PATH>'
+            explicit_identifier=$2
+            shift 2
+            [ -n "$explicit_identifier" ] || fail 'Empty --identifier value'
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+[ "$#" -eq 2 ] || fail 'Usage: sign-with-anchor.sh [--entitlements <PLIST>] [--identifier <ID>] <CA_DIR> <TARGET_PATH>'
 
 ca_dir=$1
 target=$2
@@ -24,31 +38,44 @@ for f in leaf.key.pem leaf.cert.pem intermediate.cert.pem root.cert.pem; do
 done
 [ -e "$target" ] && [ ! -L "$target" ] || fail "Target missing or symlink: $target"
 
+default_binary_identifier() {
+    local item=$1
+    if [ -d "$item" ]; then
+        return 0
+    fi
+    case "$(basename "$item")" in
+        garnetctl) printf 'org.garnet.cli' ;;
+        garnet-ctl-helper) printf 'org.garnet.ctl-helper' ;;
+    esac
+}
+
 sign_one() {
     local item=$1
     local ent=${2:-}
+    local ident=${3:-}
     local parent base tmp signed
+    local extra_args=()
     parent=$(dirname "$item")
     base=$(basename "$item")
+    if [ -z "$ident" ]; then
+        ident=$(default_binary_identifier "$item")
+    fi
+    if [ -n "$ident" ]; then
+        extra_args+=(--binary-identifier "$ident")
+    fi
+    if [ -n "$ent" ]; then
+        extra_args+=(--entitlements-xml-file "$ent")
+    fi
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/garnet-sign.XXXXXXXX")
     trap 'rm -rf "$tmp"' RETURN
     signed="$tmp/$base"
-    if [ -n "$ent" ]; then
-        "$RCODESIGN" sign -C /dev/null --timestamp-url none \
-            --pem-file "$ca_dir/leaf.key.pem" \
-            --pem-file "$ca_dir/leaf.cert.pem" \
-            --pem-file "$ca_dir/intermediate.cert.pem" \
-            --pem-file "$ca_dir/root.cert.pem" \
-            --entitlements-xml-file "$ent" \
-            "$item" "$signed"
-    else
-        "$RCODESIGN" sign -C /dev/null --timestamp-url none \
-            --pem-file "$ca_dir/leaf.key.pem" \
-            --pem-file "$ca_dir/leaf.cert.pem" \
-            --pem-file "$ca_dir/intermediate.cert.pem" \
-            --pem-file "$ca_dir/root.cert.pem" \
-            "$item" "$signed"
-    fi
+    "$RCODESIGN" sign -C /dev/null --timestamp-url none \
+        --pem-file "$ca_dir/leaf.key.pem" \
+        --pem-file "$ca_dir/leaf.cert.pem" \
+        --pem-file "$ca_dir/intermediate.cert.pem" \
+        --pem-file "$ca_dir/root.cert.pem" \
+        "${extra_args[@]}" \
+        "$item" "$signed"
     if [ -d "$item" ]; then
         [ -s "$signed/Contents/_CodeSignature/CodeResources" ] || fail "Missing bundle seal: $item"
         if command -v codesign >/dev/null 2>&1; then
@@ -99,7 +126,7 @@ if [ -d "$target" ]; then
     while IFS= read -r -d '' dylib; do
         sign_one "$dylib"
     done < <(bundle_dylibs "$target")
-    sign_one "$target" "$entitlements_file"
+    sign_one "$target" "$entitlements_file" "$explicit_identifier"
 else
-    sign_one "$target" "$entitlements_file"
+    sign_one "$target" "$entitlements_file" "$explicit_identifier"
 fi
