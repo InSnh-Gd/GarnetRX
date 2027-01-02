@@ -305,9 +305,10 @@ func runDowngradeAndUpgradeBridgeTests(tempRoot: URL, check: (String, Bool) -> V
         displayOptions: OpenCoreValidator.DisplayFeatureOptions(dpDsc: false, hdrSliderMode: 2)
     )
     let readDsc = try OpenCoreValidator.readDisplayOptions(configURL: ocCfg)
-    let ocReport = OpenCoreValidator.validate(configURL: ocCfg, mode: .modeSmall, amfiMode: .legacy, installMode: .auxkc)
-    let unknownBootArgIssue = ocReport.issues.contains(where: {
-        $0.detail.contains("garnet-dp-dsc") || $0.detail.contains("garnet-od") || $0.detail.contains("garnet-odm")
+    let ocReport = try OpenCoreValidator.validate(configURL: ocCfg, mode: .modeSmall, amfiMode: .legacy, installMode: .auxkc)
+    let unknownBootArgIssue = ocReport.findings.contains(where: {
+        ($0.severity == .warn || $0.severity == .error)
+        && ($0.message.contains("garnet-dp-dsc") || $0.message.contains("garnet-od") || $0.message.contains("garnet-odm"))
     })
     check("DisplayFeatureOptions round-trips garnet-dp-dsc=0 and OpenCoreValidator accepts 0.4.0 boot-args",
           !dscOff.displayOptions.dpDsc
