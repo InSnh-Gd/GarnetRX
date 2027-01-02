@@ -2214,7 +2214,13 @@ final class GarnetAppModel: ObservableObject {
         } else {
             args.append(contentsOf: ["--payload", info.sourcePath])
         }
-        let effectiveMode: OpenCoreInstallMode = (info.isPre040Layout && info.trustStatus == .adHocOrUnsigned(pinnedSKID: GarnetBuildTrustAnchor.pinnedRoot?.skidHex.uppercased() ?? "")) ? .auxkc : selectedInstallMode
+        let isAdHocOrUnsigned: Bool
+        if case .adHocOrUnsigned = info.trustStatus {
+            isAdHocOrUnsigned = true
+        } else {
+            isAdHocOrUnsigned = false
+        }
+        let effectiveMode: OpenCoreInstallMode = (info.isPre040Layout && isAdHocOrUnsigned) ? .auxkc : selectedInstallMode
         args.append(contentsOf: ["--mode", effectiveMode.rawValue])
         args.append(installVulkanICD ? "--with-vulkan" : "--without-vulkan")
         if allowExperimentalNavi48 {
