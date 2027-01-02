@@ -114,7 +114,8 @@ static void verify_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0))
     window.contentView.wantsLayer = YES;
     [window center];
     [window makeKeyAndOrderFront:nil];
-    fx_pump_appkit(0.05);
+    [NSApp activateIgnoringOtherApps:YES];
+    fx_pump_appkit(0.1);
     const NSInteger refresh = window.screen.maximumFramesPerSecond;
     assert(refresh > 0);
     const uint64_t period = NSEC_PER_SEC / (uint64_t)refresh;
@@ -128,6 +129,29 @@ static void verify_presentation(id<MTLDevice> device) API_AVAILABLE(macos(26.0))
     id<MTLFXFrameInterpolator> interpolator = [descriptor newFrameInterpolatorWithDevice:device];
     id<MTLCommandQueue> queue = [device newCommandQueue];
     assert(interpolator && queue);
+    /* Warm up the newly opened NSWindow/CAMetalLayer until WindowServer reports a live presentedTime (> 0);
+     * CoreAnimation returns presentedTime == 0.0 for the first 1-2 frames while attaching a fresh layer. */
+    for (int warm = 0; warm < 8; ++warm) {
+        __block CFTimeInterval warmTime = 0;
+        dispatch_semaphore_t warmSem = dispatch_semaphore_create(0);
+        @autoreleasepool {
+            id<CAMetalDrawable> wd = [layer nextDrawable];
+            assert(wd);
+            id<MTLCommandBuffer> wcmd = [queue commandBuffer];
+            assert(wcmd);
+            fx_clear(wcmd, wd.texture, 0.1, 0.1, 0.1);
+            [wd addPresentedHandler:^(id<MTLDrawable> presented) {
+                warmTime = presented.presentedTime;
+                dispatch_semaphore_signal(warmSem);
+            }];
+            [wcmd presentDrawable:wd];
+            [wcmd commit];
+        }
+        const CFTimeInterval wdl = CACurrentMediaTime() + 1.0;
+        while (dispatch_semaphore_wait(warmSem, DISPATCH_TIME_NOW) != 0 && CACurrentMediaTime() < wdl)
+            fx_pump_appkit(0.005);
+        if (warmTime > 0) break;
+    }
     const MTLTextureUsage sourceUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     id<MTLTexture> previous = fx_texture(device, descriptor.colorTextureFormat, output, sourceUsage);
     id<MTLTexture> current = fx_texture(device, descriptor.colorTextureFormat, output, sourceUsage);
