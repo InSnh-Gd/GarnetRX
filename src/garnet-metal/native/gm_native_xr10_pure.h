@@ -4,8 +4,10 @@
  *
  * gm_native_xr10_pure.h - Apple XR10 (BGRA10_XR / BGR10_XR linear and sRGB)
  * pixel encoding, extended-sRGB signed-reflection transfer functions,
- * IOSurface FourCC classification ('w30r'/'w40a'/'w40m' vs 'l10r'/'R10k'/'RGhA'),
- * and linear RGBA16Float GPU-backing row transcoders.
+ * NaN-free finite-FP16 [31:30] spare-bit preservation, IOSurface FourCC
+ * classification ('w30r'/'w40a'/'w40m' vs 'l10r'/'R10k'/'RGhA'), linear
+ * RGBA16Float GPU-backing row transcoders, and Compute UMQ GPU pack/unpack
+ * eligibility/ABI helpers (matching NativeMetal-AMD gm_nir_meta_blit).
  *
  * GFX12 hardware (SQ_IMG_RSRC / CB_COLOR_INFO) and DCN 4.01 HUBP have no native
  * (u - 384) / 510 fixed-point format. Garnet backs XR10 textures on GPU with
@@ -19,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace gm::native::xr10 {
@@ -194,19 +197,50 @@ inline double xr10_clamp_linear_channel(double v, bool is_srgb) {
     return v;
 }
 
+/* ---- NaN-Free Finite FP16 [31:30] Spare-Bit Preservation (BGR10_XR*) ---- */
+
+/* Exact IEEE-754 binary16 bit patterns for BGR10_XR bits [31:30] = {00, 01, 10, 11}:
+ * {0.0, 0.25, 0.5, 1.0} = {0x0000, 0x3400, 0x3800, 0x3C00}.
+ * All four values are finite normal/zero FP16 (zero NaN injection), matching Apple M5
+ * render/clear alpha = 1.0 -> [31:30] = 11 and NativeMetal-AMD gm_nir_meta_blit. */
+inline constexpr uint16_t kXr10Top2Fp16Bits[4] = {0x0000u, 0x3400u, 0x3800u, 0x3C00u};
+inline constexpr float    kXr10Top2Fp16Vals[4] = {0.0f, 0.25f, 0.5f, 1.0f};
+
+constexpr bool xr10_fp16_bits_is_finite(uint16_t h) {
+    return (h & 0x7C00u) != 0x7C00u;
+}
+
+constexpr uint16_t xr10_top2_to_fp16_bits(uint32_t top2) {
+    return kXr10Top2Fp16Bits[top2 & 3u];
+}
+
+constexpr float xr10_top2_to_fp16_alpha(uint32_t top2) {
+    return kXr10Top2Fp16Vals[top2 & 3u];
+}
+
+/* Thresholds {0.125, 0.375, 0.75} match NativeMetal-AMD xr10_fp16_alpha_to_top2_nir. */
+inline uint32_t xr10_fp16_alpha_to_top2(double a) {
+    if (std::isnan(a)) return 0u;
+    if (a < 0.125) return 0u;
+    if (a < 0.375) return 1u;
+    if (a < 0.75) return 2u;
+    return 3u;
+}
+
 /* ---- Packed Pixel Encode / Decode ---- */
 
-/* 32-bit BGR10_XR / BGR10_XR_sRGB / 'w30r': B[9:0] G[19:10] R[29:20] pad[31:30]=0. */
-inline uint32_t encode_bgr10_xr(double r, double g, double b, bool is_srgb) {
+/* 32-bit BGR10_XR / BGR10_XR_sRGB / 'w30r': B[9:0] G[19:10] R[29:20] top2[31:30]. */
+inline uint32_t encode_bgr10_xr(double r, double g, double b, bool is_srgb, uint32_t top2 = 0u) {
     const double re = is_srgb ? xr10_ext_srgb_oetf(r) : r;
     const double ge = is_srgb ? xr10_ext_srgb_oetf(g) : g;
     const double be = is_srgb ? xr10_ext_srgb_oetf(b) : b;
     const uint32_t rc = xr10_double_to_code(re);
     const uint32_t gc = xr10_double_to_code(ge);
     const uint32_t bc = xr10_double_to_code(be);
-    return bc | (gc << 10) | (rc << 20);
+    return bc | (gc << 10) | (rc << 20) | ((top2 & 3u) << 30);
 }
 
+/* Semantic BGR10_XR decode (shader-visible alpha is always 1.0 via SQ_IMG_RSRC {X,Y,Z,1}). */
 inline void decode_bgr10_xr(uint32_t px, bool is_srgb, float out_rgba[4]) {
     const double b = xr10_code_to_double(px & kXr10Mask);
     const double g = xr10_code_to_double((px >> 10) & kXr10Mask);
@@ -215,6 +249,12 @@ inline void decode_bgr10_xr(uint32_t px, bool is_srgb, float out_rgba[4]) {
     out_rgba[1] = static_cast<float>(is_srgb ? xr10_ext_srgb_eotf(g) : g);
     out_rgba[2] = static_cast<float>(is_srgb ? xr10_ext_srgb_eotf(b) : b);
     out_rgba[3] = 1.0f;
+}
+
+/* RGBA16Float GPU-backing BGR10_XR decode preserving bits [31:30] in finite FP16 alpha. */
+inline void decode_bgr10_xr_backing(uint32_t px, bool is_srgb, float out_rgba[4]) {
+    decode_bgr10_xr(px, is_srgb, out_rgba);
+    out_rgba[3] = xr10_top2_to_fp16_alpha((px >> 30) & 3u);
 }
 
 /* 64-bit BGRA10_XR / BGRA10_XR_sRGB / 'w40a': 4 x uint16 LE [B<<6, G<<6, R<<6, A<<6]. */
@@ -299,6 +339,10 @@ inline float fp16_bits_to_float(uint16_t h) {
     return f;
 }
 
+inline uint32_t xr10_fp16_bits_to_top2(uint16_t h) {
+    return xr10_fp16_alpha_to_top2(static_cast<double>(fp16_bits_to_float(h)));
+}
+
 /* ---- Row Transcoders: Packed XR10 <-> Linear RGBA16Float (8 BPE GPU Backing) ---- */
 
 inline void transcode_xr10_row_to_rgba16f(uint32_t mtl_fmt,
@@ -310,20 +354,23 @@ inline void transcode_xr10_row_to_rgba16f(uint32_t mtl_fmt,
     const bool has_alpha = is_xr10_has_alpha(mtl_fmt);
     for (uint32_t x = 0u; x < width; ++x) {
         float rgba[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        uint16_t alpha_bits = 0x3C00u;
         if (has_alpha) {
             uint64_t px = 0ull;
             std::memcpy(&px, src_xr10 + static_cast<size_t>(x) * 8u, 8u);
             decode_bgra10_xr(px, is_srgb, rgba);
+            alpha_bits = float_to_fp16_bits(rgba[3]);
         } else {
             uint32_t px = 0u;
             std::memcpy(&px, src_xr10 + static_cast<size_t>(x) * 4u, 4u);
-            decode_bgr10_xr(px, is_srgb, rgba);
+            decode_bgr10_xr_backing(px, is_srgb, rgba);
+            alpha_bits = xr10_top2_to_fp16_bits((px >> 30) & 3u);
         }
         const uint16_t h[4] = {
             float_to_fp16_bits(rgba[0]),
             float_to_fp16_bits(rgba[1]),
             float_to_fp16_bits(rgba[2]),
-            float_to_fp16_bits(rgba[3]),
+            alpha_bits,
         };
         std::memcpy(dst_rgba16f + static_cast<size_t>(x) * 8u, h, 8u);
     }
@@ -347,10 +394,123 @@ inline void transcode_rgba16f_row_to_xr10(uint32_t mtl_fmt,
             const uint64_t px = encode_bgra10_xr(r, g, b, a, is_srgb);
             std::memcpy(dst_xr10 + static_cast<size_t>(x) * 8u, &px, 8u);
         } else {
-            const uint32_t px = encode_bgr10_xr(r, g, b, is_srgb);
+            const uint32_t top2 = xr10_fp16_bits_to_top2(h[3]);
+            const uint32_t px = encode_bgr10_xr(r, g, b, is_srgb, top2);
             std::memcpy(dst_xr10 + static_cast<size_t>(x) * 4u, &px, 4u);
         }
     }
+}
+
+/* ---- Inline Compute UMQ GPU XR10 Pack/Unpack ABI & Routing Policy ---- */
+
+/* Exact numeric values matching NativeMetal-AMD gm_nir_meta_compute.h (commit 16c5026). */
+enum class Xr10MetaFormat : uint8_t {
+    BGRA10      = 0u, /* 64-bit 'w40a' linear */
+    BGRA10_sRGB = 1u, /* 64-bit 'w40a' signed-reflection extended sRGB */
+    BGR10       = 2u, /* 32-bit 'w30r' linear + finite-FP16 [31:30] */
+    BGR10_sRGB  = 3u, /* 32-bit 'w30r' signed-reflection extended sRGB + finite-FP16 [31:30] */
+    Invalid     = 0xFFu,
+};
+
+enum class Xr10MetaDir : uint8_t {
+    UnpackToRgba16f = 0u, /* packed XR10 -> linear RGBA16Float */
+    PackFromRgba16f = 1u, /* linear RGBA16Float -> packed XR10 */
+};
+
+constexpr Xr10MetaFormat mtl_format_to_xr10_meta_format(uint32_t mtl_fmt) {
+    switch (mtl_fmt) {
+    case kMtlFmtBGRA10_XR:      return Xr10MetaFormat::BGRA10;
+    case kMtlFmtBGRA10_XR_sRGB: return Xr10MetaFormat::BGRA10_sRGB;
+    case kMtlFmtBGR10_XR:       return Xr10MetaFormat::BGR10;
+    case kMtlFmtBGR10_XR_sRGB:  return Xr10MetaFormat::BGR10_sRGB;
+    default:                    return Xr10MetaFormat::Invalid;
+    }
+}
+
+/* Minimum pixel count for offloading CPU-visible XR10 syncs (MTLBuffer shadow / IOSurface)
+ * onto Compute UMQ; smaller regions stay on the zero-submission CPU transcoder. */
+inline constexpr uint64_t kXr10GpuTranscodeMinPixels = 4096ull; /* 64x64 */
+
+/* Explicit kill-switch: GARNET_NATIVE_GPU_XR10=0 disables GPU XR10 pack/unpack (default ON). */
+inline bool xr10_gpu_copy_enabled_env(const char *env) {
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+inline bool xr10_gpu_copy_enabled() {
+    static const bool cached = xr10_gpu_copy_enabled_env(std::getenv("GARNET_NATIVE_GPU_XR10"));
+    return cached;
+}
+
+/* Validate 3D extent against gm_meta_xr10_copy dispatch limits. */
+constexpr bool xr10_extent_gpu_valid(uint32_t width, uint32_t height, uint32_t depth) {
+    return width != 0u && height != 0u && depth != 0u &&
+           width <= UINT16_MAX && height <= UINT16_MAX && depth <= UINT16_MAX;
+}
+
+/* gm_nir_meta_build_xr10_copy issues 32-bit/64-bit global loads/stores with align_mul = 4
+ * and 32-bit row pitch in gm_meta_image_copy_params. */
+constexpr bool xr10_mem_region_gpu_aligned(uint64_t va,
+                                           uint64_t row_pitch,
+                                           uint64_t slice_pitch,
+                                           uint32_t height,
+                                           uint32_t depth) {
+    if (va == 0ull || (va & 3ull) != 0ull || row_pitch > UINT32_MAX) return false;
+    if (height > 1u && (row_pitch == 0ull || (row_pitch & 3ull) != 0ull)) return false;
+    if (depth > 1u && (slice_pitch == 0ull || (slice_pitch & 3ull) != 0ull)) return false;
+    return true;
+}
+
+/* Gate inline Compute UMQ GPU XR10 pack/unpack for copyFromBuffer:toTexture: /
+ * copyFromTexture:toBuffer:. Returns false (fail-closed) if disabled, MSAA, or misaligned. */
+inline bool xr10_buf_tex_copy_gpu_eligible(uint32_t mtl_fmt,
+                                           uint32_t sample_count,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           uint32_t depth,
+                                           uint64_t buf_va,
+                                           uint64_t buf_row_pitch,
+                                           uint64_t buf_slice_pitch,
+                                           bool tex_is_linear,
+                                           uint64_t tex_va,
+                                           uint64_t tex_row_pitch,
+                                           uint64_t tex_slice_pitch,
+                                           bool gpu_xr10_enabled = true) {
+    if (!gpu_xr10_enabled || !is_xr10_mtl_format(mtl_fmt) || sample_count != 1u) return false;
+    if (!xr10_extent_gpu_valid(width, height, depth)) return false;
+    if (!xr10_mem_region_gpu_aligned(buf_va, buf_row_pitch, buf_slice_pitch, height, depth))
+        return false;
+    if (tex_is_linear &&
+        !xr10_mem_region_gpu_aligned(tex_va, tex_row_pitch, tex_slice_pitch, height, depth))
+        return false;
+    return true;
+}
+
+/* Routing policy for MTLBuffer-backed XR10 shadow syncs and GPU-mapped XR10 IOSurface syncs:
+ * - Non-CPU-mapped (Private) buffers MUST take the GPU path whenever eligible (fail-closed on err).
+ * - CPU-mapped buffers / IOSurfaces take the GPU path at >= kXr10GpuTranscodeMinPixels, keeping
+ *   CPU transcode as fallback for small or unaligned host buffers. */
+inline bool xr10_sync_should_use_gpu(uint32_t mtl_fmt,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     uint32_t depth,
+                                     bool has_cpu_mapping,
+                                     bool gpu_mapped,
+                                     uint64_t packed_va,
+                                     uint64_t packed_row_pitch,
+                                     uint64_t packed_slice_pitch,
+                                     uint64_t fp16_va,
+                                     uint64_t fp16_row_pitch,
+                                     uint64_t fp16_slice_pitch,
+                                     bool gpu_xr10_enabled = true) {
+    if (!gpu_xr10_enabled || !gpu_mapped || !is_xr10_mtl_format(mtl_fmt)) return false;
+    if (!xr10_extent_gpu_valid(width, height, depth)) return false;
+    if (!xr10_mem_region_gpu_aligned(packed_va, packed_row_pitch, packed_slice_pitch, height, depth) ||
+        !xr10_mem_region_gpu_aligned(fp16_va, fp16_row_pitch, fp16_slice_pitch, height, depth))
+        return false;
+    if (!has_cpu_mapping) return true;
+    const uint64_t pixels =
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * static_cast<uint64_t>(depth);
+    return pixels >= kXr10GpuTranscodeMinPixels;
 }
 
 /* ---- Pure-Integer SDR Present Conversion Helpers (matching kernel native_disp_pure.h) ---- */

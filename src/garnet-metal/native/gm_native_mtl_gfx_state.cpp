@@ -1362,10 +1362,6 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
         b.write_mask = static_cast<uint8_t>(
             ((mw & 0x8u) ? 0x1u : 0u) | ((mw & 0x4u) ? 0x2u : 0u) |
             ((mw & 0x2u) ? 0x4u : 0u) | ((mw & 0x1u) ? 0x8u : 0u));
-        /* BGR10_XR[_sRGB] has no alpha storage; mask alpha writes on the RGBA16F backing. */
-        if (xr10::is_xr10_mtl_format(c.pixel_format) && !xr10::is_xr10_has_alpha(c.pixel_format)) {
-            b.write_mask &= 0x7u;
-        }
         if (!mtl_blend_factor_to_native(c.src_rgb, b.src_rgb) ||
             !mtl_blend_factor_to_native(c.dst_rgb, b.dst_rgb) ||
             !mtl_blend_factor_to_native(c.src_alpha, b.src_alpha) ||
@@ -1383,6 +1379,42 @@ MtlStatus validate_render_pipeline_desc(const RenderPipelineDescInput &in,
         if (i > 0u && has_src1_factor) {
             out_error = "SRC1 blend factors are only valid on color attachment 0";
             return MtlStatus::InvalidArgument;
+        }
+        /* BGR10_XR[_sRGB] carries bits [31:30] in the RGBA16Float backing alpha lane as
+         * finite FP16 {0.0, 0.25, 0.5, 1.0}. Render draws must overwrite [31:30] with 11
+         * (alpha = 1.0 = 0x3C00, matching Apple M5):
+         *  - When any RGB channel is written, unmask bit 3 and enable separate-alpha CB
+         *    blending (ZERO * src_a + ONE * FORCE_DST_ALPHA_1 = 1.0) so every drawn pixel
+         *    stores 0x3C00 regardless of the fragment shader's alpha export.
+         *  - When blending is enabled on RGB, remap destination-alpha factors assuming
+         *    dst_a == 1.0 so prior spare bits never leak into RGB blending.
+         *  - When no RGB channel is written, suppress alpha-only writes so spare bits stay intact. */
+        const bool is_bgr10_xr =
+            xr10::is_xr10_mtl_format(c.pixel_format) && !xr10::is_xr10_has_alpha(c.pixel_format);
+        if (is_bgr10_xr) {
+            if ((b.write_mask & 0x7u) != 0u) {
+                b.write_mask |= 0x8u;
+                if (!b.blend_enable) {
+                    b.blend_enable = true;
+                    b.src_rgb = GM_NATIVE_BLEND_ONE;
+                    b.dst_rgb = GM_NATIVE_BLEND_ZERO;
+                    b.op_rgb = GM_NATIVE_BLEND_OP_ADD;
+                } else {
+                    auto sanitize_no_alpha_dst = [](uint8_t f) -> uint8_t {
+                        if (f == GM_NATIVE_BLEND_DST_ALPHA) return GM_NATIVE_BLEND_ONE;
+                        if (f == GM_NATIVE_BLEND_ONE_MINUS_DST_ALPHA) return GM_NATIVE_BLEND_ZERO;
+                        if (f == GM_NATIVE_BLEND_SRC_ALPHA_SATURATE) return GM_NATIVE_BLEND_ZERO;
+                        return f;
+                    };
+                    b.src_rgb = sanitize_no_alpha_dst(b.src_rgb);
+                    b.dst_rgb = sanitize_no_alpha_dst(b.dst_rgb);
+                }
+                b.src_alpha = GM_NATIVE_BLEND_ZERO;
+                b.dst_alpha = GM_NATIVE_BLEND_ONE;
+                b.op_alpha = GM_NATIVE_BLEND_OP_ADD;
+            } else {
+                b.write_mask = 0u;
+            }
         }
     }
     if (gm_native_gfx_blend_is_dual_source(&out_blends[0])) {

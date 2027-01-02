@@ -145,7 +145,32 @@ int test_packed_formats_and_fp16_bitexact_roundtrip() {
     CHECK(rgba[3] == 1.0f);
 
     /* 3. Prove ALL 1024 XR10 codepoints round-trip bit-exactly through RGBA16Float GPU backing
-     *    for all four formats (BGRA10_XR, BGRA10_XR_sRGB, BGR10_XR, BGR10_XR_sRGB). */
+     *    for all four formats (BGRA10_XR, BGRA10_XR_sRGB, BGR10_XR, BGR10_XR_sRGB), including
+     *    all 4 BGR10_XR [31:30] spare-bit patterns {00, 01, 10, 11} via NaN-free finite FP16
+     *    {0x0000, 0x3400, 0x3800, 0x3C00} = {0.0, 0.25, 0.5, 1.0}. */
+    const uint16_t kWantTop2Bits[4] = {0x0000u, 0x3400u, 0x3800u, 0x3C00u};
+    const float    kWantTop2Vals[4] = {0.0f, 0.25f, 0.5f, 1.0f};
+    for (uint32_t t = 0u; t < 4u; ++t) {
+        const uint16_t hbits = xr10_top2_to_fp16_bits(t);
+        CHECK(hbits == kWantTop2Bits[t]);
+        CHECK(xr10_fp16_bits_is_finite(hbits)); /* Zero NaN/Inf injection */
+        CHECK(xr10_top2_to_fp16_alpha(t) == kWantTop2Vals[t]);
+        CHECK(float_to_fp16_bits(kWantTop2Vals[t]) == hbits);
+        CHECK(fp16_bits_to_float(hbits) == kWantTop2Vals[t]);
+        CHECK(xr10_fp16_bits_to_top2(hbits) == t);
+        CHECK(xr10_fp16_alpha_to_top2(static_cast<double>(kWantTop2Vals[t])) == t);
+    }
+    /* Threshold & NaN/out-of-range saturation for xr10_fp16_alpha_to_top2. */
+    CHECK(xr10_fp16_alpha_to_top2(std::numeric_limits<double>::quiet_NaN()) == 0u);
+    CHECK(xr10_fp16_alpha_to_top2(-1.0) == 0u);
+    CHECK(xr10_fp16_alpha_to_top2(0.124) == 0u);
+    CHECK(xr10_fp16_alpha_to_top2(0.125) == 1u);
+    CHECK(xr10_fp16_alpha_to_top2(0.374) == 1u);
+    CHECK(xr10_fp16_alpha_to_top2(0.375) == 2u);
+    CHECK(xr10_fp16_alpha_to_top2(0.749) == 2u);
+    CHECK(xr10_fp16_alpha_to_top2(0.75) == 3u);
+    CHECK(xr10_fp16_alpha_to_top2(2.0) == 3u);
+
     const uint32_t kWidth = 1024u;
     std::vector<uint8_t> fp16_row(kWidth * 8u, 0u);
 
@@ -155,14 +180,39 @@ int test_packed_formats_and_fp16_bitexact_roundtrip() {
             const uint32_t r = i;
             const uint32_t g = 1023u - i;
             const uint32_t b = (i * 37u) & 0x3FFu;
-            src[i] = b | (g << 10) | (r << 20);
+            const uint32_t top2 = i & 3u; /* Exercise all {00, 01, 10, 11} */
+            src[i] = b | (g << 10) | (r << 20) | (top2 << 30);
         }
         transcode_xr10_row_to_rgba16f(
             fmt, reinterpret_cast<const uint8_t *>(src.data()), fp16_row.data(), kWidth);
+        /* Verify every GPU backing FP16 lane is finite (zero NaN bits!) and lane 3 matches exact top2 bits. */
+        for (uint32_t i = 0u; i < kWidth; ++i) {
+            uint16_t h[4] = {};
+            std::memcpy(h, fp16_row.data() + static_cast<size_t>(i) * 8u, 8u);
+            for (uint16_t lane : h) {
+                CHECK(xr10_fp16_bits_is_finite(lane));
+            }
+            CHECK(h[3] == kWantTop2Bits[i & 3u]);
+        }
+        /* Simulate texture-to-texture GPU copy (raw 8-BPE R32G32_UINT copy of all 4 FP16 lanes):
+         * non-11 spare bits {00, 01, 10} must survive verbatim! */
+        std::vector<uint8_t> copied_fp16_row = fp16_row;
         transcode_rgba16f_row_to_xr10(
-            fmt, fp16_row.data(), reinterpret_cast<uint8_t *>(dst.data()), kWidth);
+            fmt, copied_fp16_row.data(), reinterpret_cast<uint8_t *>(dst.data()), kWidth);
         for (uint32_t i = 0u; i < kWidth; ++i) {
             CHECK(dst[i] == src[i]);
+        }
+        /* Simulate render draw/clear overwriting FP16 alpha with 1.0 (0x3C00):
+         * pack must emit [31:30] = 11 for every pixel while preserving RGB! */
+        for (uint32_t i = 0u; i < kWidth; ++i) {
+            const uint16_t one_fp16 = 0x3C00u;
+            std::memcpy(copied_fp16_row.data() + static_cast<size_t>(i) * 8u + 6u, &one_fp16, 2u);
+        }
+        transcode_rgba16f_row_to_xr10(
+            fmt, copied_fp16_row.data(), reinterpret_cast<uint8_t *>(dst.data()), kWidth);
+        for (uint32_t i = 0u; i < kWidth; ++i) {
+            CHECK((dst[i] >> 30) == 3u);
+            CHECK((dst[i] & 0x3FFFFFFFu) == (src[i] & 0x3FFFFFFFu));
         }
     }
 
@@ -274,24 +324,123 @@ int test_gfx_state_and_cpu_region_transcode() {
     CHECK(!mtl_formats_view_compatible(kMtlFmtBGR10_XR, kMtlFmtBGR10_XR_sRGB));
     CHECK(!mtl_formats_view_compatible(kMtlFmtBGRA10_XR, kMtlFmtBGR10_XR));
 
-    /* Render pipeline validation masks alpha write on BGR10_XR[_sRGB], preserves it on BGRA10_XR[_sRGB]. */
+    /* Render pipeline validation for BGR10_XR[_sRGB] (D6 finite-FP16 [31:30] draw = 1.0 -> 11):
+     *  - Unmasks alpha write (bit 3) whenever any RGB channel is written
+     *  - Enables separate-alpha CB blend (ZERO * src_a + ONE * FORCE_DST_ALPHA_1 = 1.0 = 0x3C00)
+     *  - Remaps destination-alpha RGB blend factors assuming dst_a == 1.0
+     *  - Suppresses writes when no RGB channel is written (None or Alpha-only)
+     *  - Leaves BGRA10_XR[_sRGB] untouched. */
     RenderPipelineDescInput rpi;
     rpi.has_vertex_function = true;
     rpi.vertex_function_type = static_cast<uint64_t>(MtlFunctionType::Vertex);
     rpi.has_fragment_function = true;
     rpi.fragment_function_type = static_cast<uint64_t>(MtlFunctionType::Fragment);
-    rpi.color_count = 2u;
+    rpi.color_count = 5u;
+    /* RT0: BGR10_XR non-blended, writeMask = RGB only (0xE -> GFX 0x7 -> unmasked 0xF). */
     rpi.colors[0].pixel_format = kMtlFmtBGR10_XR;
-    rpi.colors[0].write_mask = 0xFu;
-    rpi.colors[1].pixel_format = kMtlFmtBGRA10_XR;
-    rpi.colors[1].write_mask = 0xFu;
+    rpi.colors[0].blend_enable = false;
+    rpi.colors[0].write_mask = 0xEu;
+    /* RT1: BGR10_XR_sRGB blended with DST_ALPHA / ONE_MINUS_DST_ALPHA, writeMask = Red only (0x8 -> 0x9). */
+    rpi.colors[1].pixel_format = kMtlFmtBGR10_XR_sRGB;
+    rpi.colors[1].blend_enable = true;
+    rpi.colors[1].src_rgb = static_cast<uint64_t>(MtlBlendFactor::DestinationAlpha);
+    rpi.colors[1].dst_rgb = static_cast<uint64_t>(MtlBlendFactor::OneMinusDestinationAlpha);
+    rpi.colors[1].op_rgb = static_cast<uint64_t>(MtlBlendOperation::Add);
+    rpi.colors[1].src_alpha = static_cast<uint64_t>(MtlBlendFactor::SourceAlpha);
+    rpi.colors[1].dst_alpha = static_cast<uint64_t>(MtlBlendFactor::Zero);
+    rpi.colors[1].write_mask = 0x8u; /* R only */
+    /* RT2: BGR10_XR writeMask = Alpha only (0x1) -> suppressed to 0x0 so [31:30] is not clobbered. */
+    rpi.colors[2].pixel_format = kMtlFmtBGR10_XR;
+    rpi.colors[2].write_mask = 0x1u;
+    /* RT3: BGR10_XR writeMask = None (0x0) -> stays 0x0. */
+    rpi.colors[3].pixel_format = kMtlFmtBGR10_XR;
+    rpi.colors[3].write_mask = 0x0u;
+    /* RT4: BGRA10_XR non-blended, writeMask = All -> stays non-blended, 0xF. */
+    rpi.colors[4].pixel_format = kMtlFmtBGRA10_XR;
+    rpi.colors[4].blend_enable = false;
+    rpi.colors[4].write_mask = 0xFu;
+
     gm_native_gfx_blend_state_t blends[8] = {};
     std::string err;
     CHECK(validate_render_pipeline_desc(rpi, blends, err) == MtlStatus::Ok);
-    CHECK(blends[0].write_mask == 0x7u);
-    CHECK(blends[1].write_mask == 0xFu);
+    /* RT0: pass-through RGB + ZERO/ONE/ADD alpha + unmasked bit 3. */
+    CHECK(blends[0].write_mask == 0xFu);
+    CHECK(blends[0].blend_enable);
+    CHECK(blends[0].src_rgb == GM_NATIVE_BLEND_ONE && blends[0].dst_rgb == GM_NATIVE_BLEND_ZERO &&
+          blends[0].op_rgb == GM_NATIVE_BLEND_OP_ADD);
+    CHECK(blends[0].src_alpha == GM_NATIVE_BLEND_ZERO && blends[0].dst_alpha == GM_NATIVE_BLEND_ONE &&
+          blends[0].op_alpha == GM_NATIVE_BLEND_OP_ADD);
+    const uint32_t cb_blend0 = gm_native_gfx_encode_blend_control(&blends[0]);
+    CHECK((cb_blend0 & GM_NATIVE_CB_BLEND_ENABLE) != 0u);
+    CHECK((cb_blend0 & GM_NATIVE_CB_BLEND_SEPARATE_ALPHA) != 0u);
+    /* RT1: DST_ALPHA->ONE, ONE_MINUS_DST_ALPHA->ZERO, alpha forced ZERO/ONE/ADD, R+A unmasked. */
+    CHECK(blends[1].write_mask == 0x9u);
+    CHECK(blends[1].blend_enable);
+    CHECK(blends[1].src_rgb == GM_NATIVE_BLEND_ONE && blends[1].dst_rgb == GM_NATIVE_BLEND_ZERO);
+    CHECK(blends[1].src_alpha == GM_NATIVE_BLEND_ZERO && blends[1].dst_alpha == GM_NATIVE_BLEND_ONE &&
+          blends[1].op_alpha == GM_NATIVE_BLEND_OP_ADD);
+    /* RT2 & RT3: no RGB channel -> 0x0. */
+    CHECK(blends[2].write_mask == 0x0u);
+    CHECK(blends[3].write_mask == 0x0u);
+    /* RT4: BGRA10_XR unaffected. */
+    CHECK(blends[4].write_mask == 0xFu);
+    CHECK(!blends[4].blend_enable);
 
-    /* Clear color encoding clamps to XR10 range and forces alpha=1 on BGR10_XR. */
+    /* Verify GFX12 CB_COLOR0_ATTRIB.FORCE_DST_ALPHA_1 is enabled automatically on BGR10_XR[_sRGB]
+     * and stays off on BGRA10_XR[_sRGB]. */
+    CHECK(gm_native_gfx_format_forces_dst_alpha_1(GM_NATIVE_FMT_BGR10_XR));
+    CHECK(gm_native_gfx_format_forces_dst_alpha_1(GM_NATIVE_FMT_BGR10_XR_SRGB));
+    CHECK(!gm_native_gfx_format_forces_dst_alpha_1(GM_NATIVE_FMT_BGRA10_XR));
+    CHECK(!gm_native_gfx_format_forces_dst_alpha_1(GM_NATIVE_FMT_BGRA10_XR_SRGB));
+    CHECK(!gm_native_gfx_format_forces_dst_alpha_1(GM_NATIVE_FMT_RGBA16_FLOAT));
+
+    /* Verify PM4 emission sets bit 2 (FORCE_DST_ALPHA_1) in CB_COLOR0_ATTRIB for BGR10_XR,
+     * unmasks alpha in CB_TARGET_MASK, and emits separate-alpha blend (ZERO/ONE/ADD). */
+    {
+        std::vector<uint32_t> ib_buf(512u, 0u);
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 64u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x10000000ull,
+                                               static_cast<uint32_t>(ib_buf.size())));
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+        gm_native_gfx_color_target_t targets[2] = {};
+        targets[0].enabled = true;
+        targets[0].gpu_va = 0x20000000ull;
+        targets[0].format = GM_NATIVE_FMT_BGR10_XR;
+        targets[0].width = 64u;
+        targets[0].height = 64u;
+        targets[0].sample_count = 1u;
+        targets[0].blend = blends[0];
+        targets[1].enabled = true;
+        targets[1].gpu_va = 0x20100000ull;
+        targets[1].format = GM_NATIVE_FMT_BGRA10_XR;
+        targets[1].width = 64u;
+        targets[1].height = 64u;
+        targets[1].sample_count = 1u;
+        targets[1].blend = blends[4];
+        CHECK(gm_native_gfx_encoder_set_color_targets(&enc, targets, 2u));
+
+        gm_native_gfx_ib_oracle_t oracle;
+        gm_native_oracle_init(&oracle);
+        const uint32_t used_dw = gm_native_gfx_ib_active(&chain)->len_dw;
+        CHECK(gm_native_oracle_parse_chunk(&oracle, ib_buf.data(), used_dw, nullptr, nullptr));
+
+        uint32_t attrib0 = 0u, attrib1 = 0u, tmask = 0u, blend0 = 0u, blend1 = 0u;
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C60_CB_COLOR0_BASE + 0x0Cu, &attrib0));
+        CHECK((attrib0 & (1u << 2)) != 0u); /* FORCE_DST_ALPHA_1 = 1 on BGR10_XR */
+        CHECK(gm_native_oracle_get_reg(
+            &oracle, GM_NATIVE_R_028C60_CB_COLOR0_BASE + GM_NATIVE_CB_COLOR_BLOCK_STRIDE + 0x0Cu, &attrib1));
+        CHECK((attrib1 & (1u << 2)) == 0u); /* FORCE_DST_ALPHA_1 = 0 on BGRA10_XR */
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028850_CB_TARGET_MASK, &tmask));
+        CHECK((tmask & 0xFFu) == 0xFFu);    /* Both RT0 (BGR10_XR) and RT1 (BGRA10_XR) write all 4 lanes */
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL, &blend0));
+        CHECK(blend0 == cb_blend0);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL + 4u, &blend1));
+        CHECK(blend1 == 0u);
+    }
+
+    /* Clear color encoding clamps to XR10 range and forces alpha=1 (0x3C00 -> [31:30]=11) on BGR10_XR. */
     uint8_t px[16] = {};
     uint32_t bpe = 0u;
     CHECK(encode_clear_color_pixel(kMtlFmtBGR10_XR, -2.0, 0.5, 2.0, 0.2, px, bpe) && bpe == 8u);
@@ -300,7 +449,7 @@ int test_gfx_state_and_cpu_region_transcode() {
     CHECK(std::fabs(fp16_bits_to_float(h[0]) - static_cast<float>(kXr10MinVal)) < 2e-3f);
     CHECK(std::fabs(fp16_bits_to_float(h[1]) - 0.5f) < 1e-3f);
     CHECK(std::fabs(fp16_bits_to_float(h[2]) - static_cast<float>(kXr10MaxVal)) < 2e-3f);
-    CHECK(fp16_bits_to_float(h[3]) == 1.0f);
+    CHECK(h[3] == 0x3C00u && fp16_bits_to_float(h[3]) == 1.0f && xr10_fp16_bits_to_top2(h[3]) == 3u);
 
     uint32_t cwords[4] = {};
     CHECK(clear_color_shader_words(kMtlFmtBGRA10_XR, -0.5, 0.25, 1.25, 1.5, cwords));
@@ -327,7 +476,8 @@ int test_gfx_state_and_cpu_region_transcode() {
         const uint32_t r = (i * 15u) & 0x3FFu;
         const uint32_t g = (384u + i * 7u) & 0x3FFu;
         const uint32_t b = (1023u - i * 11u) & 0x3FFu;
-        src_xr[i] = b | (g << 10) | (r << 20);
+        const uint32_t top2 = i & 3u; /* Preserve all 4 [31:30] spare-bit values */
+        src_xr[i] = b | (g << 10) | (r << 20) | (top2 << 30);
     }
     TexRegionInput reg;
     reg.width = 16u;
@@ -353,6 +503,92 @@ int test_gfx_state_and_cpu_region_transcode() {
     return 0;
 }
 
+int test_gpu_xr10_pack_unpack_gating() {
+    ++g_tests_run;
+
+    /* Format enum mapping must match NativeMetal-AMD 16c5026 gm_nir_meta_compute.h exactly. */
+    CHECK(static_cast<uint8_t>(mtl_format_to_xr10_meta_format(kMtlFmtBGRA10_XR)) == 0u);
+    CHECK(static_cast<uint8_t>(mtl_format_to_xr10_meta_format(kMtlFmtBGRA10_XR_sRGB)) == 1u);
+    CHECK(static_cast<uint8_t>(mtl_format_to_xr10_meta_format(kMtlFmtBGR10_XR)) == 2u);
+    CHECK(static_cast<uint8_t>(mtl_format_to_xr10_meta_format(kMtlFmtBGR10_XR_sRGB)) == 3u);
+    CHECK(mtl_format_to_xr10_meta_format(kMtlFmtRGBA16Float) == Xr10MetaFormat::Invalid);
+    CHECK(static_cast<uint8_t>(Xr10MetaDir::UnpackToRgba16f) == 0u);
+    CHECK(static_cast<uint8_t>(Xr10MetaDir::PackFromRgba16f) == 1u);
+
+    /* Kill-switch: default ON, GARNET_NATIVE_GPU_XR10=0 disables. */
+    CHECK(xr10_gpu_copy_enabled_env(nullptr));
+    CHECK(xr10_gpu_copy_enabled_env("1"));
+    CHECK(xr10_gpu_copy_enabled_env(""));
+    CHECK(!xr10_gpu_copy_enabled_env("0"));
+
+    /* Buffer <-> texture GPU XR10 copy eligibility (linear & tiled, 2D & 3D, alignment & MSAA). */
+    const uint64_t kBufVA = 0x10000000ull;
+    const uint64_t kTexVA = 0x20000000ull;
+    CHECK(xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtBGR10_XR, 1u, 128u, 64u, 1u, kBufVA, 512u, 32768u, false, 0ull, 0u, 0u, true));
+    CHECK(xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtBGRA10_XR_sRGB, 1u, 64u, 64u, 4u, kBufVA, 512u, 32768u, true, kTexVA, 512u, 32768u, true));
+    /* Kill-switch disables buffer<->texture GPU XR10 copy (fail-closed). */
+    CHECK(!xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtBGR10_XR, 1u, 128u, 64u, 1u, kBufVA, 512u, 32768u, false, 0ull, 0u, 0u, false));
+    /* MSAA rejected. */
+    CHECK(!xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtBGR10_XR, 4u, 128u, 64u, 1u, kBufVA, 512u, 32768u, false, 0ull, 0u, 0u, true));
+    /* Non-XR10 rejected. */
+    CHECK(!xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtRGBA16Float, 1u, 128u, 64u, 1u, kBufVA, 512u, 32768u, false, 0ull, 0u, 0u, true));
+    /* Unaligned buffer VA / row pitch / slice pitch rejected (align_mul = 4). */
+    CHECK(!xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtBGR10_XR, 1u, 128u, 64u, 1u, kBufVA + 2ull, 512u, 32768u, false, 0ull, 0u, 0u, true));
+    CHECK(!xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtBGR10_XR, 1u, 128u, 64u, 1u, kBufVA, 514u, 32768u, false, 0ull, 0u, 0u, true));
+    CHECK(!xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtBGR10_XR, 1u, 128u, 64u, 2u, kBufVA, 512u, 32770u, false, 0ull, 0u, 0u, true));
+    /* Linear texture with unaligned VA/pitch rejected. */
+    CHECK(!xr10_buf_tex_copy_gpu_eligible(
+        kMtlFmtBGR10_XR, 1u, 128u, 64u, 1u, kBufVA, 512u, 32768u, true, kTexVA + 2ull, 1024u, 65536u, true));
+
+    /* MTLBuffer-backed & IOSurface XR10 sync routing policy:
+     * - Small CPU-mapped surfaces (< 4096 pixels) stay on CPU transcode fallback.
+     * - Large CPU-mapped surfaces (>= 4096 pixels) offload to GPU Compute UMQ.
+     * - Non-CPU (Private) buffers ALWAYS use GPU path even when small (1x1).
+     * - Non-GPU-mapped or kill-switched surfaces stay on CPU (or fail closed if non-CPU). */
+    CHECK(!xr10_sync_should_use_gpu(
+        kMtlFmtBGR10_XR, 32u, 32u, 1u, /*has_cpu=*/true, /*gpu_mapped=*/true,
+        kBufVA, 128u, 4096u, kTexVA, 256u, 8192u, true));
+    CHECK(xr10_sync_should_use_gpu(
+        kMtlFmtBGR10_XR, 64u, 64u, 1u, /*has_cpu=*/true, /*gpu_mapped=*/true,
+        kBufVA, 256u, 16384u, kTexVA, 512u, 32768u, true));
+    CHECK(xr10_sync_should_use_gpu(
+        kMtlFmtBGR10_XR, 1u, 1u, 1u, /*has_cpu=*/false, /*gpu_mapped=*/true,
+        kBufVA, 4u, 4u, kTexVA, 256u, 256u, true));
+    CHECK(!xr10_sync_should_use_gpu(
+        kMtlFmtBGR10_XR, 64u, 64u, 1u, /*has_cpu=*/true, /*gpu_mapped=*/false,
+        0ull, 256u, 16384u, kTexVA, 512u, 32768u, true));
+    CHECK(!xr10_sync_should_use_gpu(
+        kMtlFmtBGR10_XR, 64u, 64u, 1u, /*has_cpu=*/false, /*gpu_mapped=*/true,
+        kBufVA, 256u, 16384u, kTexVA, 512u, 32768u, false));
+
+    /* validate_buf_tex_copy accepts logical 4-BPE packed stride for BGR10_XR and 8-BPE for BGRA10_XR. */
+    TexDescInput tdi;
+    tdi.pixel_format = kMtlFmtBGR10_XR;
+    tdi.width = 64u;
+    tdi.height = 32u;
+    tdi.storage_mode = static_cast<uint64_t>(MtlStorageMode::Private);
+    ValidatedTexDesc td;
+    std::string err;
+    CHECK(validate_texture_desc(tdi, 0ull, td, err) == MtlStatus::Ok);
+    BufTexCopyValidation v;
+    /* 64 * 4 = 256 bytes/row * 32 = 8192 bytes total packed BGR10_XR. */
+    CHECK(validate_buf_tex_copy(true, 8192ull, 0ull, 256ull, 8192ull, td, 0u, 0u,
+                                0u, 0u, 0u, 64u, 32u, 1u, v, err) == MtlStatus::Ok);
+    CHECK(v.row_bytes == 256ull && v.min_buf_bytes == 8192ull);
+    /* Too-small buffer (8188 bytes) rejected out-of-bounds. */
+    CHECK(validate_buf_tex_copy(true, 8188ull, 0ull, 256ull, 8192ull, td, 0u, 0u,
+                                0u, 0u, 0u, 64u, 32u, 1u, v, err) == MtlStatus::OutOfBounds);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -360,6 +596,7 @@ int main() {
     if (test_packed_formats_and_fp16_bitexact_roundtrip() != 0) return 1;
     if (test_iosurface_fourcc_classification() != 0) return 1;
     if (test_gfx_state_and_cpu_region_transcode() != 0) return 1;
+    if (test_gpu_xr10_pack_unpack_gating() != 0) return 1;
     std::printf("PASS: test_native_m3_xr10 (%d tests)\n", g_tests_run);
     return 0;
 }

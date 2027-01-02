@@ -1133,6 +1133,15 @@ static inline bool gm_native_gfx_format_needs_fp16_rne_export(gm_native_gfx_form
     }
 }
 
+static inline bool gm_native_gfx_format_forces_dst_alpha_1(gm_native_gfx_format_t fmt) {
+    /* BGR10_XR[_sRGB] stores bits [31:30] in the RGBA16Float backing alpha lane as
+     * finite FP16 {0.0, 0.25, 0.5, 1.0}. Setting CB_COLOR0_ATTRIB.FORCE_DST_ALPHA_1
+     * keeps destination alpha at 1.0 for CB blending and lets separate-alpha blend
+     * (ZERO, ONE, ADD) overwrite the backing alpha with 1.0 (0x3C00 -> [31:30]=11)
+     * on every render draw, matching Apple M5. */
+    return fmt == GM_NATIVE_FMT_BGR10_XR || fmt == GM_NATIVE_FMT_BGR10_XR_SRGB;
+}
+
 static inline uint32_t gm_native_gfx_encode_blend_control(const gm_native_gfx_blend_state_t *b) {
     /* On GFX12, DISABLE_ROP3 must stay 0 for normal CB_NORMAL + ROP3_COPY writes. */
     if (!b || !b->blend_enable)
@@ -2325,8 +2334,10 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
                                  (is_linear ? 0u : (uint32_t)rt->tile_swizzle);
         const uint32_t view = (rt->slice_start & 0x3FFFu) | ((rt->slice_max & 0x3FFFu) << 14);
         const uint32_t view2 = rt->mip_level & 0x1Fu;
+        const bool force_dst_alpha_1 = rt->force_dst_alpha_1 ||
+                                       gm_native_gfx_format_forces_dst_alpha_1(rt->format);
         const uint32_t attrib = gm_native_gfx_encode_samples_log2(rt->sample_count) |
-                                (rt->force_dst_alpha_1 ? (1u << 2) : 0u);
+                                (force_dst_alpha_1 ? (1u << 2) : 0u);
         const uint8_t max_com_blk = rt->has_dcc_max_compressed_block_size
                                         ? (uint8_t)(rt->dcc_max_compressed_block_size & 0x3u)
                                         : GM_NATIVE_CB_FDCC_MAX_COM_128B;
