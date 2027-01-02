@@ -63,6 +63,7 @@
 #include "nm_mtlb_parser.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -80,6 +81,19 @@ namespace {
 
 static NSError *make_native_error(GMNativeMetalErrorCode code, NSString *detail) {
     return gm::native::mtl::make_native_objc_error(static_cast<NSInteger>(code), detail);
+}
+
+static bool is_file_not_found_error(NSError *err) {
+    for (NSError *cur = err; cur != nil; cur = cur.userInfo[NSUnderlyingErrorKey]) {
+        if ([cur.domain isEqualToString:NSCocoaErrorDomain] &&
+            (cur.code == NSFileReadNoSuchFileError || cur.code == NSFileNoSuchFileError)) {
+            return true;
+        }
+        if ([cur.domain isEqualToString:NSPOSIXErrorDomain] && cur.code == ENOENT) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static NSString *bar_class_name(gm::native::BarClass bc) {
@@ -1315,8 +1329,18 @@ static const CapabilityEnv &capability_env() {
     NSData *nsData = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&ioErr];
     if (!nsData || nsData.length == 0) {
         if (error) {
-            *error = ioErr ?: make_native_error(GMNativeMetalErrorInvalidArgument,
-                                                @"failed to read library URL");
+            if (!nsData && is_file_not_found_error(ioErr)) {
+                NSMutableDictionary *info = [NSMutableDictionary dictionary];
+                info[NSLocalizedDescriptionKey] =
+                    ioErr.localizedDescription ?: @"library file not found";
+                if (ioErr) info[NSUnderlyingErrorKey] = ioErr;
+                *error = [NSError errorWithDomain:MTLLibraryErrorDomain
+                                             code:MTLLibraryErrorFileNotFound
+                                         userInfo:info];
+            } else {
+                *error = ioErr ?: make_native_error(GMNativeMetalErrorInvalidArgument,
+                                                    @"failed to read library URL");
+            }
         }
         return nil;
     }
