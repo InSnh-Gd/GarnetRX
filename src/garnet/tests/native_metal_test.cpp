@@ -103,12 +103,19 @@ void test_config_and_open_verdicts(Suite &s) {
             (ld_le(cfg.data() + kOffF0, 4u) & (1u << 21)) == 0u,
             "config_populate reports real VRAM with discrete bit 21 = 0 and peer_group_id = 0");
 
-    // Stamp page & task window
+    // Stamp page & task window (reserves [0x0000..0x3FFFF] including 2-page SQ trap TBA/TMA)
     s.check(stamp_page_ok(0x200000ull, 0x1000u, 0x1000u) && !stamp_page_ok(0x200004ull, 0x1000u, 0x1000u),
             "stamp page requires 4KiB alignment");
     uint64_t win_sz = 0u, win_res = 0u;
-    s.check(task_window(0u, &win_sz, &win_res) == 0 && win_sz == 0x400000000ull && win_res == 0x1000ull,
-            "task window is 16 GiB with page-0 reserve");
+    s.check(task_window(0u, &win_sz, &win_res) == 0 &&
+                win_sz == 0x400000000ull &&
+                win_res == kTaskVaReserve &&
+                win_res == 0x40000ull &&
+                kTaskSqTrapTbaVa == 0x3E000ull &&
+                kTaskSqTrapTmaVa == 0x3F000ull &&
+                kTaskSqTrapPages == 2u &&
+                kTaskSqTrapTbaVa + kTaskSqTrapPages * 0x1000ull <= win_res,
+            "task window is 16 GiB with 256 KiB reserve covering 2-page SQ trap TBA/TMA");
     s.check(task_window(2u, &win_sz, &win_res) == -1, "invalid task window kind rejected");
 }
 

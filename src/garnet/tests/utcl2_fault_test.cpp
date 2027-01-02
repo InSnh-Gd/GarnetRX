@@ -335,12 +335,175 @@ void test_non_faulted_survival_and_vmid_reclaim() {
            "reclaimed VMID 9 cleanly reused by new session C");
 }
 
+void test_sq_trap_burst_storm_vs_fatal_escalation() {
+    uint32_t dw[8] {};
+    rdna4utcl2::Utcl2FaultPacket pkt {};
+    rdna4utcl2::VmidQuarantineTable qtbl {};
+
+    // 1. Pooled client VMID 11 with sqTrapActive=true: isolated MEM_VIOL faults below burst threshold
+    //    return TrapContinue (clear regs + telemetry, no quarantine/park/faulted).
+    make_raw_iv(dw, rdna4utcl2::kIhClientGfx, 0u, 0u, 11u, 0u, 1000ull, 0x22u, 0u,
+                0x0000000100004000ull, false, false);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "VMID 11 trap fault decodes");
+
+    const uint64_t t0 = 1000000000ull;
+    rdna4utcl2::FaultContext ctx {};
+    ctx.ownerFound          = true;
+    ctx.mesAvailable        = true;
+    ctx.sqTrapActive        = true;
+    ctx.burstStormThreshold = 4u;
+
+    for (uint32_t i = 1u; i <= 3u; ++i) {
+        ctx.recentTrapFaults = qtbl.note_trap_fault(pkt.vmid, pkt, t0 + i * 1000ull, 1u);
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(ctx.recentTrapFaults == i &&
+                   d.action == rdna4utcl2::FaultAction::TrapContinue &&
+                   d.clearVmFaultRegs && d.recordTrapTelemetry &&
+                   !d.parkVmidRoot && !d.markSessionFaulted,
+               "recoverable MEM_VIOL below burst threshold continues under SQ trap");
+    }
+
+    // 4th fault within 1 s window hits burstStormThreshold -> QuarantineVmidOnly with BurstStormThreshold.
+    ctx.recentTrapFaults = qtbl.note_trap_fault(pkt.vmid, pkt, t0 + 500000ull, 1u);
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(ctx.recentTrapFaults == 4u &&
+                   d.action == rdna4utcl2::FaultAction::QuarantineVmidOnly &&
+                   d.escalationReason == rdna4utcl2::EscalationReason::BurstStormThreshold &&
+                   d.parkVmidRoot && d.markSessionFaulted && d.clearVmFaultRegs,
+               "pooled VMID exceeding burst-storm threshold quarantines VMID");
+    }
+
+    // Window started at t0 + 1000: 1 ns before expiry still accumulates; at exact 1 s boundary resets cleanly;
+    // clock regression fails closed (preserves count and accumulates coalesced burst count).
+    const uint64_t winStart = t0 + 1000ull;
+    const uint32_t beforeExpire = qtbl.note_trap_fault(pkt.vmid, pkt, winStart + rdna4utcl2::kBurstStormWindowNs - 1ull, 1u);
+    expect(beforeExpire == 5u, "burst window still accumulates 1 ns before expiry");
+    const uint32_t afterExpire = qtbl.note_trap_fault(pkt.vmid, pkt, winStart + rdna4utcl2::kBurstStormWindowNs, 1u);
+    expect(afterExpire == 1u, "burst window resets at exact 1 s expiry boundary");
+    const uint32_t afterRegress = qtbl.note_trap_fault(pkt.vmid, pkt, t0, 2u);
+    expect(afterRegress == 3u, "clock regression fails closed and accumulates coalesced burst count");
+
+    // 2. Owned non-WS MES UMQ VMID 2: TrapContinue below threshold, IsolateMesUmq at threshold.
+    make_raw_iv(dw, rdna4utcl2::kIhClientGfx, 0u, 64u, 2u, 0u, 2000ull, 0x0102u, 0u,
+                0x0000000200008000ull, false, true);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "MES VMID 2 packet decodes");
+    ctx = rdna4utcl2::FaultContext{};
+    ctx.ownerFound          = true;
+    ctx.mesUmqOwnerFound    = true;
+    ctx.mesAvailable        = true;
+    ctx.sqTrapActive        = true;
+    ctx.burstStormThreshold = 64u;
+    ctx.recentTrapFaults    = qtbl.note_trap_fault(2u, pkt, t0, 63u);
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::TrapContinue &&
+                   d.recordTrapTelemetry && !d.markSessionFaulted,
+               "MES UMQ MEM_VIOL below burst threshold returns TrapContinue");
+    }
+    ctx.recentTrapFaults = qtbl.note_trap_fault(2u, pkt, t0 + 1000ull, 1u);
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::IsolateMesUmq &&
+                   d.escalationReason == rdna4utcl2::EscalationReason::BurstStormThreshold &&
+                   d.markSessionFaulted && !d.parkVmidRoot,
+               "MES UMQ exceeding burst threshold isolates UMQ session");
+    }
+
+    // 3. WindowServer (VMID 8): TrapContinue below threshold when SQ trap active;
+    //    burst-storm or legacy (sqTrapActive=false) escalates fail-closed.
+    make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 0u, 0u, rdna4utcl2::kWsVmid, 0u, 2500ull, 1u, 0u,
+                0x000000030000C000ull, false, false);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "WS VMID 8 packet decodes");
+    ctx = rdna4utcl2::FaultContext{};
+    ctx.ownerFound          = true;
+    ctx.ownerIsWs           = true;
+    ctx.mesAvailable        = true;
+    ctx.sqTrapActive        = true;
+    ctx.burstStormThreshold = 64u;
+    ctx.recentTrapFaults    = 1u;
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::TrapContinue &&
+                   d.clearVmFaultRegs && !d.markSessionFaulted && !d.parkVmidRoot,
+               "WS VMID 8 isolated MEM_VIOL continues under SQ trap without full-hanging desktop");
+    }
+    ctx.recentTrapFaults = 64u;
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+                   d.escalationReason == rdna4utcl2::EscalationReason::BurstStormThreshold &&
+                   !d.parkVmidRoot,
+               "WS VMID 8 burst storm escalates fail-closed");
+    }
+    ctx.sqTrapActive = false; // garnet-sq-trap=0 restores legacy 1st-fault WS escalation
+    ctx.recentTrapFaults = 1u;
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+                   d.escalationReason == rdna4utcl2::EscalationReason::WindowServerFault,
+               "garnet-sq-trap=0 preserves legacy 1st-fault WS escalation");
+    }
+
+    // 4. FED, UCE, VMID 0, and unowned MES VMIDs ALWAYS immediately EscalateFullHang
+    //    even when sqTrapActive=true and recentTrapFaults=1!
+    ctx = rdna4utcl2::FaultContext{};
+    ctx.ownerFound          = true;
+    ctx.mesAvailable        = true;
+    ctx.sqTrapActive        = true;
+    ctx.recentTrapFaults    = 1u;
+    ctx.burstStormThreshold = 64u;
+
+    // 4a. VMID 0
+    make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 0u, 0u, 0u, 0u, 3000ull, 0u, 0u,
+                0x0000000000200000ull, false, false);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "VMID 0 packet decodes");
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+                   d.escalationReason == rdna4utcl2::EscalationReason::KernelVmid0,
+               "VMID 0 kernel fault escalates immediately even with SQ trap active");
+    }
+    // 4b. Unowned MES VMID 5
+    make_raw_iv(dw, rdna4utcl2::kIhClientVmc, 0u, 0u, 5u, 0u, 3100ull, 0u, 0u,
+                0x0000000000400000ull, false, false);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "unowned MES VMID 5 decodes");
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+                   d.escalationReason == rdna4utcl2::EscalationReason::ReservedMesVmid,
+               "unowned MES VMID escalates immediately even with SQ trap active");
+    }
+    // 4c. FED on pooled VMID 12
+    make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 0u, 0u, 12u, 0u, 3200ull, 5u, 0u,
+                0x0000000000800000ull, false, true);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "VMID 12 FED packet decodes");
+    rdna4utcl2::apply_mmio_fault_status(pkt, make_fault_status_lo(12u, 0x2u, 0u, false, 1u, true, false),
+                                        rdna4utcl2::kFaultStatusHiFedMask);
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+                   d.escalationReason == rdna4utcl2::EscalationReason::FatalErrorDetected,
+               "FED escalates immediately even with SQ trap active");
+    }
+    // 4d. UCE on pooled VMID 12
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "VMID 12 UCE packet decodes");
+    rdna4utcl2::apply_mmio_fault_status(pkt, make_fault_status_lo(12u, 0x2u, 0u, false, 1u, true, true), 0u);
+    {
+        auto d = rdna4utcl2::decide_fault_action(pkt, ctx);
+        expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+                   d.escalationReason == rdna4utcl2::EscalationReason::FatalErrorDetected,
+               "UCE escalates immediately even with SQ trap active");
+    }
+}
+
 } // namespace
 
 int main() {
     test_packet_decode_retry_bit7_and_mmio_status();
     test_single_vmid_quarantine_vs_ws_and_vmid0_escalation();
     test_non_faulted_survival_and_vmid_reclaim();
+    test_sq_trap_burst_storm_vs_fatal_escalation();
 
     if (gFail != 0) {
         std::printf("utcl2_fault_test: %d/%d FAILED\n", gFail, gChecks);

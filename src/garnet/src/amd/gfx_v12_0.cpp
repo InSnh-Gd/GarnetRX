@@ -14,6 +14,12 @@
 #include "amdgpu_asic.h"
 #include "amdgpu_field_defs.h"
 #include "amdgpu_log.h"
+#include "garnet_latch_pure.h"
+#include "sq_trap_pure.h"
+
+#ifdef KERNEL
+#include <pexpert/pexpert.h>
+#endif
 
 namespace amdgpu {
 
@@ -337,6 +343,62 @@ gfx_get_cu_info(const DeviceContext &dev, GFXConfig &cfg)
     return kIOReturnSuccess;
 }
 
+bool
+gfx_sq_trap_boot_enabled()
+{
+#ifdef KERNEL
+    static uint32_t sLatch = rdna4latch::kLatchUnset;
+    uint32_t v = __atomic_load_n(&sLatch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        const bool present = PE_parse_boot_argn("garnet-sq-trap", &arg, sizeof(arg));
+        v = garnet_sq_trap::sq_trap_boot_enabled(present, arg)
+                ? rdna4latch::kLatchOn
+                : rdna4latch::kLatchOff;
+        __atomic_store_n(&sLatch, v, __ATOMIC_RELEASE);
+    }
+    return v == rdna4latch::kLatchOn;
+#else
+    return true;
+#endif
+}
+
+kern_return_t
+gfx_program_sq_trap_vmids(const DeviceContext &dev, bool enabled, uint64_t tbaVa)
+{
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
+        return kIOReturnNotReady;
+    }
+    if (enabled && (tbaVa == 0ull || (tbaVa & 0xFFull) != 0ull)) {
+        return kIOReturnBadArgument;
+    }
+
+    const uint32_t tbaLoReg = SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::SQ_SHADER_TBA_LO, GFXRegs::SQ_SHADER_TBA_LO);
+    const uint32_t tbaHiReg = SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::SQ_SHADER_TBA_HI, GFXRegs::SQ_SHADER_TBA_HI);
+    const uint32_t spiReg = SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::SPI_GDBG_PER_VMID_CNTL, GFXRegs::SPI_GDBG_PER_VMID_CNTL);
+
+    const uint32_t lo  = enabled ? garnet_sq_trap::sq_shader_tba_lo(tbaVa) : 0u;
+    const uint32_t hi  = enabled ? garnet_sq_trap::sq_shader_tba_hi(tbaVa, true) : 0u;
+    const uint32_t spi = enabled ? SPI_GDBG_PER_VMID_CNTL__TRAP_EN_MASK : 0u;
+
+    // Program SQ_SHADER_TBA_LO/HI and SPI_GDBG_PER_VMID_CNTL.TRAP_EN across all
+    // non-kernel VMIDs 1..15 (MES UMQ 1..7, WindowServer 8, pooled clients 9..15).
+    // Kernel VMID 0 is never touched.
+    for (uint32_t vmid = 1u; vmid < 16u; ++vmid) {
+        gfx_select_me_pipe_q(dev, 0u, 0u, 0u, vmid);
+        WREG32(dev, tbaLoReg, lo);
+        WREG32(dev, tbaHiReg, hi);
+        WREG32(dev, spiReg,   spi);
+    }
+    gfx_select_me_pipe_q(dev, 0u, 0u, 0u, 0u);
+    GFX_LOG("sq_trap_vmids: VMIDs 1..15 en=%u TBA_LO=%#010x TBA_HI=%#010x SPI=%#x",
+            enabled ? 1u : 0u, lo, hi, spi);
+    return kIOReturnSuccess;
+}
+
 kern_return_t
 gfx_init_compute_vmid(const DeviceContext &dev)
 {
@@ -352,18 +414,17 @@ gfx_init_compute_vmid(const DeviceContext &dev)
 
     const uint32_t shCfgReg  = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_CONFIG, GFXRegs::SH_MEM_CONFIG);
     const uint32_t shBaseReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SH_MEM_BASES,  GFXRegs::SH_MEM_BASES);
-    const uint32_t spiReg    = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, GFXRegBaseIdx::SPI_GDBG_PER_VMID_CNTL, GFXRegs::SPI_GDBG_PER_VMID_CNTL);
 
     for (uint32_t vmid = 8u; vmid < 16u; ++vmid) {
         gfx_select_me_pipe_q(dev, 0u, 0u, 0u, vmid);
         WREG32(dev, shCfgReg,  kDefaultSHMemConfig);
         WREG32(dev, shBaseReg, kDefaultSHMemBases);
-        WREG32(dev, spiReg,    SPI_GDBG_PER_VMID_CNTL__TRAP_EN_MASK);
     }
     gfx_select_me_pipe_q(dev, 0u, 0u, 0u, 0u);
     GFX_LOG("init_compute_vmid: VMIDs 8..15 SH_MEM_CONFIG@%#x=%#010x SH_MEM_BASES@%#x=%#010x",
             shCfgReg, kDefaultSHMemConfig, shBaseReg, kDefaultSHMemBases);
-    return kIOReturnSuccess;
+
+    return gfx_program_sq_trap_vmids(dev, gfx_sq_trap_boot_enabled(), garnet_sq_trap::kSqTrapTbaVa);
 }
 
 kern_return_t

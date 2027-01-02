@@ -60,6 +60,9 @@ namespace GFXRegs {
     constexpr uint32_t GRBM_GFX_INDEX              = 0x2200u; // BASE_IDX 1
     constexpr uint32_t SH_MEM_BASES                = 0x09E3u; // BASE_IDX 1
     constexpr uint32_t SH_MEM_CONFIG               = 0x09E4u; // BASE_IDX 1
+    constexpr uint32_t SQ_SHADER_TBA_LO            = 0x09E6u; // BASE_IDX 1
+    constexpr uint32_t SQ_SHADER_TBA_HI            = 0x09E7u; // BASE_IDX 1
+    constexpr uint32_t SQ_CMD                      = 0x111Bu; // BASE_IDX 0
     constexpr uint32_t SPI_GDBG_PER_VMID_CNTL      = 0x1F72u; // BASE_IDX 0
     constexpr uint32_t CC_RB_BACKEND_DISABLE       = 0x13DDu; // BASE_IDX 0
     constexpr uint32_t CC_GC_SHADER_ARRAY_CONFIG   = 0x100Fu; // BASE_IDX 0
@@ -81,6 +84,9 @@ namespace GFXRegBaseIdx {
     constexpr int GRBM_GFX_INDEX              = 1;
     constexpr int SH_MEM_BASES                = 1;
     constexpr int SH_MEM_CONFIG               = 1;
+    constexpr int SQ_SHADER_TBA_LO            = 1;
+    constexpr int SQ_SHADER_TBA_HI            = 1;
+    constexpr int SQ_CMD                      = 0;
     constexpr int SPI_GDBG_PER_VMID_CNTL      = 0;
     constexpr int CC_RB_BACKEND_DISABLE       = 0;
     constexpr int CC_GC_SHADER_ARRAY_CONFIG   = 0;
@@ -127,6 +133,21 @@ namespace GFXRegBaseIdx {
 #define SPI_GDBG_PER_VMID_CNTL__STALL_VMID_MASK   0x00000001
 #define SPI_GDBG_PER_VMID_CNTL__TRAP_EN__SHIFT    0x3
 #define SPI_GDBG_PER_VMID_CNTL__TRAP_EN_MASK      0x00000008
+
+#define SQ_SHADER_TBA_HI__TRAP_EN__SHIFT          0x1F
+#define SQ_SHADER_TBA_HI__TRAP_EN_MASK            0x80000000u
+
+#define SQ_CMD__CMD__SHIFT                        0x0
+#define SQ_CMD__CMD_MASK                          0x00000007u
+#define SQ_CMD__MODE__SHIFT                       0x4
+#define SQ_CMD__MODE_MASK                         0x00000030u
+#define SQ_CMD__CHECK_VMID__SHIFT                 0x7
+#define SQ_CMD__CHECK_VMID_MASK                   0x00000080u
+#define SQ_CMD__DATA__SHIFT                       0x8
+#define SQ_CMD__DATA_MASK                         0x0FFFFF00u
+#define SQ_CMD__VM_ID__SHIFT                      0x1C
+#define SQ_CMD__VM_ID_MASK                        0xF0000000u
+constexpr uint32_t kSQ_CMD_TRAP = 5u;
 
 #define GB_ADDR_CONFIG__NUM_PIPES__SHIFT            0x0
 #define GB_ADDR_CONFIG__NUM_PIPES_MASK              0x00000007
@@ -358,6 +379,8 @@ kern_return_t gfx_get_gb_addr_config(const DeviceContext &dev, GFXConfig &cfg);
 kern_return_t gfx_setup_rb(const DeviceContext &dev, GFXConfig &cfg);
 kern_return_t gfx_get_cu_info(const DeviceContext &dev, GFXConfig &cfg);
 kern_return_t gfx_init_compute_vmid(const DeviceContext &dev);
+bool gfx_sq_trap_boot_enabled();
+kern_return_t gfx_program_sq_trap_vmids(const DeviceContext &dev, bool enabled, uint64_t tbaVa);
 kern_return_t gfx_constants_init(const DeviceContext &dev, GFXConfig &cfg);
 kern_return_t gfx_constants_init(const DeviceContext &dev);
 

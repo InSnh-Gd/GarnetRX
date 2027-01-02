@@ -169,6 +169,17 @@ static unsigned verify_mes_init_order() {
         ++fail;
         std::printf("FAIL: mes_set_hw_resources must gate oversubscription_timer on sched_version\n");
     }
+    if (src.find("pkt.trap_handler_addr") == std::string::npos ||
+        src.find("kAddQueueFlag_trap_en") == std::string::npos) {
+        ++fail;
+        std::printf("FAIL: mes_add_hw_queue must populate trap_handler_addr and kAddQueueFlag_trap_en\n");
+    }
+    if (src.find("mes_trap_vmid_waves_until(") == std::string::npos ||
+        src.find("kGrbmGfxIndexBroadcastAll") == std::string::npos ||
+        src.find("GFXRegs::SQ_CMD") == std::string::npos) {
+        ++fail;
+        std::printf("FAIL: mes_v12_1.cpp must implement SQ_CMD broadcast under rlc_safe_mode + gfx_index_mutex\n");
+    }
     return fail;
 }
 

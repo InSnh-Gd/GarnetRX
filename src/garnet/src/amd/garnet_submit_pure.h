@@ -17,6 +17,7 @@
 #include "cp_pm4_gfx12.h"
 #include "garnet_gpuvm_shadow_pure.h"
 #include "garnet_native_boot_pure.h"
+#include "sq_trap_pure.h"
 
 namespace rdna4native { namespace s1c {
 
@@ -37,8 +38,11 @@ constexpr uint32_t kNotFound      = 0xe00002f0u;
 
 // Engine limits and geometry constants.
 // Low kernel-reserved VA window [0x0000..0x3FFFF]: null guard (0x0000),
-// buffer-op IB (0x1000), and 4-slot VCN5 sealed IB staging arena (0x2000..0x39FFF).
+// buffer-op IB (0x1000), 4-slot VCN5 sealed IB staging arena (0x2000..0x39FFF),
+// RO+X SQ trap handler TBA (0x3E000), and reserved kernel-private TMA ring (0x3F000).
 constexpr uint64_t kVaFirst           = 0x40000ull;
+static_assert(garnet_sq_trap::kSqTrapReserveEnd == kVaFirst,
+              "2-page SQ trap TBA/TMA reservation must align cleanly with kVaFirst");
 constexpr uint64_t kMaxBoBytes        = 32ull << 30;
 constexpr uint64_t kMaxBoAlign        = 2ull << 20;
 
@@ -387,6 +391,7 @@ constexpr uint32_t pt_va_precheck(uint64_t vaCanon, uint64_t pages) {
     const uint64_t stripped = va_strip(vaCanon);
     if (stripped < kVaFirst) return kBadArg;
     if (pages > (kMaxPfn - (stripped >> kPageShift))) return kBadArg;
+    if (garnet_sq_trap::sq_trap_va_overlaps_reserved(stripped, pages * kPage)) return kBadArg;
     const uint64_t lastByte = stripped + pages * kPage - 1ull;
     // Reject ranges crossing the 48-bit sign-extension seam (bit 47 flips).
     if (((stripped ^ lastByte) & kVaSignBit) != 0ull) return kBadArg;

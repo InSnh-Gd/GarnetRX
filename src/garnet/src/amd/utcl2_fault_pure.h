@@ -50,6 +50,12 @@ constexpr uint32_t kFirstPooledUserVmid = 9u;
 constexpr uint32_t kLastUserVmid       = 15u;
 constexpr uint32_t kNoSlot             = 0xFFFFFFFFu;
 
+// Hybrid GFX12 SQ-trap burst-storm threshold: while SQ trap handler is active,
+// isolated recoverable MEM_VIOL faults are counted in a 1 s sliding window per VMID;
+// exceeding kDefaultBurstStormThreshold faults triggers quarantine / isolation / escalation.
+constexpr uint32_t kDefaultBurstStormThreshold = 64u;
+constexpr uint64_t kBurstStormWindowNs         = 1000000000ull; // 1 s sliding window
+
 // Decoded GFX12 UTCL2 / GCVM IH fault packet enriched with MMIO fault status.
 struct Utcl2FaultPacket {
     bool     valid       { false };
@@ -66,8 +72,9 @@ struct Utcl2FaultPacket {
     bool     retry       { false };
     bool     fed         { false }; // HI32.FED fatal error detected
     bool     uce         { false }; // LO32.UCE uncorrectable error
-    uint64_t timestamp   { 0ull };
-    uint64_t addr        { 0ull };  // 48-bit page-aligned GPU VA
+    uint64_t timestamp      { 0ull };
+    uint64_t addr           { 0ull };  // 48-bit page-aligned GPU VA
+    uint32_t coalescedCount { 1u };    // IH-queue coalesced fault count (>= 1)
 };
 
 constexpr bool is_utcl2_fault_client(uint32_t clientId) {
@@ -185,6 +192,7 @@ enum class FaultAction : uint32_t {
     QuarantineAndResetKcq = 3u,
     EscalateFullHang      = 4u,
     IsolateMesUmq         = 5u,
+    TrapContinue          = 6u,
 };
 
 enum class EscalationReason : uint32_t {
@@ -195,6 +203,7 @@ enum class EscalationReason : uint32_t {
     WindowServerFault       = 4u,
     RecoveryBudgetExhausted = 5u,
     MesUnavailable          = 6u,
+    BurstStormThreshold     = 7u,
 };
 
 struct FaultContext {
@@ -208,22 +217,33 @@ struct FaultContext {
     uint64_t gfxRecoveryAttempts { 0ull };
     uint64_t kcqRecoveryAttempts { 0ull };
     uint64_t maxRecoveries       { 3ull };
+    bool     sqTrapActive        { false };
+    uint32_t recentTrapFaults    { 0u };
+    uint32_t burstStormThreshold { kDefaultBurstStormThreshold };
 };
 
 struct FaultDecision {
-    FaultAction      action             { FaultAction::Ignore };
-    EscalationReason escalationReason   { EscalationReason::None };
-    bool             parkVmidRoot       { false };
-    bool             markSessionFaulted { false };
-    bool             clearVmFaultRegs   { false };
+    FaultAction      action              { FaultAction::Ignore };
+    EscalationReason escalationReason    { EscalationReason::None };
+    bool             parkVmidRoot        { false };
+    bool             markSessionFaulted  { false };
+    bool             clearVmFaultRegs    { false };
+    bool             recordTrapTelemetry { false };
 };
 
-// Decide single-VMID quarantine vs targeted ring reset vs MES UMQ isolation vs fail-closed hang.
-// VMID 0 (kernel), FED/UCE hardware errors, unowned MES VMIDs 1..7, and
-// WindowServer (VMID 8) always fail closed to full recovery so WindowServer is
-// never parked in an un-reclaimable state. Owned non-WS MES UMQ faults on
-// VMIDs 1..7 isolate and asynchronously remove only that session's UMQ queues.
-// Pooled client VMIDs 9..15 quarantine only the offending VMID.
+// Decide single-VMID quarantine vs targeted ring reset vs MES UMQ isolation vs
+// SQ-trap continuation (burst-storm gated) vs fail-closed hang.
+//
+// Invariants:
+// - FED/UCE hardware errors, kernel VMID 0, and unowned MES VMIDs 1..7 ALWAYS
+//   escalate immediately to full recovery even when sqTrapActive == true.
+// - When sqTrapActive == false (garnet-sq-trap=0), legacy 1st-fault isolation
+//   applies identically to pre-0.4.0 behavior.
+// - When sqTrapActive == true and rings are healthy, recoverable MEM_VIOL faults
+//   on owned MES UMQ VMIDs 1..7, WindowServer VMID 8, and pooled VMIDs 9..15
+//   return TrapContinue (clear regs + record telemetry) while recentTrapFaults <
+//   burstStormThreshold, and quarantine / isolate / escalate once the burst-storm
+//   threshold is reached.
 constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
                                             const FaultContext &ctx) {
     FaultDecision d {};
@@ -243,6 +263,13 @@ constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
         return d;
     }
 
+    const uint32_t burstThresh =
+        (ctx.burstStormThreshold != 0u) ? ctx.burstStormThreshold : kDefaultBurstStormThreshold;
+    const bool trapBurstExceeded = ctx.sqTrapActive && (ctx.recentTrapFaults >= burstThresh);
+    const bool trapRecoverable   = ctx.sqTrapActive &&
+                                   !ctx.gfxRingStalled && !ctx.kcqRingStalled &&
+                                   !ctx.alreadyQuarantined && !trapBurstExceeded;
+
     if (!is_user_vmid(pkt.vmid)) {
         if (is_mes_vmid(pkt.vmid) && ctx.mesUmqOwnerFound && !ctx.ownerIsWs) {
             if (ctx.alreadyQuarantined) {
@@ -250,7 +277,15 @@ constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
                 d.clearVmFaultRegs = true;
                 return d;
             }
+            if (trapRecoverable) {
+                d.action = FaultAction::TrapContinue;
+                d.clearVmFaultRegs = true;
+                d.recordTrapTelemetry = true;
+                return d;
+            }
             d.action = FaultAction::IsolateMesUmq;
+            d.escalationReason = trapBurstExceeded ? EscalationReason::BurstStormThreshold
+                                                   : EscalationReason::None;
             d.parkVmidRoot = false;
             d.markSessionFaulted = true;
             d.clearVmFaultRegs = true;
@@ -262,24 +297,42 @@ constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
         return d;
     }
 
-    // WindowServer (VMID 8) must fail closed before QuarantineVmidOnly so its
-    // static VMID is never permanently parked without recovery.
+    // WindowServer (VMID 8): under SQ trap handler, isolated recoverable MEM_VIOL
+    // faults continue cleanly instead of hanging the desktop; burst-storm faults,
+    // stalled rings, or legacy mode (garnet-sq-trap=0) escalate fail-closed so WS
+    // is never parked in an un-reclaimable state.
     if (ctx.ownerIsWs || pkt.vmid == kWsVmid) {
+        if (trapRecoverable) {
+            d.action = FaultAction::TrapContinue;
+            d.clearVmFaultRegs = true;
+            d.recordTrapTelemetry = true;
+            return d;
+        }
         d.action = FaultAction::EscalateFullHang;
-        d.escalationReason = EscalationReason::WindowServerFault;
+        d.escalationReason = trapBurstExceeded ? EscalationReason::BurstStormThreshold
+                                               : EscalationReason::WindowServerFault;
         d.markSessionFaulted = ctx.ownerFound;
         d.clearVmFaultRegs = true;
         return d;
     }
 
-    // Pooled client VMID (9..15). If neither ring stalled, quarantine only this VMID.
+    // Pooled client VMID (9..15). If neither ring stalled, either continue under
+    // SQ trap (below burst-storm threshold) or quarantine only this VMID.
     if (!ctx.gfxRingStalled && !ctx.kcqRingStalled) {
         if (ctx.alreadyQuarantined) {
             d.action = FaultAction::Ignore;
             d.clearVmFaultRegs = true;
             return d;
         }
+        if (trapRecoverable) {
+            d.action = FaultAction::TrapContinue;
+            d.clearVmFaultRegs = true;
+            d.recordTrapTelemetry = true;
+            return d;
+        }
         d.action = FaultAction::QuarantineVmidOnly;
+        d.escalationReason = trapBurstExceeded ? EscalationReason::BurstStormThreshold
+                                               : EscalationReason::None;
         d.parkVmidRoot = true;
         d.markSessionFaulted = ctx.ownerFound;
         d.clearVmFaultRegs = true;
@@ -343,15 +396,20 @@ struct VmidQuarantineEntry {
     uint32_t ownerSessionId   { 0u };
     uint64_t faultCount       { 0ull };
     uint64_t lastFaultAddr    { 0ull };
-    uint64_t drainGfxSeq      { 0ull };
-    uint64_t drainKcqSeq      { 0ull };
-    uint64_t quarantinedAtNs  { 0ull };
+    uint64_t drainGfxSeq       { 0ull };
+    uint64_t drainKcqSeq       { 0ull };
+    uint64_t quarantinedAtNs   { 0ull };
+    uint64_t trapFaultCount    { 0ull };
+    uint64_t burstWindowStartNs { 0ull };
+    uint32_t burstWindowCount  { 0u };
+    uint32_t _pad2             { 0u };
 };
 
-// Bounded per-VMID quarantine tracker (caller holds gVmidLock).
+// Bounded per-VMID quarantine & SQ-trap burst-storm tracker (caller holds gVmidLock).
 struct VmidQuarantineTable {
     VmidQuarantineEntry entries[kMaxVmids] {};
     uint64_t totalFaults      { 0ull };
+    uint64_t totalTrapFaults  { 0ull };
     uint64_t totalQuarantines { 0ull };
     uint64_t totalReclaims    { 0ull };
     uint64_t totalEscalations { 0ull };
@@ -361,9 +419,44 @@ struct VmidQuarantineTable {
             entries[i] = VmidQuarantineEntry{};
         }
         totalFaults = 0ull;
+        totalTrapFaults = 0ull;
         totalQuarantines = 0ull;
         totalReclaims = 0ull;
         totalEscalations = 0ull;
+    }
+
+    // Record recoverable SQ-trap MEM_VIOL fault(s) in the per-VMID sliding window
+    // across non-kernel VMIDs 1..15. Fail-closed on clock regression (preserves
+    // current burst count rather than resetting). Returns updated window count.
+    uint32_t note_trap_fault(uint32_t vmid,
+                             const Utcl2FaultPacket &pkt,
+                             uint64_t nowNs,
+                             uint32_t count = 1u,
+                             uint64_t windowNs = kBurstStormWindowNs) {
+        if (vmid == kKernelVmid || vmid >= kMaxVmids) return 0u;
+        const uint32_t add = (count == 0u) ? 1u : count;
+        VmidQuarantineEntry &e = entries[vmid];
+        const bool expired = (e.burstWindowStartNs != 0ull) &&
+                             (nowNs >= e.burstWindowStartNs) &&
+                             ((nowNs - e.burstWindowStartNs) >= windowNs);
+        if (e.burstWindowStartNs == 0ull || expired) {
+            e.burstWindowStartNs = nowNs;
+            e.burstWindowCount   = add;
+        } else {
+            e.burstWindowCount = (e.burstWindowCount > (0xFFFFFFFFu - add))
+                                     ? 0xFFFFFFFFu
+                                     : (e.burstWindowCount + add);
+        }
+        e.lastProt      = pkt.prot;
+        e.lastClientId  = pkt.clientId;
+        e.lastRw        = pkt.rw;
+        e.lastPasid     = pkt.pasid;
+        e.lastFaultAddr = pkt.addr;
+        e.trapFaultCount += add;
+        e.faultCount     += add;
+        totalTrapFaults  += add;
+        totalFaults      += add;
+        return e.burstWindowCount;
     }
 
     bool is_quarantined(uint32_t vmid) const {

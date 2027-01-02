@@ -15,6 +15,7 @@
 #include "amd/garnet_vcn_queue_pure.h"
 #include "amd/mes_umq.hpp"
 #include "amd/session_seqno_page_pure.h"
+#include "amd/sq_trap_pure.h"
 #include "amd/timeline_syncobj.hpp"
 #include "amd/vram_pressure_pure.h"
 
@@ -3172,10 +3173,203 @@ void test_mes_umq_snapshot_pagination_and_zombies() {
     pageMgr.shutdown(dev, gmc, mes);
 }
 
+// ---------------------------------------------------------------------------
+// A.2 — Hybrid GFX12 SQ Shader Trap Handler, 2-Page TBA/TMA VA Reservation,
+//        MES ADD_QUEUE trap_en/TBA wiring, and Decision 8 WS Exemption
+// ---------------------------------------------------------------------------
+static void test_sq_trap_va_reservation_words_mes_and_ws_exemption() {
+    using namespace garnet_sq_trap;
+    using namespace rdna4native::s1c;
+    using namespace amdgpu;
+    using namespace amdgpu::mes_umq;
+
+    // 1. 2-page reserved GPU VA geometry (Page 0 RO+X TBA @ 0x3E000, Page 1 TMA @ 0x3F000).
+    check(kSqTrapTbaVa == 0x3E000ull &&
+          kSqTrapTmaVa == 0x3F000ull &&
+          kSqTrapReservePages == 2u &&
+          kSqTrapReserveBytes == 8192ull &&
+          kSqTrapTbaVa == GARNET_UMQ_SQ_TRAP_TBA_VA &&
+          kSqTrapTmaVa == GARNET_UMQ_SQ_TRAP_TMA_VA &&
+          kSqTrapReserveEnd == kVaFirst,
+          "2-page TBA/TMA VA reservation matches across sq_trap_pure, mes_umq_pure, and kVaFirst");
+
+    // Collision rejection on Page 0 (TBA), Page 1 (TMA), spanning ranges, and wraparound.
+    check(sq_trap_va_overlaps_reserved(kSqTrapTbaVa, kSqTrapPageBytes) &&
+          sq_trap_va_overlaps_reserved(kSqTrapTmaVa, kSqTrapPageBytes) &&
+          sq_trap_va_overlaps_reserved(kSqTrapTbaVa - 4096ull, 8192ull) &&
+          sq_trap_va_overlaps_reserved(kSqTrapTmaVa, 8192ull) &&
+          sq_trap_va_overlaps_reserved(0xFFFFFFFFFFFFF000ull, 8192ull) &&
+          !sq_trap_va_overlaps_reserved(kVaFirst, kSqTrapPageBytes) &&
+          !sq_trap_va_overlaps_reserved(0x2000ull, 0x38000ull),
+          "sq_trap_va_overlaps_reserved catches TBA, TMA, partial overlaps, and wraparound");
+
+    // Userspace VA_OP_MAP/UNMAP/CLEAR/REPLACE MUST fail closed on TBA/TMA pages.
+    for (uint32_t op = RDNA4N_VA_OP_MAP; op <= RDNA4N_VA_OP_REPLACE; ++op) {
+        const uint32_t handle = (op == RDNA4N_VA_OP_CLEAR) ? 0u : 1u;
+        const uint32_t flags  = (op == RDNA4N_VA_OP_CLEAR) ? 0u
+                                                           : (RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE);
+        check(gemva_check(op, handle, 0u, flags, kSqTrapTbaVa, 0ull, 4096ull, 0ull, 0u, 0u, 0ull).rc == kBadArg,
+              "gemva_check rejects userspace op targeting reserved TBA Page 0");
+        check(gemva_check(op, handle, 0u, flags, kSqTrapTmaVa, 0ull, 4096ull, 0ull, 0u, 0u, 0ull).rc == kBadArg,
+              "gemva_check rejects userspace op targeting reserved TMA Page 1");
+        check(gemva_check(op, handle, 0u, flags, kSqTrapTbaVa, 0ull, 8192ull, 0ull, 0u, 0u, 0ull).rc == kBadArg,
+              "gemva_check rejects userspace op spanning TBA+TMA");
+        check(gemva_check(op, handle, 0u, flags, kVaFirst, 0ull, 4096ull, 0ull, 0u, 0u, 0ull).rc == kOk,
+              "gemva_check allows userspace op cleanly at kVaFirst (0x40000)");
+    }
+
+    // UMQ VA validator rejects TBA/TMA and anything below GARNET_UMQ_USER_VA_MIN.
+    check(!garnet_umq_va_ok(kSqTrapTbaVa, GARNET_UMQ_PAGE_BYTES, GARNET_UMQ_PAGE_BYTES) &&
+          !garnet_umq_va_ok(kSqTrapTmaVa, GARNET_UMQ_PAGE_BYTES, GARNET_UMQ_PAGE_BYTES) &&
+          !garnet_umq_va_ok(0x3D000ull, GARNET_UMQ_PAGE_BYTES, 16384ull) &&
+          garnet_umq_va_ok(GARNET_UMQ_USER_VA_MIN, GARNET_UMQ_PAGE_BYTES, GARNET_UMQ_PAGE_BYTES),
+          "garnet_umq_va_ok rejects reserved TBA/TMA pages and allows user VAs >= 0x40000");
+
+    // 2. GFX12 first-level trap handler machine words (llvm-mc -mcpu=gfx1201 verified).
+    check(kSqTrapHandlerWordCount == 22u &&
+          kSqTrapHandlerWords[0]  == 0xb8f8f804u && // s_getreg_b32 ttmp12, HW_REG_WAVE_STATE_PRIV
+          kSqTrapHandlerWords[1]  == 0xb8eff811u && // s_getreg_b32 ttmp3,  HW_REG_WAVE_EXCP_FLAG_PRIV
+          kSqTrapHandlerWords[2]  == 0x8b6eff6fu && // s_and_b32 ttmp2, ttmp3, 0xc0
+          kSqTrapHandlerWords[3]  == 0x000000c0u && // ILLEGAL_INST | HOST_TRAP
+          kSqTrapHandlerWords[8]  == 0xb96e0111u && // clear MEM_VIOL bit 4
+          kSqTrapHandlerWords[15] == 0xbe804a6cu && // s_rfe_b64 [ttmp0, ttmp1]
+          kSqTrapHandlerWords[16] == 0xb8eef802u && // s_getreg_b32 ttmp2, HW_REG_WAVE_STATUS
+          kSqTrapHandlerWords[17] == 0xbf0c9b6eu && // s_bitcmp0_b32 ttmp2, 27 (MUST_EXPORT)
+          kSqTrapHandlerWords[19] == 0xf8000800u && // exp mrt0 off, off, off, off done
+          kSqTrapHandlerWords[21] == 0xbfb00000u,   // s_endpgm
+          "GFX12 trap handler encodes exact verified machine words");
+
+    uint32_t trapPage[kSqTrapPageDwords] {};
+    sq_trap_fill_page(trapPage);
+    bool padOk = true;
+    for (uint32_t i = 0u; i < kSqTrapPageDwords; ++i) {
+        const uint32_t want = (i < kSqTrapHandlerWordCount) ? kSqTrapHandlerWords[i] : kSqTrapEndpgmWord;
+        if (trapPage[i] != want) { padOk = false; break; }
+    }
+    check(padOk, "sq_trap_fill_page copies 22 words and pads remaining 4 KiB with s_endpgm");
+
+    // 3. Register encoders, boot-arg kill-switch, and Decision 8 WS exemption.
+    check(sq_shader_tba_lo(kSqTrapTbaVa) == 0x000003E0u &&
+          sq_shader_tba_hi(kSqTrapTbaVa, true) == 0x80000000u &&
+          sq_shader_tba_hi(kSqTrapTbaVa, false) == 0x00000000u &&
+          sq_shader_tba_hi(0x00007F000003E000ull, true) == 0x8000007Fu,
+          "SQ_SHADER_TBA_LO/HI encoders shift by 8/40 and set TRAP_EN bit 31");
+    check(sq_cmd_host_trap_vmid(0u) == 0u &&
+          sq_cmd_host_trap_vmid(16u) == 0u &&
+          sq_cmd_host_trap_vmid(9u) == (5u | (1u << 4) | (1u << 7) | (1u << 8) | (9u << 28)) &&
+          kGrbmGfxIndexBroadcastAll == (7u << 29),
+          "SQ_CMD encoder rejects VMID 0/16 and encodes CMD=5 MODE=1 CHECK_VMID=1 VMID<<28");
+    check(sq_trap_boot_enabled(false, 0u) &&
+          sq_trap_boot_enabled(true, 1u) &&
+          !sq_trap_boot_enabled(true, 0u),
+          "garnet-sq-trap defaults ON and honors =0 kill-switch");
+
+    // Decision 8: WindowServer (ownerIsWs / VMID 8) strictly exempt from aborted-fence reporting.
+    check(!sq_trap_should_report_aborted_fence(true, true, 8u) &&
+          !sq_trap_should_report_aborted_fence(true, false, 8u) &&
+          !sq_trap_should_report_aborted_fence(true, true, 10u) &&
+          !sq_trap_should_report_aborted_fence(true, false, 0u) &&
+          !sq_trap_should_report_aborted_fence(false, false, 10u) &&
+          sq_trap_should_report_aborted_fence(true, false, 10u) &&
+          sq_trap_should_report_aborted_fence(true, false, 2u),
+          "Decision 8: aborted-fence timeout strictly exempts WindowServer/VMID 8 and VMID 0");
+    uint64_t abortedSeq = 42ull;
+    check(!sq_trap_consume_aborted_fence(&abortedSeq, 42ull, /*isWs=*/true) && abortedSeq == 42ull,
+          "WS waiter never consumes or reports aborted-fence timeout");
+    check(!sq_trap_consume_aborted_fence(&abortedSeq, 41ull, /*isWs=*/false) && abortedSeq == 42ull,
+          "older fence before abortedSeq does not trigger false timeout");
+    check(sq_trap_consume_aborted_fence(&abortedSeq, 42ull, /*isWs=*/false) && abortedSeq == 0ull,
+          "guilty non-WS client consumes aborted-fence timeout once");
+    check(!sq_trap_consume_aborted_fence(&abortedSeq, 43ull, /*isWs=*/false),
+          "subsequent non-WS waits succeed cleanly after one-shot consumption");
+
+    // 4. MesUmqManager populates MESAddQueueInput.trap_en & trap_handler_addr (default ON vs =0).
+    std::vector<uint8_t> fakeBar0(16u * 1024u * 1024u, 0u);
+    DeviceContext dev{};
+    dev.bar0     = fakeBar0.data();
+    dev.bar0Size = fakeBar0.size();
+    dev.bar2Size = 1024ull * 1024ull;
+    GMCContext gmc{};
+    gmc.vram_start = 0x8000000000ull;
+    gmc.vram_alloc.init(gmc.vram_start, fakeBar0.size());
+    MESContext mes{};
+
+    FakeUmqHw hw{};
+    FakeUmqGart gart{};
+    MesUmqHwOps ops{};
+    ops.addQueue = [](void *c, const MESAddQueueInput &a) -> kern_return_t {
+        auto *h = static_cast<FakeUmqHw *>(c);
+        h->adds.push_back(a);
+        return kIOReturnSuccess;
+    };
+    ops.resetQueue = [](void *, uint32_t, uint32_t, uint64_t) -> kern_return_t {
+        return kIOReturnSuccess;
+    };
+    ops.removeQueue = [](void *, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint32_t) -> kern_return_t {
+        return kIOReturnSuccess;
+    };
+    ops.gfxOffCtrl = [](void *, bool) -> kern_return_t { return kIOReturnSuccess; };
+    ops.ctx         = &hw;
+    MesUmqGartHooks gartHooks{};
+    gartHooks.mapPage = [](void *c, uint64_t mc, uint64_t pa) -> kern_return_t {
+        static_cast<FakeUmqGart *>(c)->mapped[mc] = pa;
+        return kIOReturnSuccess;
+    };
+    gartHooks.unmapPage = [](void *c, uint64_t mc) {
+        static_cast<FakeUmqGart *>(c)->mapped.erase(mc);
+    };
+    gartHooks.ctx       = &gart;
+    gartHooks.baseMc    = FakeUmqGart::kBaseMc;
+
+    uint32_t rptr = 0u;
+    uint64_t wptr = 0ull;
+    UmqControlBacking ctrl{ 0x50000000ull, 0u, 0x50001000ull, 0u, &rptr, &wptr };
+    rdna4n_umq_create_in in{};
+    in.abi             = GARNET_NATIVE_ABI_VERSION;
+    in.queue_type      = RDNA4N_UMQ_TYPE_GFX;
+    in.ring_size_bytes = 65536u;
+    in.ring_gpu_va     = 0x20000000ull;
+    in.rptr_gpu_va     = 0x20020000ull;
+    in.wptr_gpu_va     = 0x20020040ull;
+
+    // Default ON: MES_ADD_QUEUE receives trap_en=true and trap_handler_addr=0x3E000.
+    {
+        MesUmqManager mgr;
+        mgr.setHwOps(ops);
+        mgr.setGartHooks(gartHooks);
+        check(mgr.init(dev, mes) == kIOReturnSuccess, "UMQ manager default-ON initializes");
+        rdna4n_umq_create_out out{};
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0xD001ull, 501u, 0x300000000ull, in, ctrl, &out) == kIOReturnSuccess &&
+              hw.adds.size() == 1u &&
+              hw.adds[0].trap_en &&
+              hw.adds[0].trap_handler_addr == kSqTrapTbaVa,
+              "UMQ MES_ADD_QUEUE sets trap_en=true and trap_handler_addr=0x3E000 by default");
+        mgr.shutdown(dev, gmc, mes);
+    }
+
+    // garnet-sq-trap=0 kill-switch: MES_ADD_QUEUE receives trap_en=false and trap_handler_addr=0.
+    hw.adds.clear();
+    {
+        MesUmqManager mgr;
+        mgr.setHwOps(ops);
+        mgr.setGartHooks(gartHooks);
+        mgr.setSqTrapConfig(false, 0ull);
+        check(mgr.init(dev, mes) == kIOReturnSuccess, "UMQ manager trap-off initializes");
+        rdna4n_umq_create_out out{};
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0xD002ull, 502u, 0x300000000ull, in, ctrl, &out) == kIOReturnSuccess &&
+              hw.adds.size() == 1u &&
+              !hw.adds[0].trap_en &&
+              hw.adds[0].trap_handler_addr == 0ull,
+              "UMQ MES_ADD_QUEUE clears trap_en and trap_handler_addr when garnet-sq-trap=0");
+        mgr.shutdown(dev, gmc, mes);
+    }
+}
+
 int main() {
     test_mes_umq_unconfirmed_add_retains_backing();
     test_mes_umq_names_stuck_session();
     test_mes_umq_snapshot_pagination_and_zombies();
+    test_sq_trap_va_reservation_words_mes_and_ws_exemption();
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();

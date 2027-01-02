@@ -333,13 +333,20 @@ bool evict_hung_user_queue(const char *why, uint32_t sampleMs) {
     if (__atomic_exchange_n(&running, 1u, __ATOMIC_ACQ_REL) != 0u) return true;
 
     bool evicted = false;
-    if (const uint64_t token = gMesUmq.findStuckGfxSession(*gCtx->dev, sampleMs)) {
+    uint32_t stuckVmid = 0u;
+    if (const uint64_t token = gMesUmq.findStuckGfxSession(*gCtx->dev, sampleMs, &stuckVmid)) {
         hang_log_gpu_state(why);
         const uint32_t slot = static_cast<uint32_t>(token >> 32);
         const uint32_t id   = static_cast<uint32_t>(token);
         Session *s = slot < kMaxSessions ? __atomic_load_n(&gSlot[slot], __ATOMIC_ACQUIRE) : nullptr;
         const bool open = s != nullptr && s->open && __atomic_load_n(&s->id, __ATOMIC_ACQUIRE) == id;
         const uint32_t pid = (open && s->ownerPid > 0) ? static_cast<uint32_t>(s->ownerPid) : 0u;
+        // Broadcast SQ_CMD (CMD=5 HOST_TRAP) to the stuck MES VMID's waves outside all locks
+        // (Rank 0 ScopedGfxOffGuard + rlc_safe_mode + gfx_index_mutex inside mes_trap_vmid_waves)
+        // before Decision 16's HQD reset/remove sequence (300 ms kMesStuckQueueUs control-plane timeout).
+        if (n1c_sq_trap_on() && rdna4utcl2::is_mes_vmid(stuckVmid)) {
+            (void)mes_trap_vmid_waves(*gCtx->dev, stuckVmid, /*pulses=*/4u, /*callerHoldsGfxOff=*/false);
+        }
         if (open) {
             __atomic_store_n(&s->poisoned, true, __ATOMIC_RELEASE);
             __atomic_store_n(&s->guilty, true, __ATOMIC_RELEASE);
@@ -473,7 +480,67 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
     const char *failTag = nullptr;
     uint64_t lostFrom = 0ull;
     uint32_t sessionsHit = 0u;
-    if (isWs) resetVmid = kNativeVmid;
+    if (isWs) {
+        resetVmid = kNativeVmid;
+    } else if (isUser && resetVmid == 0u) {
+        resetVmid = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
+    }
+
+    // 2 s draw/dispatch hang wave termination via SQ_CMD (CMD=5 HOST_TRAP):
+    // Runs strictly under Rank-0 ScopedGfxOffGuard + rlc_safe_mode + gfx_index_mutex
+    // (never inside gVramPoolLock, gVmidLock, or gRingLock). If trapping the guilty
+    // VMID's waves drains the stuck fence without needing a full KGQ reset, record the
+    // aborted-fence timeout for guilty non-WindowServer clients ONLY (Decision 8 exempts WS).
+    if (!isDiag && n1c_sq_trap_on() && resetVmid >= 1u && resetVmid < 16u) {
+        bool trapDrained = false;
+        uint32_t trapPulses = 0u;
+        uint64_t trapRetired = 0ull;
+        {
+            ScopedGfxOffGuard trapGuard(*gCtx->dev);
+            if (trapGuard.ok()) {
+                uint64_t targetSeq = emitted;
+                auto gfxReached = [](void *ctx) -> bool {
+                    return gfx_seq_read() >= *static_cast<const uint64_t *>(ctx);
+                };
+                const kern_return_t trapKr = mes_trap_vmid_waves_until(
+                    *gCtx->dev, resetVmid, garnet_sq_trap::kSqTrapHangPulseMaxMs,
+                    gfxReached, &targetSeq, &trapPulses, /*callerHoldsGfxOff=*/true);
+                if (trapKr == kIOReturnSuccess) {
+                    trapDrained = true;
+                    trapRetired = gfx_seq_read();
+                    const uint64_t recNowNs = n1c_now_ns();
+                    {
+                        ScopedLock hl(gHangLock);
+                        gHang.hung        = false;
+                        gHang.lastRetired = trapRetired;
+                        gHang.tProgress   = recNowNs;
+                    }
+                    gmc_clear_vm_faults_awake(*gCtx->dev, gCtx->gmc);
+                    if (garnet_sq_trap::sq_trap_should_report_aborted_fence(isUser, isWs, resetVmid)) {
+                        uint64_t curAborted = __atomic_load_n(&gs->sqTrapAbortedSeq, __ATOMIC_ACQUIRE);
+                        if (curAborted == 0ull || emitted < curAborted) {
+                            __atomic_store_n(&gs->sqTrapAbortedSeq, emitted, __ATOMIC_RELEASE);
+                        }
+                        __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
+                        __atomic_fetch_add(&gSqTrapAbortsTotal, 1ull, __ATOMIC_RELEASE);
+                    }
+                } else {
+                    AMDGPU_LOG("hang", "sq-trap: waves vmid=%u did not drain after %u pulses (kr=%#x); falling back to KGQ reset",
+                               resetVmid, trapPulses, trapKr);
+                }
+            }
+        }
+        if (trapDrained) {
+            AMDGPU_LOG("hang", "sq-trap: ended hung waves vmid=%u slot=%u id=%u ws=%u pulses=%u retired=%llu/%llu (%s)",
+                       resetVmid, guiltySlot, guiltyId, isWs ? 1u : 0u, trapPulses,
+                       static_cast<unsigned long long>(trapRetired),
+                       static_cast<unsigned long long>(emitted),
+                       why ? why : "?");
+            n1c_irq_notify();
+            return kIOReturnSuccess;
+        }
+    }
+
     {
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) {
@@ -717,6 +784,20 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
                 alreadyQuarantined = gUtcl2Quarantine.is_quarantined(pkt.vmid);
             }
 
+            const bool sqTrapOn = n1c_sq_trap_on();
+            uint32_t recentTrapFaults = 0u;
+            const bool trackTrapWindow =
+                sqTrapOn && !pkt.fed && !pkt.uce &&
+                pkt.vmid != rdna4utcl2::kKernelVmid &&
+                !gfxStalled && !kcqStalled && !alreadyQuarantined &&
+                (rdna4utcl2::is_user_vmid(pkt.vmid) ||
+                 (rdna4utcl2::is_mes_vmid(pkt.vmid) && mesUmqOwner &&
+                  !(ownerSess != nullptr && ownerSess->ws)));
+            if (trackTrapWindow) {
+                recentTrapFaults = gUtcl2Quarantine.note_trap_fault(
+                    pkt.vmid, pkt, nowNs, pkt.coalescedCount);
+            }
+
             rdna4utcl2::FaultContext fctx {};
             fctx.ownerFound          = (ownerSess != nullptr);
             fctx.ownerIsWs           = (ownerSess != nullptr) && ownerSess->ws;
@@ -728,12 +809,22 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
             fctx.gfxRecoveryAttempts = budgetUsed;
             fctx.kcqRecoveryAttempts = budgetUsed;
             fctx.maxRecoveries       = rdna4native::g2::kMaxAutoRecoveries;
+            fctx.sqTrapActive        = sqTrapOn;
+            fctx.recentTrapFaults    = recentTrapFaults;
+            fctx.burstStormThreshold = rdna4utcl2::kDefaultBurstStormThreshold;
 
             decision = rdna4utcl2::decide_fault_action(pkt, fctx);
 
             if (ownerSess) {
                 ownerSlot   = ownerSess->slot;
                 ownerSessId = __atomic_load_n(&ownerSess->id, __ATOMIC_ACQUIRE);
+                if (decision.recordTrapTelemetry) {
+                    __atomic_store_n(&ownerSess->lastFaultAddr, pkt.addr, __ATOMIC_RELAXED);
+                    __atomic_store_n(&ownerSess->lastFaultProt, static_cast<uint32_t>(pkt.prot), __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&ownerSess->trapFaultCount,
+                                       pkt.coalescedCount != 0u ? pkt.coalescedCount : 1u,
+                                       __ATOMIC_RELAXED);
+                }
                 if (decision.markSessionFaulted) {
                     __atomic_store_n(&ownerSess->lastFaultAddr, pkt.addr, __ATOMIC_RELAXED);
                     __atomic_store_n(&ownerSess->lastFaultProt, static_cast<uint32_t>(pkt.prot), __ATOMIC_RELAXED);
@@ -747,7 +838,8 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
                 gUtcl2Quarantine.note_escalation();
             } else if (decision.action == rdna4utcl2::FaultAction::IsolateMesUmq) {
                 newlyQuarantined = true;
-            } else if (decision.action != rdna4utcl2::FaultAction::Ignore) {
+            } else if (decision.action != rdna4utcl2::FaultAction::Ignore &&
+                       decision.action != rdna4utcl2::FaultAction::TrapContinue) {
                 if (rdna4utcl2::is_pooled_user_vmid(pkt.vmid)) {
                     if (!ownerSess || !gVmidPool.quarantine(reinterpret_cast<uintptr_t>(ownerSess), pkt.vmid)) {
                         (void)gVmidPool.quarantineVmid(pkt.vmid);
@@ -778,7 +870,8 @@ void process_utcl2_fault_async(rdna4utcl2::Utcl2FaultPacket pkt) {
         return;
     }
 
-    if (decision.action == rdna4utcl2::FaultAction::Ignore) {
+    if (decision.action == rdna4utcl2::FaultAction::Ignore ||
+        decision.action == rdna4utcl2::FaultAction::TrapContinue) {
         return;
     }
 
@@ -835,9 +928,10 @@ void n1c_handle_utcl2_fault(const IHEntry &entry) {
         ScopedLock hl(gHangLock);
         bool duplicate = false;
         for (uint32_t i = 0u; i < gUtcl2FaultCount; ++i) {
-            const auto &q = gUtcl2FaultQueue[(gUtcl2FaultHead + i) % kUtcl2FaultQueueCap];
+            auto &q = gUtcl2FaultQueue[(gUtcl2FaultHead + i) % kUtcl2FaultQueueCap];
             if (q.vmid == pkt.vmid &&
                 (!rdna4utcl2::is_mes_vmid(pkt.vmid) || q.pasid == pkt.pasid)) {
+                if (q.coalescedCount < 0xFFFFFFFFu) ++q.coalescedCount;
                 duplicate = true;
                 break;
             }

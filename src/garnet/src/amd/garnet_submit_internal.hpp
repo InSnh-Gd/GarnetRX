@@ -80,6 +80,7 @@
 #include "sdma_gcr.h"
 #include "sdma_user_ring.hpp"
 #include "session_seqno_page_pure.h"
+#include "sq_trap_pure.h"
 #include "timeline_syncobj.hpp"
 #include "utcl2_fault_pure.h"
 #include "vram_pressure_pure.h"
@@ -196,6 +197,8 @@ struct Session {
     uint64_t  appKey   { 0ull };
     uint64_t  lastFaultAddr { 0ull };
     uint32_t  lastFaultProt { 0u };
+    uint64_t  trapFaultCount { 0ull };   // Recoverable SQ-trap MEM_VIOL telemetry (atomic)
+    uint64_t  sqTrapAbortedSeq { 0ull }; // One-shot aborted GFX fence for non-WS clients (Decision 8 exempts WS)
 
     // 4-level GFX12 page-table state (matches PtSnap/PtMem host-test boundary).
     uint16_t  blk[kArenaBlocks] {};
@@ -324,6 +327,9 @@ extern uint64_t         gS3StageGartMc;
 extern uint64_t         gS3DccVramGartMc;
 extern uint64_t         gParkRootPa;
 extern VRAMAllocation   gParkRootVram;
+extern uint64_t         gSqTrapPagePa;
+extern VRAMAllocation   gSqTrapPageVram;
+extern volatile uint64_t gSqTrapAbortsTotal;
 
 // Ring sequence counters, owner logs, and GPU time accounting.
 extern uint64_t                     gWc;
@@ -415,6 +421,7 @@ extern uint32_t          gPtShadowLatch;
 extern uint32_t          gAsyncComputeLatch;
 extern uint32_t          gMultiLatch;
 extern uint32_t          gG1Latch;
+extern uint32_t          gSqTrapLatch;
 
 // ---- Inline helpers --------------------------------------------------------
 static inline uint64_t n1c_now_ns() {
@@ -457,6 +464,19 @@ static inline bool n1c_pt_shadow_on() {
         const bool present = PE_parse_boot_argn("garnet-pt-shadow", &arg, sizeof(arg));
         v = pt_shadow_boot_enabled(present, arg) ? rdna4latch::kLatchOn : rdna4latch::kLatchOff;
         __atomic_store_n(&gPtShadowLatch, v, __ATOMIC_RELEASE);
+    }
+    return v == rdna4latch::kLatchOn;
+}
+
+static inline bool n1c_sq_trap_on() {
+    uint32_t v = __atomic_load_n(&gSqTrapLatch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        const bool present = PE_parse_boot_argn("garnet-sq-trap", &arg, sizeof(arg));
+        v = garnet_sq_trap::sq_trap_boot_enabled(present, arg)
+                ? rdna4latch::kLatchOn
+                : rdna4latch::kLatchOff;
+        __atomic_store_n(&gSqTrapLatch, v, __ATOMIC_RELEASE);
     }
     return v == rdna4latch::kLatchOn;
 }

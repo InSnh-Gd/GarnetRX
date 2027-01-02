@@ -164,6 +164,10 @@ kern_return_t MesUmqManager::init(const DeviceContext &dev, const MESContext &me
     }
 
     bar2Size_ = dev.bar2Size;
+    if (!sqTrapConfigured_) {
+        sqTrapEnabled_   = true;
+        sqTrapHandlerVa_ = GARNET_UMQ_SQ_TRAP_TBA_VA;
+    }
     garnet_umq_table_init(&table_, bar2Size_);
     for (uint32_t s = 0u; s < GARNET_UMQ_MAX_SESSIONS; ++s) {
         sessionBacking_[s]     = UmqSessionBacking{};
@@ -413,7 +417,9 @@ kern_return_t MesUmqManager::callResetQueue(const DeviceContext &dev, MESContext
                           2000000u, callerHoldsGfxOff);
 }
 
-uint64_t MesUmqManager::findStuckGfxSession(const DeviceContext &dev, uint32_t sampleMs) {
+uint64_t MesUmqManager::findStuckGfxSession(const DeviceContext &dev, uint32_t sampleMs,
+                                            uint32_t *outVmid) {
+    if (outVmid) *outVmid = 0u;
     if (!inited_ || !lock_ || !opLock_ || activeCount() == 0u) return 0ull;
     ScopedUmqLock opGuard(opLock_);
     if (!inited_ || !lock_ || table_.s3_quiesced) return 0ull;
@@ -440,6 +446,7 @@ uint64_t MesUmqManager::findStuckGfxSession(const DeviceContext &dev, uint32_t s
         }
     }
     IOLockUnlock(lock_);
+    if (token != 0ull && outVmid) *outVmid = now.vmid;
     return token;
 }
 
@@ -798,6 +805,8 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
     mesIn.process_quantum            = GARNET_UMQ_PROCESS_QUANTUM_US;
     mesIn.gang_quantum               = GARNET_UMQ_GANG_QUANTUM_US;
     mesIn.vm_context_cntl            = GARNET_UMQ_VM_CONTEXT_CNTL;
+    mesIn.trap_en                    = sqTrapEnabled_;
+    mesIn.trap_handler_addr          = sqTrapEnabled_ ? sqTrapHandlerVa_ : 0ull;
 
     // Bracket only the MES_ADD_QUEUE control-plane RPC (and any concurrent-abort
     // MES_REMOVE_QUEUE rollback) with a scoped GFXOFF guard so idle mapped UMQs

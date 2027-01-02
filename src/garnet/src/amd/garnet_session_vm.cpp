@@ -81,6 +81,9 @@ uint64_t        gS3StageGartMc   { 0ull };
 uint64_t        gS3DccVramGartMc { 0ull };
 uint64_t        gParkRootPa     { 0ull };
 VRAMAllocation  gParkRootVram   {};
+uint64_t        gSqTrapPagePa   { 0ull };
+VRAMAllocation  gSqTrapPageVram {};
+volatile uint64_t gSqTrapAbortsTotal { 0ull };
 
 uint64_t                     gWc                 { 0ull };
 uint64_t                     gGfxEmitted         { 0ull };
@@ -140,6 +143,7 @@ uint32_t          gPtShadowLatch     { rdna4latch::kLatchUnset };
 uint32_t          gAsyncComputeLatch { rdna4latch::kLatchUnset };
 uint32_t          gMultiLatch        { rdna4latch::kLatchUnset };
 uint32_t          gG1Latch           { rdna4latch::kLatchUnset };
+uint32_t          gSqTrapLatch       { rdna4latch::kLatchUnset };
 
 sdma_user::SdmaUserRingManager        gSdmaUserRings   {};
 timeline::TimelineSyncobjManager      gTimelineMgr     {};
@@ -270,6 +274,43 @@ void ensure_park_root_locked() {
     gParkRootVram = a;
     gParkRootPa = pa_of_mc(a.gpu_va);
     mes_kern_gfx_set_park_root(gParkRootPa);
+}
+
+void sq_trap_upload_vram_page_locked() {
+    if (gSqTrapPageVram.size < kPage || !gCtx || !gCtx->dev) return;
+    const uint64_t off = gSqTrapPageVram.gpu_va - gCtx->gmc.vram_start;
+    if (!bar0_range_ok(*gCtx->dev, off, kPage)) return;
+    // Upload the 4 KiB trap handler page in 128-byte chunks to keep kernel stack usage small.
+    constexpr uint32_t kChunkDw = 32u;
+    uint32_t chunk[kChunkDw];
+    for (uint32_t base = 0u; base < garnet_sq_trap::kSqTrapPageDwords; base += kChunkDw) {
+        for (uint32_t j = 0u; j < kChunkDw; ++j) {
+            const uint32_t idx = base + j;
+            chunk[j] = (idx < garnet_sq_trap::kSqTrapHandlerWordCount)
+                           ? garnet_sq_trap::kSqTrapHandlerWords[idx]
+                           : garnet_sq_trap::kSqTrapEndpgmWord;
+        }
+        bar0_memcpy_to_vram(*gCtx->dev, off + static_cast<uint64_t>(base) * 4ull,
+                            chunk, sizeof(chunk));
+    }
+    storeFence();
+    (void)gmc_hdp_flush(*gCtx->dev);
+}
+
+// Allocates the single shared 4 KiB RO+X GFX12 SQ trap handler VRAM page
+// (caller holds gVramPoolLock; never nests gVmidLock).
+void ensure_sq_trap_page_locked() {
+    if (gSqTrapPagePa != 0ull || !n1c_sq_trap_on() || !gCtx || !gCtx->dev) return;
+    VRAMAllocation a {};
+    if (!gCtx->gmc.vram_alloc.alloc(kPage, kPage, &a)) return;
+    const uint64_t off = a.gpu_va - gCtx->gmc.vram_start;
+    if (!bar0_range_ok(*gCtx->dev, off, kPage)) {
+        gCtx->gmc.vram_alloc.free(a);
+        return;
+    }
+    gSqTrapPageVram = a;
+    gSqTrapPagePa   = pa_of_mc(a.gpu_va);
+    sq_trap_upload_vram_page_locked();
 }
 
 static_assert(rdna4vmid::kSdmaDomains == GARNET_SDMA_MAX_SLOTS &&
@@ -1098,6 +1139,8 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     __atomic_store_n(&chosen->guilty, false, __ATOMIC_RELEASE);
     chosen->lastFaultAddr = 0ull;
     chosen->lastFaultProt = 0u;
+    __atomic_store_n(&chosen->trapFaultCount, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&chosen->sqTrapAbortedSeq, 0ull, __ATOMIC_RELEASE);
     chosen->appKey     = 0ull;
     chosen->nblk       = 0u;
     chosen->pagesInBlk = 4u;
@@ -1248,9 +1291,24 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
 
     {
         ScopedLock vp(gVramPoolLock);
+        ensure_sq_trap_page_locked();
         pt_shadow_ensure_init_locked();
         PtMem mem{ chosen };
         chosen->rootPa = mem.alloc_page();
+        if (chosen->rootPa != 0ull && n1c_sq_trap_on() && gSqTrapPagePa != 0ull) {
+            // Map Page 0 (0x3E000) strictly RO+X (Valid | Readable | Executable; no Write)
+            // into every client/UMQ VM. Page 1 (0x3F000) stays reserved for 0.4.1 TMA ring.
+            const uint64_t trapLf = kPteValid | kPteRead | kPteExec;
+            const PtSnap snap = mem.snapshot();
+            const uint32_t trc = pt_map(chosen->rootPa, garnet_sq_trap::kSqTrapTbaVa, 1ull,
+                                        gSqTrapPagePa, trapLf, mem, false);
+            if (trc != kOk) {
+                pt_unmap(chosen->rootPa, garnet_sq_trap::kSqTrapTbaVa, 1ull, mem);
+                mem.rollback(snap, chosen->rootPa, garnet_sq_trap::kSqTrapTbaVa, 1ull);
+                AMDGPU_LOG("native", "sq-trap: failed to map TBA page in slot=%u (rc=0x%x)", chosenSlot, trc);
+            }
+            storeFence();
+        }
     }
     if (chosen->rootPa == 0ull) {
         session_free_tables(chosen);
@@ -1534,6 +1592,11 @@ void n1c_shutdown() {
                 gCtx->gmc.vram_alloc.free(gParkRootVram);
                 gParkRootVram = VRAMAllocation{};
                 gParkRootPa = 0ull;
+            }
+            if (gSqTrapPageVram.size != 0ull) {
+                gCtx->gmc.vram_alloc.free(gSqTrapPageVram);
+                gSqTrapPageVram = VRAMAllocation{};
+                gSqTrapPagePa = 0ull;
             }
         }
     }
@@ -2357,11 +2420,18 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
     }
     gHdpInvTracker.reset();
 
-    // Re-initialize VMID pool and re-program WS VMID 8 if active.
+    // Re-upload shared SQ trap handler VRAM page before re-arming VMIDs (gVramPoolLock never nested with gVmidLock).
+    if (n1c_sq_trap_on()) {
+        ScopedLock vp(gVramPoolLock);
+        sq_trap_upload_vram_page_locked();
+    }
+
+    // Re-initialize VMID pool, re-program SQ trap TBA/TRAP_EN across VMIDs 1..15, and re-program WS VMID 8 if active.
     {
         ScopedGfxOffGuard gfxGuard(*ctx.dev);
         if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock vl(gVmidLock);
+        (void)gfx_program_sq_trap_vmids(*ctx.dev, n1c_sq_trap_on(), garnet_sq_trap::kSqTrapTbaVa);
         gVmidPool.unbindAll();
         if (gParkRootPa != 0ull) {
             for (uint32_t v = 8u; v <= 15u; ++v) {
@@ -2621,6 +2691,7 @@ void n1c_timeline_init(BringupContext &ctx) {
         umqGart.ctx       = &ctx;
         umqGart.baseMc    = gUmqGartBaseMc;
         gMesUmq.setGartHooks(umqGart);
+        gMesUmq.setSqTrapConfig(n1c_sq_trap_on(), garnet_sq_trap::kSqTrapTbaVa);
         (void)gMesUmq.init(*ctx.dev, ctx.mes);
     }
 }

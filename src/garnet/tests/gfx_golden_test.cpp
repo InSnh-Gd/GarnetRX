@@ -282,6 +282,57 @@ void vmid_sh_mem_bases() {
                "VMIDs 1..15 program SH_MEM_BASES=0x00010002 (SHARED=0x1, PRIVATE=0x2)");
     }
     expect(registers[grbmGfxCntl] == 0u, "GRBM_GFX_CNTL deselected after VMID setup");
+
+    // Verify SQ_SHADER_TBA_LO/HI and SPI_GDBG_PER_VMID_CNTL.TRAP_EN programmed across VMIDs 1..15 (never VMID 0).
+    const uint32_t tbaLoReg = SOC15_REG_OFFSET_BIDX(dev, amdgpu::IPBlock::GC,
+        amdgpu::GFXRegBaseIdx::SQ_SHADER_TBA_LO, amdgpu::GFXRegs::SQ_SHADER_TBA_LO);
+    const uint32_t tbaHiReg = SOC15_REG_OFFSET_BIDX(dev, amdgpu::IPBlock::GC,
+        amdgpu::GFXRegBaseIdx::SQ_SHADER_TBA_HI, amdgpu::GFXRegs::SQ_SHADER_TBA_HI);
+    const uint32_t spiReg = SOC15_REG_OFFSET_BIDX(dev, amdgpu::IPBlock::GC,
+        amdgpu::GFXRegBaseIdx::SPI_GDBG_PER_VMID_CNTL, amdgpu::GFXRegs::SPI_GDBG_PER_VMID_CNTL);
+
+    uint32_t tbaLo[16] {}, tbaHi[16] {}, spiVal[16] {};
+    bool wroteTba[16] {}, wroteSpi[16] {};
+    curVmid = 0u;
+    for (const auto &a : trace) {
+        if (a.op != 'W') continue;
+        if (a.reg == grbmGfxCntl) {
+            curVmid = (a.value & GRBM_GFX_CNTL__VMID_MASK) >> GRBM_GFX_CNTL__VMID__SHIFT;
+        } else if (curVmid < 16u) {
+            if (a.reg == tbaLoReg) { wroteTba[curVmid] = true; tbaLo[curVmid] = a.value; }
+            if (a.reg == tbaHiReg) { tbaHi[curVmid] = a.value; }
+            if (a.reg == spiReg)   { wroteSpi[curVmid] = true; spiVal[curVmid] = a.value; }
+        }
+    }
+    expect(!wroteTba[0] && !wroteSpi[0], "VMID 0 never programs SQ_SHADER_TBA or SPI_GDBG_PER_VMID_CNTL");
+    const uint32_t wantLo = garnet_sq_trap::sq_shader_tba_lo(garnet_sq_trap::kSqTrapTbaVa);
+    const uint32_t wantHi = garnet_sq_trap::sq_shader_tba_hi(garnet_sq_trap::kSqTrapTbaVa, true);
+    for (uint32_t v = 1u; v < 16u; ++v) {
+        expect(wroteTba[v] && tbaLo[v] == wantLo && tbaHi[v] == wantHi &&
+                   wroteSpi[v] && spiVal[v] == SPI_GDBG_PER_VMID_CNTL__TRAP_EN_MASK,
+               "VMIDs 1..15 program SQ_SHADER_TBA_LO/HI and SPI_GDBG_PER_VMID_CNTL.TRAP_EN");
+    }
+
+    // Disabling SQ trap (garnet-sq-trap=0) clears TBA_LO/HI and TRAP_EN across VMIDs 1..15.
+    trace.clear();
+    expect(amdgpu::gfx_program_sq_trap_vmids(dev, false, garnet_sq_trap::kSqTrapTbaVa) == kIOReturnSuccess,
+           "gfx_program_sq_trap_vmids(enabled=false) succeeds");
+    bool clearedTba[16] {}, clearedSpi[16] {};
+    curVmid = 0u;
+    for (const auto &a : trace) {
+        if (a.op != 'W') continue;
+        if (a.reg == grbmGfxCntl) {
+            curVmid = (a.value & GRBM_GFX_CNTL__VMID_MASK) >> GRBM_GFX_CNTL__VMID__SHIFT;
+        } else if (curVmid < 16u) {
+            if (a.reg == tbaHiReg && a.value == 0u) clearedTba[curVmid] = true;
+            if (a.reg == spiReg   && a.value == 0u) clearedSpi[curVmid] = true;
+        }
+    }
+    expect(!clearedTba[0] && !clearedSpi[0], "VMID 0 untouched when clearing SQ trap");
+    for (uint32_t v = 1u; v < 16u; ++v) {
+        expect(clearedTba[v] && clearedSpi[v], "VMIDs 1..15 clear SQ_SHADER_TBA_HI and TRAP_EN when disabled");
+    }
+    expect(registers[grbmGfxCntl] == 0u, "GRBM_GFX_CNTL deselected after clearing SQ trap");
 }
 
 int main() {

@@ -15,6 +15,7 @@
 #include "amdgpu_psp.h"
 #include "amdgpu_rlc.h"
 #include "amdgpu_smu.h"
+#include "sq_trap_pure.h"
 
 #define MES_LOG(fmt, ...) AMDGPU_LOG("mes", fmt, ##__VA_ARGS__)
 
@@ -292,6 +293,81 @@ kern_return_t mes_reset_user_hqd(const DeviceContext &dev, uint32_t queueType, u
     MES_LOG("%s queue %u.%u (vmid=%u rptr=%#x) reset by registers: %s", gfx ? "graphics" : "compute",
             hqd.pipe, hqd.queue, liveVmid, hqd.rptr, gone ? "gone" : requested ? "still active" : "no index mutex");
     return gone ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+kern_return_t mes_trap_vmid_waves_until(const DeviceContext &dev, uint32_t vmid, uint32_t maxMs,
+                                        bool (*doneFn)(void *), void *doneCtx,
+                                        uint32_t *outPulses, bool callerHoldsGfxOff) {
+    if (outPulses) *outPulses = 0u;
+    const uint32_t trapCmd = garnet_sq_trap::sq_cmd_host_trap_vmid(vmid);
+    if (trapCmd == 0u) return kIOReturnBadArgument;
+    if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
+        return kIOReturnNotReady;
+    }
+
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
+
+    const uint32_t indexReg = SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::GRBM_GFX_INDEX, GFXRegs::GRBM_GFX_INDEX);
+    const uint32_t sqCmdReg = SOC15_REG_OFFSET_BIDX(
+        dev, IPBlock::GC, GFXRegBaseIdx::SQ_CMD, GFXRegs::SQ_CMD);
+    const uint32_t limit = (maxMs == 0u) ? 1u : maxMs;
+
+    uint32_t pulses = 0u;
+    bool completed = false;
+    for (uint32_t ms = 0u; ms < limit; ++ms) {
+        if (doneFn && doneFn(doneCtx)) {
+            completed = true;
+            break;
+        }
+        if (pcie_link_lost(dev)) {
+            if (outPulses) *outPulses = pulses;
+            return kIOReturnNotAttached;
+        }
+
+        // Acquire ScopedGrbmSelect + rlc_safe_mode + gfx_index_mutex strictly per pulse
+        // so no hardware mutex is ever held across IOSleep(1).
+        bool sent = false;
+        {
+            const ScopedGrbmSelect select;
+            if (!rlc_safe_mode(dev, true)) {
+                if (outPulses) *outPulses = pulses;
+                return kIOReturnTimeout;
+            }
+            if (gfx_index_mutex(dev, true)) {
+                const uint32_t savedIndex = RREG32(dev, indexReg);
+                WREG32(dev, indexReg, garnet_sq_trap::kGrbmGfxIndexBroadcastAll);
+                WREG32(dev, sqCmdReg, trapCmd);
+                WREG32(dev, indexReg, savedIndex);
+                (void)gfx_index_mutex(dev, false);
+                sent = true;
+            }
+            (void)rlc_safe_mode(dev, false);
+        }
+        if (!sent) {
+            if (outPulses) *outPulses = pulses;
+            return kIOReturnTimeout;
+        }
+        ++pulses;
+
+        if (doneFn && doneFn(doneCtx)) {
+            completed = true;
+            break;
+        }
+        if (ms + 1u < limit) {
+            IOSleep(1);
+        }
+    }
+    if (outPulses) *outPulses = pulses;
+    if (!doneFn) return kIOReturnSuccess;
+    return completed ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+kern_return_t mes_trap_vmid_waves(const DeviceContext &dev, uint32_t vmid,
+                                  uint32_t pulses, bool callerHoldsGfxOff) {
+    return mes_trap_vmid_waves_until(dev, vmid, pulses, nullptr, nullptr, nullptr, callerHoldsGfxOff);
 }
 
 bool mes_timeout_seen() {
@@ -892,8 +968,9 @@ kern_return_t mes_add_hw_queue(const DeviceContext &dev, MESContext &mes, const 
     pkt.queue_type                 = in.queue_type;
     pkt.pipe_id                    = in.pipe_id;
     pkt.queue_id                   = in.queue_id;
+    pkt.trap_handler_addr          = in.trap_en ? in.trap_handler_addr : 0ull;
     pkt.vm_context_cntl            = in.vm_context_cntl;
-    pkt.flags                      = in.flags;
+    pkt.flags                      = in.flags | (in.trap_en ? kAddQueueFlag_trap_en : 0u);
 
     return mes_submit_pkt(dev, mes, MESPipe::Sched,
                           reinterpret_cast<const uint32_t *>(&pkt),

@@ -1447,6 +1447,7 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
         return rc;
     }
 
+    const bool isWs = s->ws;
     const uint64_t emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     uint64_t resolved = 0ull;
     if (targetSeq == RDNA4N_SEQ_LAST) {
@@ -1463,8 +1464,17 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
     uint64_t retired = 0ull;
     const IOReturn rc = wait_gfx_seq(resolved, timeoutNs, &retired, faultFlag);
     if (rc == kIOReturnSuccess) {
+        bool abortedByTrap = false;
+        // Decision 8: WindowServer (isWs) is strictly exempt from aborted-fence timeout reporting.
+        if (!isWs && resolved != 0ull && __atomic_load_n(&gSqTrapAbortsTotal, __ATOMIC_ACQUIRE) != 0ull) {
+            if (Session *checkS = session_acquire(ref)) {
+                abortedByTrap = garnet_sq_trap::sq_trap_consume_aborted_fence(
+                    &checkS->sqTrapAbortedSeq, resolved, checkS->ws);
+                IOLockUnlock(checkS->lock);
+            }
+        }
         const uint64_t curEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
-        out[0] = 0ull;
+        out[0] = abortedByTrap ? 1ull : 0ull;
         out[1] = retired;
         out[2] = curEmitted;
         return kIOReturnSuccess;
@@ -1475,13 +1485,16 @@ IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uin
         Session *checkS = session_acquire(ref);
         if (!checkS) return kIOReturnNotReady;
         const bool poisoned = checkS->poisoned || checkS->faulted;
+        const bool abortedByTrap = (!checkS->ws && resolved != 0ull) &&
+            garnet_sq_trap::sq_trap_consume_aborted_fence(
+                &checkS->sqTrapAbortedSeq, resolved, checkS->ws);
         IOLockUnlock(checkS->lock);
         if (poisoned || n1c_hung()) return kIOReturnAborted;
 
         const uint64_t curEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         const uint64_t curRetired = gfx_seq_read();
         n1c_hdp_invalidate_ring(kHdpRingGfx, curRetired);
-        out[0] = (resolved == 0ull || curRetired >= resolved) ? 0ull : 1ull;
+        out[0] = (abortedByTrap || (resolved != 0ull && curRetired < resolved)) ? 1ull : 0ull;
         out[1] = curRetired;
         out[2] = curEmitted;
         return kIOReturnSuccess;

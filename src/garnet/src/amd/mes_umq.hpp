@@ -113,6 +113,11 @@ public:
     void setHwOps(const MesUmqHwOps &ops) { hwOps_ = ops; }
     void setVramHooks(const MesUmqVramHooks &hooks) { vramHooks_ = hooks; }
     void setGartHooks(const MesUmqGartHooks &hooks) { gartHooks_ = hooks; }
+    void setSqTrapConfig(bool enabled, uint64_t trapHandlerVa) {
+        sqTrapConfigured_ = true;
+        sqTrapEnabled_    = enabled && (trapHandlerVa != 0ull);
+        sqTrapHandlerVa_  = sqTrapEnabled_ ? trapHandlerVa : 0ull;
+    }
 
     kern_return_t init(const DeviceContext &dev, const MESContext &mes);
     void shutdown(const DeviceContext &dev, GMCContext &gmc, MESContext &mes);
@@ -167,7 +172,8 @@ public:
 
     // The session whose user queue holds the graphics engine without moving on for sampleMs, or 0.
     // Reads registers only: MES waits behind such a queue and answers nothing.
-    uint64_t findStuckGfxSession(const DeviceContext &dev, uint32_t sampleMs);
+    uint64_t findStuckGfxSession(const DeviceContext &dev, uint32_t sampleMs,
+                                 uint32_t *outVmid = nullptr);
 
     // Called from n1c_close() or UTCL2 fault isolation: unmaps every active UMQ of `sessionToken`
     // via MES_REMOVE_QUEUE (preceded by MES_RESET_QUEUE when `resetBeforeRemove` is set for a
@@ -232,6 +238,9 @@ private:
     IOLock           *opLock_ { nullptr }; // Control-plane serializer (create/destroy/release/S3/shutdown)
     IOLock           *lock_   { nullptr }; // Leaf state lock (never held across HW/VRAM/GART calls)
     bool              inited_ { false };
+    bool              sqTrapConfigured_ { false };
+    bool              sqTrapEnabled_ { true };
+    uint64_t          sqTrapHandlerVa_ { GARNET_UMQ_SQ_TRAP_TBA_VA };
     uint64_t          bar2Size_ { 0ull };
     volatile uint32_t activeCountAtomic_ { 0u };
     MesUmqHwOps       hwOps_ {};

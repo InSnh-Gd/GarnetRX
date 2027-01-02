@@ -508,6 +508,8 @@ struct MESAddQueueInput {
     uint64_t process_quantum;
     uint64_t gang_quantum;
     uint32_t vm_context_cntl;
+    uint64_t trap_handler_addr;
+    bool     trap_en;
 };
 
 static inline void grbm_select(const DeviceContext &dev, uint32_t me, uint32_t pipe,
@@ -548,6 +550,16 @@ UserHqdState mes_mapped_gfx_hqd(const DeviceContext &dev);
 // Takes a user queue off its hardware slot without MES, which waits behind a hung one.
 // kIOReturnNotFound: it is not on one.
 kern_return_t mes_reset_user_hqd(const DeviceContext &dev, uint32_t queueType, uint32_t doorbell);
+// Broadcasts GFX12 SQ_CMD (CMD=5 HOST_TRAP, MODE=1, CHECK_VMID=1, vmid << 28) across all SEs
+// (GRBM_GFX_INDEX = 7u << 29) strictly under Rank-0 ScopedGfxOffGuard + rlc_safe_mode +
+// gfx_index_mutex. Never call while holding gVramPoolLock or gVmidLock.
+// Stops early as soon as `doneFn(doneCtx)` returns true or `maxMs` elapses.
+kern_return_t mes_trap_vmid_waves_until(const DeviceContext &dev, uint32_t vmid, uint32_t maxMs,
+                                        bool (*doneFn)(void *), void *doneCtx,
+                                        uint32_t *outPulses = nullptr,
+                                        bool callerHoldsGfxOff = false);
+kern_return_t mes_trap_vmid_waves(const DeviceContext &dev, uint32_t vmid,
+                                  uint32_t pulses = 1u, bool callerHoldsGfxOff = false);
 
 struct MesStuckQueue {
     uint32_t queue_type;

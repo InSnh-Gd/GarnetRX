@@ -41,6 +41,15 @@ extern "C" {
 #define GARNET_UMQ_CP_DOORBELL_QWORD_MASK 0x0FFFFFF8u
 #define GARNET_UMQ_MIN_RING_BYTES         (16u * 1024u)
 #define GARNET_UMQ_MAX_RING_BYTES         (256u * 1024u)
+/* 2-page kernel-reserved SQ trap VA window across VMs 1..15 (D4):
+ *   Page 0 (0x3E000): RO+X GFX12 first-level SQ trap handler (TBA)
+ *   Page 1 (0x3F000): Reserved kernel-private TMA fault-PC ring (0.4.1)
+ * Both pages sit inside [0x0000..0x3FFFF] below GARNET_UMQ_USER_VA_MIN. */
+#define GARNET_UMQ_SQ_TRAP_TBA_VA         0x000000000003E000ull
+#define GARNET_UMQ_SQ_TRAP_TMA_VA         0x000000000003F000ull
+#define GARNET_UMQ_SQ_TRAP_RESERVE_PAGES  2u
+#define GARNET_UMQ_SQ_TRAP_RESERVE_BYTES  (2ull * GARNET_UMQ_PAGE_BYTES)
+#define GARNET_UMQ_USER_VA_MIN            0x0000000000040000ull
 #define GARNET_UMQ_USER_VA_MAX            0x0000800000000000ull
 #define GARNET_UMQ_PROCESS_VA_END_PFN     ((1ull << 36) - 1ull) /* 48-bit GFX12 user PFN ceiling */
 #define GARNET_UMQ_PROCESS_QUANTUM_US     100000ull             /* 100 ms default MES process quantum */
@@ -178,9 +187,19 @@ static inline bool garnet_umq_ring_pending(uint32_t rptr_raw, uint64_t wptr_raw,
     return garnet_umq_ring_busy(rptr_raw, wptr_raw, ring_size_bytes, wptr_raw, (bool *)0);
 }
 
+static inline bool garnet_umq_va_overlaps_trap_reserve(uint64_t va, uint64_t bytes) {
+    if (bytes == 0ull) return false;
+    if (va > UINT64_MAX - bytes) return true;
+    const uint64_t end = va + bytes;
+    const uint64_t res_end = GARNET_UMQ_SQ_TRAP_TBA_VA + GARNET_UMQ_SQ_TRAP_RESERVE_BYTES;
+    return va < res_end && GARNET_UMQ_SQ_TRAP_TBA_VA < end;
+}
+
 static inline bool garnet_umq_va_ok(uint64_t va, uint64_t align, uint64_t bytes) {
     if (va == 0ull || bytes == 0ull) return false;
     if ((va & (align - 1ull)) != 0ull) return false;
+    if (va < GARNET_UMQ_USER_VA_MIN) return false;
+    if (garnet_umq_va_overlaps_trap_reserve(va, bytes)) return false;
     if (va >= GARNET_UMQ_USER_VA_MAX || bytes > GARNET_UMQ_USER_VA_MAX - va) return false;
     return true;
 }

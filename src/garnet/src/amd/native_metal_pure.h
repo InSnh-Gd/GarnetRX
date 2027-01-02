@@ -171,10 +171,16 @@ inline int config_populate(uint8_t *cfg, uint32_t bytes, uint64_t namePtr,
 }
 
 // ---- Stamp page, task window, factory mask ---------------------------------
-constexpr uint32_t kStampBytes    = 0x1000u;
-constexpr uint64_t kStampPhysMask = 0xFFFFFFFFFF000ull; // 4 KiB aligned, below 2^52
-constexpr uint64_t kTaskVaSize    = 0x400000000ull;     // 16 GiB task VA window
-constexpr uint64_t kTaskVaReserve = 0x1000ull;          // Page 0 reserved
+constexpr uint32_t kStampBytes          = 0x1000u;
+constexpr uint64_t kStampPhysMask       = 0xFFFFFFFFFF000ull; // 4 KiB aligned, below 2^52
+constexpr uint64_t kTaskVaSize          = 0x400000000ull;     // 16 GiB task VA window
+// Reserve low kernel window [0x0000..0x3FFFF] across WS VMID 8 and pooled VMIDs 9..15:
+// null guard (0x0000), buffer-op IB (0x1000), VCN5 staging (0x2000..0x39FFF), and the
+// 2 fixed SQ-trap pages (Page 0 RO+X TBA @ 0x3E000, Page 1 reserved TMA @ 0x3F000).
+constexpr uint64_t kTaskSqTrapTbaVa     = 0x3E000ull;
+constexpr uint64_t kTaskSqTrapTmaVa     = 0x3F000ull;
+constexpr uint32_t kTaskSqTrapPages     = 2u;
+constexpr uint64_t kTaskVaReserve       = 0x40000ull;         // [0x0000..0x3FFFF] reserved (incl. TBA/TMA)
 
 constexpr bool stamp_page_ok(uint64_t phys, uint64_t segLen, uint64_t descLen) {
     return phys != 0ull &&
