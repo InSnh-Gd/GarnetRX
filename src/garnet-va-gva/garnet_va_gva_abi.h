@@ -892,6 +892,8 @@ static inline bool garnet_avd_tile_caps_for_route(enum garnet_avd_route route,
 /*
  * Compute zero-copy sub-rectangle plane offsets for HEIC tile decode into a
  * multi-tile NV12/P010 canvas surface. Fails closed on unaligned or OOB rects.
+ * Odd tileX/tileY are rejected (4:2:0 chroma origin must stay 2x2 aligned),
+ * while odd tileW/tileH are permitted for right/bottom edge tiles.
  */
 static inline bool garnet_avd_compute_tile_plane_offsets(uint32_t canvasWidth,
                                                          uint32_t canvasHeight,
@@ -905,16 +907,21 @@ static inline bool garnet_avd_compute_tile_plane_offsets(uint32_t canvasWidth,
                                                          uint32_t tileH,
                                                          uint64_t outOffset[2]) {
     if (!baseOffset || !pitch || !outOffset || tileW == 0u || tileH == 0u) return false;
-    if (((tileX | tileY | tileW | tileH) & 1u) != 0u) return false;
+    if (((tileX | tileY) & 1u) != 0u) return false;
     if (tileX > canvasWidth || tileW > canvasWidth - tileX) return false;
     if (tileY > canvasHeight || tileH > canvasHeight - tileY) return false;
 
     const uint64_t sampleBytes = is10Bit ? 2ull : 1ull;
+    const uint64_t xBytes = (uint64_t)tileX * sampleBytes;
     const uint64_t rowBytes = (uint64_t)tileW * sampleBytes;
-    if ((uint64_t)pitch[0] < rowBytes || (uint64_t)pitch[1] < rowBytes) return false;
+    const uint64_t chromaRowBytes = (((uint64_t)tileW + 1ull) >> 1) * 2ull * sampleBytes;
+    const uint64_t chromaH = ((uint64_t)tileH + 1ull) >> 1;
+    if ((uint64_t)pitch[0] < rowBytes || (uint64_t)pitch[1] < chromaRowBytes) return false;
+    if ((uint64_t)pitch[0] - rowBytes < xBytes ||
+        (uint64_t)pitch[1] - chromaRowBytes < xBytes) return false;
 
-    const uint64_t subY = (uint64_t)tileY * (uint64_t)pitch[0] + (uint64_t)tileX * sampleBytes;
-    const uint64_t subUV = (uint64_t)(tileY >> 1) * (uint64_t)pitch[1] + (uint64_t)tileX * sampleBytes;
+    const uint64_t subY = (uint64_t)tileY * (uint64_t)pitch[0] + xBytes;
+    const uint64_t subUV = (uint64_t)(tileY >> 1) * (uint64_t)pitch[1] + xBytes;
     if (subY > UINT64_MAX - baseOffset[0] || subUV > UINT64_MAX - baseOffset[1]) return false;
 
     const uint64_t off0 = baseOffset[0] + subY;
@@ -922,7 +929,7 @@ static inline bool garnet_avd_compute_tile_plane_offsets(uint32_t canvasWidth,
     if ((off0 & 3ull) != 0ull || (off1 & 3ull) != 0ull) return false;
 
     const uint64_t span0 = (uint64_t)(tileH - 1u) * (uint64_t)pitch[0] + rowBytes;
-    const uint64_t span1 = (uint64_t)((tileH >> 1) - 1u) * (uint64_t)pitch[1] + rowBytes;
+    const uint64_t span1 = (chromaH - 1ull) * (uint64_t)pitch[1] + chromaRowBytes;
     if (off0 > backingBytes || span0 > backingBytes - off0) return false;
     if (off1 > backingBytes || span1 > backingBytes - off1) return false;
     if (off0 + span0 > off1) return false;

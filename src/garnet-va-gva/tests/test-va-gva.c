@@ -1803,9 +1803,87 @@ static void test_macos26_abi_and_live_roundtrip(void) {
     assert(!garnet_avd_compute_tile_plane_offsets(1920u, 1080u, nv12Total, nv12Base, nv12Pitch,
                                                   false, 513u, 512u, 512u, 512u, tileOff));
     assert(!garnet_avd_compute_tile_plane_offsets(1920u, 1080u, nv12Total, nv12Base, nv12Pitch,
+                                                  false, 512u, 513u, 512u, 512u, tileOff));
+    assert(!garnet_avd_compute_tile_plane_offsets(1920u, 1080u, nv12Total, nv12Base, nv12Pitch,
                                                   false, 1536u, 512u, 512u, 512u, tileOff));
     assert(!garnet_avd_compute_tile_plane_offsets(1920u, 1080u, nv12Total, nv12Base, nv12Pitch,
                                                   false, 2u, 0u, 512u, 512u, tileOff));
+
+    /* Odd-dimension HEIC edge tiles (513x513, odd tileW only, odd tileH only) on NV12 & P010. */
+    const uint64_t oddNv12Base[2] = { 0ull, 1088ull * 1026ull };
+    const uint32_t oddNv12Pitch[2] = { 1088u, 1088u };
+    const uint64_t oddNv12Total = 1088ull * 1026ull + 1088ull * 513ull;
+    assert(garnet_avd_compute_tile_plane_offsets(1025u, 1025u, oddNv12Total, oddNv12Base,
+                                                 oddNv12Pitch, false, 512u, 512u, 513u, 513u,
+                                                 tileOff));
+    assert(tileOff[0] == 512ull * 1088ull + 512ull);
+    assert(tileOff[1] == oddNv12Base[1] + 256ull * 1088ull + 512ull);
+    assert(garnet_avd_compute_tile_plane_offsets(1025u, 1024u, oddNv12Total, oddNv12Base,
+                                                 oddNv12Pitch, false, 512u, 512u, 513u, 512u,
+                                                 tileOff));
+    assert(garnet_avd_compute_tile_plane_offsets(1024u, 1025u, oddNv12Total, oddNv12Base,
+                                                 oddNv12Pitch, false, 512u, 512u, 512u, 513u,
+                                                 tileOff));
+
+    /* tileH == 1 edge case: chromaH == 1 must not underflow (chromaH - 1u). */
+    assert(garnet_avd_compute_tile_plane_offsets(1025u, 513u, oddNv12Total, oddNv12Base,
+                                                 oddNv12Pitch, false, 512u, 512u, 513u, 1u,
+                                                 tileOff));
+    assert(tileOff[0] == 512ull * 1088ull + 512ull);
+    assert(tileOff[1] == oddNv12Base[1] + 256ull * 1088ull + 512ull);
+    const uint64_t oneRowBase[2] = { 0ull, 516ull };
+    const uint32_t oneRowPitch[2] = { 516u, 516u };
+    assert(garnet_avd_compute_tile_plane_offsets(513u, 1u, 1032ull, oneRowBase, oneRowPitch,
+                                                 false, 0u, 0u, 513u, 1u, tileOff));
+    assert(tileOff[0] == 0ull && tileOff[1] == 516ull);
+    /* Tight backing on tileH == 1: 513 bytes in chroma plane fails (needs 514), 514 passes. */
+    assert(!garnet_avd_compute_tile_plane_offsets(513u, 1u, 516ull + 513ull, oneRowBase,
+                                                  oneRowPitch, false, 0u, 0u, 513u, 1u, tileOff));
+    assert(garnet_avd_compute_tile_plane_offsets(513u, 1u, 516ull + 514ull, oneRowBase,
+                                                 oneRowPitch, false, 0u, 0u, 513u, 1u, tileOff));
+
+    /* Odd tileW == 513 tight chroma pitch: NV12 chromaRowBytes is 514 (> luma 513). */
+    const uint64_t tightNv12Base[2] = { 0ull, 516ull * 513ull };
+    const uint32_t tightBadPitch[2] = { 513u, 513u };
+    const uint32_t tight514Pitch[2] = { 513u, 514u };
+    const uint32_t tight516Pitch[2] = { 516u, 516u };
+    const uint64_t tight514Total = tightNv12Base[1] + 514ull * 257ull;
+    const uint64_t tight516Total = tightNv12Base[1] + 516ull * 257ull;
+    assert(!garnet_avd_compute_tile_plane_offsets(513u, 513u, tight516Total, tightNv12Base,
+                                                  tightBadPitch, false, 0u, 0u, 513u, 513u,
+                                                  tileOff));
+    assert(garnet_avd_compute_tile_plane_offsets(513u, 513u, tight514Total, tightNv12Base,
+                                                 tight514Pitch, false, 0u, 0u, 513u, 513u,
+                                                 tileOff));
+    assert(garnet_avd_compute_tile_plane_offsets(513u, 513u, tight516Total, tightNv12Base,
+                                                 tight516Pitch, false, 0u, 0u, 513u, 513u,
+                                                 tileOff));
+    /* Backing 1 byte short of span1 (514-byte last chroma row) must fail. */
+    assert(!garnet_avd_compute_tile_plane_offsets(513u, 513u, tight514Total - 1ull, tightNv12Base,
+                                                  tight514Pitch, false, 0u, 0u, 513u, 513u,
+                                                  tileOff));
+
+    /* 10-bit P010 odd tileW == 513: luma rowBytes = 1026, chromaRowBytes = 1028. */
+    const uint64_t oddP010Base[2] = { 0ull, 1028ull * 513ull };
+    const uint32_t oddP010BadPitch[2] = { 1026u, 1026u };
+    const uint32_t oddP010OkPitch[2] = { 1028u, 1028u };
+    const uint64_t oddP010Total = oddP010Base[1] + 1028ull * 257ull;
+    assert(!garnet_avd_compute_tile_plane_offsets(513u, 513u, oddP010Total, oddP010Base,
+                                                  oddP010BadPitch, true, 0u, 0u, 513u, 513u,
+                                                  tileOff));
+    assert(garnet_avd_compute_tile_plane_offsets(513u, 513u, oddP010Total, oddP010Base,
+                                                 oddP010OkPitch, true, 0u, 0u, 513u, 513u,
+                                                 tileOff));
+    assert(garnet_avd_compute_tile_plane_offsets(513u, 1u, oddP010Total, oddP010Base,
+                                                 oddP010OkPitch, true, 0u, 0u, 513u, 1u,
+                                                 tileOff));
+    /* Odd tileX / tileY remain rejected even when tileW / tileH are odd. */
+    assert(!garnet_avd_compute_tile_plane_offsets(1025u, 1025u, oddNv12Total, oddNv12Base,
+                                                  oddNv12Pitch, false, 513u, 512u, 511u, 513u,
+                                                  tileOff));
+    assert(!garnet_avd_compute_tile_plane_offsets(1025u, 1025u, oddNv12Total, oddNv12Base,
+                                                  oddNv12Pitch, false, 512u, 513u, 513u, 511u,
+                                                  tileOff));
 
     struct mock_backend_state m;
     init_mock_state(&m);
@@ -2795,6 +2873,54 @@ static void test_slice_normalization_black_fill_and_failure_callback(void) {
     bad = g8;
     bad.planeOffset[1] = 8u;
     assert(!garnet_avd_fill_neutral_black(nv12, &bad));
+
+    /* Odd-dimension neutral-black fill (NV12 5x3 & 5x1, P010 5x1) with chroma ceil(W/2)*2. */
+    uint8_t oddNv12Fill[8 * 3 + 8 * 2];
+    memset(oddNv12Fill, 0xAA, sizeof(oddNv12Fill));
+    struct garnet_avd_black_fill_geometry gOdd8 = {
+        .width = 5u,
+        .height = 3u,
+        .planeOffset = { 0ull, 8ull * 3ull },
+        .planePitch = { 8u, 8u },
+        .backingBytes = sizeof(oddNv12Fill),
+        .is10Bit = false,
+        .fullRange = false,
+    };
+    assert(garnet_avd_fill_neutral_black(oddNv12Fill, &gOdd8));
+    for (uint32_t r = 0u; r < 3u; ++r) {
+        for (uint32_t x = 0u; x < 5u; ++x) assert(oddNv12Fill[r * 8u + x] == 0x10u);
+        assert(oddNv12Fill[r * 8u + 5u] == 0xAAu);
+    }
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        for (uint32_t x = 0u; x < 6u; ++x) assert(oddNv12Fill[24u + r * 8u + x] == 0x80u);
+        assert(oddNv12Fill[24u + r * 8u + 6u] == 0xAAu);
+    }
+    gOdd8.planePitch[1] = 5u; /* < chromaRowBytes (6) must fail */
+    assert(!garnet_avd_fill_neutral_black(oddNv12Fill, &gOdd8));
+    gOdd8.planePitch[1] = 6u;
+    gOdd8.height = 1u;
+    assert(garnet_avd_fill_neutral_black(oddNv12Fill, &gOdd8));
+
+    uint8_t oddP010Fill[16 * 1 + 16 * 1];
+    memset(oddP010Fill, 0xCC, sizeof(oddP010Fill));
+    struct garnet_avd_black_fill_geometry gOdd10 = {
+        .width = 5u,
+        .height = 1u,
+        .planeOffset = { 0ull, 16ull },
+        .planePitch = { 16u, 16u },
+        .backingBytes = sizeof(oddP010Fill),
+        .is10Bit = true,
+        .fullRange = false,
+    };
+    assert(garnet_avd_fill_neutral_black(oddP010Fill, &gOdd10));
+    for (uint32_t x = 0u; x < 5u; ++x) {
+        assert(oddP010Fill[x * 2u] == 0x00u && oddP010Fill[x * 2u + 1u] == 0x10u);
+    }
+    assert(oddP010Fill[10u] == 0xCCu);
+    for (uint32_t x = 0u; x < 6u; ++x) {
+        assert(oddP010Fill[16u + x * 2u] == 0x00u && oddP010Fill[16u + x * 2u + 1u] == 0x80u);
+    }
+    assert(oddP010Fill[16u + 12u] == 0xCCu);
 
     /* Bridge parse normalization + decode failure callback. */
     struct mock_backend_state m;

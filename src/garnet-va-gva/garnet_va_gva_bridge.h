@@ -105,15 +105,16 @@ struct garnet_avd_black_fill_geometry {
 static inline bool garnet_avd_fill_neutral_black(uint8_t *base,
                                                  const struct garnet_avd_black_fill_geometry *geom) {
     if (!base || !geom || geom->width == 0u || geom->height == 0u) return false;
-    if ((geom->width & 1u) != 0u || (geom->height & 1u) != 0u) return false;
-    const uint32_t sampleBytes = geom->is10Bit ? 2u : 1u;
-    const uint32_t lumaRowBytes = geom->width * sampleBytes;
-    const uint32_t chromaRowBytes = lumaRowBytes;
-    const uint32_t chromaHeight = geom->height >> 1;
-    if (geom->planePitch[0] < lumaRowBytes || geom->planePitch[1] < chromaRowBytes) return false;
+    const uint64_t sampleBytes = geom->is10Bit ? 2ull : 1ull;
+    const uint64_t lumaRowBytes = (uint64_t)geom->width * sampleBytes;
+    const uint64_t chromaCols = (((uint64_t)geom->width + 1ull) >> 1) * 2ull;
+    const uint64_t chromaRowBytes = chromaCols * sampleBytes;
+    const uint64_t chromaHeight = ((uint64_t)geom->height + 1ull) >> 1;
+    if ((uint64_t)geom->planePitch[0] < lumaRowBytes ||
+        (uint64_t)geom->planePitch[1] < chromaRowBytes) return false;
 
-    const uint64_t lumaSpan = (uint64_t)(geom->height - 1u) * geom->planePitch[0] + lumaRowBytes;
-    const uint64_t chromaSpan = (uint64_t)(chromaHeight - 1u) * geom->planePitch[1] + chromaRowBytes;
+    const uint64_t lumaSpan = (uint64_t)(geom->height - 1u) * (uint64_t)geom->planePitch[0] + lumaRowBytes;
+    const uint64_t chromaSpan = (chromaHeight - 1ull) * (uint64_t)geom->planePitch[1] + chromaRowBytes;
     if (geom->planeOffset[0] > geom->backingBytes ||
         lumaSpan > geom->backingBytes - geom->planeOffset[0]) return false;
     if (geom->planeOffset[1] > geom->backingBytes ||
@@ -127,11 +128,11 @@ static inline bool garnet_avd_fill_neutral_black(uint8_t *base,
         const uint8_t chroma = 0x80u;
         for (uint32_t row = 0u; row < geom->height; ++row) {
             memset(base + geom->planeOffset[0] + (uint64_t)row * geom->planePitch[0],
-                   luma, lumaRowBytes);
+                   luma, (size_t)lumaRowBytes);
         }
-        for (uint32_t row = 0u; row < chromaHeight; ++row) {
-            memset(base + geom->planeOffset[1] + (uint64_t)row * geom->planePitch[1],
-                   chroma, chromaRowBytes);
+        for (uint64_t row = 0u; row < chromaHeight; ++row) {
+            memset(base + geom->planeOffset[1] + row * geom->planePitch[1],
+                   chroma, (size_t)chromaRowBytes);
         }
         return true;
     }
@@ -146,9 +147,9 @@ static inline bool garnet_avd_fill_neutral_black(uint8_t *base,
             dst[x * 2u + 1u] = lumaBytes[1];
         }
     }
-    for (uint32_t row = 0u; row < chromaHeight; ++row) {
-        uint8_t *dst = base + geom->planeOffset[1] + (uint64_t)row * geom->planePitch[1];
-        for (uint32_t x = 0u; x < geom->width; ++x) {
+    for (uint64_t row = 0u; row < chromaHeight; ++row) {
+        uint8_t *dst = base + geom->planeOffset[1] + row * geom->planePitch[1];
+        for (uint64_t x = 0u; x < chromaCols; ++x) {
             dst[x * 2u] = chromaBytes[0];
             dst[x * 2u + 1u] = chromaBytes[1];
         }
