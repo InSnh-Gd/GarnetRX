@@ -1306,6 +1306,76 @@ static int test_indirect_sgpr_timestamps_and_ift_contracts() {
     CHECK(empty_res.ok && empty_res.oracle.ts_release_mem_pkts == 2u);
     CHECK(empty_res.oracle.malformed_packets == 0u);
 
+    /* 3b. endOfVertexSampleIndex emits VS_PARTIAL_FLUSH strictly before its timestamp
+     *     (and NOT PS_PARTIAL_FLUSH), while endOfFragmentSampleIndex emits PS_PARTIAL_FLUSH
+     *     (and NOT VS_PARTIAL_FLUSH). Also verify fail-closed 10-dw IB reserve for VS flush. */
+    {
+        std::vector<uint32_t> vs_tiny_buf(64u, 0xDEADBEEFu);
+        gm_native_gfx_ib_chain_t vs_tiny_chain;
+        gm_native_gfx_ib_chain_init(&vs_tiny_chain, 64u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&vs_tiny_chain, vs_tiny_buf.data(),
+                                               0x0000000200000000ull,
+                                               static_cast<uint32_t>(vs_tiny_buf.size())));
+        vs_tiny_chain.chunks[0].len_dw = 55u; /* 9 dw free: 10-dw VS_PARTIAL_FLUSH + RELEASE_MEM must fail. */
+        CHECK(!gm_native_gfx_emit_timestamp_sample_ex(&vs_tiny_chain, 0x0000000240000000ull,
+                                                      false, false, true));
+        CHECK(vs_tiny_chain.chunks[0].len_dw == 55u);
+        CHECK(vs_tiny_buf[55] == 0xDEADBEEFu);
+
+        const uint64_t kTsEndVertexVA = 0x0000000240000018ull;
+        const uint64_t kTsEndFragVA   = 0x0000000240000020ull;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000201000000ull,
+                                               static_cast<uint32_t>(ib_buf.size())));
+        gm::native::NativeGfxRenderPassSpec stage_spec;
+        stage_spec.validate_with_oracle = true;
+        stage_spec.start_timestamps.push_back({kTsStartVA, false, false, false});
+        stage_spec.end_timestamps.push_back({kTsEndVertexVA, false, false, true});
+        stage_spec.end_timestamps.push_back({kTsEndFragVA, true, false, false});
+        gm::native::NativeGfxSubmitResult stage_res;
+        CHECK(gm::native::encode_gfx_render_pass(stage_spec, &pre, chain, stage_res));
+        CHECK(stage_res.ok && stage_res.oracle.ts_release_mem_pkts == 3u);
+        CHECK(stage_res.oracle.malformed_packets == 0u);
+
+        uint32_t vs_flushes = 0u, ps_flushes = 0u;
+        uint32_t vs_before_start = 99u, ps_before_start = 99u;
+        uint32_t vs_before_end_vtx = 99u, ps_before_end_vtx = 99u;
+        uint32_t vs_before_end_frag = 99u, ps_before_end_frag = 99u;
+        for (uint32_t i = 0u; i < chain.chunks[0].len_dw;) {
+            const uint32_t hdr = ib_buf[i];
+            CHECK((hdr >> 30) == 3u);
+            const uint32_t op = (hdr >> 8) & 0xFFu;
+            const uint32_t payload = ((hdr >> 16) & 0x3FFFu) + 1u;
+            const uint32_t *p = &ib_buf[i + 1u];
+            if (op == GM_NATIVE_PM4_OP_EVENT_WRITE && payload >= 1u) {
+                const uint32_t ev = p[0] & 0x3Fu;
+                if (ev == GM_NATIVE_EVENT_VS_PARTIAL_FLUSH) {
+                    CHECK(((p[0] >> 8) & 0xFu) == 4u);
+                    vs_flushes++;
+                }
+                if (ev == GM_NATIVE_EVENT_PS_PARTIAL_FLUSH) ps_flushes++;
+            } else if (op == GM_NATIVE_PM4_OP_RELEASE_MEM && payload >= 4u &&
+                       (p[0] & 0x3Fu) == GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS &&
+                       ((p[1] >> 29) & 7u) == 3u) {
+                const uint64_t va = (uint64_t)(p[2] & 0xFFFFFFF8u) | ((uint64_t)p[3] << 32);
+                if (va == kTsStartVA) {
+                    vs_before_start = vs_flushes;
+                    ps_before_start = ps_flushes;
+                } else if (va == kTsEndVertexVA) {
+                    vs_before_end_vtx = vs_flushes;
+                    ps_before_end_vtx = ps_flushes;
+                } else if (va == kTsEndFragVA) {
+                    vs_before_end_frag = vs_flushes;
+                    ps_before_end_frag = ps_flushes;
+                }
+            }
+            i += 1u + payload;
+        }
+        CHECK(vs_before_start == 0u && ps_before_start == 0u);
+        CHECK(vs_before_end_vtx == 1u && ps_before_end_vtx == 0u);
+        CHECK(vs_before_end_frag == 1u && ps_before_end_frag == 1u);
+    }
+
     /* 4. VS/FS IFT bind validation and StageTableReuseCache invalidation on bind version bump. */
     uint64_t out_va = 0ull, out_len = 0ull;
     CHECK(gm::native::vft::validate_vft_bind_slot(0x0000000250000000ull, 64ull, 3u, 31u, out_va, out_len));

@@ -87,6 +87,7 @@ struct PassSampleRequest {
     GarnetNativeCounterSampleBuffer *sampleBuffer = nil;
     NSUInteger sampleIndex = 0u;
     uint64_t dstGpuVA = 0ull;
+    bool isEndOfVertex = false;
 };
 
 BOOL extract_pass_sample_attachments(

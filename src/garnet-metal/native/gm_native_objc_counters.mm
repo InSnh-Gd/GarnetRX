@@ -582,7 +582,8 @@ BOOL extract_pass_sample_attachments(
         }
         GarnetNativeCounterSampleBuffer *csb =
             static_cast<GarnetNativeCounterSampleBuffer *>(rawSb);
-        auto addIfValid = [&](NSUInteger idx, std::vector<PassSampleRequest> &dst) -> BOOL {
+        auto addIfValid = [&](NSUInteger idx, std::vector<PassSampleRequest> &dst,
+                              bool isEndOfVertex = false) -> BOOL {
             if (idx == MTLCounterDontSample) {
                 return YES;
             }
@@ -590,7 +591,7 @@ BOOL extract_pass_sample_attachments(
             if (![csb gmValidateSampleIndex:idx outGpuVA:va error:error]) {
                 return NO;
             }
-            dst.push_back({csb, idx, va});
+            dst.push_back({csb, idx, va, isEndOfVertex});
             return YES;
         };
         if ([att respondsToSelector:@selector(startOfEncoderSampleIndex)]) {
@@ -624,14 +625,14 @@ BOOL extract_pass_sample_attachments(
         if ([att respondsToSelector:@selector(endOfVertexSampleIndex)]) {
             if (!addIfValid([static_cast<MTLRenderPassSampleBufferAttachmentDescriptor *>(att)
                                 endOfVertexSampleIndex],
-                            outEnd)) {
+                            outEnd, true)) {
                 return NO;
             }
         }
         if ([att respondsToSelector:@selector(endOfFragmentSampleIndex)]) {
             if (!addIfValid([static_cast<MTLRenderPassSampleBufferAttachmentDescriptor *>(att)
                                 endOfFragmentSampleIndex],
-                            outEnd)) {
+                            outEnd, false)) {
                 return NO;
             }
         }

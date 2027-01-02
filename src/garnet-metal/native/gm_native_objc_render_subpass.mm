@@ -876,7 +876,14 @@ NSError *render_coalesce_append_block(RenderPassCoalesceGroup &group,
         }
     }
     for (const auto &sample : enc->endSamples) {
-        batchSpec.end_timestamps.push_back({sample.dstGpuVA, true, false});
+        if (sample.isEndOfVertex) {
+            batchSpec.end_timestamps.push_back({sample.dstGpuVA, false, false, true});
+        }
+    }
+    for (const auto &sample : enc->endSamples) {
+        if (!sample.isEndOfVertex) {
+            batchSpec.end_timestamps.push_back({sample.dstGpuVA, true, false, false});
+        }
     }
 
     /* GPU meta clear for Private, tiled and multisampled color/depth targets. */

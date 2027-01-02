@@ -1453,20 +1453,30 @@ static inline bool gm_native_gfx_emit_zpass_done(gm_native_gfx_ib_chain_t *chain
 }
 
 /* Emit GFX12 RELEASE_MEM BOTTOM_OF_PIPE_TS (64-bit GPU clock) for render timestamp counters.
+ * Optional vs_partial_flush emits VS_PARTIAL_FLUSH before RELEASE_MEM (for endOfVertexSampleIndex).
  * Optional with_barrier emits PS_PARTIAL_FLUSH + CS_PARTIAL_FLUSH before RELEASE_MEM so
- * prior draw/dispatch work drains before the timestamp is captured. Rejects null, misaligned,
- * non-canonical 48-bit VAs, and insufficient IB space without writing partial dwords. */
-static inline bool gm_native_gfx_emit_timestamp_sample(gm_native_gfx_ib_chain_t *chain,
-                                                       uint64_t dst_gpu_va,
-                                                       bool with_barrier,
-                                                       bool inv_l2) {
+ * prior draw/dispatch work drains before the timestamp is captured (for endOfFragmentSampleIndex).
+ * Rejects null, misaligned, non-canonical 48-bit VAs, and insufficient IB space without writing
+ * partial dwords. */
+static inline bool gm_native_gfx_emit_timestamp_sample_ex(gm_native_gfx_ib_chain_t *chain,
+                                                          uint64_t dst_gpu_va,
+                                                          bool with_barrier,
+                                                          bool inv_l2,
+                                                          bool vs_partial_flush) {
     if (!chain || dst_gpu_va == 0ull || (dst_gpu_va & 7ull) != 0ull ||
         !gm_native_va_is_canonical_48(dst_gpu_va)) {
         return false;
     }
-    const uint32_t need_dw = with_barrier ? (2u + 2u + 8u) : 8u;
+    const uint32_t flush_dw =
+        (vs_partial_flush ? 2u : 0u) + (with_barrier ? (2u + 2u) : 0u);
+    const uint32_t need_dw = flush_dw + 8u;
     if (!gm_native_gfx_ib_reserve(chain, need_dw))
         return false;
+    if (vs_partial_flush) {
+        if (!gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_VS_PARTIAL_FLUSH, 4u)) {
+            return false;
+        }
+    }
     if (with_barrier) {
         if (!gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_PS_PARTIAL_FLUSH, 4u) ||
             !gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_CS_PARTIAL_FLUSH, 4u)) {
@@ -1491,6 +1501,13 @@ static inline bool gm_native_gfx_emit_timestamp_sample(gm_native_gfx_ib_chain_t 
     gm_native_gfx_ib_emit_dw(chain, 0u);
     gm_native_gfx_ib_emit_dw(chain, 0u);
     return !chain->overflowed;
+}
+
+static inline bool gm_native_gfx_emit_timestamp_sample(gm_native_gfx_ib_chain_t *chain,
+                                                       uint64_t dst_gpu_va,
+                                                       bool with_barrier,
+                                                       bool inv_l2) {
+    return gm_native_gfx_emit_timestamp_sample_ex(chain, dst_gpu_va, with_barrier, inv_l2, false);
 }
 
 /* Emit GFX12 RELEASE_MEM CACHE_FLUSH_AND_INV_TS_EVENT (optionally writing a 64-bit fence value). */

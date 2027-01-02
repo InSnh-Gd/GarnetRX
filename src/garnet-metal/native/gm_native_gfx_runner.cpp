@@ -406,8 +406,9 @@ static bool encode_gfx_subpass(gm_native_gfx_encoder_t &enc,
     const std::vector<gm_native_gfx_color_target_t> *cur_color_targets = sp.color_targets;
     for (const auto &d : *sp.draws) {
         if (d.kind == NativeGfxDrawKind::TimestampSample) {
-            if (!gm_native_gfx_emit_timestamp_sample(
-                    &chain, d.timestamp.dst_gpu_va, d.timestamp.with_barrier, d.timestamp.inv_l2)) {
+            if (!gm_native_gfx_emit_timestamp_sample_ex(
+                    &chain, d.timestamp.dst_gpu_va, d.timestamp.with_barrier,
+                    d.timestamp.inv_l2, d.timestamp.vs_partial_flush)) {
                 out_error = "in-IB GFX timestamp RELEASE_MEM failed (invalid VA or IB overflow)";
                 return false;
             }
@@ -1071,8 +1072,8 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
     }
 
     for (const auto &ts : spec.start_timestamps) {
-        if (!gm_native_gfx_emit_timestamp_sample(
-                &chain, ts.dst_gpu_va, ts.with_barrier, ts.inv_l2)) {
+        if (!gm_native_gfx_emit_timestamp_sample_ex(
+                &chain, ts.dst_gpu_va, ts.with_barrier, ts.inv_l2, ts.vs_partial_flush)) {
             out_result.error = "pass-start GFX timestamp RELEASE_MEM failed (invalid VA or IB overflow)";
             return false;
         }
@@ -1276,8 +1277,8 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
     }
 
     for (const auto &ts : spec.end_timestamps) {
-        if (!gm_native_gfx_emit_timestamp_sample(
-                &chain, ts.dst_gpu_va, ts.with_barrier, ts.inv_l2)) {
+        if (!gm_native_gfx_emit_timestamp_sample_ex(
+                &chain, ts.dst_gpu_va, ts.with_barrier, ts.inv_l2, ts.vs_partial_flush)) {
             out_result.error = "pass-end GFX timestamp RELEASE_MEM failed (invalid VA or IB overflow)";
             return false;
         }

@@ -50,6 +50,7 @@ struct NativeGfxTimestampSample {
     uint64_t dst_gpu_va = 0ull;
     bool     with_barrier = false;
     bool     inv_l2 = false;
+    bool     vs_partial_flush = false;
 };
 
 struct NativeGfxSurface {
