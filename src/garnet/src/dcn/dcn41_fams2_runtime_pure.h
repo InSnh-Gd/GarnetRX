@@ -633,18 +633,49 @@ inline bool poll_seg2_bits(const rdna4det::Hw &hw, uint32_t reg, uint32_t mask,
 	return false;
 }
 
-inline bool enable_phantom_dtbclk_p(const rdna4det::Hw &hw, uint32_t phantomPipe) {
-	if (!hw.rdSeg1 || !hw.wrSeg1 || !hw.rdSeg2 || !hw.wrSeg2 || phantomPipe >= rdna4det::kNumPipes) {
+// Decode live hardware HUBP surface mode (BPP, swizzle, DCC) on `pipe`.
+// Rejects 0xFFFFFFFFu MMIO loss, TMZ, unsupported swizzle modes, and DCC without SW_64KB_2D.
+inline bool read_live_hubp_surface_mode(const rdna4det::Hw &hw, uint32_t pipe,
+                                        uint8_t *bppOut, uint8_t *swOut, bool *dccOut) {
+	if (!hw.rdSeg2 || pipe >= rdna4det::kNumPipes) return false;
+	const uint32_t mh = pipe * rdna4det::kSeg2HubpStride;
+	const uint32_t surfCfg = hw.rdSeg2(hw.cookie, kSeg2Hubp0SurfConfig + mh);
+	const uint32_t tiling = hw.rdSeg2(hw.cookie, kSeg2Hubp0TilingConfig + mh);
+	const uint32_t surfCtrl = hw.rdSeg2(hw.cookie, kSeg2HubpReq0SurfCtrl + mh);
+	const uint32_t cnvcFmt = hw.rdSeg2(hw.cookie, rdna4modeset::kSeg2Cnvc0PixFmt +
+	                                              pipe * rdna4modeset::kSeg2CnvcStride);
+	if (surfCfg == UINT32_MAX || tiling == UINT32_MAX || surfCtrl == UINT32_MAX ||
+	    cnvcFmt == UINT32_MAX) {
 		return false;
 	}
-	const uint32_t gate3 = hw.rdSeg2(hw.cookie, kSeg2DccgGateDisable3);
+	if ((surfCtrl & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_TMZ_MASK) != 0u) {
+		return false;
+	}
+	const uint32_t swMode = tiling & DCN41_HUBP_DCSURF_TILING_CONFIG__SW_MODE_MASK;
+	if (swMode != 0u && swMode != 3u) return false;
+	const bool dccEn =
+		(surfCtrl & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK) != 0u;
+	if (dccEn && swMode != 3u) return false;
+	const bool isFp16 = ((cnvcFmt & 0x7fu) == kCnvcPixFmtArgb16161616F) ||
+	                    ((surfCfg & 0x7fu) == kCnvcPixFmtArgb16161616F);
+	if (bppOut) *bppOut = isFp16 ? 8u : 4u;
+	if (swOut) *swOut = static_cast<uint8_t>(swMode);
+	if (dccOut) *dccOut = dccEn;
+	return true;
+}
+
+inline bool enable_phantom_dtbclk_p(const rdna4det::Hw &hw, uint32_t phantomPipe) {
+	if (!hw.rdSeg1 || !hw.wrSeg1 || phantomPipe >= rdna4det::kNumPipes) {
+		return false;
+	}
 	const uint32_t gate5 = hw.rdSeg1(hw.cookie, kSeg1DccgGateDisable5);
 	const uint32_t dtbCntl = hw.rdSeg1(hw.cookie, kSeg1DtbclkPCntl);
-	if (gate3 == UINT32_MAX || gate5 == UINT32_MAX || dtbCntl == UINT32_MAX) return false;
+	if (gate5 == UINT32_MAX || dtbCntl == UINT32_MAX) return false;
 	const uint32_t dtbShift = 3u * phantomPipe;
 	const uint32_t nextDtb = (dtbCntl & ~(0x3u << dtbShift)) | (1u << (dtbShift + 2u));
-	return hw.wrSeg2(hw.cookie, kSeg2DccgGateDisable3, gate3 | dccg_gate_disable3_mask(phantomPipe)) &&
-	       hw.wrSeg1(hw.cookie, kSeg1DccgGateDisable5, gate5 | (1u << phantomPipe)) &&
+	// DCCG_GATE_DISABLE_CNTL3 SYMCLK32_SE/LE bits belong exclusively to DP 128b/132b HPO;
+	// SubVP phantom pipes only use DTBCLK_P in CNTL5 + DTBCLK_P_CNTL.
+	return hw.wrSeg1(hw.cookie, kSeg1DccgGateDisable5, gate5 | (1u << phantomPipe)) &&
 	       hw.wrSeg1(hw.cookie, kSeg1DtbclkPCntl, nextDtb);
 }
 
@@ -724,13 +755,6 @@ inline void disable_phantom_pixel_clock(const rdna4det::Hw &hw, uint32_t phantom
 	const uint32_t gate5 = hw.rdSeg1(hw.cookie, kSeg1DccgGateDisable5);
 	if (gate5 != UINT32_MAX && (gate5 & gateBit) != 0u) {
 		(void)hw.wrSeg1(hw.cookie, kSeg1DccgGateDisable5, gate5 & ~gateBit);
-	}
-	if (hw.rdSeg2 && hw.wrSeg2) {
-		const uint32_t gate3Mask = dccg_gate_disable3_mask(phantomPipe);
-		const uint32_t gate3 = hw.rdSeg2(hw.cookie, kSeg2DccgGateDisable3);
-		if (gate3 != UINT32_MAX && (gate3 & gate3Mask) != 0u) {
-			(void)hw.wrSeg2(hw.cookie, kSeg2DccgGateDisable3, gate3 & ~gate3Mask);
-		}
 	}
 	(void)hw.wrSeg1(hw.cookie, rdna4modeset::kSeg1DpDto0Phase + phantomPipe * 4u, 0u);
 	(void)hw.wrSeg1(hw.cookie, rdna4modeset::kSeg1DpDto0Modulo + phantomPipe * 4u, 0u);
@@ -1945,6 +1969,16 @@ inline ArmResult arm_hardware(RuntimeState &state, const RuntimeOps &ops,
 	for (uint32_t i = 0u; i < streamCount; ++i) {
 		if (!verify_live_otg_timing(ops.hw, sOtg[i], *sMode[i], ctx.requireCommittedOtgTiming)) {
 			res.outcome = ArmOutcome::kLegacyFallback;
+			return res;
+		}
+		// Never latch DML2.1 DET/COMPBUF/RQ/DLG/TTU onto a pipe whose live HUBP surface
+		// mode (BPP, swizzle, Inline DCC) diverged from the Phase-1 solved plan.
+		uint8_t hwBpp = 4u, hwSw = 0u;
+		bool hwDcc = false;
+		const uint8_t planBpp = (sMode[i]->srcBytesPerPixel == 8u) ? 8u : 4u;
+		if (!read_live_hubp_surface_mode(ops.hw, sOtg[i], &hwBpp, &hwSw, &hwDcc) ||
+		    hwBpp != planBpp || hwSw != sMode[i]->swizzleMode || hwDcc != sMode[i]->dccEnable) {
+			res.outcome = ArmOutcome::kFailedClosed;
 			return res;
 		}
 	}

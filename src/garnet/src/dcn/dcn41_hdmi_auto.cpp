@@ -1727,6 +1727,21 @@ rdna4secdp::HpoEncoderExclusion collect_live_hpo_exclusion(uint32_t skipDisplayI
 	return excl;
 }
 
+bool read_live_hubp_surface_state(uint32_t otg, uint8_t *outBpp, uint8_t *outSw, bool *outDcc);
+
+void populate_live_hubp_surface_on_spec(uint32_t otg, rdna4mhdml::HeadStreamSpec &sp) {
+	uint8_t hwBpp = 4u, hwSw = 0u;
+	bool hwDcc = false;
+	if (!read_live_hubp_surface_state(otg, &hwBpp, &hwSw, &hwDcc)) return;
+	if (hwSw != 0u && hwSw != 3u) return;
+	if (hwDcc && hwSw != 3u) hwDcc = false;
+	sp.srcBytesPerPixel = (hwBpp == 8u) ? 8u : 4u;
+	sp.swizzleMode = hwSw;
+	sp.dccEnable = hwDcc;
+	sp.pitchPixels = rdna4mhdml::aligned_pitch_pixels(
+	    sp.pitchPixels, sp.width, sp.srcBytesPerPixel, sp.swizzleMode);
+}
+
 rdna4mhdml::HeadStreamSpec build_primary_stream_spec(const PrimaryPlanContext &pctx) {
 	rdna4mhdml::HeadStreamSpec sp {};
 	sp.displayId = 1u;
@@ -1906,12 +1921,16 @@ bool plan_and_try_rung(GarnetDriver *owner,
 	//    BEFORE touching any link, OTG, FAMS2, or CRB/DET register.
 	rdna4mhdml::HeadStreamSpec specs[rdna4dml::kMaxStreams] {};
 	uint32_t nSpecs = 0u;
-	specs[nSpecs++] = build_primary_stream_spec(pctx);
+	specs[nSpecs] = build_primary_stream_spec(pctx);
+	// Preserve live primary HUBP surface mode (SW_64KB_2D / Inline DCC / 8-BPP FP16) so
+	// applyMultiHeadCrbPlan never shrinks COMPBUF under a live Inline DCC primary pipe.
+	populate_live_hubp_surface_on_spec(pctx.primaryOtg, specs[nSpecs]);
+	++nSpecs;
 	for (uint32_t ai = 0u; ai < activeSnapCount && nSpecs + 1u < rdna4dml::kMaxStreams; ++ai) {
 		const ActiveSecondarySlot &sl = activeSnap[ai];
 		const bool slFrl = !sl.route.isDp &&
 		                   (sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
-		specs[nSpecs++] = build_secondary_stream_spec(
+		specs[nSpecs] = build_secondary_stream_spec(
 		    sl.displayIndex, sl.route, sl.otg, sl.mode.timing,
 		    sl.mode.bpc ? sl.mode.bpc : 8u, sl.mode.dpLanes,
 		    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate, slFrl, sl.planeDepth,
@@ -1919,6 +1938,8 @@ bool plan_and_try_rung(GarnetDriver *owner,
 		    sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u,
 		    sl.odmCombined, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
 		    sl.mode.useYCbCr420);
+		populate_live_hubp_surface_on_spec(sl.otg, specs[nSpecs]);
+		++nSpecs;
 	}
 	const uint32_t targetDisplayId = 1u + dispIdx;
 	specs[nSpecs++] = build_secondary_stream_spec(
@@ -3764,7 +3785,9 @@ bool solve_runtime_switch_joint_dml(GarnetDriver *owner,
 
 	rdna4mhdml::HeadStreamSpec (&specs)[rdna4dml::kMaxStreams] = scratchGuard.ptr->specs;
 	uint32_t nSpecs = 0u;
-	specs[nSpecs++] = build_primary_stream_spec(pctx);
+	specs[nSpecs] = build_primary_stream_spec(pctx);
+	populate_live_hubp_surface_on_spec(pctx.primaryOtg, specs[nSpecs]);
+	++nSpecs;
 
 	ActiveSecondarySlot (&others)[kMaxSecondarySlots] = scratchGuard.ptr->others;
 	uint32_t otherCount = 0u;
@@ -3780,7 +3803,7 @@ bool solve_runtime_switch_joint_dml(GarnetDriver *owner,
 		const ActiveSecondarySlot &o = others[oi];
 		const bool oFrl = !o.route.isDp &&
 		                  (o.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
-		specs[nSpecs++] = build_secondary_stream_spec(
+		specs[nSpecs] = build_secondary_stream_spec(
 		    o.displayIndex, o.route, o.otg, o.mode.timing,
 		    o.mode.bpc ? o.mode.bpc : 8u, o.mode.dpLanes,
 		    o.trainedRate ? o.trainedRate : o.mode.dpLinkRate, oFrl, o.planeDepth,
@@ -3788,6 +3811,8 @@ bool solve_runtime_switch_joint_dml(GarnetDriver *owner,
 		    o.mode.dscEnabled ? o.mode.dscBppX16 : 0u,
 		    o.odmCombined, o.odmCombined ? o.partnerPipe : rdna4multi::kPipeNone,
 		    o.mode.useYCbCr420);
+		populate_live_hubp_surface_on_spec(o.otg, specs[nSpecs]);
+		++nSpecs;
 	}
 
 	specs[nSpecs++] = build_secondary_stream_spec(
@@ -5513,44 +5538,102 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		    targetHwDcc == targetDcc;
 		// Never shrink live DET segments while target HUBP still scans 8-BPP FP16; cache the
 		// 4-BPP snapshot first so dispProgramFlip can switch HUBP back to 4-BPP atomically,
-		// then reclaim DET once hardware is scanning 4-BPP. Also avoid shrinking single-head
-		// live SW_LINEAR DET (e.g. 20 -> 4) when priming non-DCC SW_64KB_2D.
+		// then reclaim DET once hardware is scanning 4-BPP. Also avoid shrinking live SW_LINEAR
+		// DET when priming non-DCC SW_64KB_2D (single- or multi-head), and never shrink a live
+		// SW_LINEAR or 8-BPP peer head's DET below its current hardware allocation.
 		const bool deferDetShrinkForLiveFp16 =
 		    haveTargetHwState && targetHwBpp == 8u && targetBpp == 4u;
+
+		rdna4det::CrbPlan crbPlan {};
+		crbPlan.status = rdna4det::kOk;
+		crbPlan.compbufSegs = jointPlan.ptr->compbufSegments;
+		bool allLiveDetSatisfied = true;
+		uint32_t liveCompSegs = 0u;
+		const uint32_t rawComp = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufCtrl);
+		if (rawComp != 0xFFFFFFFFu) {
+			liveCompSegs = (rawComp & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+		}
+		if (liveCompSegs < crbPlan.compbufSegs) {
+			allLiveDetSatisfied = false;
+		}
 		bool skipLinearToTiledDetShrink = false;
-		if (!deferDetShrinkForLiveFp16 && nSpecs == 1u && haveTargetHwState &&
-		    targetHwSw == 0u && targetSw == 3u && !targetDcc) {
-			uint32_t targetHubps[4] {};
-			const uint32_t targetHubpCount = resolve_live_hubps_for_otg(targetOtg, targetHubps);
-			if (targetHubpCount == 1u && targetHubps[0] < rdna4det::kNumPipes) {
-				const uint32_t rawDet = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + targetHubps[0]);
-				if (rawDet != 0xFFFFFFFFu) {
-					const uint32_t liveDetSegs = (rawDet & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
-					skipLinearToTiledDetShrink = rdna4hdmiauto::should_skip_linear_to_tiled_det_shrink(
-					    nSpecs, haveTargetHwState, targetHwSw, targetSw, targetDcc,
-					    liveDetSegs, solvedTarget->detSegments[0]);
+		uint32_t targetLiveDet0 = 0u;
+		bool haveTargetLiveDet0 = false;
+		for (uint32_t h = 0u; h < nSpecs; ++h) {
+			const rdna4mhdml::SolvedHead *sh =
+			    rdna4mhdml::find_solved_head(*jointPlan.ptr, specs[h].displayId);
+			if (!sh || !sh->valid) continue;
+			uint32_t hHubps[4] {};
+			const uint32_t hCount = resolve_live_hubps_for_otg(specOtgs[h], hHubps);
+			uint8_t hHwBpp = 4u, hHwSw = 0u;
+			bool hHwDcc = false;
+			const bool haveHHw = (h == targetSpecIdx)
+			                         ? haveTargetHwState
+			                         : read_live_hubp_surface_state(specOtgs[h], &hHwBpp, &hHwSw, &hHwDcc);
+			if (h == targetSpecIdx) {
+				hHwBpp = targetHwBpp;
+				hHwSw = targetHwSw;
+				hHwDcc = targetHwDcc;
+			}
+			for (uint32_t p = 0u; p < hCount && p < 2u; ++p) {
+				if (hHubps[p] < rdna4det::kNumPipes) {
+					uint32_t seg = (sh->detSegments[p] > 0u) ? sh->detSegments[p] : sh->detSegments[0];
+					const uint32_t rawDet = detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2Det0Ctrl + hHubps[p]);
+					if (rawDet != 0xFFFFFFFFu) {
+						const uint32_t liveSeg = (rawDet & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+						if (h == targetSpecIdx && p == 0u) {
+							targetLiveDet0 = liveSeg;
+							haveTargetLiveDet0 = true;
+						}
+						if (h != targetSpecIdx) {
+							seg = rdna4hdmiauto::peer_live_det_floor_for_crb(
+							    haveHHw, hHwBpp, hHwSw, liveSeg, seg);
+						}
+						if (liveSeg < seg) {
+							allLiveDetSatisfied = false;
+						}
+					} else {
+						allLiveDetSatisfied = false;
+					}
+					crbPlan.detSegs[hHubps[p]] = seg;
 				}
 			}
 		}
+		if (!deferDetShrinkForLiveFp16 && haveTargetHwState && haveTargetLiveDet0 && allLiveDetSatisfied) {
+			skipLinearToTiledDetShrink = rdna4hdmiauto::should_skip_linear_to_tiled_det_shrink(
+			    nSpecs, haveTargetHwState, targetHwSw, targetSw, targetDcc,
+			    targetLiveDet0, solvedTarget->detSegments[0]);
+		}
 
 		if (!deferDetShrinkForLiveFp16 && !skipLinearToTiledDetShrink) {
-			rdna4det::CrbPlan crbPlan {};
-			crbPlan.status = rdna4det::kOk;
-			crbPlan.compbufSegs = jointPlan.ptr->compbufSegments;
-			for (uint32_t h = 0u; h < nSpecs; ++h) {
-				const rdna4mhdml::SolvedHead *sh =
-				    rdna4mhdml::find_solved_head(*jointPlan.ptr, specs[h].displayId);
-				if (!sh || !sh->valid) continue;
-				uint32_t hHubps[4] {};
-				const uint32_t hCount = resolve_live_hubps_for_otg(specOtgs[h], hHubps);
-				for (uint32_t p = 0u; p < hCount && p < 2u; ++p) {
-					if (hHubps[p] < rdna4det::kNumPipes) {
-						const uint32_t seg = (sh->detSegments[p] > 0u) ? sh->detSegments[p] : sh->detSegments[0];
-						crbPlan.detSegs[hHubps[p]] = seg;
-					}
-				}
+			uint32_t crbSum = crbPlan.compbufSegs;
+			for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) crbSum += crbPlan.detSegs[p];
+			if (crbSum > rdna4det::kHardwareCrbBudgetSegs) {
+				// Preserving a live SW_LINEAR / 8-BPP peer's DET left insufficient CRB for
+				// this head's COMPBUF/DET update; defer cleanly without memoizing failure so
+				// we retry on the next frame once the peer transitions off SW_LINEAR / 8-BPP.
+				lease.release();
+				RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u deferred disp=%u (preserving live peer DET, sum=%u)",
+				         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
+				         targetDcc ? 1u : 0u, dispIdx, crbSum);
+				break;
+			}
+			if (amdgpu::garnet_unplug_diag_enabled() && dev->rmmio) {
+				RDNA4LOG("unplug-diag: dml-det[pre] disp=%u n=%u hw=(%u,%u,%u) tgt=(%u,%u,%u) comp=%u->%u det=(%u,%u,%u,%u) 0de3=%#010x",
+				         dispIdx, nSpecs,
+				         static_cast<unsigned>(targetHwBpp), static_cast<unsigned>(targetHwSw),
+				         targetHwDcc ? 1u : 0u,
+				         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
+				         targetDcc ? 1u : 0u,
+				         liveCompSegs, crbPlan.compbufSegs,
+				         crbPlan.detSegs[0], crbPlan.detSegs[1], crbPlan.detSegs[2], crbPlan.detSegs[3],
+				         amdgpu::RREG32(*dev, 0x0de3u));
 			}
 			const rdna4det::Status detSt = rdna4det::program_multi_pipe_det(detHw, crbPlan);
+			if (amdgpu::garnet_unplug_diag_enabled() && dev->rmmio) {
+				RDNA4LOG("unplug-diag: dml-det[post] disp=%u st=%u 0de3=%#010x",
+				         dispIdx, static_cast<unsigned>(detSt), amdgpu::RREG32(*dev, 0x0de3u));
+			}
 			if (detSt != rdna4det::kOk) {
 				lease.release();
 				if (!displayTransitionBusy() && !garnet_primary_fb_transitions_blocked()) {
@@ -5919,6 +6002,11 @@ bool dispQueryPipeDccDml(uint32_t dispIdx) {
 uint8_t dispQueryPipeDmlSlotMask(uint32_t dispIdx) {
 	if (dispIdx >= 4u) return 0u;
 	return static_cast<uint8_t>(__atomic_load_n(&gPipeDmlSlotValidMask[dispIdx], __ATOMIC_ACQUIRE) & 0x3Fu);
+}
+
+bool dispPipeBppDmlPending() {
+	return (__atomic_load_n(&gPipeDmlPendingMask, __ATOMIC_ACQUIRE) != 0u) ||
+	       (__atomic_load_n(&gPipeDmlWorkerActive, __ATOMIC_ACQUIRE) != 0u);
 }
 
 bool dispFetchPipeSurfaceDml(uint32_t dispIdx, uint8_t bpp, uint8_t swizzle,

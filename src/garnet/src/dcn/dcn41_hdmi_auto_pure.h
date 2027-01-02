@@ -2435,9 +2435,9 @@ struct DualDisplayStateMachine {
 		return !primaryActive && !secondaryScanoutLit;
 	}
 
-	// Never shrink single-head live DET segments (e.g. 20 -> 4) while HUBP still scans
-	// SW_LINEAR and transitions to non-DCC SW_64KB_2D: non-DCC scanout needs no COMPBUF
-	// growth, and keeping the larger live DET avoids starving SW_LINEAR before flip latch.
+	// Never shrink live DET segments while HUBP still scans SW_LINEAR and transitions to
+	// non-DCC SW_64KB_2D: non-DCC scanout needs no COMPBUF growth, and keeping the larger
+	// live DET avoids starving SW_LINEAR before flip latch (single- or multi-head).
 	constexpr bool should_skip_linear_to_tiled_det_shrink(uint32_t streamCount,
 	                                                      bool haveHwState,
 	                                                      uint8_t hwSw,
@@ -2445,8 +2445,21 @@ struct DualDisplayStateMachine {
 	                                                      bool targetDcc,
 	                                                      uint32_t liveDetSegs,
 	                                                      uint32_t solvedDetSegs) {
-		return (streamCount == 1u) && haveHwState && (hwSw == 0u) && (targetSw == 3u) &&
+		return (streamCount >= 1u) && haveHwState && (hwSw == 0u) && (targetSw == 3u) &&
 		       !targetDcc && (solvedDetSegs > 0u) && (liveDetSegs >= solvedDetSegs);
+	}
+
+	// Preserve a peer pipe's live DET segments whenever that peer HUBP still scans SW_LINEAR
+	// or 8-BPP FP16 in hardware so another head's DML transition never starves a live peer.
+	constexpr uint32_t peer_live_det_floor_for_crb(bool havePeerHwState,
+	                                               uint8_t peerHwBpp,
+	                                               uint8_t peerHwSw,
+	                                               uint32_t peerLiveDetSegs,
+	                                               uint32_t solvedPeerDetSegs) {
+		return (havePeerHwState && (peerHwSw == 0u || peerHwBpp == 8u) &&
+		        peerLiveDetSegs > solvedPeerDetSegs)
+		           ? peerLiveDetSegs
+		           : solvedPeerDetSegs;
 	}
 
 } // namespace rdna4hdmiauto

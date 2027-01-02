@@ -86,9 +86,24 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 	out.isDp = p.output.isDp;
 	out.isHdmiFrl = !p.output.isDp && p.isHdmiFrl;
 	out.odmCombined = p.odmCombined;
-	out.srcBytesPerPixel = rdna4dcn::dispQueryPipeBppDml(0u);
-	out.swizzleMode = rdna4dcn::dispQueryPipeSwizzleDml(0u);
-	out.dccEnable = (out.swizzleMode == 3u) && rdna4dcn::dispQueryPipeDccDml(0u);
+	// Populate surface mode from live hardware HUBP registers (never optimistic software
+	// atomics that may lead an upcoming dispProgramFlip), and fail closed if a DML surface
+	// transition is primed/in-flight so FAMS2 never fights apply_pipe_bpp_dml_sync over CRB.
+	uint8_t hwBpp = 4u, hwSw = 0u;
+	bool hwDcc = false;
+	if (!read_live_hubp_surface_mode(p.hw, p.output.otg, &hwBpp, &hwSw, &hwDcc)) {
+		return false;
+	}
+	const uint8_t swBpp = rdna4dcn::dispQueryPipeBppDml(0u);
+	const uint8_t swSw = rdna4dcn::dispQueryPipeSwizzleDml(0u);
+	const bool swDcc = (swSw == 3u) && rdna4dcn::dispQueryPipeDccDml(0u);
+	if (rdna4dcn::dispPipeBppDmlPending() ||
+	    hwBpp != swBpp || hwSw != swSw || hwDcc != swDcc) {
+		return false;
+	}
+	out.srcBytesPerPixel = hwBpp;
+	out.swizzleMode = hwSw;
+	out.dccEnable = hwDcc;
 	out.bpc = p.bpc ? p.bpc : 8u;
 	out.cursorEnabled = p.cursor.visible && p.cursor.width > 0u && p.cursor.height > 0u;
 	out.cursorWidth = p.cursor.width;
@@ -423,14 +438,18 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		DisplayLeaseGuard lease(params.driver, params.ownerId, rdna4peer::kLeaseLocalDisplay,
 		                        /*allowRide=*/false);
 		const bool transitionsBlocked = garnet_primary_fb_transitions_blocked();
+		const bool dmlSurfacePending = rdna4dcn::dispPipeBppDmlPending();
 		const bool disp2LiveNow = rdna4dcn::autoSecondaryIsActive();
 		const bool secTopologyChanged = (disp2LiveNow != disp2Active) ||
 		                                (disp2Active && !rdna4dcn::autoSecondaryScanoutLit());
-		if (!lease.ok || transitionsBlocked || secTopologyChanged) {
-			RDNA4LOG("fams2-rt: phase2 blocked (lease=%u transitionsBlocked=%u secChanged=%u)",
-			         lease.ok ? 1u : 0u, transitionsBlocked ? 1u : 0u, secTopologyChanged ? 1u : 0u);
+		if (!lease.ok || transitionsBlocked || dmlSurfacePending || secTopologyChanged) {
+			RDNA4LOG("fams2-rt: phase2 blocked (lease=%u transitionsBlocked=%u dmlPending=%u secChanged=%u)",
+			         lease.ok ? 1u : 0u, transitionsBlocked ? 1u : 0u,
+			         dmlSurfacePending ? 1u : 0u, secTopologyChanged ? 1u : 0u);
 			IOFree(scratch, sizeof(HeapScratch));
-			res.outcome = secTopologyChanged ? ArmOutcome::kLegacyFallback : ArmOutcome::kFailedClosed;
+			res.outcome = (secTopologyChanged || dmlSurfacePending)
+			                  ? ArmOutcome::kLegacyFallback
+			                  : ArmOutcome::kFailedClosed;
 			return res;
 		}
 
@@ -504,6 +523,16 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	         scratch->plan.solved.uclkPstateSupported ? 1u : 0u,
 	         state.uclkUnpinAllowed ? 1u : 0u);
 
+	if (amdgpu::garnet_unplug_diag_enabled() && params.driver) {
+		const auto *dctx = params.driver->deviceContext();
+		const uint32_t alive = (dctx && dctx->rmmio) ? amdgpu::RREG32(*dctx, 0x0de3u) : 0u;
+		RDNA4LOG("unplug-diag: fams2-rt streams=%u hw0=(bpp=%u sw=%u dcc=%u) outcome=%u det=%u compbuf=%u 0de3=%#010x",
+		         res.streamCount ? res.streamCount : (1u + scratch->req.extraStreamCount),
+		         static_cast<unsigned>(scratch->req.mode.srcBytesPerPixel),
+		         static_cast<unsigned>(scratch->req.mode.swizzleMode),
+		         scratch->req.mode.dccEnable ? 1u : 0u,
+		         static_cast<unsigned>(res.outcome), res.mainDetSegs, res.compbufSegs, alive);
+	}
 	IOFree(scratch, sizeof(HeapScratch));
 	return res;
 }

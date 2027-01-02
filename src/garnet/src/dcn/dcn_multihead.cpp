@@ -204,6 +204,14 @@ rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::Mu
 	rdna4det::DetDiag diag {};
 	const rdna4det::Status st = rdna4det::program_multi_pipe_det(
 		hw, plan.crbPlan, rdna4det::kDetPollBudgetUs, &diag, deferredCurMask);
+	if (amdgpu::garnet_unplug_diag_enabled() && dev->rmmio) {
+		RDNA4LOG("unplug-diag: mh-crb comp=%u det=(%u,%u,%u,%u) defer=%#x st=%u 0de3=%#010x",
+		         plan.crbPlan.compbufSegs,
+		         plan.crbPlan.detSegs[0], plan.crbPlan.detSegs[1],
+		         plan.crbPlan.detSegs[2], plan.crbPlan.detSegs[3],
+		         deferredCurMask, static_cast<unsigned>(st),
+		         amdgpu::RREG32(*dev, 0x0de3u));
+	}
 	if (st != rdna4det::kOk) {
 		RDNA4LOG("multihead: CRB/DET failed status=%u block=%u phase=%s target=%u raw=%#x->%#x otg=%#x compbuf=%#x",
 		         static_cast<unsigned>(st), diag.failedBlock, diag.growPhase ? "grow" : "shrink",

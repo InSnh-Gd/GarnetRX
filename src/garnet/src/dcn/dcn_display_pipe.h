@@ -126,6 +126,7 @@ uint8_t  dispQueryPipeBppDml(uint32_t dispIdx);
 uint8_t  dispQueryPipeSwizzleDml(uint32_t dispIdx);
 bool     dispQueryPipeDccDml(uint32_t dispIdx);
 uint8_t  dispQueryPipeDmlSlotMask(uint32_t dispIdx);
+bool     dispPipeBppDmlPending();
 bool     dispFetchPipeSurfaceDml(uint32_t dispIdx, uint8_t bpp, uint8_t swizzle,
                                  PipeSurfaceDmlSnap *out, bool dcc = false);
 void     dispResetPipeBppDml(uint32_t dispIdx);
