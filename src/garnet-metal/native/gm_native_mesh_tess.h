@@ -461,6 +461,18 @@ MeshTessStatus validate_tess_descriptor_params(const TessDescriptorValidationInp
 
 MeshTessStatus validate_tess_factor_scale(float scale, std::string *out_error = nullptr);
 
+/* Effective upper tessellation factor clamp matching Apple M5 semantics:
+ * fractional_odd stops at the largest odd integer <= max_tess_factor (e.g. 64 -> 63, 16 -> 15). */
+float effective_max_tess_factor(TessPartitionMode mode, float max_tess_factor);
+
+/* Quantize tessellationFactorScale through IEEE-754 binary16 round-to-nearest-even
+ * (matching Apple GPU half-precision factor scaling before multiplying patch factors). */
+float quantize_tess_factor_scale_fp16(float scale);
+
+MeshTessStatus validate_and_quantize_tess_factor_scale(float scale,
+                                                       float &out_fp16_scale,
+                                                       std::string *out_error = nullptr);
+
 MeshTessStatus validate_tess_factor_buffer_binding(uint64_t gpu_va,
                                                    uint64_t length,
                                                    uint64_t offset,

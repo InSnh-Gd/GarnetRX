@@ -2985,6 +2985,57 @@ static int test_cb_rounding_and_sx_mrt_8bit_10bit_parity() {
     return 0;
 }
 
+static int test_single_draw_flat_viewport_and_rt_index_regs() {
+    ++g_tests_run;
+
+    std::vector<uint32_t> buf(512u, 0u);
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000170000000ull,
+                                           static_cast<uint32_t>(buf.size())));
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+
+    /* Overlapping viewports in a single draw require PA_CL_CLIP_CNTL.VTE_VPORT_PROVOKE_DISABLE == 0
+     * and PA_CL_VS_OUT_CNTL.{USE_VTX_VP_INDX, USE_VTX_RT_INDX, MISC_VEC_ENA, MISC_SIDE_BUS_ENA}. */
+    gm_native_gfx_viewport_t vp0 = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f, true};
+    gm_native_gfx_viewport_t vp1 = {32.0f, 32.0f, 64.0f, 64.0f, 0.0f, 1.0f, true};
+    CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &vp0));
+    CHECK(gm_native_gfx_encoder_set_viewport(&enc, 1u, &vp1));
+
+    gm_native_gfx_raster_state_t rs = gm_native_gfx_default_metal_raster_state();
+    rs.vs_writes_viewport_index = true;
+    rs.vs_writes_rt_index = true;
+    CHECK(gm_native_gfx_encoder_set_raster_state(&enc, &rs));
+    CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+
+    gm_native_gfx_ib_oracle_t oracle;
+    CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+
+    uint32_t clip_cntl = 0u, vs_out = 0u;
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028810_PA_CL_CLIP_CNTL, &clip_cntl));
+    CHECK((clip_cntl & GM_NATIVE_PA_CL_CLIP_VTE_VPORT_PROVOKE_DISABLE) == 0u);
+
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028818_PA_CL_VS_OUT_CNTL, &vs_out));
+    CHECK((vs_out & GM_NATIVE_PA_CL_VS_OUT_USE_VTX_VP_INDX) != 0u);
+    CHECK((vs_out & GM_NATIVE_PA_CL_VS_OUT_USE_VTX_RT_INDX) != 0u);
+    CHECK((vs_out & GM_NATIVE_PA_CL_VS_OUT_MISC_VEC_ENA) != 0u);
+    CHECK((vs_out & GM_NATIVE_PA_CL_VS_OUT_MISC_SIDE_BUS_ENA) != 0u);
+
+    /* Flat SPI_PS_INPUT_CNTL encoding for vertex vs per-primitive mesh outputs. */
+    const uint32_t flat_vtx = gm_native_gfx_encode_ps_input_cntl_flat(3u, 0u, false);
+    CHECK((flat_vtx & 0x3Fu) == 3u);
+    CHECK((flat_vtx & GM_NATIVE_SPI_PS_INPUT_FLAT_SHADE) != 0u);
+    CHECK((flat_vtx & GM_NATIVE_SPI_PS_INPUT_PRIM_ATTR) == 0u);
+
+    const uint32_t flat_prim = gm_native_gfx_encode_ps_input_cntl_flat(5u, 1u, true);
+    CHECK((flat_prim & 0x3Fu) == 5u);
+    CHECK(((flat_prim >> 8u) & 0x3u) == 1u);
+    CHECK((flat_prim & GM_NATIVE_SPI_PS_INPUT_FLAT_SHADE) == 0u);
+    CHECK((flat_prim & GM_NATIVE_SPI_PS_INPUT_PRIM_ATTR) != 0u);
+    return 0;
+}
+
 int main() {
     if (test_icb_expander_is_ordered_in_the_render_ib() != 0)
         return 1;
@@ -3037,6 +3088,8 @@ int main() {
     if (test_gfxoff_vport_prime_packet_and_env() != 0)
         return 1;
     if (test_cb_rounding_and_sx_mrt_8bit_10bit_parity() != 0)
+        return 1;
+    if (test_single_draw_flat_viewport_and_rt_index_regs() != 0)
         return 1;
 
     std::printf("PASS: test_native_m2_gfx (%d suites passed across all 6 RDNA 4 SKUs)\n",

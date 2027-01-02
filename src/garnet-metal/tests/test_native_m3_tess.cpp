@@ -421,6 +421,95 @@ void test_gfx_ib_tess_patches_multi_sku_and_fail_closed() {
     check_bad(bad, kTessRingVA, &rings1200, "misaligned U32 control point index VA fails closed");
 }
 
+void test_fractional_odd_max_clamp_and_fp16_scale() {
+    /* FractionalOdd stops at largest odd integer <= maxTessellationFactor (Apple M5 / 7a4d45b9cc). */
+    check(effective_max_tess_factor(TessPartitionMode::FractionalOdd, 64.0f) == 63.0f,
+          "FractionalOdd max=64 clamps to 63");
+    check(effective_max_tess_factor(TessPartitionMode::FractionalOdd, 16.0f) == 15.0f,
+          "FractionalOdd max=16 clamps to 15");
+    check(effective_max_tess_factor(TessPartitionMode::FractionalOdd, 2.0f) == 1.0f,
+          "FractionalOdd max=2 clamps to 1");
+    check(effective_max_tess_factor(TessPartitionMode::FractionalOdd, 63.0f) == 63.0f,
+          "FractionalOdd odd max=63 preserved");
+    check(effective_max_tess_factor(TessPartitionMode::FractionalOdd, 1.0f) == 1.0f,
+          "FractionalOdd max=1 stays 1");
+    check(effective_max_tess_factor(TessPartitionMode::Integer, 64.0f) == 64.0f,
+          "Integer max=64 unchanged");
+    check(effective_max_tess_factor(TessPartitionMode::Pow2, 64.0f) == 64.0f,
+          "Pow2 max=64 unchanged");
+    check(effective_max_tess_factor(TessPartitionMode::FractionalEven, 64.0f) == 64.0f,
+          "FractionalEven max=64 unchanged");
+
+    /* Verify encode_tess_pipeline_regs emits VGT_HOS_MAX_TESS_LEVEL = 63.0f for FractionalOdd. */
+    gm_native_gpu_profile_t prof{};
+    check(gm_native_gpu_profile_from_geometry(&prof, 0x0C0000u, 2u, 32u), "GFX1200 profile OK");
+    TessPipelineConfig cfg{};
+    cfg.domain = TessDomain::Quad;
+    cfg.partition_mode = TessPartitionMode::FractionalOdd;
+    cfg.output_winding = TessOutputWinding::TriangleCcw;
+    cfg.input_control_points = 4u;
+    cfg.output_control_points = 4u;
+    cfg.min_tess_factor = 1.0f;
+    cfg.max_tess_factor = 64.0f;
+    TessEncodedRegs regs{};
+    std::string err;
+    check(encode_tess_pipeline_regs(&prof, cfg, regs, &err) == MeshTessStatus::Ok,
+          "FractionalOdd encode_tess_pipeline_regs OK");
+    check(regs.vgt_hos_max_tess_level == gm_native_f32_to_u32(63.0f),
+          "VGT_HOS_MAX_TESS_LEVEL clamps 64 -> 63 for FractionalOdd");
+    check(regs.vgt_hos_min_tess_level == gm_native_f32_to_u32(1.0f),
+          "VGT_HOS_MIN_TESS_LEVEL remains 1.0");
+
+    /* min==64 with FractionalOdd clamps min down to effective max 63 so min <= max in hardware. */
+    cfg.min_tess_factor = 64.0f;
+    check(encode_tess_pipeline_regs(&prof, cfg, regs, &err) == MeshTessStatus::Ok,
+          "FractionalOdd min=max=64 encodes OK");
+    check(regs.vgt_hos_min_tess_level == gm_native_f32_to_u32(63.0f) &&
+              regs.vgt_hos_max_tess_level == gm_native_f32_to_u32(63.0f),
+          "FractionalOdd min=64 clamped to 63");
+
+    /* FractionalEven keeps full 64.0f in VGT_HOS_MAX_TESS_LEVEL. */
+    cfg.partition_mode = TessPartitionMode::FractionalEven;
+    cfg.min_tess_factor = 1.0f;
+    check(encode_tess_pipeline_regs(&prof, cfg, regs, &err) == MeshTessStatus::Ok,
+          "FractionalEven encode_tess_pipeline_regs OK");
+    check(regs.vgt_hos_max_tess_level == gm_native_f32_to_u32(64.0f),
+          "VGT_HOS_MAX_TESS_LEVEL preserves 64 for FractionalEven");
+
+    /* IEEE-754 binary16 round-to-nearest-even quantization for tessellationFactorScale. */
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(0.0f)) == 0x00000000u,
+          "fp16 scale 0.0 exact");
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(1.0f)) == 0x3F800000u,
+          "fp16 scale 1.0 exact");
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(0.1f)) == 0x3DCCC000u,
+          "fp16 scale 0.1 rounds to 0x2E66 (0.0999755859375)");
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(1.37f)) == 0x3FAF6000u,
+          "fp16 scale 1.37 rounds to 0x3D7B (1.3701171875)");
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(65504.0f)) == 0x477FE000u,
+          "fp16 scale max finite 65504 preserved");
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(65519.0f)) == 0x477FE000u,
+          "fp16 scale 65519 rounds to 65504");
+    check(std::isinf(quantize_tess_factor_scale_fp16(65520.0f)) &&
+              quantize_tess_factor_scale_fp16(65520.0f) > 0.0f,
+          "fp16 scale 65520 overflows to +inf");
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(std::ldexp(1.0f, -24))) == 0x33800000u,
+          "fp16 smallest subnormal 2^-24 preserved");
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(std::ldexp(1.0f, -25))) == 0x00000000u,
+          "fp16 half-subnormal 2^-25 tie-to-even rounds to 0");
+    check(gm_native_f32_to_u32(quantize_tess_factor_scale_fp16(std::ldexp(1.0f, -14))) == 0x38800000u,
+          "fp16 smallest normal 2^-14 preserved");
+
+    float q = -1.0f;
+    check(validate_and_quantize_tess_factor_scale(1.37f, q, &err) == MeshTessStatus::Ok &&
+              gm_native_f32_to_u32(q) == 0x3FAF6000u,
+          "validate_and_quantize_tess_factor_scale(1.37) succeeds with fp16 value");
+    check(validate_and_quantize_tess_factor_scale(-0.1f, q, &err) == MeshTessStatus::InvalidTessConfig,
+          "validate_and_quantize_tess_factor_scale rejects negative");
+    check(validate_and_quantize_tess_factor_scale(std::numeric_limits<float>::quiet_NaN(), q, &err) ==
+              MeshTessStatus::InvalidTessConfig,
+          "validate_and_quantize_tess_factor_scale rejects NaN");
+}
+
 } // namespace
 
 int main() {
@@ -428,6 +517,7 @@ int main() {
     test_descriptor_and_scale();
     test_factor_buffer_and_draw_patches();
     test_ring_layout_and_encoded_regs();
+    test_fractional_odd_max_clamp_and_fp16_scale();
     test_gfx_ib_tess_patches_multi_sku_and_fail_closed();
     std::printf("test_native_m3_tess: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -554,11 +554,14 @@ MeshTessStatus encode_tess_pipeline_regs(const gm_native_gpu_profile_t *prof,
         (cfg.gs_wave32 ? kVgtStagesGsW32En : 0u) |
         kVgtStagesPrimgenPassthruNoMsg;
 
+    const float eff_max_tf = effective_max_tess_factor(cfg.partition_mode, cfg.max_tess_factor);
+    const float eff_min_tf = (cfg.min_tess_factor > eff_max_tf) ? eff_max_tf : cfg.min_tess_factor;
+
     out_regs.valid = true;
     out_regs.vgt_tf_param = vgt_tf_param;
     out_regs.vgt_ls_hs_config = vgt_ls_hs_config;
-    out_regs.vgt_hos_min_tess_level = gm_native_f32_to_u32(cfg.min_tess_factor);
-    out_regs.vgt_hos_max_tess_level = gm_native_f32_to_u32(cfg.max_tess_factor);
+    out_regs.vgt_hos_min_tess_level = gm_native_f32_to_u32(eff_min_tf);
+    out_regs.vgt_hos_max_tess_level = gm_native_f32_to_u32(eff_max_tf);
     out_regs.vgt_shader_stages_en = stages_en;
     out_regs.ge_max_output_per_subgrp = kMeshGfx12NggMaxOutputVertices; /* 256 NGG cap */
     out_regs.patches_per_tg = patches;
@@ -1184,6 +1187,98 @@ MeshTessStatus validate_tess_factor_scale(float scale, std::string *out_error) {
     if (!std::isfinite(scale) || scale < 0.0f)
         return fail_with(MeshTessStatus::InvalidTessConfig,
                            "tessellationFactorScale must be finite and non-negative", out_error);
+    return MeshTessStatus::Ok;
+}
+
+float effective_max_tess_factor(TessPartitionMode mode, float max_tess_factor) {
+    if (!std::isfinite(max_tess_factor))
+        return max_tess_factor;
+    if (mode != TessPartitionMode::FractionalOdd)
+        return max_tess_factor;
+    if (max_tess_factor <= 1.0f)
+        return 1.0f;
+    const uint32_t m = static_cast<uint32_t>(std::floor(max_tess_factor));
+    if (m <= 1u)
+        return 1.0f;
+    return static_cast<float>((m & 1u) == 0u ? (m - 1u) : m);
+}
+
+float quantize_tess_factor_scale_fp16(float scale) {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &scale, sizeof(bits));
+    const uint32_t sign = bits & 0x80000000u;
+    const uint32_t exp = (bits >> 23u) & 0xFFu;
+    const uint32_t frac = bits & 0x7FFFFFu;
+    if (exp == 0xFFu)
+        return scale; /* NaN or Inf preserved as IEEE-754 */
+    if (exp == 0u && frac == 0u)
+        return scale; /* +-0.0f */
+
+    const int unbiased = static_cast<int>(exp) - 127;
+    if (unbiased > 15) {
+        const uint32_t inf_bits = sign | 0x7F800000u;
+        float out = 0.0f;
+        std::memcpy(&out, &inf_bits, sizeof(out));
+        return out;
+    }
+    if (unbiased >= -14) {
+        uint32_t h_exp = static_cast<uint32_t>(unbiased + 15);
+        uint32_t h_mant = frac >> 13u;
+        const uint32_t rem = frac & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u) != 0u)) {
+            ++h_mant;
+            if (h_mant == 0x400u) {
+                h_mant = 0u;
+                ++h_exp;
+                if (h_exp >= 31u) {
+                    const uint32_t inf_bits = sign | 0x7F800000u;
+                    float out = 0.0f;
+                    std::memcpy(&out, &inf_bits, sizeof(out));
+                    return out;
+                }
+            }
+        }
+        const uint32_t out_bits = sign | ((h_exp + 112u) << 23u) | (h_mant << 13u);
+        float out = 0.0f;
+        std::memcpy(&out, &out_bits, sizeof(out));
+        return out;
+    }
+    if (unbiased >= -25) {
+        const uint32_t sig = 0x800000u | frac;
+        const uint32_t shift = static_cast<uint32_t>(-14 - unbiased) + 13u;
+        uint32_t h_mant = sig >> shift;
+        const uint32_t rem_mask = (1u << shift) - 1u;
+        const uint32_t half_bit = 1u << (shift - 1u);
+        const uint32_t rem = sig & rem_mask;
+        if (rem > half_bit || (rem == half_bit && (h_mant & 1u) != 0u))
+            ++h_mant;
+        if (h_mant == 0u) {
+            float out = 0.0f;
+            std::memcpy(&out, &sign, sizeof(out));
+            return out;
+        }
+        if (h_mant == 0x400u) {
+            const uint32_t out_bits = sign | (113u << 23u); /* 2^-14 */
+            float out = 0.0f;
+            std::memcpy(&out, &out_bits, sizeof(out));
+            return out;
+        }
+        const float mag = std::ldexp(static_cast<float>(h_mant), -24);
+        return sign ? -mag : mag;
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &sign, sizeof(out));
+    return out;
+}
+
+MeshTessStatus validate_and_quantize_tess_factor_scale(float scale,
+                                                       float &out_fp16_scale,
+                                                       std::string *out_error) {
+    out_fp16_scale = 0.0f;
+    const MeshTessStatus st = validate_tess_factor_scale(scale, out_error);
+    if (st != MeshTessStatus::Ok)
+        return st;
+    out_fp16_scale = quantize_tess_factor_scale_fp16(scale);
     return MeshTessStatus::Ok;
 }
 

@@ -407,6 +407,7 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_PA_CL_CLIP_DX_CLIP_SPACE_DEF         (1u << 19)
 #define GM_NATIVE_PA_CL_CLIP_DX_RAST_KILL              (1u << 22)
 #define GM_NATIVE_PA_CL_CLIP_DX_LINEAR_ATTR_CLIP_ENA   (1u << 24)
+#define GM_NATIVE_PA_CL_CLIP_VTE_VPORT_PROVOKE_DISABLE (1u << 25)
 #define GM_NATIVE_PA_CL_CLIP_ZCLIP_NEAR_DISABLE        (1u << 26)
 #define GM_NATIVE_PA_CL_CLIP_ZCLIP_FAR_DISABLE         (1u << 27)
 
@@ -453,6 +454,22 @@ static inline uint64_t gm_native_occlusion_query_bytes(uint32_t rb_count) {
 #define GM_NATIVE_SPI_PNT_SEL_0                        0u
 #define GM_NATIVE_SPI_PNT_SEL_1                        1u
 #define GM_NATIVE_SPI_PNT_SEL_S                        2u
+
+/* SPI_PS_INPUT_CNTL_0..31 (0x028664 + 4*i, verified against Mesa gfx12.json) */
+#define GM_NATIVE_SPI_PS_INPUT_OFFSET(o)               ((o) & 0x3Fu)
+#define GM_NATIVE_SPI_PS_INPUT_DEFAULT_VAL(v)          (((v) & 0x3u) << 8)
+#define GM_NATIVE_SPI_PS_INPUT_FLAT_SHADE              (1u << 10)
+#define GM_NATIVE_SPI_PS_INPUT_PRIM_ATTR               (1u << 12)
+
+/* Encode a flat-shaded PS varying (e.g. [[viewport_array_index]], [[render_target_array_index]],
+ * or [[primitive_id]]). Per-primitive mesh outputs set PRIM_ATTR instead of FLAT_SHADE. */
+static inline uint32_t gm_native_gfx_encode_ps_input_cntl_flat(uint32_t vs_param_offset,
+                                                               uint32_t default_val,
+                                                               bool prim_attr) {
+    return GM_NATIVE_SPI_PS_INPUT_OFFSET(vs_param_offset) |
+           GM_NATIVE_SPI_PS_INPUT_DEFAULT_VAL(default_val) |
+           (prim_attr ? GM_NATIVE_SPI_PS_INPUT_PRIM_ATTR : GM_NATIVE_SPI_PS_INPUT_FLAT_SHADE);
+}
 #define GM_NATIVE_SPI_PNT_SEL_T                        3u
 #define GM_NATIVE_SPI_PNT_SEL_NONE                     4u
 

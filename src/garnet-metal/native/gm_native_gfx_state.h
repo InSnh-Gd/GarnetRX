@@ -126,6 +126,8 @@ typedef struct gm_native_gfx_raster_state {
     bool                              point_sprite_enable; /* Metal [[point_coord]] top-left */
     bool                              vs_writes_point_size;
     bool                              vs_writes_vrs_rate;
+    bool                              vs_writes_rt_index;
+    bool                              vs_writes_viewport_index;
     uint32_t                          linked_vs_out_cntl;
     uint8_t                           clip_distance_mask;  /* Bits 0..7 for [[clip_distance]] */
     uint8_t                           cull_distance_mask;  /* Bits 0..7 */
@@ -1481,7 +1483,9 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
                    GM_NATIVE_PA_SU_SC_POLY_OFFSET_PARA_EN;
     }
 
-    /* PA_CL_CLIP_CNTL: Metal [0,1] Z (DX_CLIP_SPACE_DEF=1) + depth clip/clamp. */
+    /* PA_CL_CLIP_CNTL: Metal [0,1] Z (DX_CLIP_SPACE_DEF=1) + depth clip/clamp.
+     * Keep VTE_VPORT_PROVOKE_DISABLE=0 so single-draw multi-viewport / layered primitives
+     * select their viewport and RT array index from the provoking vertex in draw order. */
     uint32_t clip_cntl = GM_NATIVE_PA_CL_CLIP_DX_CLIP_SPACE_DEF |
                          GM_NATIVE_PA_CL_CLIP_DX_LINEAR_ATTR_CLIP_ENA;
     if (rs->y_flip)
@@ -1498,13 +1502,21 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
                                   ? GM_NATIVE_PA_CL_VTE_VTX_W0_FMT | (1u << 8) | (1u << 9) /* XY_FMT, Z_FMT */
                                   : GM_NATIVE_PA_CL_VTE_DEFAULT_3D;
 
-    /* PA_CL_VS_OUT_CNTL: clip/cull distances, point size, VRS export */
+    /* PA_CL_VS_OUT_CNTL: clip/cull distances, point size, RT/viewport array index, VRS export */
     uint32_t vs_out = rs->linked_vs_out_cntl
                           ? rs->linked_vs_out_cntl
                           : (GM_NATIVE_PA_CL_VS_OUT_CLIP_DIST_MASK(rs->clip_distance_mask) |
                              GM_NATIVE_PA_CL_VS_OUT_CULL_DIST_MASK(rs->cull_distance_mask));
     if (rs->vs_writes_point_size)
         vs_out |= GM_NATIVE_PA_CL_VS_OUT_USE_VTX_POINT_SIZE |
+                  GM_NATIVE_PA_CL_VS_OUT_MISC_VEC_ENA |
+                  GM_NATIVE_PA_CL_VS_OUT_MISC_SIDE_BUS_ENA;
+    if (rs->vs_writes_rt_index)
+        vs_out |= GM_NATIVE_PA_CL_VS_OUT_USE_VTX_RT_INDX |
+                  GM_NATIVE_PA_CL_VS_OUT_MISC_VEC_ENA |
+                  GM_NATIVE_PA_CL_VS_OUT_MISC_SIDE_BUS_ENA;
+    if (rs->vs_writes_viewport_index)
+        vs_out |= GM_NATIVE_PA_CL_VS_OUT_USE_VTX_VP_INDX |
                   GM_NATIVE_PA_CL_VS_OUT_MISC_VEC_ENA |
                   GM_NATIVE_PA_CL_VS_OUT_MISC_SIDE_BUS_ENA;
     if (rs->vs_writes_vrs_rate)
