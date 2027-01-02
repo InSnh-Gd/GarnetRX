@@ -13,6 +13,7 @@
 #import "gm_native_objc_shell.h"
 #import "gm_native_objc_tile.h"
 #import "gm_native_objc_dynlib.h"
+#include "gm_native_vft_pure.h"
 
 #if __has_include("garnet_mesa_abi_flags.h")
 #include "garnet_mesa_abi_flags.h"
@@ -28,6 +29,8 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -133,6 +136,48 @@ void append_preloaded_function_digests(NSArray *libraries,
 uint64_t descriptor_option_value(id descriptor, SEL selector) {
     if (!descriptor || ![descriptor respondsToSelector:selector]) return 0u;
     return static_cast<uint64_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, selector));
+}
+
+gm::native::Sha256Digest derive_linked_compute_archive_key(
+    const gm::native::Sha256Digest &baseKey,
+    uint32_t maxTotalThreads,
+    const std::vector<gm::native::Sha256Digest> &linkedDigests,
+    const std::unordered_map<std::string, std::vector<std::string>> &linkedGroups,
+    const std::vector<gm::native::Sha256Digest> &preloadedDigests) {
+    gm::native::Sha256 h;
+    static constexpr char kDomain[] = "GARNET-GRBA-V4-COMPUTE-LINKED";
+    h.update(kDomain, sizeof(kDomain) - 1u);
+    h.update(baseKey.data(), baseKey.size());
+    h.update_u32(maxTotalThreads);
+
+    auto hashSortedDigests = [&h](const std::vector<gm::native::Sha256Digest> &digests) {
+        std::vector<gm::native::Sha256Digest> sorted = digests;
+        std::sort(sorted.begin(), sorted.end());
+        h.update_u32(static_cast<uint32_t>(sorted.size()));
+        for (const auto &d : sorted) {
+            h.update(d.data(), d.size());
+        }
+    };
+    hashSortedDigests(linkedDigests);
+    hashSortedDigests(preloadedDigests);
+
+    std::vector<std::string> groupKeys;
+    groupKeys.reserve(linkedGroups.size());
+    for (const auto &kv : linkedGroups) {
+        groupKeys.push_back(kv.first);
+    }
+    std::sort(groupKeys.begin(), groupKeys.end());
+    h.update_u32(static_cast<uint32_t>(groupKeys.size()));
+    for (const std::string &gk : groupKeys) {
+        h.update_len_str(gk);
+        std::vector<std::string> members = linkedGroups.at(gk);
+        std::sort(members.begin(), members.end());
+        h.update_u32(static_cast<uint32_t>(members.size()));
+        for (const std::string &m : members) {
+            h.update_len_str(m);
+        }
+    }
+    return h.finish();
 }
 
 } // namespace
@@ -453,17 +498,17 @@ uint64_t descriptor_option_value(id descriptor, SEL selector) {
     }
     fn = gm::native::mtl::function_with_stage_input(fn, descriptor.stageInputDescriptor, error);
     if (!fn) return NO;
-    MTLLinkedFunctions *linked = descriptor.linkedFunctions;
-    if (descriptor.preloadedLibraries.count ||
-        linked.functions.count || linked.binaryFunctions.count || linked.groups.count ||
-        linked.privateFunctions.count || descriptor.maxTotalThreadsPerThreadgroup) {
+
+    const NSUInteger maxThreads = descriptor.maxTotalThreadsPerThreadgroup;
+    if (maxThreads > gm::native::mtl::kMaxThreadsPerTG) {
         if (error) {
             *error = [GarnetNativeBinaryArchive
                 gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
-                              detail:@"compute pipeline uses unsupported linked/preloaded/maxThreads fields"];
+                              detail:@"maxTotalThreadsPerThreadgroup exceeds device limit"];
         }
         return NO;
     }
+
     NSData *bc = [fn gmBitcodeData];
     NSString *entry = [fn gmEntryName];
     if (!bc || bc.length == 0 || !entry || entry.length == 0) {
@@ -473,6 +518,188 @@ uint64_t descriptor_option_value(id descriptor, SEL selector) {
                               detail:@"computeFunction missing AIR bitcode"];
         }
         return NO;
+    }
+
+    std::vector<gm::native::NativeExternalLinkedTarget> extTargets;
+    std::unordered_set<std::string> existingExtSyms;
+    for (id libObj in descriptor.preloadedLibraries) {
+        if (![libObj isKindOfClass:[GarnetNativeDynamicLibrary class]] ||
+            static_cast<GarnetNativeDynamicLibrary *>(libObj).device != dev) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"preloadedLibraries entry must be a GarnetNativeDynamicLibrary on this device"];
+            }
+            return NO;
+        }
+        auto *dl = static_cast<GarnetNativeDynamicLibrary *>(libObj);
+        for (const std::string &sym : [dl gmContainer].symbols) {
+            std::vector<uint8_t> bcVec;
+            std::string entryStr;
+            if (![dl gmResolveSymbol:[NSString stringWithUTF8String:sym.c_str()]
+                          outBitcode:bcVec
+                        outEntryName:entryStr]) {
+                if (error) {
+                    *error = [GarnetNativeBinaryArchive
+                        gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                      detail:[NSString stringWithFormat:@"failed resolving preloaded symbol %s",
+                                                                        sym.c_str()]];
+                }
+                return NO;
+            }
+            if (!existingExtSyms.insert(entryStr).second) {
+                continue;
+            }
+            gm::native::NativeExternalLinkedTarget et;
+            et.bitcode = std::move(bcVec);
+            et.entry_name = std::move(entryStr);
+            extTargets.push_back(std::move(et));
+        }
+    }
+
+    MTLLinkedFunctions *linked = descriptor.linkedFunctions;
+    NSMutableArray<id> *linkedFuncs = [NSMutableArray array];
+    std::unordered_map<std::string, std::vector<std::string>> rawGroups;
+    if (linked) {
+        if (linked.functions.count) [linkedFuncs addObjectsFromArray:linked.functions];
+        if (linked.privateFunctions.count) [linkedFuncs addObjectsFromArray:linked.privateFunctions];
+        if (linked.binaryFunctions.count) [linkedFuncs addObjectsFromArray:linked.binaryFunctions];
+        if (linked.groups.count) {
+            for (id gkey in linked.groups) {
+                if (![gkey isKindOfClass:[NSString class]] || [(NSString *)gkey length] == 0) {
+                    if (error) {
+                        *error = [GarnetNativeBinaryArchive
+                            gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                          detail:@"linkedFunctions.groups key must be a non-empty NSString"];
+                    }
+                    return NO;
+                }
+                id gval = linked.groups[gkey];
+                if (![gval isKindOfClass:[NSArray class]]) {
+                    if (error) {
+                        *error = [GarnetNativeBinaryArchive
+                            gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                          detail:@"linkedFunctions.groups value must be an NSArray"];
+                    }
+                    return NO;
+                }
+                std::vector<std::string> members;
+                for (id gfObj in static_cast<NSArray *>(gval)) {
+                    if (![gfObj isKindOfClass:[GarnetNativeFunction class]] ||
+                        [(GarnetNativeFunction *)gfObj device] != dev) {
+                        if (error) {
+                            *error = [GarnetNativeBinaryArchive
+                                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                              detail:@"linkedFunctions.groups function must belong to this device"];
+                        }
+                        return NO;
+                    }
+                    NSString *gen = [static_cast<GarnetNativeFunction *>(gfObj) gmEntryName];
+                    if (!gen || gen.length == 0) {
+                        if (error) {
+                            *error = [GarnetNativeBinaryArchive
+                                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                              detail:@"linkedFunctions.groups function missing entry name"];
+                        }
+                        return NO;
+                    }
+                    members.emplace_back(gen.UTF8String);
+                    [linkedFuncs addObject:gfObj];
+                }
+                if (!members.empty()) {
+                    rawGroups.emplace(std::string([(NSString *)gkey UTF8String]), std::move(members));
+                }
+            }
+        }
+    }
+
+    std::vector<gm::native::dynlib::CrossLibLinkedCandidate> candidates;
+    std::vector<std::string> pubNames;
+    NSMutableArray<GarnetNativeFunction *> *validatedLinked = [NSMutableArray array];
+    for (id lfObj in linkedFuncs) {
+        if (![lfObj isKindOfClass:[GarnetNativeFunction class]] ||
+            [(GarnetNativeFunction *)lfObj device] != dev) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"linked function must belong to this device"];
+            }
+            return NO;
+        }
+        auto *lfn = static_cast<GarnetNativeFunction *>(lfObj);
+        NSString *ename = [lfn gmEntryName];
+        if (!ename || ename.length == 0) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"linked function missing entry name"];
+            }
+            return NO;
+        }
+        NSString *lname = [lfn name];
+        std::string symStr(ename.UTF8String);
+        std::string linkStr = (lname && lname.length > 0) ? std::string(lname.UTF8String) : symStr;
+        const bool hasAlias = (linkStr != symStr);
+        NSData *lbc = [lfn gmBitcodeData];
+        const bool sameLib =
+            bc && lbc && [lbc isEqualToData:bc] && [lfn gmFuncConstants].empty() && !hasAlias;
+        if (!sameLib && (!lbc || lbc.length == 0)) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"cross-library linked function missing AIR bitcode"];
+            }
+            return NO;
+        }
+        gm::native::dynlib::CrossLibLinkedCandidate cand;
+        cand.entry_name = std::move(symStr);
+        cand.link_name = linkStr;
+        cand.bitcode = (!sameLib && lbc) ? static_cast<const uint8_t *>(lbc.bytes) : nullptr;
+        cand.bitcode_len = (!sameLib && lbc) ? static_cast<size_t>(lbc.length) : 0u;
+        cand.same_library = sameLib;
+        pubNames.push_back(std::move(linkStr));
+        candidates.push_back(std::move(cand));
+        [validatedLinked addObject:lfn];
+    }
+
+    std::string lerr;
+    if (!candidates.empty()) {
+        gm::native::dynlib::CrossLibLinkedPlan crossPlan;
+        if (!gm::native::dynlib::plan_cross_library_linked_targets(candidates, crossPlan, lerr)) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:[NSString stringWithUTF8String:lerr.c_str()]];
+            }
+            return NO;
+        }
+        for (size_t idx : crossPlan.external_candidate_idxs) {
+            const auto &c = candidates[idx];
+            const std::string &dedupKey = c.link_name.empty() ? c.entry_name : c.link_name;
+            if (!existingExtSyms.insert(dedupKey).second) {
+                continue;
+            }
+            gm::native::NativeExternalLinkedTarget et;
+            et.bitcode.assign(c.bitcode, c.bitcode + c.bitcode_len);
+            et.entry_name = c.entry_name;
+            et.link_name = c.link_name;
+            et.func_constants = [validatedLinked[idx] gmFuncConstants];
+            extTargets.push_back(std::move(et));
+        }
+    }
+
+    std::vector<std::string> linkedFunctionNames;
+    std::unordered_map<std::string, std::vector<std::string>> linkedFunctionGroups;
+    if (!pubNames.empty() || !rawGroups.empty()) {
+        if (!gm::native::vft::collect_linked_function_groups(
+                pubNames, {}, rawGroups, linkedFunctionNames, linkedFunctionGroups, lerr)) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:[NSString stringWithUTF8String:lerr.c_str()]];
+            }
+            return NO;
+        }
     }
 
     gm::native::ba::ArchiveEnv env;
@@ -491,11 +718,27 @@ uint64_t descriptor_option_value(id descriptor, SEL selector) {
         }
         return NO;
     }
+    const bool hasExtended =
+        descriptor.preloadedLibraries.count > 0 ||
+        linkedFuncs.count > 0 ||
+        !linkedFunctionGroups.empty() ||
+        maxThreads > 0;
+    if (hasExtended) {
+        std::vector<gm::native::Sha256Digest> linkedDigests;
+        std::vector<gm::native::Sha256Digest> preloadedDigests;
+        append_linked_function_digests(linked, linkedDigests);
+        append_preloaded_function_digests(descriptor.preloadedLibraries, preloadedDigests);
+        key = derive_linked_compute_archive_key(
+            key, static_cast<uint32_t>(maxThreads), linkedDigests, linkedFunctionGroups, preloadedDigests);
+    }
 
     uint32_t reqd[3] = {0u, 0u, 0u};
     uint32_t defLocal[3] = {64u, 1u, 1u};
     [fn gmCopyReqdWGSize:reqd];
     gm::native::mtl::choose_default_local_size(reqd, defLocal);
+    if (maxThreads > 0 && reqd[0] == 0u && reqd[1] == 0u && reqd[2] == 0u) {
+        defLocal[0] = std::min<uint32_t>(defLocal[0], static_cast<uint32_t>(maxThreads));
+    }
 
     gm::native::NativeCompiledKernel compiled;
     gm::native::NativeShaderUploadDesc up;
@@ -521,7 +764,12 @@ uint64_t descriptor_option_value(id descriptor, SEL selector) {
                 cerr,
                 false,
                 &up,
-                &codeDwords, nullptr, nullptr, false, nullptr, false, true, &_core->runnerMutex)) {
+                &codeDwords,
+                linkedFunctionNames.empty() ? nullptr : &linkedFunctionNames,
+                extTargets.empty() ? nullptr : &extTargets,
+                false,
+                linkedFunctionGroups.empty() ? nullptr : &linkedFunctionGroups,
+                false, true, &_core->runnerMutex)) {
             if (error) {
                 *error = [GarnetNativeBinaryArchive
                     gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
@@ -817,13 +1065,147 @@ uint64_t descriptor_option_value(id descriptor, SEL selector) {
     return [self addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:error];
 }
 - (BOOL)addLibraryWithDescriptor:(id)descriptor error:(NSError * _Nullable * _Nullable)error {
-    (void)descriptor;
-    if (error) {
-        *error = [GarnetNativeBinaryArchive
-            gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
-                          detail:@"binary archives cannot hold stitched libraries"];
+    if (error) *error = nil;
+    GarnetDevice *dev = _device;
+    if (!dev || !descriptor || ![descriptor isKindOfClass:[MTLStitchedLibraryDescriptor class]]) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"addLibraryWithDescriptor: invalid device or stitched library descriptor"];
+        }
+        return NO;
     }
-    return NO;
+    MTLStitchedLibraryDescriptor *plain = [static_cast<MTLStitchedLibraryDescriptor *>(descriptor) copy];
+    if (!plain) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"addLibraryWithDescriptor: failed copying descriptor"];
+        }
+        return NO;
+    }
+    if (@available(macOS 15.0, *)) {
+        if ([plain respondsToSelector:@selector(setOptions:)] &&
+            [plain respondsToSelector:@selector(options)]) {
+            plain.options &= ~MTLStitchedLibraryOptionFailOnBinaryArchiveMiss;
+        }
+        if ([plain respondsToSelector:@selector(setBinaryArchives:)]) {
+            plain.binaryArchives = nil;
+        }
+    }
+    NSError *stitchErr = nil;
+    id stitchedObj = [(id<MTLDevice>)dev newLibraryWithStitchedDescriptor:plain error:&stitchErr];
+    if (!stitchedObj || ![stitchedObj isKindOfClass:[GarnetNativeLibrary class]]) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:stitchErr.localizedDescription ?: @"failed compiling stitched library for archive"];
+        }
+        return NO;
+    }
+    auto *stitchedLib = static_cast<GarnetNativeLibrary *>(stitchedObj);
+    NSArray<NSString *> *fnNames = [stitchedLib functionNames];
+    if (!fnNames || fnNames.count == 0) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"stitched library contains no functions to archive"];
+        }
+        return NO;
+    }
+
+    gm::native::ba::ArchiveEnv env;
+    if (![GarnetNativeBinaryArchive gmArchiveEnvForCore:_core outEnv:env error:error]) {
+        return NO;
+    }
+
+    std::vector<gm::native::ba::ArchiveEntry> staged;
+    staged.reserve(static_cast<size_t>(fnNames.count));
+    for (NSString *name in fnNames) {
+        if (![name isKindOfClass:[NSString class]] || name.length == 0) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"stitched library contains invalid function name"];
+            }
+            return NO;
+        }
+        id fnObj = [stitchedLib newFunctionWithName:name];
+        if (![fnObj isKindOfClass:[GarnetNativeFunction class]]) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:[NSString stringWithFormat:@"stitched function %@ not found", name]];
+            }
+            return NO;
+        }
+        auto *fn = static_cast<GarnetNativeFunction *>(fnObj);
+        if (fn.device != dev) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"stitched function belongs to a different device"];
+            }
+            return NO;
+        }
+        MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+        fd.name = name;
+        gm::native::Sha256Digest key;
+        if (![GarnetNativeBinaryArchive gmBuildFunctionKeyForDescriptor:fd
+                                                                 baseFn:fn
+                                                                    env:env
+                                                                 outKey:key]) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"failed computing canonical key for stitched function"];
+            }
+            return NO;
+        }
+        NSData *bc = [fn gmBitcodeData];
+        NSString *entry = [fn gmEntryName];
+        gm::native::ba::ArchiveFunctionPayload fpay;
+        fpay.function_type = static_cast<uint32_t>(fn.functionType);
+        fpay.entry_name = entry ? entry.UTF8String : "";
+        if (bc && bc.length > 0) {
+            const auto *bp = static_cast<const uint8_t *>(bc.bytes);
+            fpay.bitcode_bytes.assign(bp, bp + bc.length);
+        }
+        copy_func_constants(fn, fpay.func_constants);
+
+        gm::native::ba::ArchiveEntry ae;
+        ae.kind = gm::native::ba::ArchiveEntryKind::Function;
+        ae.key = key;
+        gm::native::ba::encode_function_payload(fpay, ae.payload);
+        staged.push_back(std::move(ae));
+    }
+
+    std::lock_guard<std::mutex> lock(_mu);
+    size_t newKeys = 0u;
+    for (const auto &ae : staged) {
+        if (!gm::native::ba::find_archive_entry(_container, ae.kind, ae.key)) {
+            ++newKeys;
+        }
+    }
+    if (_container.entries.size() + newKeys > gm::native::ba::kGrbaV4MaxEntries) {
+        if (error) {
+            *error = [GarnetNativeBinaryArchive
+                gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                              detail:@"binary archive entry limit exceeded while adding stitched library"];
+        }
+        return NO;
+    }
+    for (auto &ae : staged) {
+        if (gm::native::ba::upsert_archive_entry(_container, std::move(ae)) != gm::native::CacheStatus::Ok) {
+            if (error) {
+                *error = [GarnetNativeBinaryArchive
+                    gmBinaryArchiveError:MTLBinaryArchiveErrorCompilationFailure
+                                  detail:@"failed inserting stitched function entry into binary archive"];
+            }
+            return NO;
+        }
+    }
+    return YES;
 }
 
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error {

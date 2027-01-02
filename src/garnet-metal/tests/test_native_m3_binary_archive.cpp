@@ -546,6 +546,48 @@ static void test_mesh_entry_round_trip(void) {
     g_pass++;
 }
 
+static void test_stitched_library_multi_function_round_trip(void) {
+    ArchiveContainer out, in;
+    out.env = make_test_env();
+    const uint8_t bc[] = {'B', 'C', 0xC0u, 0xDEu, 9u, 8u, 7u, 6u};
+
+    const char *names[2] = {"stitched_node_a", "stitched_node_b"};
+    Sha256Digest keys[2]{};
+    for (int i = 0; i < 2; ++i) {
+        FunctionKeyInput fki;
+        fki.air_bitcode = bc;
+        fki.air_bitcode_size = sizeof(bc);
+        fki.entry_name = names[i];
+        fki.function_type = 5u;
+        fki.env = out.env;
+        keys[i] = compute_archive_function_key(fki);
+
+        ArchiveFunctionPayload fpay;
+        fpay.function_type = 5u;
+        fpay.entry_name = names[i];
+        fpay.bitcode_bytes.assign(bc, bc + sizeof(bc));
+        ArchiveEntry fe;
+        fe.kind = ArchiveEntryKind::Function;
+        fe.key = keys[i];
+        encode_function_payload(fpay, fe.payload);
+        CHECK(upsert_archive_entry(out, std::move(fe)) == CacheStatus::Ok, "upsert stitched function");
+    }
+
+    std::vector<uint8_t> wire;
+    std::string err;
+    CHECK(serialize_grba_v4(out, wire, &err) == CacheStatus::Ok, "serialize stitched functions");
+    CHECK(deserialize_grba_v4(wire.data(), wire.size(), &out.env, in, &err) == CacheStatus::Ok,
+          "deserialize stitched functions");
+    for (int i = 0; i < 2; ++i) {
+        const ArchiveEntry *hit = find_archive_entry(in, ArchiveEntryKind::Function, keys[i]);
+        ArchiveFunctionPayload dec;
+        CHECK(hit && decode_function_payload(hit->payload.data(), hit->payload.size(), dec) &&
+                  dec.entry_name == names[i] && dec.bitcode_bytes.size() == sizeof(bc),
+              "stitched function round-trips in GRBA v4");
+    }
+    g_pass++;
+}
+
 int main(void) {
     test_policy_kill_switch_and_window_server();
     test_key_canonicalization();
@@ -553,6 +595,7 @@ int main(void) {
     test_reject_corrupt_cross_version_spirv_and_env();
     test_atomic_io_and_symlink_refusal();
     test_mesh_entry_round_trip();
+    test_stitched_library_multi_function_round_trip();
     std::printf("test_native_m3_binary_archive: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

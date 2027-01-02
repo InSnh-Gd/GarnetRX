@@ -768,6 +768,118 @@ void test_nmairpk1_readonly_lookup_and_sandbox_fallback() {
     remove_tree(root);
 }
 
+void test_binary_archive_compute_linked_and_stitched_entries() {
+    /* Verify GRBA v4 multi-entry round-trip for linked/preloaded compute archives
+     * and stitched function libraries (matching gm_native_objc_binary_archive.mm). */
+    ba::ArchiveContainer out;
+    out.env.gfx_level = 120u;
+    out.env.garnet_abi_version = 7u;
+    out.env.compiler_info_digest = Sha256::hash_bytes("compiler-v1", 11u);
+    out.env.mesa_commit = "test-commit";
+
+    /* 1. Compute entry with linked/preloaded key separation vs plain compute key. */
+    const uint8_t bc[] = {'B', 'C', 0xC0u, 0xDEu, 1u, 2u, 3u, 4u};
+    ba::ComputeKeyInput cki;
+    cki.air_bitcode = bc;
+    cki.air_bitcode_size = sizeof(bc);
+    cki.entry_name = "kernel_pick";
+    cki.env = out.env;
+    const Sha256Digest plain_key = ba::compute_archive_compute_key(cki);
+
+    auto derive_linked = [&](uint32_t max_threads,
+                             const std::vector<Sha256Digest> &linked_digests,
+                             const std::vector<Sha256Digest> &preloaded_digests) {
+        Sha256 h;
+        static constexpr char kDomain[] = "GARNET-GRBA-V4-COMPUTE-LINKED";
+        h.update(kDomain, sizeof(kDomain) - 1u);
+        h.update(plain_key.data(), plain_key.size());
+        h.update_u32(max_threads);
+        auto hash_sorted = [&h](std::vector<Sha256Digest> v) {
+            std::sort(v.begin(), v.end());
+            h.update_u32(static_cast<uint32_t>(v.size()));
+            for (const auto &d : v) h.update(d.data(), d.size());
+        };
+        hash_sorted(linked_digests);
+        hash_sorted(preloaded_digests);
+        h.update_u32(0u); /* groups */
+        return h.finish();
+    };
+
+    const Sha256Digest d_add = Sha256::hash_bytes("fn_add", 6u);
+    const Sha256Digest d_sub = Sha256::hash_bytes("fn_sub", 6u);
+    const Sha256Digest d_pre = Sha256::hash_bytes("dl_sym", 6u);
+    const Sha256Digest k_ab = derive_linked(0u, {d_add, d_sub}, {});
+    const Sha256Digest k_ba = derive_linked(0u, {d_sub, d_add}, {});
+    const Sha256Digest k_pre = derive_linked(0u, {d_add, d_sub}, {d_pre});
+    const Sha256Digest k_thr = derive_linked(256u, {d_add, d_sub}, {});
+
+    check(k_ab != plain_key, "linked compute archive key differs from plain compute key");
+    check(k_ab == k_ba, "linked compute archive key is order-independent over linked functions");
+    check(k_pre != k_ab, "preloaded library digests distinguish compute archive key");
+    check(k_thr != k_ab, "maxTotalThreadsPerThreadgroup distinguishes compute archive key");
+
+    /* 2. Stitched library archived as multiple Function entries survives GRBA v4 round-trip. */
+    ba::ArchiveComputePayload cp{};
+    cp.shader_config.num_vgprs = 24u;
+    cp.shader_config.num_sgprs = 32u;
+    cp.wave_size = 64u;
+    cp.num_user_sgprs = 4u;
+    cp.exec_size_bytes = 8u;
+    cp.code_dwords = {0xBF800000u, 0xBF810000u};
+    cp.entry_name = "kernel_pick";
+    ba::ArchiveEntry ce{};
+    ce.kind = ba::ArchiveEntryKind::Compute;
+    ce.key = k_ab;
+    ba::encode_compute_payload(cp, ce.payload);
+    check(ba::upsert_archive_entry(out, std::move(ce)) == CacheStatus::Ok,
+          "upsert linked compute archive entry");
+
+    const char *stitched_names[2] = {"stitched_f0", "stitched_f1"};
+    Sha256Digest stitched_keys[2]{};
+    for (int i = 0; i < 2; ++i) {
+        ba::FunctionKeyInput fki{};
+        fki.air_bitcode = bc;
+        fki.air_bitcode_size = sizeof(bc);
+        fki.entry_name = stitched_names[i];
+        fki.function_type = 5u; /* MTLFunctionTypeVisible */
+        fki.env = out.env;
+        stitched_keys[i] = ba::compute_archive_function_key(fki);
+
+        ba::ArchiveFunctionPayload fpay{};
+        fpay.function_type = 5u;
+        fpay.entry_name = stitched_names[i];
+        fpay.bitcode_bytes.assign(bc, bc + sizeof(bc));
+        ba::ArchiveEntry fe{};
+        fe.kind = ba::ArchiveEntryKind::Function;
+        fe.key = stitched_keys[i];
+        ba::encode_function_payload(fpay, fe.payload);
+        check(ba::upsert_archive_entry(out, std::move(fe)) == CacheStatus::Ok,
+              "upsert stitched function entry");
+    }
+
+    std::vector<uint8_t> wire;
+    std::string err;
+    check(ba::serialize_grba_v4(out, wire, &err) == CacheStatus::Ok,
+          "serialize GRBA v4 with linked compute + stitched functions");
+    ba::ArchiveContainer loaded;
+    check(ba::deserialize_grba_v4(wire.data(), wire.size(), &out.env, loaded, &err) == CacheStatus::Ok,
+          "deserialize GRBA v4 with linked compute + stitched functions");
+    check(ba::find_archive_entry(loaded, ba::ArchiveEntryKind::Compute, k_ab) != nullptr,
+          "linked compute entry found after round-trip");
+    check(ba::find_archive_entry(loaded, ba::ArchiveEntryKind::Compute, plain_key) == nullptr,
+          "plain compute key misses linked-only archive");
+    for (int i = 0; i < 2; ++i) {
+        const ba::ArchiveEntry *hit =
+            ba::find_archive_entry(loaded, ba::ArchiveEntryKind::Function, stitched_keys[i]);
+        ba::ArchiveFunctionPayload dec{};
+        check(hit != nullptr &&
+                  ba::decode_function_payload(hit->payload.data(), hit->payload.size(), dec) &&
+                  dec.entry_name == stitched_names[i] &&
+                  dec.bitcode_bytes.size() == sizeof(bc),
+              "stitched function payload round-trips intact");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -783,6 +895,7 @@ int main() {
     test_cache_dir_priority_and_pack_path();
     test_render_and_mesh_pso_disk_cache_roundtrip();
     test_nmairpk1_readonly_lookup_and_sandbox_fallback();
+    test_binary_archive_compute_linked_and_stitched_entries();
     std::printf("test_native_m3_cache_isolation: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
