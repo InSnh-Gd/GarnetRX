@@ -1600,7 +1600,7 @@ inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted,
         h.tProgress   = nowNs;
         return false;
     }
-    if (nowNs >= h.tProgress && (nowNs - h.tProgress) >= thresholdNs) {
+    if (nowNs >= h.tProgress && (nowNs - h.tProgress) >= threshNs) {
         h.hung = true;
         return true;
     }

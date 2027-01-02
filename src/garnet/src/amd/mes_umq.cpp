@@ -380,7 +380,7 @@ bool MesUmqManager::anyComputeQueuePending() {
         for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES && !pending; ++i) {
             const GarnetUmqEntry &e = table_.slots[i];
             const UmqQueueBacking &b = queueBacking_[i];
-            if (!e.active || !e.hw_mapped || (kComputeMask & (1u << e.queue_type)) == 0u) continue;
+            if (!e.active || !e.hw_mapped || e.queue_type != RDNA4N_UMQ_TYPE_COMPUTE) continue;
             if (!b.rptrCpu || !b.wptrCpu) continue;
             pending = garnet_umq_ring_pending(*b.rptrCpu, *b.wptrCpu, e.ring_size_bytes);
         }
