@@ -15,6 +15,7 @@
 #import "gm_native_objc_sparse.h"
 
 #include "gm_native_mtl_apps_state.h"
+#include "gm_native_objc_mtl4_barrier_pure.h"
 #include "garnet_tensor_pure.h"
 
 #import <QuartzCore/QuartzCore.h>
@@ -644,7 +645,8 @@ __attribute__((visibility("hidden")))
 
     _buffer = (GarnetNativeBuffer *)[(id<MTLDevice>)device
         newBufferWithLength:static_cast<NSUInteger>(byteSize) options:MTLResourceStorageModeShared];
-    if (!_buffer.contents) {
+    const uint64_t baseGpuVA = _buffer ? [_buffer gmBaseGpuVA] : 0ull;
+    if (!_buffer || !_buffer.contents || baseGpuVA == 0ull || (baseGpuVA & 7ull) != 0ull) {
         if (error) *error = gm::native::mtl::make_native_objc_error(2, @"counter heap alloc failed");
         return nil;
     }
@@ -661,21 +663,23 @@ __attribute__((visibility("hidden")))
 - (NSUInteger)type { return _type; }
 
 - (void)invalidateCounterRange:(NSRange)range {
-    if (range.location >= _count) return;
+    if (!_buffer || !_buffer.contents || range.location >= _count) return;
     const NSUInteger n = std::min<NSUInteger>(range.length, _count - range.location);
     std::memset(static_cast<uint64_t *>(_buffer.contents) + range.location, 0, n * sizeof(uint64_t));
 }
 
-/* Raw GPU ticks, matching resolveCounterHeap: and queryTimestampFrequency. */
+/* Raw GPU ticks written by GFX12 RELEASE_MEM(BOTTOM_OF_PIPE_TS), matching queryTimestampFrequency. */
 - (nullable NSData *)resolveCounterRange:(NSRange)range {
-    if (range.location >= _count || !range.length || range.length > _count - range.location) return nil;
+    if (!_buffer || !_buffer.contents ||
+        range.location >= _count || !range.length || range.length > _count - range.location) return nil;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     const auto *raw = static_cast<const uint64_t *>(_buffer.contents) + range.location;
     return [NSData dataWithBytes:raw length:range.length * sizeof(uint64_t)];
 }
 
 - (uint64_t)gmSlotGpuVA:(NSUInteger)index {
-    return index < _count ? [_buffer gmBaseGpuVA] + static_cast<uint64_t>(index) * sizeof(uint64_t) : 0ull;
+    if (!_buffer) return 0ull;
+    return gm::native::mtl::mtl4_counter_heap_slot_va([_buffer gmBaseGpuVA], _count, index);
 }
 
 - (GarnetNativeBuffer *)gmBuffer { return _buffer; }
@@ -981,61 +985,60 @@ __attribute__((visibility("hidden")))
               toTensor:(id)destinationTensor
      destinationOrigin:(id)destinationOrigin
  destinationDimensions:(id)destinationDimensions {
-    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    GarnetNativeBlitCommandEncoder *blit = [self gmInlineBlit];
     [blit copyFromTensor:sourceTensor sourceOrigin:sourceOrigin sourceDimensions:sourceDimensions
                 toTensor:destinationTensor destinationOrigin:destinationOrigin
    destinationDimensions:destinationDimensions];
-    [blit endEncoding];
 }
 
 - (void)copyFromTensor:(id)sourceTensor
            sourceSlice:(GmTensorSlice)sourceSlice
               toTensor:(id)destinationTensor
       destinationSlice:(GmTensorSlice)destinationSlice {
-    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    GarnetNativeBlitCommandEncoder *blit = [self gmInlineBlit];
     [blit copyFromTensor:sourceTensor sourceSlice:sourceSlice toTensor:destinationTensor
         destinationSlice:destinationSlice];
-    [blit endEncoding];
 }
 
 - (void)fillBuffer:(id)buffer range:(NSRange)range pattern4:(uint32_t)pattern {
-    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    GarnetNativeBlitCommandEncoder *blit = [self gmInlineBlit];
     [blit fillBuffer:buffer range:range pattern4:pattern];
-    [blit endEncoding];
 }
 
 - (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
               bytes:(const void *)bytes length:(NSUInteger)length {
-    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    GarnetNativeBlitCommandEncoder *blit = [self gmInlineBlit];
     [blit fillTexture:texture level:level slice:slice region:region bytes:bytes length:length];
-    [blit endEncoding];
 }
 
 - (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
               color:(MTLClearColor)color {
-    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    GarnetNativeBlitCommandEncoder *blit = [self gmInlineBlit];
     [blit fillTexture:texture level:level slice:slice region:region color:color];
-    [blit endEncoding];
 }
 
 - (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
               color:(MTLClearColor)color pixelFormat:(MTLPixelFormat)format {
-    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    GarnetNativeBlitCommandEncoder *blit = [self gmInlineBlit];
     [blit fillTexture:texture level:level slice:slice region:region color:color pixelFormat:format];
-    [blit endEncoding];
 }
 
-- (GarnetNativeBlitCommandEncoder *)gmBeginBlit {
-    if (_ended) return nil;
-    [_innerCompute endEncoding];
-    _innerCompute = nil;
-    GarnetNativeBlitCommandEncoder *blit = [_innerCB blitCommandEncoder];
-    if (!blit) [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
-        4, @"cannot begin Metal 4 blit")];
-    return blit;
+/* Lazily creates an inline blit recorder bound directly to _innerCB without tearing
+ * down _innerCompute or mutating _innerCB's active encoder slot. */
+- (nullable GarnetNativeBlitCommandEncoder *)gmInlineBlit {
+    if (_ended || !_innerCB) return nil;
+    if (!_innerBlit) {
+        _innerBlit = [[GarnetNativeBlitCommandEncoder alloc] initWithCommandBuffer:_innerCB
+                                                                           device:self.device];
+        if (!_innerBlit) {
+            [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+                4, @"cannot initialize Metal 4 inline blit helper")];
+        }
+    }
+    return _innerBlit;
 }
 
-- (GarnetNativeBlitCommandEncoder *)gmBlitFrom:(id)source to:(id)destination {
+- (nullable GarnetNativeBlitCommandEncoder *)gmBlitFrom:(id)source to:(id)destination {
     if (_ended) return nil;
     for (id obj : {source, destination}) {
         if ((![obj isKindOfClass:GarnetNativeBuffer.class] && ![obj isKindOfClass:GarnetNativeTexture.class]) ||
@@ -1045,7 +1048,7 @@ __attribute__((visibility("hidden")))
             return nil;
         }
     }
-    return [self gmBeginBlit];
+    return [self gmInlineBlit];
 }
 
 - (void)gmFence:(id)fence stages:(NSUInteger)stages update:(BOOL)update {
@@ -1055,10 +1058,13 @@ __attribute__((visibility("hidden")))
         [_innerCB gmRecordEncodeError:gm::native::mtl::make_native_objc_error(5, @"invalid Metal 4 fence or scope")];
         return;
     }
-    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
-    if (update) [blit updateFence:fence];
-    else [blit waitForFence:fence];
-    [blit endEncoding];
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    if (update) {
+        [_innerCB gmAppendSignalFence:gf generation:[gf gmReserveNextGeneration]];
+    } else {
+        const uint64_t gen = [gf gmPendingGeneration];
+        if (gen > 0ull) [_innerCB gmAppendWaitFence:gf generation:gen];
+    }
 }
 
 - (void)updateFence:(id)fence afterEncoderStages:(NSUInteger)stages {
@@ -1084,7 +1090,6 @@ __attribute__((visibility("hidden")))
         sourceSize:sourceSize toTexture:destinationTexture
         destinationSlice:destinationSlice destinationLevel:destinationLevel
         destinationOrigin:destinationOrigin];
-    [blit endEncoding];
 }
 
 - (void)copyFromTexture:(id)sourceTexture
@@ -1102,7 +1107,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         sourceSize:sourceSize toBuffer:destinationBuffer
         destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
         destinationBytesPerImage:destinationBytesPerImage];
-    [blit endEncoding];
 }
 
 - (void)copyFromTexture:(id)sourceTexture
@@ -1120,7 +1124,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         sourceSize:sourceSize toTexture:destinationTexture
         destinationSlice:destinationSlice destinationLevel:destinationLevel
         destinationOrigin:destinationOrigin];
-    [blit endEncoding];
 }
 
 - (void)copyFromBuffer:(id)sourceBuffer
@@ -1134,13 +1137,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 toBuffer:destinationBuffer
        destinationOffset:destinationOffset
                     size:size];
-    [blit endEncoding];
 }
 
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {
-    GarnetNativeBlitCommandEncoder *blit = [self gmBeginBlit];
+    GarnetNativeBlitCommandEncoder *blit = [self gmInlineBlit];
     [blit fillBuffer:buffer range:range value:value];
-    [blit endEncoding];
 }
 
 - (void)endEncoding {
@@ -1149,6 +1150,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (_innerCompute) {
         [_innerCompute endEncoding];
         _innerCompute = nil;
+    }
+    if (_innerBlit) {
+        [_innerBlit endEncoding];
+        _innerBlit = nil;
     }
     if (_drainAfter) {
         [_innerCB gmAppendBarrier];

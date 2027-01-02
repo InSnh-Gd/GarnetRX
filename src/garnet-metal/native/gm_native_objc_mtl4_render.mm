@@ -306,12 +306,14 @@ API_AVAILABLE(macos(26.0))
                              intoHeap:(id)counterHeap atIndex:(NSUInteger)index {
     (void)granularity;
     auto *heap = static_cast<GarnetNativeMTL4CounterHeap *>(counterHeap);
+    const uint64_t dstVA = [heap isKindOfClass:GarnetNativeMTL4CounterHeap.class]
+        ? [heap gmSlotGpuVA:index] : 0ull;
     if (!stage || ![heap isKindOfClass:GarnetNativeMTL4CounterHeap.class] || heap.device != _device ||
-        ![heap gmSlotGpuVA:index]) {
+        !dstVA || (dstVA & 7ull) != 0ull) {
         [self gmFail:@"invalid render timestamp stage, counter heap or index"];
         return;
     }
-    [_encoder gmWriteTimestampToGpuVA:[heap gmSlotGpuVA:index] retaining:heap];
+    [_encoder gmWriteTimestampToGpuVA:dstVA retaining:heap];
 }
 
 /* ---- Barriers and fences ---- */

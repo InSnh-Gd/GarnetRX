@@ -39,10 +39,11 @@ __attribute__((visibility("hidden")))
     GarnetNativeMTL4CommandBuffer *_cmdBuf;
     GarnetNativeCommandBuffer *_innerCB;
     GarnetNativeComputeCommandEncoder *_innerCompute;
+    GarnetNativeBlitCommandEncoder *_innerBlit;
     GarnetNativeMTL4ComputePipelineState *_pipeline;
     GarnetNativeMTL4ArgumentTable *_argTable;
     uint32_t _boundBufferMask;
-    /* Applied again whenever a blit forced a fresh inner compute encoder. */
+    /* Applied when the inner compute encoder is created on first dispatch. */
     std::map<NSUInteger, NSUInteger> _tgLengths;
     GarnetNativeMTL4CommandAllocator *_allocator;
     BOOL _ended;
@@ -52,7 +53,55 @@ __attribute__((visibility("hidden")))
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)indirectBuffer
                           indirectBufferOffset:(NSUInteger)offset
                          threadsPerThreadgroup:(MTLSize)local;
-- (nullable GarnetNativeBlitCommandEncoder *)gmBeginBlit;
+- (nullable GarnetNativeBlitCommandEncoder *)gmInlineBlit;
+@end
+
+@interface GarnetNativeBlitCommandEncoder (GarnetMtl4InlineBlit)
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+               options:(MTLBlitOption)options;
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+                options:(MTLBlitOption)options;
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin
+                options:(MTLBlitOption)options;
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+              toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+             sliceCount:(NSUInteger)sliceCount
+             levelCount:(NSUInteger)levelCount;
+- (void)copyFromTexture:(id)sourceTexture toTexture:(id)destinationTexture;
+- (void)copyIndirectCommandBuffer:(id)source
+                      sourceRange:(NSRange)range
+                      destination:(id)destination
+                 destinationIndex:(NSUInteger)destinationIndex;
+- (void)resetCommandsInBuffer:(id)icb withRange:(NSRange)range;
+- (void)generateMipmapsForTexture:(id)texture;
 @end
 
 @interface GarnetNativeComputeCommandEncoder (GarnetMtl4ThreadgroupMemory)
